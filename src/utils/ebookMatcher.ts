@@ -3,6 +3,11 @@ import { normalizeForComparison, stringSimilarity } from './fuzzyMatcher';
 
 const EBOOK_EXTENSIONS = new Set(['epub', 'pdf', 'mobi', 'azw', 'azw3', 'fb2', 'txt', 'djvu', 'cbz', 'cbr']);
 
+export function isSupportedEbookFileName(fileName: string): boolean {
+  const extension = fileName.split('.').pop()?.toLowerCase() || '';
+  return EBOOK_EXTENSIONS.has(extension);
+}
+
 function getFileTitleVariants(fileName: string): string[] {
   const baseName = fileName.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
   const variants = [baseName.replace(/[_]+/g, ' ')];
@@ -45,8 +50,7 @@ function titleSimilarity(title: string, candidate: string): number {
   return similarity;
 }
 
-export function matchEbookFilesToBooks(books: BookRecord[], fileNames: string[]): string[] {
-  const matchedIds = new Set<string>();
+function createBookMatcher(books: BookRecord[]): (fileName: string) => string | null {
   const candidates = books
     .map((book) => ({ book, title: normalizeForComparison(book.title || '') }))
     .filter((candidate) => candidate.title);
@@ -71,12 +75,11 @@ export function matchEbookFilesToBooks(books: BookRecord[], fileNames: string[])
     }
   }
 
-  for (const fileName of fileNames) {
-    const extension = fileName.split('.').pop()?.toLowerCase() || '';
-    if (!EBOOK_EXTENSIONS.has(extension)) continue;
+  return (fileName: string): string | null => {
+    if (!isSupportedEbookFileName(fileName)) return null;
 
     const variants = getFileTitleVariants(fileName);
-    if (variants.length === 0) continue;
+    if (variants.length === 0) return null;
 
     const possibleBooks = new Map<string, (typeof candidates)[number]>();
     for (const variant of variants) {
@@ -128,7 +131,40 @@ export function matchEbookFilesToBooks(books: BookRecord[], fileNames: string[])
       best.score >= 0.88 &&
       (!runnerUp || best.score - runnerUp.score >= 0.06)
     ) {
-      matchedIds.add(best.id);
+      return best.id;
+    }
+    return null;
+  };
+}
+
+export function matchEbookFilesToBooks(books: BookRecord[], fileNames: string[]): string[] {
+  const matchFile = createBookMatcher(books);
+  const matchedIds = new Set<string>();
+  for (const fileName of fileNames) {
+    const bookId = matchFile(fileName);
+    if (bookId) matchedIds.add(bookId);
+  }
+  return Array.from(matchedIds);
+}
+
+export async function matchEbookFilesToBooksWithProgress(
+  books: BookRecord[],
+  fileNames: string[],
+  onProgress: (completed: number, total: number) => void
+): Promise<string[]> {
+  const matchFile = createBookMatcher(books);
+  const matchedIds = new Set<string>();
+  onProgress(0, fileNames.length);
+
+  for (let index = 0; index < fileNames.length; index++) {
+    const bookId = matchFile(fileNames[index]);
+    if (bookId) matchedIds.add(bookId);
+
+    if ((index + 1) % 10 === 0 || index + 1 === fileNames.length) {
+      onProgress(index + 1, fileNames.length);
+      if (index + 1 < fileNames.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
     }
   }
 

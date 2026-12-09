@@ -156,7 +156,6 @@ import {
 import { log } from './utils/logger';
 import { normalizeInterruptedJobsOnStartup } from './services/epubCheckpointDb';
 import { loadLocalEbookBookIds, saveLocalEbookBookIds } from './utils/localEbookStorage';
-import { matchEbookFilesToBooks } from './utils/ebookMatcher';
 
 export default function App() {
   const { showToast } = useToast();
@@ -1871,16 +1870,6 @@ export default function App() {
             books={books}
             categories={currentCategories}
             ebookBookIds={ebookBookIds}
-            onSelectEbookFiles={(files) => {
-              const matchedIds = matchEbookFilesToBooks(books, files.map((file) => file.name));
-              setEbookBookIds(matchedIds);
-              showToast(
-                matchedIds.length > 0
-                  ? `Đã đối chiếu ${files.length} tệp và tìm thấy ebook cho ${matchedIds.length} sách trên thiết bị này.`
-                  : `Đã đối chiếu ${files.length} tệp nhưng chưa ghép được sách nào.`,
-                matchedIds.length > 0 ? 'success' : 'info'
-              );
-            }}
             onSaveBook={handleSaveBook}
             onDeleteBook={handleDeleteBook}
             onBatchUpdateBooks={handleBatchUpdateBooks}
@@ -2113,6 +2102,8 @@ export default function App() {
         }}
         onBatchDeleteBooks={handleBatchDeleteBooks}
         onClearLocalBooksOnly={handleClearLocalBooksOnly}
+        ebookBookIds={ebookBookIds}
+        onEbookBookIdsChange={setEbookBookIds}
         isAutoNormalizing={isAutoNormalizing}
         appMode={appMode}
         onOpenFamilyShare={() => setIsFamilyShareModalOpen(true)}

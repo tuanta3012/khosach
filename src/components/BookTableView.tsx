@@ -14,7 +14,6 @@ import {
   Camera,
   ArrowUpDown,
   PlusCircle,
-  FolderSearch,
   BookOpenCheck,
 } from "lucide-react";
 import { BookRecord, UserRole } from "../types";
@@ -33,7 +32,6 @@ interface BookTableViewProps {
   books: BookRecord[];
   categories: string[];
   ebookBookIds: string[];
-  onSelectEbookFiles: (files: File[]) => void;
   onSaveBook?: (book: BookRecord) => Promise<void>;
   onDeleteBook: (id: string) => Promise<void>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
@@ -75,7 +73,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   books,
   categories,
   ebookBookIds,
-  onSelectEbookFiles,
   onDeleteBook,
   onBatchUpdateBooks,
   onSyncDriveNow,
@@ -110,7 +107,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
-  const ebookFileInputRef = useRef<HTMLInputElement>(null);
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -540,32 +536,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             <div className="flex items-center gap-1.5 text-xs">
               {/* Nút Sắp Xếp: Cố định bên trái, nằm ngoài thanh cuộn ngang để menu dropdown xổ xuống tự do */}
               <SortSelectDropdown value={sortBy} onChange={handleSortChange} className="shrink-0" />
-              <button
-                type="button"
-                onClick={() => ebookFileInputRef.current?.click()}
-                className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100 shrink-0"
-                title="Chọn thư mục hoặc các tệp ebook để đối chiếu"
-              >
-                <FolderSearch className="h-3.5 w-3.5" />
-                Đối chiếu
-              </button>
-              <input
-                ref={(input) => {
-                  ebookFileInputRef.current = input;
-                  input?.setAttribute('webkitdirectory', '');
-                  input?.setAttribute('directory', '');
-                }}
-                type="file"
-                multiple
-                accept=".epub,.pdf,.mobi,.azw,.azw3,.fb2,.txt,.djvu,.cbz,.cbr"
-                className="hidden"
-                aria-label="Chọn thư mục hoặc tệp ebook"
-                onChange={(event) => {
-                  const files = Array.from(event.currentTarget.files || []);
-                  if (files.length > 0) onSelectEbookFiles(files);
-                  event.currentTarget.value = '';
-                }}
-              />
 
               {/* Thanh cuộn ngang các thẻ phân loại */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">

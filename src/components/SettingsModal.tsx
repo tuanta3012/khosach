@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   X,
   Settings as SettingsIcon,
@@ -24,6 +24,8 @@ import {
   ChevronDown,
   ChevronUp,
   Pencil,
+  FolderOpen,
+  BookOpenCheck,
 } from 'lucide-react';
 import {
   LibrarySettings,
@@ -72,6 +74,15 @@ import {
 } from '../services/curationLearningService';
 import { downloadLogs } from '../utils/logger';
 import {
+  loadLocalEbookSelection,
+  saveLocalEbookSelection,
+  LocalEbookSelection,
+} from '../utils/localEbookStorage';
+import {
+  isSupportedEbookFileName,
+  matchEbookFilesToBooksWithProgress,
+} from '../utils/ebookMatcher';
+import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposals,
   PENDING_REVIEWS_CHANGED_EVENT,
@@ -103,6 +114,8 @@ interface SettingsModalProps {
   initialExpandKeySection?: boolean;
   onClearLocalBooksOnly?: () => Promise<void>;
   spreadsheetInfo?: SpreadsheetInfo | null;
+  ebookBookIds: string[];
+  onEbookBookIdsChange: (bookIds: string[]) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -125,6 +138,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onGoogleLogout,
   initialExpandKeySection = false,
   spreadsheetInfo,
+  ebookBookIds,
+  onEbookBookIdsChange,
 }) => {
   const { showToast } = useToast();
   const [isSaving, setIsSaving] = useState(false);
@@ -132,6 +147,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isDeduplicating, setIsDeduplicating] = useState(false);
   const [dedupProgress, setDedupProgress] = useState<{ percent: number; current: number; total: number } | null>(null);
   const [dedupScannedCount, setDedupScannedCount] = useState<number>(0);
+  const [ebookSelection, setEbookSelection] = useState<LocalEbookSelection>(() => loadLocalEbookSelection());
+  const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
+  const [isScanningEbooks, setIsScanningEbooks] = useState(false);
+  const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
+  const [ebookScanResult, setEbookScanResult] = useState<{ fileCount: number; matchedBooks: BookRecord[] } | null>(null);
+  const [ebookScanError, setEbookScanError] = useState('');
+  const ebookFolderInputRef = useRef<HTMLInputElement>(null);
+  const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
+  const localEbookBookCount = useMemo(
+    () => books.reduce((count, book) => count + (ebookBookIdSet.has(book.id) ? 1 : 0), 0),
+    [books, ebookBookIdSet]
+  );
 
   // States cho xử lý trùng lặp chọn lọc thủ công
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[] | null>(null);
@@ -993,6 +1020,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleSelectEbookFolder = (files: File[]) => {
+    const fileNames = files
+      .map((file) => file.webkitRelativePath || file.name)
+      .filter(isSupportedEbookFileName);
+    const folderNames = Array.from(new Set(
+      files
+        .map((file) => file.webkitRelativePath.split('/')[0])
+        .filter(Boolean)
+    ));
+    const folderName = folderNames.length === 1
+      ? folderNames[0]
+      : files.length === 1
+      ? files[0].name
+      : `${fileNames.length} tệp`;
+    const selection = { folderName, fileNames };
+
+    setEbookSelection(selection);
+    setEbookScanResult(null);
+    setEbookScanError('');
+    try {
+      saveLocalEbookSelection(selection);
+    } catch {
+      showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
+    }
+  };
+
+  const handleStartEbookScan = async () => {
+    if (ebookSelection.fileNames.length === 0 || isScanningEbooks) return;
+
+    setEbookScanResult(null);
+    setEbookScanError('');
+    setEbookScanProgress({ completed: 0, total: ebookSelection.fileNames.length });
+    setIsEbookScanDialogOpen(true);
+    setIsScanningEbooks(true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    try {
+      const matchedIds = await matchEbookFilesToBooksWithProgress(
+        books,
+        ebookSelection.fileNames,
+        (completed, total) => setEbookScanProgress({ completed, total })
+      );
+      const matchedIdSet = new Set(matchedIds);
+      onEbookBookIdsChange(matchedIds);
+      setEbookScanResult({
+        fileCount: ebookSelection.fileNames.length,
+        matchedBooks: books.filter((book) => matchedIdSet.has(book.id)),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[Ebook] Lỗi đối chiếu thư mục ebook:', error);
+      setEbookScanError(message);
+    } finally {
+      setIsScanningEbooks(false);
+    }
+  };
+
   const handleConfirmKeepDuplicates = async () => {
     if (!duplicateGroups) return;
 
@@ -1668,7 +1752,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
 
-            {/* 3. HIỆU CHỈNH KHO SÁCH */}
+            {/* 3. ĐỐI CHIẾU EBOOK */}
+            <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-2 shadow-3xs">
+              <span className="text-xs font-black text-slate-800 block leading-tight">
+                Kho sách ebook
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  readOnly
+                  value={ebookSelection.folderName}
+                  placeholder="Chưa chọn thư mục"
+                  aria-label="Thư mục ebook đã chọn"
+                  className="min-w-0 flex-1 px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => ebookFolderInputRef.current?.click()}
+                  className="px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0"
+                  title="Chọn thư mục ebook"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Chọn
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStartEbookScan}
+                  disabled={ebookSelection.fileNames.length === 0 || isScanningEbooks}
+                  className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40"
+                >
+                  <BookOpenCheck className="w-3.5 h-3.5" />
+                  Đối chiếu
+                </button>
+                <input
+                  ref={(input) => {
+                    ebookFolderInputRef.current = input;
+                    input?.setAttribute('webkitdirectory', '');
+                    input?.setAttribute('directory', '');
+                  }}
+                  type="file"
+                  multiple
+                  accept=".epub,.pdf,.mobi,.azw,.azw3,.fb2,.txt,.djvu,.cbz,.cbr"
+                  className="hidden"
+                  aria-label="Chọn thư mục ebook"
+                  onChange={(event) => {
+                    const files = Array.from(event.currentTarget.files || []);
+                    if (files.length > 0) handleSelectEbookFolder(files);
+                    event.currentTarget.value = '';
+                  }}
+                />
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {localEbookBookCount} sách có ebook - Chọn lại để cập nhật tệp
+              </span>
+            </div>
+
+            {/* 4. HIỆU CHỈNH KHO SÁCH */}
             <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-3 shadow-3xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="space-y-0.5 min-w-0 flex-1">
@@ -1912,6 +2051,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
       </div>
+
+      {isEbookScanDialogOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isScanningEbooks) setIsEbookScanDialogOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ebook-scan-title"
+            className="w-full max-w-xs bg-white rounded-2xl shadow-2xl p-4 space-y-3"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h3 id="ebook-scan-title" className="text-sm font-black text-slate-900">
+              {isScanningEbooks ? 'Đang đối chiếu' : ebookScanError ? 'Đối chiếu thất bại' : 'Kết quả đối chiếu'}
+            </h3>
+
+            {isScanningEbooks ? (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                  <span>{ebookScanProgress.completed}/{ebookScanProgress.total} tệp</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all"
+                    style={{
+                      width: `${ebookScanProgress.total
+                        ? Math.round((ebookScanProgress.completed / ebookScanProgress.total) * 100)
+                        : 0}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ) : ebookScanError ? (
+              <p className="text-xs text-rose-600">{ebookScanError}</p>
+            ) : ebookScanResult ? (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-600">
+                  {ebookScanResult.matchedBooks.length} sách khớp trong {ebookScanResult.fileCount} tệp
+                </p>
+                {ebookScanResult.matchedBooks.length > 0 ? (
+                  <div className="max-h-32 space-y-1 overflow-y-auto">
+                    {ebookScanResult.matchedBooks.slice(0, 5).map((book) => (
+                      <p key={book.id} className="truncate text-[11px] font-medium text-slate-700">
+                        {book.title}
+                      </p>
+                    ))}
+                    {ebookScanResult.matchedBooks.length > 5 && (
+                      <p className="text-[10px] text-slate-500">
+                        +{ebookScanResult.matchedBooks.length - 5} sách
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">Không tìm thấy sách khớp.</p>
+                )}
+              </div>
+            ) : null}
+
+            {!isScanningEbooks && (
+              <button
+                type="button"
+                onClick={() => setIsEbookScanDialogOpen(false)}
+                className="w-full rounded-xl bg-slate-100 py-2 text-xs font-bold text-slate-700 hover:bg-slate-200"
+              >
+                Đóng
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* POPUP NATIVE XÁC NHẬN XÓA TẤT CẢ SÁCH (ĐƠN GIẢN, GỌN GÀNG) */}
       {showClearConfirm && (
