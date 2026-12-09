@@ -1,10 +1,13 @@
 const LOCAL_EBOOK_BOOK_IDS_KEY = 'local_ebook_book_ids_v1';
 const LOCAL_EBOOK_SELECTION_KEY = 'local_ebook_selection_v1';
+const LOCAL_EBOOK_FILE_PATHS_KEY = 'local_ebook_file_paths_v1';
 
 export interface LocalEbookSelection {
   folderName: string;
   fileNames: string[];
 }
+
+export type LocalEbookFilePaths = Record<string, string[]>;
 
 export function loadLocalEbookBookIds(): string[] {
   try {
@@ -58,6 +61,35 @@ export function saveLocalEbookSelection(selection: LocalEbookSelection): void {
     localStorage.setItem(LOCAL_EBOOK_SELECTION_KEY, JSON.stringify(selection));
   } catch (error) {
     console.warn('[Ebook] Không thể lưu thư mục ebook đã chọn:', error);
+    throw error;
+  }
+}
+
+export function loadLocalEbookFilePaths(): LocalEbookFilePaths {
+  try {
+    const saved = localStorage.getItem(LOCAL_EBOOK_FILE_PATHS_KEY);
+    if (!saved) return {};
+    const parsed: unknown = JSON.parse(saved);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+
+    const filePaths: LocalEbookFilePaths = {};
+    for (const [bookId, paths] of Object.entries(parsed)) {
+      if (Array.isArray(paths)) {
+        filePaths[bookId] = Array.from(new Set(paths.filter((path): path is string => typeof path === 'string')));
+      }
+    }
+    return filePaths;
+  } catch (error) {
+    console.warn('[Ebook] Không thể đọc đường dẫn ebook cục bộ:', error);
+    return {};
+  }
+}
+
+export function saveLocalEbookFilePaths(filePaths: LocalEbookFilePaths): void {
+  try {
+    localStorage.setItem(LOCAL_EBOOK_FILE_PATHS_KEY, JSON.stringify(filePaths));
+  } catch (error) {
+    console.warn('[Ebook] Không thể lưu đường dẫn ebook cục bộ:', error);
     throw error;
   }
 }

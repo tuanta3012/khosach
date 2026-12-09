@@ -1,27 +1,91 @@
 import { BookRecord } from '../types';
-import { normalizeForComparison, stringSimilarity } from './fuzzyMatcher';
+import { extractBookMetadata, normalizeForComparison, stringSimilarity } from './fuzzyMatcher';
 
-const EBOOK_EXTENSIONS = new Set(['epub', 'pdf', 'mobi', 'azw', 'azw3', 'fb2', 'txt', 'djvu', 'cbz', 'cbr']);
+const EBOOK_EXTENSIONS = new Set(['epub', 'pdf', 'mobi', 'azw', 'azw3', 'prc', 'fb2', 'txt', 'djvu', 'cbz', 'cbr']);
+const SOURCE_TAG_PATTERN = /[\[(][^)\]]*(?:z[\s._-]*library|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)[^)\]]*[\])]/gi;
+const BARE_SOURCE_TAG_PATTERN = /[_\s-](?:z[\s._-]*library(?:\.sk)?|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)\b/gi;
 
 export function isSupportedEbookFileName(fileName: string): boolean {
   const extension = fileName.split('.').pop()?.toLowerCase() || '';
   return EBOOK_EXTENSIONS.has(extension);
 }
 
-function getFileTitleVariants(fileName: string): string[] {
-  const baseName = fileName.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
-  const variants = [baseName.replace(/[_]+/g, ' ')];
+interface TitleVariant {
+  text: string;
+  baseTitle: string;
+  volume: string | null;
+  hasSeriesIndexMarker: boolean;
+  isWholeFile: boolean;
+}
 
-  for (const part of baseName.split(/\s+(?:-|–|—|\|)\s+/)) {
-    if (part.trim()) variants.push(part.replace(/[_]+/g, ' '));
+function cleanEbookFileName(fileName: string): string {
+  const baseName = fileName.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
+  const hadSourceTag = SOURCE_TAG_PATTERN.test(baseName) || BARE_SOURCE_TAG_PATTERN.test(baseName);
+  SOURCE_TAG_PATTERN.lastIndex = 0;
+  BARE_SOURCE_TAG_PATTERN.lastIndex = 0;
+
+  let cleaned = baseName
+    .replace(SOURCE_TAG_PATTERN, ' ')
+    .replace(BARE_SOURCE_TAG_PATTERN, ' ')
+    .replace(/\s*\[\s*nhl\s*\]/gi, ' ')
+    .replace(/\s*[\[(]\s*(?:bản\s+)?dịch\s*[\])]/gi, ' ')
+    .replace(/\s*[\[(]\s*bộ\s+\d+\s+tập\s*[\])]/gi, ' ')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (hadSourceTag) {
+    cleaned = cleaned.replace(/\s*-\s*\d+\s*$/, '').trim();
+  }
+  return cleaned;
+}
+
+function getFileTitleVariants(fileName: string): TitleVariant[] {
+  const cleaned = cleanEbookFileName(fileName);
+  const variants = [cleaned];
+  const withoutTrailingNote = cleaned.replace(/\s*[\[(][^)\]]*[\])]\s*$/, '').trim();
+  const trailingNoteVolume = withoutTrailingNote ? extractBookMetadata(withoutTrailingNote).volume : null;
+  const fileVolume = extractBookMetadata(cleaned).volume || trailingNoteVolume;
+  const hasSeriesIndexMarker = /(?:^|[\s(_])t\d{1,2}(?=$|[\s)._-])/i.test(cleaned);
+  if (withoutTrailingNote && !extractBookMetadata(cleaned).volume) {
+    variants.push(withoutTrailingNote);
   }
 
-  return Array.from(new Set(variants.map(normalizeForComparison).filter(Boolean)));
+  const titleParts = cleaned.split(/\s+(?:-|–|—|\|)\s+/);
+  for (let partCount = 1; partCount < titleParts.length; partCount++) {
+    const titlePrefix = titleParts.slice(0, partCount).join(' ').trim();
+    if (titlePrefix) variants.push(titlePrefix);
+  }
+
+  const uniqueVariants = new Map<string, string>();
+  for (const variant of variants) {
+    const text = normalizeForComparison(variant);
+    if (text && !uniqueVariants.has(text)) uniqueVariants.set(text, variant);
+  }
+
+  return Array.from(uniqueVariants.entries()).map(([text, rawText]) => {
+    const metadata = extractBookMetadata(rawText);
+    const inferredMetadata = !metadata.volume && trailingNoteVolume
+      ? extractBookMetadata(rawText.replace(/\s*[\[(][^)\]]*[\])]\s*$/, '').trim())
+      : metadata;
+    return {
+      text,
+      baseTitle: normalizeForComparison(inferredMetadata.cleanTitle),
+      volume: metadata.volume || inferredMetadata.volume || fileVolume,
+      hasSeriesIndexMarker,
+      isWholeFile: rawText === cleaned,
+    };
+  });
 }
 
 function includesTitlePhrase(candidate: string, title: string): boolean {
   if (title.length < 6 && title.split(' ').length < 2) return false;
   return ` ${candidate} `.includes(` ${title} `);
+}
+
+function hasShortTrailingToken(candidate: string, title: string): boolean {
+  const suffix = candidate.startsWith(`${title} `) ? candidate.slice(title.length).trim() : '';
+  return title.length >= 12 && suffix.length > 0 && suffix.length <= 2 && !suffix.includes(' ');
 }
 
 function authorAppears(candidate: string, author: string): boolean {
@@ -50,9 +114,37 @@ function titleSimilarity(title: string, candidate: string): number {
   return similarity;
 }
 
+function volumeIsCompatible(
+  fileVariant: TitleVariant,
+  bookBaseTitle: string,
+  bookVolume: string | null
+): boolean {
+  if (fileVariant.volume && bookVolume) {
+    return fileVariant.volume === bookVolume;
+  }
+  if (bookVolume && !fileVariant.volume) return false;
+  if (!fileVariant.volume) return true;
+
+  const sharedBaseTitle = fileVariant.baseTitle === bookBaseTitle;
+  return (
+    fileVariant.hasSeriesIndexMarker &&
+    sharedBaseTitle &&
+    bookBaseTitle.length >= 26 &&
+    bookBaseTitle.split(' ').length >= 5
+  );
+}
+
 function createBookMatcher(books: BookRecord[]): (fileName: string) => string | null {
   const candidates = books
-    .map((book) => ({ book, title: normalizeForComparison(book.title || '') }))
+    .map((book) => {
+      const metadata = extractBookMetadata(book.title || '');
+      return {
+        book,
+        title: normalizeForComparison(book.title || ''),
+        baseTitle: normalizeForComparison(metadata.cleanTitle),
+        volume: metadata.volume,
+      };
+    })
     .filter((candidate) => candidate.title);
   const booksByInitial = new Map<string, typeof candidates>();
   const booksByToken = new Map<string, typeof candidates>();
@@ -83,20 +175,20 @@ function createBookMatcher(books: BookRecord[]): (fileName: string) => string | 
 
     const possibleBooks = new Map<string, (typeof candidates)[number]>();
     for (const variant of variants) {
-      for (const candidate of booksByInitial.get(variant[0]) || []) {
+      for (const candidate of booksByInitial.get(variant.text[0]) || []) {
         possibleBooks.set(candidate.book.id, candidate);
       }
 
-      const variantTokens = variant.split(' ');
+      const variantTokens = `${variant.text} ${variant.baseTitle}`.split(' ');
       for (const token of variantTokens) {
         for (const candidate of booksByToken.get(token) || []) {
           possibleBooks.set(candidate.book.id, candidate);
         }
       }
 
-      if (variantTokens.length === 1) {
-        const tolerance = Math.max(1, Math.ceil(variant.length * 0.12));
-        for (let length = variant.length - tolerance; length <= variant.length + tolerance; length++) {
+      for (const titleText of [variant.text, variant.baseTitle]) {
+        const tolerance = Math.max(1, Math.ceil(titleText.length * 0.12));
+        for (let length = titleText.length - tolerance; length <= titleText.length + tolerance; length++) {
           for (const candidate of booksByLength.get(length) || []) {
             possibleBooks.set(candidate.book.id, candidate);
           }
@@ -105,19 +197,39 @@ function createBookMatcher(books: BookRecord[]): (fileName: string) => string | 
     }
 
     const ranked = Array.from(possibleBooks.values())
-      .map(({ book, title }) => {
+      .map(({ book, title, baseTitle, volume }) => {
         let score = 0;
         for (const variant of variants) {
-          if (variant === title) {
+          if (!volumeIsCompatible(variant, baseTitle, volume)) continue;
+
+          if (variant.text === title) {
             score = Math.max(score, 1);
-          } else if (includesTitlePhrase(variant, title)) {
+          } else if (!variant.isWholeFile && includesTitlePhrase(variant.text, title)) {
             score = Math.max(score, 0.98);
-          } else if (Math.abs(title.length - variant.length) <= Math.max(2, Math.ceil(title.length * 0.12))) {
-            score = Math.max(score, titleSimilarity(title, variant));
+          } else if (variant.isWholeFile && hasShortTrailingToken(variant.text, title)) {
+            score = Math.max(score, 0.92);
+          } else if (
+            !variant.isWholeFile &&
+            Math.abs(title.length - variant.text.length) <= Math.max(2, Math.ceil(title.length * 0.12))
+          ) {
+            score = Math.max(score, titleSimilarity(title, variant.text));
+          }
+
+          if (variant.baseTitle && variant.baseTitle !== variant.text) {
+            if (variant.baseTitle === baseTitle) {
+              score = Math.max(score, 1);
+            } else if (!variant.isWholeFile && includesTitlePhrase(variant.baseTitle, baseTitle)) {
+              score = Math.max(score, 0.98);
+            } else if (
+              !variant.isWholeFile &&
+              Math.abs(baseTitle.length - variant.baseTitle.length) <= Math.max(2, Math.ceil(baseTitle.length * 0.12))
+            ) {
+              score = Math.max(score, titleSimilarity(baseTitle, variant.baseTitle));
+            }
           }
         }
 
-        if (score >= 0.88 && variants.some((variant) => authorAppears(variant, book.author || ''))) {
+        if (score >= 0.88 && variants.some((variant) => authorAppears(variant.text, book.author || ''))) {
           score += 0.08;
         }
         return { id: book.id, score };
@@ -147,18 +259,27 @@ export function matchEbookFilesToBooks(books: BookRecord[], fileNames: string[])
   return Array.from(matchedIds);
 }
 
-export async function matchEbookFilesToBooksWithProgress(
+export interface EbookFileMatch {
+  bookId: string;
+  filePaths: string[];
+}
+
+async function collectEbookFilePathsWithProgress(
   books: BookRecord[],
   fileNames: string[],
   onProgress: (completed: number, total: number) => void
-): Promise<string[]> {
+): Promise<EbookFileMatch[]> {
   const matchFile = createBookMatcher(books);
-  const matchedIds = new Set<string>();
+  const filePathsByBookId = new Map<string, Set<string>>();
   onProgress(0, fileNames.length);
 
   for (let index = 0; index < fileNames.length; index++) {
     const bookId = matchFile(fileNames[index]);
-    if (bookId) matchedIds.add(bookId);
+    if (bookId) {
+      const filePaths = filePathsByBookId.get(bookId) || new Set<string>();
+      filePaths.add(fileNames[index]);
+      filePathsByBookId.set(bookId, filePaths);
+    }
 
     if ((index + 1) % 10 === 0 || index + 1 === fileNames.length) {
       onProgress(index + 1, fileNames.length);
@@ -168,5 +289,31 @@ export async function matchEbookFilesToBooksWithProgress(
     }
   }
 
-  return Array.from(matchedIds);
+  return Array.from(filePathsByBookId.entries()).map(([bookId, filePaths]) => ({
+    bookId,
+    filePaths: Array.from(filePaths).sort((a, b) => {
+      const priority = (path: string) => {
+        const ext = path.split('.').pop()?.toLowerCase();
+        return ext === 'epub' ? 0 : ext === 'mobi' || ext === 'azw3' || ext === 'prc' ? 1 : ext === 'pdf' ? 2 : 3;
+      };
+      return priority(a) - priority(b);
+    }),
+  }));
+}
+
+export async function matchEbookFilesToBooksWithProgress(
+  books: BookRecord[],
+  fileNames: string[],
+  onProgress: (completed: number, total: number) => void
+): Promise<string[]> {
+  const matches = await collectEbookFilePathsWithProgress(books, fileNames, onProgress);
+  return matches.map((match) => match.bookId);
+}
+
+export async function matchEbookFilesToBookPathsWithProgress(
+  books: BookRecord[],
+  fileNames: string[],
+  onProgress: (completed: number, total: number) => void
+): Promise<EbookFileMatch[]> {
+  return collectEbookFilePathsWithProgress(books, fileNames, onProgress);
 }

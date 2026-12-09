@@ -155,16 +155,28 @@ import {
 } from './services/firebaseShareRelayService';
 import { log } from './utils/logger';
 import { normalizeInterruptedJobsOnStartup } from './services/epubCheckpointDb';
-import { loadLocalEbookBookIds, saveLocalEbookBookIds } from './utils/localEbookStorage';
+import {
+  loadLocalEbookBookIds,
+  saveLocalEbookBookIds,
+  loadLocalEbookFilePaths,
+  saveLocalEbookFilePaths,
+  loadLocalEbookSelection,
+} from './utils/localEbookStorage';
+import type { LocalEbookFilePaths } from './utils/localEbookStorage';
+import { matchEbookFilesToBookPathsWithProgress } from './utils/ebookMatcher';
 
 export default function App() {
   const { showToast } = useToast();
   const [currentTab, setCurrentTab] = useState<NavTabType>('table');
   const [books, setBooks] = useState<BookRecord[]>(() => loadLocalBooks());
   const [ebookBookIds, setEbookBookIds] = useState<string[]>(() => loadLocalEbookBookIds());
+  const [ebookFilePathsByBookId, setEbookFilePathsByBookId] = useState<LocalEbookFilePaths>(
+    () => loadLocalEbookFilePaths()
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
+  const ebookPathsMigrationAttemptedRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -173,6 +185,48 @@ export default function App() {
       showToast('Không thể lưu trạng thái ebook cục bộ trên thiết bị.', 'error');
     }
   }, [ebookBookIds, showToast]);
+
+  useEffect(() => {
+    try {
+      saveLocalEbookFilePaths(ebookFilePathsByBookId);
+    } catch {
+      showToast('Không thể lưu đường dẫn ebook cục bộ trên thiết bị.', 'error');
+    }
+  }, [ebookFilePathsByBookId, showToast]);
+
+  useEffect(() => {
+    if (isLoading || ebookPathsMigrationAttemptedRef.current) return;
+    ebookPathsMigrationAttemptedRef.current = true;
+
+    const missingBookIds = ebookBookIds.filter((bookId) => !ebookFilePathsByBookId[bookId]?.length);
+    const selection = loadLocalEbookSelection();
+    if (missingBookIds.length === 0 || selection.fileNames.length === 0) return;
+
+    let cancelled = false;
+    const missingIds = new Set(missingBookIds);
+    matchEbookFilesToBookPathsWithProgress(books, selection.fileNames, () => {})
+      .then((matches) => {
+        if (cancelled) return;
+        const recoveredPaths = Object.fromEntries(
+          matches
+            .filter((match) => missingIds.has(match.bookId))
+            .map((match) => [match.bookId, match.filePaths])
+        );
+        if (Object.keys(recoveredPaths).length > 0) {
+          setEbookFilePathsByBookId((currentPaths) => ({ ...currentPaths, ...recoveredPaths }));
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.error('[Ebook] Không thể khôi phục đường dẫn ebook đã đối chiếu:', error);
+          showToast('Không thể khôi phục đường dẫn ebook. Hãy đối chiếu lại thư mục.', 'error');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [books, ebookBookIds, ebookFilePathsByBookId, isLoading, showToast]);
 
   // Trạng thái Chế Độ (Offline Local-First vs Online Google Sync)
   const [appMode, setAppMode] = useState<'offline' | 'online'>(() => {
@@ -195,6 +249,7 @@ export default function App() {
           console.info('[CleanSlate] Phát hiện lần đầu mở app mới. Khởi tạo kho sạch sẽ 100%...');
           setBooks([]);
           setEbookBookIds([]);
+          setEbookFilePathsByBookId({});
           setSettings(loadLocalSettings());
           setAppMode('offline');
           setCurrentUser(null);
@@ -1698,6 +1753,12 @@ export default function App() {
     }
     const updatedBooks = deleteLocalBook(id);
     setBooks(updatedBooks);
+    setEbookBookIds((currentIds) => currentIds.filter((bookId) => bookId !== id));
+    setEbookFilePathsByBookId((currentPaths) => {
+      const nextPaths = { ...currentPaths };
+      delete nextPaths[id];
+      return nextPaths;
+    });
     showToast('Đã xóa cuốn sách khỏi kho!', 'info');
     if (appMode === 'online') {
       syncWithGoogleDrive(updatedBooks)
@@ -1741,6 +1802,13 @@ export default function App() {
     }
     const saved = batchDeleteLocalBooks(idsToDelete);
     setBooks(saved);
+    const deletedIds = new Set(idsToDelete);
+    setEbookBookIds((currentIds) => currentIds.filter((bookId) => !deletedIds.has(bookId)));
+    setEbookFilePathsByBookId((currentPaths) => {
+      const nextPaths = { ...currentPaths };
+      deletedIds.forEach((bookId) => delete nextPaths[bookId]);
+      return nextPaths;
+    });
     if (appMode === 'online') {
       syncWithGoogleDrive(saved)
         .then(() => {
@@ -1761,6 +1829,7 @@ export default function App() {
     clearAllLocalBooks();
     setBooks([]);
     setEbookBookIds([]);
+    setEbookFilePathsByBookId({});
     setAppMode('offline');
     try {
       localStorage.setItem('app_mode_v2', 'offline');
@@ -1931,6 +2000,7 @@ export default function App() {
         }}
         onSave={handleSaveBook}
         initialBook={editingBook}
+        ebookFilePaths={editingBook ? ebookFilePathsByBookId[editingBook.id] || [] : []}
         categories={currentCategories}
         books={books}
       />}
@@ -2012,6 +2082,7 @@ export default function App() {
           saveAllLocalBooks([]);
           setBooks([]);
           setEbookBookIds([]);
+          setEbookFilePathsByBookId({});
           setSpreadsheetInfo(null);
           clearStoredSharedGeminiApiKeys();
           localStorage.removeItem('library_spreadsheet_info_v2');
@@ -2104,6 +2175,7 @@ export default function App() {
         onClearLocalBooksOnly={handleClearLocalBooksOnly}
         ebookBookIds={ebookBookIds}
         onEbookBookIdsChange={setEbookBookIds}
+        onEbookFilePathsByBookIdChange={setEbookFilePathsByBookId}
         isAutoNormalizing={isAutoNormalizing}
         appMode={appMode}
         onOpenFamilyShare={() => setIsFamilyShareModalOpen(true)}

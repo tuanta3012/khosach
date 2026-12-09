@@ -80,8 +80,9 @@ import {
 } from '../utils/localEbookStorage';
 import {
   isSupportedEbookFileName,
-  matchEbookFilesToBooksWithProgress,
+  matchEbookFilesToBookPathsWithProgress,
 } from '../utils/ebookMatcher';
+import type { LocalEbookFilePaths } from '../utils/localEbookStorage';
 import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposals,
@@ -116,6 +117,7 @@ interface SettingsModalProps {
   spreadsheetInfo?: SpreadsheetInfo | null;
   ebookBookIds: string[];
   onEbookBookIdsChange: (bookIds: string[]) => void;
+  onEbookFilePathsByBookIdChange: (filePaths: LocalEbookFilePaths) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -140,6 +142,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   spreadsheetInfo,
   ebookBookIds,
   onEbookBookIdsChange,
+  onEbookFilePathsByBookIdChange,
 }) => {
   const { showToast } = useToast();
   const [isSaving, setIsSaving] = useState(false);
@@ -1057,13 +1060,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     try {
-      const matchedIds = await matchEbookFilesToBooksWithProgress(
+      const matches = await matchEbookFilesToBookPathsWithProgress(
         books,
         ebookSelection.fileNames,
         (completed, total) => setEbookScanProgress({ completed, total })
       );
+      const matchedIds = matches.map((match) => match.bookId);
       const matchedIdSet = new Set(matchedIds);
+      const filePathsByBookId: LocalEbookFilePaths = Object.fromEntries(
+        matches.map((match) => [match.bookId, match.filePaths])
+      );
       onEbookBookIdsChange(matchedIds);
+      onEbookFilePathsByBookIdChange(filePathsByBookId);
       setEbookScanResult({
         fileCount: ebookSelection.fileNames.length,
         matchedBooks: books.filter((book) => matchedIdSet.has(book.id)),
@@ -1792,7 +1800,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                   type="file"
                   multiple
-                  accept=".epub,.pdf,.mobi,.azw,.azw3,.fb2,.txt,.djvu,.cbz,.cbr"
+                  accept=".epub,.pdf,.mobi,.azw,.azw3,.prc,.fb2,.txt,.djvu,.cbz,.cbr"
                   className="hidden"
                   aria-label="Chọn thư mục ebook"
                   onChange={(event) => {

@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Save,
   Pencil,
+  BookOpenCheck,
 } from 'lucide-react';
 import { BookRecord } from '../types';
 import { useToast } from '../context/ToastContext';
@@ -22,6 +23,7 @@ interface AddEditBookModalProps {
   initialBook?: BookRecord | null;
   categories: string[];
   books?: BookRecord[];
+  ebookFilePaths?: string[];
 }
 
 export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
@@ -31,6 +33,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   initialBook,
   categories,
   books = [],
+  ebookFilePaths = [],
 }) => {
   const { showToast } = useToast();
   const [title, setTitle] = useState('');
@@ -537,7 +540,21 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-end shrink-0">
+              <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between shrink-0">
+                {initialBook && ebookFilePaths.length > 0 ? (
+                  <button
+                    type="button"
+                    data-ebook-path={ebookFilePaths[0]}
+                    data-ebook-paths={JSON.stringify(ebookFilePaths)}
+                    title={ebookFilePaths.join('\n')}
+                    aria-label="Xem đường dẫn tệp ebook"
+                    onClick={() => showToast(ebookFilePaths.join('\n'), 'info', 7000)}
+                    className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
+                  >
+                    <BookOpenCheck className="w-4 h-4" />
+                    Ebook
+                  </button>
+                ) : <span />}
                 <button
                   type="button"
                   onClick={onClose}
