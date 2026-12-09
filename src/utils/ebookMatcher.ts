@@ -281,11 +281,11 @@ async function collectEbookFilePathsWithProgress(
       filePathsByBookId.set(bookId, filePaths);
     }
 
-    if ((index + 1) % 10 === 0 || index + 1 === fileNames.length) {
+    if ((index + 1) % 25 === 0 || index + 1 === fileNames.length) {
       onProgress(index + 1, fileNames.length);
-      if (index + 1 < fileNames.length) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
+    }
+    if ((index + 1) % 5 === 0 && index + 1 < fileNames.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
 

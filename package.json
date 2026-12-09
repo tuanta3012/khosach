@@ -15,6 +15,7 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@khosach/ebook-folder-picker": "file:plugins/ebook-folder-picker",
     "@capacitor-community/file-opener": "^6.0.1",
     "@capacitor/android": "^6.2.0",
     "@capacitor/app": "^6.0.3",

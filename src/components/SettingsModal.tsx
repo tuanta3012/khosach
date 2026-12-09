@@ -1,4 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import {
   X,
   Settings as SettingsIcon,
@@ -151,6 +153,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [dedupProgress, setDedupProgress] = useState<{ percent: number; current: number; total: number } | null>(null);
   const [dedupScannedCount, setDedupScannedCount] = useState<number>(0);
   const [ebookSelection, setEbookSelection] = useState<LocalEbookSelection>(() => loadLocalEbookSelection());
+  const [isSelectingEbookFolder, setIsSelectingEbookFolder] = useState(false);
   const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
@@ -1049,6 +1052,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handlePickEbookFolder = async () => {
+    if (Capacitor.getPlatform() !== 'android') {
+      ebookFolderInputRef.current?.click();
+      return;
+    }
+    if (isSelectingEbookFolder) return;
+
+    setIsSelectingEbookFolder(true);
+    try {
+      const pickedFolder = await EbookFolderPicker.pickFolder();
+      if (pickedFolder.cancelled) return;
+      if (!pickedFolder.uri) throw new Error('Bộ chọn không trả về thư mục.');
+
+      const contents = await EbookFolderPicker.listEbooks({ uri: pickedFolder.uri });
+      const selection: LocalEbookSelection = {
+        folderName: contents.folderName || pickedFolder.folderName || 'Ebooks',
+        fileNames: contents.files,
+        folderUri: pickedFolder.uri,
+      };
+      setEbookSelection(selection);
+      setEbookScanResult(null);
+      setEbookScanError('');
+      try {
+        saveLocalEbookSelection(selection);
+      } catch {
+        showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
+      }
+      showToast(`Đã nhận ${contents.files.length} tệp ebook.`, 'success');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[Ebook] Không thể chọn thư mục ebook:', error);
+      showToast(`Không thể chọn thư mục ebook: ${message}`, 'error');
+    } finally {
+      setIsSelectingEbookFolder(false);
+    }
+  };
+
   const handleStartEbookScan = async () => {
     if (ebookSelection.fileNames.length === 0 || isScanningEbooks) return;
 
@@ -1776,17 +1816,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
                 <button
                   type="button"
-                  onClick={() => ebookFolderInputRef.current?.click()}
-                  className="px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0"
+                  onClick={handlePickEbookFolder}
+                  disabled={isSelectingEbookFolder}
+                  className="px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-60"
                   title="Chọn thư mục ebook"
                 >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  Chọn
+                  {isSelectingEbookFolder ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  )}
+                  {isSelectingEbookFolder ? 'Đang đọc...' : 'Chọn'}
                 </button>
                 <button
                   type="button"
                   onClick={handleStartEbookScan}
-                  disabled={ebookSelection.fileNames.length === 0 || isScanningEbooks}
+                  disabled={ebookSelection.fileNames.length === 0 || isScanningEbooks || isSelectingEbookFolder}
                   className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40"
                 >
                   <BookOpenCheck className="w-3.5 h-3.5" />

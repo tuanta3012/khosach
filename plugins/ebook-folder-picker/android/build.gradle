@@ -1,0 +1,15 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.khosach.ebookfolderpicker'
+    compileSdk project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 34
+
+    defaultConfig {
+        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 22
+    }
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation 'androidx.documentfile:documentfile:1.0.1'
+}

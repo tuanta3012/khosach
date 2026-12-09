@@ -5,6 +5,7 @@ const LOCAL_EBOOK_FILE_PATHS_KEY = 'local_ebook_file_paths_v1';
 export interface LocalEbookSelection {
   folderName: string;
   fileNames: string[];
+  folderUri?: string;
 }
 
 export type LocalEbookFilePaths = Record<string, string[]>;
@@ -46,10 +47,14 @@ export function loadLocalEbookSelection(): LocalEbookSelection {
     ) {
       return { folderName: '', fileNames: [] };
     }
-    return {
+    const selection: LocalEbookSelection = {
       folderName: parsed.folderName,
       fileNames: parsed.fileNames.filter((name): name is string => typeof name === 'string'),
     };
+    if ('folderUri' in parsed && typeof parsed.folderUri === 'string') {
+      selection.folderUri = parsed.folderUri;
+    }
+    return selection;
   } catch (error) {
     console.warn('[Ebook] Không thể đọc thư mục ebook đã chọn:', error);
     return { folderName: '', fileNames: [] };
