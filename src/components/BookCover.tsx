@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { BookOpen } from 'lucide-react';
+import { BookOpen, BookOpenCheck } from 'lucide-react';
 
 interface BookCoverProps {
   coverUrl?: string;
   title: string;
   author?: string;
   category?: string;
+  hasEbook?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
   className?: string;
   onClick?: (e: React.MouseEvent) => void;
@@ -101,6 +102,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
   title,
   author,
   category,
+  hasEbook = false,
   size = 'sm',
   className = '',
   onClick,
@@ -124,6 +126,15 @@ export const BookCover: React.FC<BookCoverProps> = ({
         onClick ? 'cursor-pointer active:scale-95 transition-transform' : ''
       } ${className}`}
     >
+      {hasEbook && (
+        <span
+          title="Có bản ebook trên thiết bị này"
+          aria-label="Có bản ebook trên thiết bị này"
+          className="absolute right-1 bottom-1 z-20 rounded-md bg-emerald-600 p-1 text-white shadow-sm"
+        >
+          <BookOpenCheck className="h-3 w-3" />
+        </span>
+      )}
       {showImage ? (
         <>
           <img

@@ -14,6 +14,8 @@ import {
   Camera,
   ArrowUpDown,
   PlusCircle,
+  FolderSearch,
+  BookOpenCheck,
 } from "lucide-react";
 import { BookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
@@ -30,6 +32,8 @@ import {
 interface BookTableViewProps {
   books: BookRecord[];
   categories: string[];
+  ebookBookIds: string[];
+  onSelectEbookFiles: (files: File[]) => void;
   onSaveBook?: (book: BookRecord) => Promise<void>;
   onDeleteBook: (id: string) => Promise<void>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
@@ -70,6 +74,8 @@ function getCategoryBadgeStyle(categoryName: string): { bg: string; text: string
 export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   books,
   categories,
+  ebookBookIds,
+  onSelectEbookFiles,
   onDeleteBook,
   onBatchUpdateBooks,
   onSyncDriveNow,
@@ -103,6 +109,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const stopReclassifyRef = useRef(false);
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
+  const ebookFileInputRef = useRef<HTMLInputElement>(null);
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -136,15 +144,22 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const filterCategories = useMemo(() => {
     const merged = new Set<string>(categories);
     Object.keys(categoryCounts).forEach((cat) => merged.add(cat));
-    return Array.from(merged);
+    return Array.from(merged).filter((cat) => cat !== 'Ebook');
   }, [categories, categoryCounts]);
+
+  const ebookCount = useMemo(
+    () => books.reduce((count, book) => count + (ebookBookIdSet.has(book.id) ? 1 : 0), 0),
+    [books, ebookBookIdSet]
+  );
 
   // Bộ lọc thông minh + Fuzzy Match + Tự sắp xếp (chạy non-blocking với deferredFilter)
   const filteredData = useMemo(() => {
     let result = [...books];
 
     if (selectedCategory !== "ALL") {
-      result = result.filter((b) => (b.category || "Chung") === selectedCategory);
+      result = selectedCategory === 'Ebook'
+        ? result.filter((book) => ebookBookIdSet.has(book.id))
+        : result.filter((b) => (b.category || "Chung") === selectedCategory);
     }
 
     const getBookTime = (b: BookRecord) => {
@@ -284,7 +299,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return sortFn(a.book, b.book);
     });
     return scored.map((s) => s.book);
-  }, [books, deferredFilter, selectedCategory, sortBy]);
+  }, [books, deferredFilter, selectedCategory, sortBy, ebookBookIdSet]);
 
   const handleFilterChange = (val: string) => {
     setGlobalFilter(val);
@@ -525,6 +540,32 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             <div className="flex items-center gap-1.5 text-xs">
               {/* Nút Sắp Xếp: Cố định bên trái, nằm ngoài thanh cuộn ngang để menu dropdown xổ xuống tự do */}
               <SortSelectDropdown value={sortBy} onChange={handleSortChange} className="shrink-0" />
+              <button
+                type="button"
+                onClick={() => ebookFileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100 shrink-0"
+                title="Chọn thư mục hoặc các tệp ebook để đối chiếu"
+              >
+                <FolderSearch className="h-3.5 w-3.5" />
+                Đối chiếu
+              </button>
+              <input
+                ref={(input) => {
+                  ebookFileInputRef.current = input;
+                  input?.setAttribute('webkitdirectory', '');
+                  input?.setAttribute('directory', '');
+                }}
+                type="file"
+                multiple
+                accept=".epub,.pdf,.mobi,.azw,.azw3,.fb2,.txt,.djvu,.cbz,.cbr"
+                className="hidden"
+                aria-label="Chọn thư mục hoặc tệp ebook"
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files || []);
+                  if (files.length > 0) onSelectEbookFiles(files);
+                  event.currentTarget.value = '';
+                }}
+              />
 
               {/* Thanh cuộn ngang các thẻ phân loại */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
@@ -537,6 +578,17 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                   }`}
                 >
                   Tất cả ({books.length})
+                </button>
+                <button
+                  onClick={() => handleCategorySelect('Ebook')}
+                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
+                    selectedCategory === 'Ebook'
+                      ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                      : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                >
+                  <BookOpenCheck className="h-3 w-3" />
+                  Ebook ({ebookCount})
                 </button>
                 {filterCategories.map((cat) => {
                   const count = categoryCounts[cat] || 0;
@@ -590,11 +642,18 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         title={book.title}
                         author={book.author}
                         category={book.category}
+                        hasEbook={ebookBookIdSet.has(book.id)}
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
                         <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2">
                           {book.title}
+                          {ebookBookIdSet.has(book.id) && (
+                            <BookOpenCheck
+                              className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
+                              aria-label="Có bản ebook trên thiết bị này"
+                            />
+                          )}
                         </h2>
                         {book.author && (
                           <p className="text-[10px] text-slate-500 font-medium truncate">

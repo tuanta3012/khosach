@@ -155,14 +155,25 @@ import {
 } from './services/firebaseShareRelayService';
 import { log } from './utils/logger';
 import { normalizeInterruptedJobsOnStartup } from './services/epubCheckpointDb';
+import { loadLocalEbookBookIds, saveLocalEbookBookIds } from './utils/localEbookStorage';
+import { matchEbookFilesToBooks } from './utils/ebookMatcher';
 
 export default function App() {
   const { showToast } = useToast();
   const [currentTab, setCurrentTab] = useState<NavTabType>('table');
   const [books, setBooks] = useState<BookRecord[]>(() => loadLocalBooks());
+  const [ebookBookIds, setEbookBookIds] = useState<string[]>(() => loadLocalEbookBookIds());
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
+
+  useEffect(() => {
+    try {
+      saveLocalEbookBookIds(ebookBookIds);
+    } catch {
+      showToast('Không thể lưu trạng thái ebook cục bộ trên thiết bị.', 'error');
+    }
+  }, [ebookBookIds, showToast]);
 
   // Trạng thái Chế Độ (Offline Local-First vs Online Google Sync)
   const [appMode, setAppMode] = useState<'offline' | 'online'>(() => {
@@ -184,6 +195,7 @@ export default function App() {
         if (isFirstLaunch) {
           console.info('[CleanSlate] Phát hiện lần đầu mở app mới. Khởi tạo kho sạch sẽ 100%...');
           setBooks([]);
+          setEbookBookIds([]);
           setSettings(loadLocalSettings());
           setAppMode('offline');
           setCurrentUser(null);
@@ -1749,6 +1761,7 @@ export default function App() {
     }
     clearAllLocalBooks();
     setBooks([]);
+    setEbookBookIds([]);
     setAppMode('offline');
     try {
       localStorage.setItem('app_mode_v2', 'offline');
@@ -1857,6 +1870,17 @@ export default function App() {
           <BookTableView
             books={books}
             categories={currentCategories}
+            ebookBookIds={ebookBookIds}
+            onSelectEbookFiles={(files) => {
+              const matchedIds = matchEbookFilesToBooks(books, files.map((file) => file.name));
+              setEbookBookIds(matchedIds);
+              showToast(
+                matchedIds.length > 0
+                  ? `Đã đối chiếu ${files.length} tệp và tìm thấy ebook cho ${matchedIds.length} sách trên thiết bị này.`
+                  : `Đã đối chiếu ${files.length} tệp nhưng chưa ghép được sách nào.`,
+                matchedIds.length > 0 ? 'success' : 'info'
+              );
+            }}
             onSaveBook={handleSaveBook}
             onDeleteBook={handleDeleteBook}
             onBatchUpdateBooks={handleBatchUpdateBooks}
@@ -1998,6 +2022,7 @@ export default function App() {
           const unlinkResult = await unlinkWorkspace(token, spreadsheetInfo.id, currentUser.email);
           saveAllLocalBooks([]);
           setBooks([]);
+          setEbookBookIds([]);
           setSpreadsheetInfo(null);
           clearStoredSharedGeminiApiKeys();
           localStorage.removeItem('library_spreadsheet_info_v2');
