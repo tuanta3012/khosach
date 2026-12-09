@@ -1,4 +1,5 @@
 import { registerPlugin } from '@capacitor/core';
+import type { PluginListenerHandle } from '@capacitor/core';
 
 export interface PickedEbookFolder {
   cancelled?: boolean;
@@ -11,9 +12,18 @@ export interface EbookFolderContents {
   files: string[];
 }
 
+export interface EbookFolderScanProgress {
+  scannedItems: number;
+  ebookCount: number;
+}
+
 export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
+  addListener(
+    eventName: 'scanProgress',
+    listenerFunc: (progress: EbookFolderScanProgress) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 export const EbookFolderPicker = registerPlugin<EbookFolderPickerPlugin>('EbookFolderPicker');

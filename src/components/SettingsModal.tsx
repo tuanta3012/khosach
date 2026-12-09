@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Capacitor } from '@capacitor/core';
+import type { PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import {
   X,
@@ -154,6 +155,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [dedupScannedCount, setDedupScannedCount] = useState<number>(0);
   const [ebookSelection, setEbookSelection] = useState<LocalEbookSelection>(() => loadLocalEbookSelection());
   const [isSelectingEbookFolder, setIsSelectingEbookFolder] = useState(false);
+  const [ebookFolderScanProgress, setEbookFolderScanProgress] = useState<{
+    scannedItems: number;
+    ebookCount: number;
+  } | null>(null);
   const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
@@ -1060,12 +1065,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (isSelectingEbookFolder) return;
 
     setIsSelectingEbookFolder(true);
+    setEbookFolderScanProgress({ scannedItems: 0, ebookCount: 0 });
+    let progressListener: PluginListenerHandle | null = null;
     try {
       const pickedFolder = await EbookFolderPicker.pickFolder();
       if (pickedFolder.cancelled) return;
       if (!pickedFolder.uri) throw new Error('Bộ chọn không trả về thư mục.');
 
+      progressListener = await EbookFolderPicker.addListener('scanProgress', (progress) => {
+        setEbookFolderScanProgress(progress);
+      });
       const contents = await EbookFolderPicker.listEbooks({ uri: pickedFolder.uri });
+      if (!Array.isArray(contents.files)) {
+        throw new Error('Không nhận được danh sách tệp từ bộ chọn thư mục. Hãy thử lại.');
+      }
       const selection: LocalEbookSelection = {
         folderName: contents.folderName || pickedFolder.folderName || 'Ebooks',
         fileNames: contents.files,
@@ -1085,6 +1098,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       console.error('[Ebook] Không thể chọn thư mục ebook:', error);
       showToast(`Không thể chọn thư mục ebook: ${message}`, 'error');
     } finally {
+      if (progressListener) {
+        try {
+          await progressListener.remove();
+        } catch (error) {
+          console.warn('[Ebook] Không thể đóng listener tiến trình quét:', error);
+        }
+      }
+      setEbookFolderScanProgress(null);
       setIsSelectingEbookFolder(false);
     }
   };
@@ -1856,7 +1877,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
               <span className="text-[10px] text-slate-500">
-                {localEbookBookCount} sách có ebook - Chọn lại để cập nhật tệp
+                {isSelectingEbookFolder && ebookFolderScanProgress
+                  ? `Đang đọc ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} ebook`
+                  : `${localEbookBookCount} sách có ebook - Chọn lại để cập nhật tệp`}
               </span>
             </div>
 

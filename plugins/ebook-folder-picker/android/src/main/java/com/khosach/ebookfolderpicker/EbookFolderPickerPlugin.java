@@ -3,6 +3,8 @@ package com.khosach.ebookfolderpicker;
 import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
+import android.database.Cursor;
+import android.provider.DocumentsContract;
 import androidx.activity.result.ActivityResult;
 import androidx.documentfile.provider.DocumentFile;
 import com.getcapacitor.JSArray;
@@ -99,29 +101,77 @@ public class EbookFolderPickerPlugin extends Plugin {
                 String folderName = root.getName() == null ? "Ebooks" : root.getName();
                 List<String> filePaths = new ArrayList<>();
                 ArrayDeque<DirectoryEntry> pendingDirectories = new ArrayDeque<>();
-                pendingDirectories.add(new DirectoryEntry(root, ""));
+                pendingDirectories.add(new DirectoryEntry(
+                    DocumentsContract.getTreeDocumentId(treeUri),
+                    ""
+                ));
+                String[] projection = {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                };
+                int scannedItems = 0;
+                int lastReportedItems = 0;
+                long lastProgressUpdate = System.currentTimeMillis();
 
                 while (!pendingDirectories.isEmpty()) {
                     DirectoryEntry current = pendingDirectories.removeLast();
-                    DocumentFile[] children = current.directory.listFiles();
-                    for (DocumentFile child : children) {
-                        String name = child.getName();
-                        if (name == null || name.isEmpty()) continue;
+                    Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                        treeUri,
+                        current.documentId
+                    );
+                    try (Cursor cursor = getContext().getContentResolver().query(
+                        childrenUri,
+                        projection,
+                        null,
+                        null,
+                        null
+                    )) {
+                        if (cursor == null) {
+                            throw new IllegalStateException("Không thể đọc nội dung thư mục con.");
+                        }
+                        int documentIdIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID
+                        );
+                        int displayNameIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                        );
+                        int mimeTypeIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        );
 
-                        String relativePath = current.relativePath.isEmpty()
-                            ? name
-                            : current.relativePath + "/" + name;
-                        if (child.isDirectory()) {
-                            pendingDirectories.add(new DirectoryEntry(child, relativePath));
-                        } else if (child.isFile() && isSupportedEbook(name)) {
-                            filePaths.add(folderName + "/" + relativePath);
+                        while (cursor.moveToNext()) {
+                            scannedItems++;
+                            String documentId = cursor.getString(documentIdIndex);
+                            String name = cursor.getString(displayNameIndex);
+                            String mimeType = cursor.getString(mimeTypeIndex);
+                            if (name == null || name.isEmpty() || documentId == null) continue;
+
+                            String relativePath = current.relativePath.isEmpty()
+                                ? name
+                                : current.relativePath + "/" + name;
+                            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType)) {
+                                pendingDirectories.add(new DirectoryEntry(documentId, relativePath));
+                            } else if (isSupportedEbook(name)) {
+                                filePaths.add(folderName + "/" + relativePath);
+                            }
+
+                            long now = System.currentTimeMillis();
+                            if (scannedItems - lastReportedItems >= 100 || now - lastProgressUpdate >= 500) {
+                                JSObject progress = new JSObject();
+                                progress.put("scannedItems", scannedItems);
+                                progress.put("ebookCount", filePaths.size());
+                                notifyListeners("scanProgress", progress);
+                                lastReportedItems = scannedItems;
+                                lastProgressUpdate = now;
+                            }
                         }
                     }
                 }
 
                 JSObject response = new JSObject();
                 response.put("folderName", folderName);
-                response.put("files", JSArray.from(filePaths));
+                response.put("files", JSArray.from(filePaths.toArray(new String[0])));
                 call.resolve(response);
             } catch (Exception error) {
                 call.reject("Không thể đọc danh sách ebook trong thư mục.", error);
@@ -142,11 +192,11 @@ public class EbookFolderPickerPlugin extends Plugin {
     }
 
     private static final class DirectoryEntry {
-        final DocumentFile directory;
+        final String documentId;
         final String relativePath;
 
-        DirectoryEntry(DocumentFile directory, String relativePath) {
-            this.directory = directory;
+        DirectoryEntry(String documentId, String relativePath) {
+            this.documentId = documentId;
             this.relativePath = relativePath;
         }
     }
