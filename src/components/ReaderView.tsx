@@ -167,6 +167,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [retryIndex, setRetryIndex] = useState(0);
   const [ttsSettings, setTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
+  const [activeGenderTab, setActiveGenderTab] = useState<'all' | 'male' | 'female'>('all');
   const [activeVoiceRole, setActiveVoiceRole] = useState<'narratorVoice' | 'character1Voice' | 'character2Voice'>('narratorVoice');
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
@@ -1755,7 +1756,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {ttsSettingsOpen && (() => {
         const currentRole = ttsSettings.mode === 'dialogue' ? activeVoiceRole : 'narratorVoice';
         const selectedVoiceId = ttsSettings[currentRole];
-        const [activeGenderTab, setActiveGenderTab] = useState<'all' | 'male' | 'female'>('all');
         const voiceRoleTabs = [
           { key: 'narratorVoice' as const, label: 'Người dẫn' },
           { key: 'character1Voice' as const, label: 'Nhân vật 1' },
