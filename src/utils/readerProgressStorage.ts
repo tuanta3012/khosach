@@ -22,9 +22,12 @@ function openDatabase(): Promise<IDBDatabase> {
     return Promise.reject(new Error('IndexedDB không khả dụng trên thiết bị này.'));
   }
 
+  const startedAt = Date.now();
+  console.info('[ReaderProgress] database.open event=start');
   databasePromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
+      console.info(`[ReaderProgress] database.open event=upgrade version=${DATABASE_VERSION}`);
       const database = request.result;
       if (!database.objectStoreNames.contains(STORE_NAME)) {
         database.createObjectStore(STORE_NAME, { keyPath: 'fileKey' });
@@ -36,15 +39,20 @@ function openDatabase(): Promise<IDBDatabase> {
         database.close();
         databasePromise = null;
       };
+      console.info(`[ReaderProgress] database.open event=success durationMs=${Date.now() - startedAt}`);
       resolve(database);
     };
     request.onerror = () => {
       databasePromise = null;
-      reject(request.error || new Error('Không thể mở cơ sở dữ liệu vị trí đọc.'));
+      const error = request.error || new Error('Không thể mở cơ sở dữ liệu vị trí đọc.');
+      console.error(`[ReaderProgress] database.open event=failure durationMs=${Date.now() - startedAt}`, error);
+      reject(error);
     };
     request.onblocked = () => {
       databasePromise = null;
-      reject(new Error('Cơ sở dữ liệu vị trí đọc đang bị chặn.'));
+      const error = new Error('Cơ sở dữ liệu vị trí đọc đang bị chặn.');
+      console.error(`[ReaderProgress] database.open event=blocked durationMs=${Date.now() - startedAt}`);
+      reject(error);
     };
   });
   return databasePromise;
@@ -61,6 +69,8 @@ function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgr
 }
 
 export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {
+  const startedAt = Date.now();
+  console.info('[ReaderProgress] load event=start');
   const database = await openDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readonly');
@@ -68,34 +78,50 @@ export async function loadReaderProgress(fileKey: string): Promise<ReaderProgres
     request.onsuccess = () => {
       const value: unknown = request.result;
       if (value === undefined) {
+        console.info(`[ReaderProgress] load event=success found=false durationMs=${Date.now() - startedAt}`);
         resolve(null);
       } else if (isReaderProgress(value, fileKey)) {
+        console.info(`[ReaderProgress] load event=success found=true durationMs=${Date.now() - startedAt}`);
         resolve(value);
       } else {
         console.warn('[Reader] Bỏ qua vị trí đọc đã lưu không hợp lệ.');
+        console.warn(`[ReaderProgress] load event=invalid durationMs=${Date.now() - startedAt}`);
         resolve(null);
       }
     };
     request.onerror = () => {
-      reject(request.error || new Error('Không thể đọc vị trí đọc đã lưu.'));
+      const error = request.error || new Error('Không thể đọc vị trí đọc đã lưu.');
+      console.error(`[ReaderProgress] load event=request-failure durationMs=${Date.now() - startedAt}`, error);
+      reject(error);
     };
     transaction.onabort = () => {
-      reject(transaction.error || new Error('Giao dịch đọc vị trí đã bị hủy.'));
+      const error = transaction.error || new Error('Giao dịch đọc vị trí đã bị hủy.');
+      console.error(`[ReaderProgress] load event=abort durationMs=${Date.now() - startedAt}`, error);
+      reject(error);
     };
   });
 }
 
 export async function saveReaderProgress(progress: ReaderProgress): Promise<void> {
+  const startedAt = Date.now();
+  console.info('[ReaderProgress] save event=start');
   const database = await openDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
     transaction.objectStore(STORE_NAME).put(progress);
-    transaction.oncomplete = () => resolve();
+    transaction.oncomplete = () => {
+      console.info(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
+      resolve();
+    };
     transaction.onerror = () => {
-      reject(transaction.error || new Error('Không thể lưu vị trí đọc.'));
+      const error = transaction.error || new Error('Không thể lưu vị trí đọc.');
+      console.error(`[ReaderProgress] save event=failure durationMs=${Date.now() - startedAt}`, error);
+      reject(error);
     };
     transaction.onabort = () => {
-      reject(transaction.error || new Error('Giao dịch lưu vị trí đã bị hủy.'));
+      const error = transaction.error || new Error('Giao dịch lưu vị trí đã bị hủy.');
+      console.error(`[ReaderProgress] save event=abort durationMs=${Date.now() - startedAt}`, error);
+      reject(error);
     };
   });
 }

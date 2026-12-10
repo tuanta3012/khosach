@@ -70,6 +70,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
+  const userInteractedRef = useRef(false);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
@@ -90,40 +91,78 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     let cancelled = false;
     let cachedFileName: string | null = null;
     let engine: BookReaderEngine | null = null;
+    let positionRestoreSettled = false;
+    let pendingLocation: ReaderLocation | null = null;
+    const attemptId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
     const reportSaveError = (error: unknown) => {
-      console.error('[Reader] Không thể lưu vị trí đọc:', error);
+      console.error(`[Reader][${attemptId}] phase=progress.save event=failure`, error);
       setSaveError('Không lưu được vị trí đọc.');
     };
 
-    const persistLocation = (nextLocation: ReaderLocation) => {
-      latestLocationRef.current = nextLocation;
-      setLocation(nextLocation);
-      setSaveError('');
+    const scheduleProgressSave = (nextLocation: ReaderLocation) => {
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
+        const startedAt = Date.now();
+        console.info(`[Reader][${attemptId}] phase=progress.save event=start`);
         void saveReaderProgress({
           fileKey,
           format,
           locator: nextLocation.locator,
           progress: nextLocation.progress,
           updatedAt: Date.now(),
+        }).then(() => {
+          console.info(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
         }).catch(reportSaveError);
       }, 700);
     };
 
+    const persistLocation = (nextLocation: ReaderLocation) => {
+      latestLocationRef.current = nextLocation;
+      setLocation(nextLocation);
+      setSaveError('');
+      if (!positionRestoreSettled) {
+        pendingLocation = nextLocation;
+        return;
+      }
+      scheduleProgressSave(nextLocation);
+    };
+
+    async function traceStage<T>(
+      stage: string,
+      operation: () => Promise<T>,
+      timeoutMs: number,
+      timeoutMessage: string,
+    ): Promise<T> {
+      const startedAt = Date.now();
+      console.info(`[Reader][${attemptId}] phase=${stage} event=start`);
+      try {
+        const result = await withTimeout(operation(), timeoutMs, timeoutMessage);
+        console.info(`[Reader][${attemptId}] phase=${stage} event=success durationMs=${Date.now() - startedAt}`);
+        return result;
+      } catch (error) {
+        console.error(
+          `[Reader][${attemptId}] phase=${stage} event=failure durationMs=${Date.now() - startedAt}`,
+          error,
+        );
+        throw error;
+      }
+    }
+
     const updateLoadingStage = (message: string) => {
       setLoadingMessage(message);
-      console.info(`[Reader] ${message} (${format})`);
+      console.info(`[Reader][${attemptId}] stage="${message}" format=${format}`);
     };
 
     const loadReader = async () => {
+      userInteractedRef.current = false;
       latestLocationRef.current = null;
       setStatus('loading');
       setErrorMessage('');
       setContents([]);
       setLocation({ locator: '', progress: 0 });
       updateLoadingStage('Đang chuẩn bị mở ebook…');
+      console.info(`[Reader][${attemptId}] event=open format=${format}`);
 
       try {
         if (format === 'unsupported') {
@@ -137,12 +176,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         updateLoadingStage('Đang sao chép tệp từ thư mục…');
-        const cachePromise = EbookFolderPicker.cacheEbook({
+        const cachePromise = Promise.resolve().then(() => EbookFolderPicker.cacheEbook({
           uri: folderUri,
           relativePath: filePath,
-        });
-        const cacheResult = await withTimeout(
-          cachePromise,
+        }));
+        const cacheResult = await traceStage(
+          'file.copy',
+          () => cachePromise,
           90000,
           'Quá thời gian đọc tệp từ thư mục. Hãy kiểm tra quyền truy cập và thử lại.',
         ).catch((error: unknown) => {
@@ -164,8 +204,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         updateLoadingStage('Đang nạp dữ liệu tệp…');
-        const cacheUri = await withTimeout(
-          Filesystem.getUri({
+        const cacheUri = await traceStage(
+          'cache.uri',
+          () => Filesystem.getUri({
             path: cacheResult.fileName,
             directory: Directory.Cache,
           }),
@@ -176,53 +217,88 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         let response: Response;
         let source: ArrayBuffer;
         try {
-          response = await withTimeout(
-            fetch(Capacitor.convertFileSrc(cacheUri.uri), { signal: controller.signal }),
+          response = await traceStage(
+            'file.fetch',
+            () => fetch(Capacitor.convertFileSrc(cacheUri.uri), { signal: controller.signal }),
             90000,
             'Quá thời gian nạp tệp ebook cục bộ.',
           );
           if (!response.ok) {
             throw new Error(`Không thể đọc tệp tạm (${response.status}).`);
           }
-          source = await withTimeout(
-            response.arrayBuffer(),
+          source = await traceStage(
+            'file.read',
+            () => response.arrayBuffer(),
             90000,
             'Quá thời gian đọc dữ liệu ebook.',
           );
+          console.info(`[Reader][${attemptId}] phase=file.read bytes=${source.byteLength}`);
         } finally {
           controller.abort();
         }
         if (cancelled) return;
 
         updateLoadingStage('Đang khôi phục vị trí đọc…');
-        let savedProgress = null;
-        try {
-          savedProgress = await withTimeout(
-            loadReaderProgress(fileKey),
-            10000,
-            'Quá thời gian đọc vị trí đã lưu.',
-          );
-        } catch (error) {
-          console.error('[Reader] Không thể khôi phục vị trí đọc đã lưu:', error);
-          setSaveError('Không tải được vị trí cũ; sẽ mở từ đầu.');
-        }
+        const progressPromise = traceStage(
+          'progress.load',
+          () => loadReaderProgress(fileKey),
+          10000,
+          'Quá thời gian đọc vị trí đã lưu.',
+        ).catch((error: unknown) => {
+          console.warn(`[Reader][${attemptId}] phase=progress.load fallback=first-page`, error);
+          if (!cancelled) setSaveError('Không tải được vị trí cũ; tiếp tục từ đầu.');
+          return null;
+        });
         const contentElement = contentRef.current;
         const canvas = canvasRef.current;
         if (!contentElement || !canvas || cancelled) return;
 
-        engine = createBookReaderEngine(format, contentElement, canvas, persistLocation);
-        engineRef.current = engine;
+        const activeEngine = createBookReaderEngine(format, contentElement, canvas, persistLocation);
+        engine = activeEngine;
+        engineRef.current = activeEngine;
         updateLoadingStage('Đang phân tích nội dung sách…');
-        await withTimeout(
-          engine.open(source, savedProgress?.format === format ? savedProgress.locator : null),
+        await traceStage(
+          'engine.open',
+          () => activeEngine.open(source, null),
           90000,
           'Quá thời gian phân tích ebook. Tệp có thể bị lỗi hoặc quá lớn.',
         );
         if (cancelled) return;
 
-        setContents(engine.getContents());
+        setContents(activeEngine.getContents());
         setStatus('ready');
-        console.info(`[Reader] Đã mở ebook thành công (${format}).`);
+        console.info(`[Reader][${attemptId}] event=ready format=${format}`);
+        void progressPromise.then(async (savedProgress) => {
+          positionRestoreSettled = true;
+          if (cancelled || engineRef.current !== activeEngine) return;
+
+          if (savedProgress?.format === format && savedProgress.locator && !userInteractedRef.current) {
+            const openingLocation = pendingLocation;
+            pendingLocation = null;
+            try {
+              console.info(`[Reader][${attemptId}] phase=progress.restore event=start`);
+              await traceStage(
+                'progress.restore',
+                () => activeEngine.goTo(savedProgress.locator),
+                20000,
+                'Quá thời gian khôi phục vị trí đọc.',
+              );
+            } catch (error) {
+              console.error(`[Reader][${attemptId}] phase=progress.restore fallback=current-position`, error);
+              setSaveError('Không thể khôi phục vị trí cũ; tiếp tục tại vị trí hiện tại.');
+              if (openingLocation) scheduleProgressSave(openingLocation);
+              return;
+            }
+          } else {
+            console.info(
+              `[Reader][${attemptId}] phase=progress.restore event=skipped reason=${
+                userInteractedRef.current ? 'user-interaction' : 'no-matching-position'
+              }`,
+            );
+          }
+
+          if (pendingLocation) scheduleProgressSave(pendingLocation);
+        });
       } catch (error) {
         if (cancelled) return;
         engine?.destroy();
@@ -235,7 +311,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
           cachedFileName = null;
         }
-        console.error('[Reader] Không thể nạp tệp ebook:', error);
+        console.error(`[Reader][${attemptId}] event=open-failure format=${format}`, error);
         setErrorMessage(getReaderErrorMessage(error, format));
         setStatus('error');
       }
@@ -250,13 +326,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         saveTimerRef.current = null;
       }
       if (latestLocationRef.current) {
-        void saveReaderProgress({
-          fileKey,
-          format,
-          locator: latestLocationRef.current.locator,
-          progress: latestLocationRef.current.progress,
-          updatedAt: Date.now(),
-        }).catch(reportSaveError);
+        if (positionRestoreSettled) {
+          void saveReaderProgress({
+            fileKey,
+            format,
+            locator: latestLocationRef.current.locator,
+            progress: latestLocationRef.current.progress,
+            updatedAt: Date.now(),
+          }).catch(reportSaveError);
+        }
       }
       engine?.destroy();
       if (engineRef.current === engine) engineRef.current = null;
@@ -289,6 +367,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const runEngineAction = async (action: (engine: BookReaderEngine) => Promise<void>) => {
     const engine = engineRef.current;
     if (!engine) return;
+    userInteractedRef.current = true;
     try {
       await action(engine);
     } catch (error) {
@@ -414,6 +493,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <div
             ref={contentRef}
             className="reader-content min-h-0 flex-1 overflow-auto"
+            onPointerDown={() => {
+              userInteractedRef.current = true;
+            }}
             onClick={() => {
               if (!controlsVisible) setControlsVisible(true);
             }}

@@ -11,9 +11,33 @@ let logBuffer = '';
 let bufferInitialized = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
+function getVietnamDateParts(date = new Date()): Record<string, string> {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const result: Record<string, string> = {};
+  parts.forEach(({ type, value }) => {
+    result[type] = value;
+  });
+  return result;
+}
+
+function formatVietnamTimestamp(date = new Date()): string {
+  const parts = getVietnamDateParts(date);
+  const milliseconds = String(date.getUTCMilliseconds()).padStart(3, '0');
+  return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second}.${milliseconds} GMT+07:00`;
+}
+
 function getTodayString(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const parts = getVietnamDateParts();
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
 function ensureBufferLoaded() {
@@ -79,7 +103,7 @@ function appendLog(level: string, message: string, ...args: any[]) {
       localStorage.setItem(LOG_DATE_KEY, today);
     }
     const formattedArgs = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
-    const entry = `[${level}] ${new Date().toISOString()}: ${message}${formattedArgs}\n`;
+    const entry = `[${level}] ${formatVietnamTimestamp()}: ${message}${formattedArgs}\n`;
     logBuffer = (logBuffer + entry).slice(-MAX_LOG_CHARS);
     if (level === 'ERROR') {
       flushLogsToStorage();
@@ -133,6 +157,16 @@ console.error = (message?: any, ...optionalParams: any[]) => {
 };
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('error', (event) => {
+    appendLog('ERROR', '[GlobalError] Lỗi JavaScript không xác định.', event.message, {
+      filename: event.filename,
+      line: event.lineno,
+      column: event.colno,
+    }, event.error);
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    appendLog('ERROR', '[UnhandledRejection] Promise bị từ chối nhưng không được xử lý.', event.reason);
+  });
   window.addEventListener('pagehide', flushLogsToStorage);
   window.addEventListener('beforeunload', flushLogsToStorage);
 }
@@ -152,7 +186,8 @@ export function getStoredLogsText(appVersion?: string): string {
 
   const header = [
     '=== KHO SÁCH CÁ NHÂN - DIAGNOSTIC LOG ===',
-    `ExportedAt: ${new Date().toISOString()}`,
+    `ExportedAt: ${formatVietnamTimestamp()}`,
+    'Timezone: Asia/Ho_Chi_Minh (GMT+07:00)',
     `AppVersion: ${appVersion || 'unknown'}`,
     `Platform: ${platform}`,
     `ConfiguredKeys: ${storedKeyCount}`,
@@ -185,7 +220,8 @@ export interface ExportLogsResult {
 
 export const downloadLogs = async (appVersion?: string): Promise<ExportLogsResult> => {
   const logsText = getStoredLogsText(appVersion);
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const parts = getVietnamDateParts();
+  const stamp = `${parts.day}-${parts.month}-${parts.year}_${parts.hour}-${parts.minute}-${parts.second}_VN`;
   const fileName = `khosach_logs_${stamp}.txt`;
 
   let isNative = false;
