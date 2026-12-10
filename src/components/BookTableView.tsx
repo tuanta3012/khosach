@@ -646,6 +646,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
                         <span className="text-slate-400 font-mono font-bold mr-1">{displayIndex}.</span>
                         {book.title}
+                        {ebookBookIdSet.has(book.id) && (
+                          <BookOpenCheck
+                            className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
+                            aria-label="Có bản ebook trên thiết bị này"
+                          />
+                        )}
                       </h2>
 
                       <div

@@ -1,5 +1,7 @@
 import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
+import type { PluginListenerHandle } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { BookRecord, LibrarySettings, AuthUser, UserRole } from './types';
 import {
@@ -71,6 +73,10 @@ const EpubTranslatorView = lazyWithRetry(
 const AddEditBookModal = lazyWithRetry(
   () => import('./components/AddEditBookModal').then((module) => ({ default: module.AddEditBookModal })),
   'AddEditBookModal'
+);
+const ReaderView = lazyWithRetry(
+  () => import('./components/ReaderView').then((module) => ({ default: module.ReaderView })),
+  'ReaderView'
 );
 const DataSyncModal = lazyWithRetry(
   () => import('./components/DataSyncModal').then((module) => ({ default: module.DataSyncModal })),
@@ -161,9 +167,15 @@ import {
   loadLocalEbookFilePaths,
   saveLocalEbookFilePaths,
   loadLocalEbookSelection,
+  loadLocalEbookLastScanAt,
+  saveLocalEbookLastScanAt,
+  saveLocalEbookSelection,
 } from './utils/localEbookStorage';
 import type { LocalEbookFilePaths } from './utils/localEbookStorage';
 import { matchEbookFilesToBookPathsWithProgress } from './utils/ebookMatcher';
+import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+
+const LOCAL_EBOOK_AUTO_SCAN_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 export default function App() {
   const { showToast } = useToast();
@@ -173,6 +185,9 @@ export default function App() {
   const [ebookFilePathsByBookId, setEbookFilePathsByBookId] = useState<LocalEbookFilePaths>(
     () => loadLocalEbookFilePaths()
   );
+  const booksRef = useRef(books);
+  booksRef.current = books;
+  const ebookAutoScanInProgressRef = useRef(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
@@ -193,6 +208,72 @@ export default function App() {
       showToast('Không thể lưu đường dẫn ebook cục bộ trên thiết bị.', 'error');
     }
   }, [ebookFilePathsByBookId, showToast]);
+
+  const refreshLocalEbooksIfDue = useCallback(async () => {
+    if (Capacitor.getPlatform() !== 'android' || ebookAutoScanInProgressRef.current) return;
+
+    const selection = loadLocalEbookSelection();
+    if (!selection.folderUri || Date.now() - loadLocalEbookLastScanAt() < LOCAL_EBOOK_AUTO_SCAN_INTERVAL_MS) {
+      return;
+    }
+
+    ebookAutoScanInProgressRef.current = true;
+    try {
+      const contents = await EbookFolderPicker.listEbooks({ uri: selection.folderUri });
+      if (!Array.isArray(contents.files)) {
+        throw new Error('Bộ chọn thư mục không trả về danh sách tệp hợp lệ.');
+      }
+
+      const matches = await matchEbookFilesToBookPathsWithProgress(booksRef.current, contents.files, () => {});
+      const nextSelection = {
+        ...selection,
+        folderName: contents.folderName || selection.folderName,
+        fileNames: contents.files,
+      };
+      saveLocalEbookSelection(nextSelection);
+      saveLocalEbookLastScanAt();
+      setEbookBookIds(matches.map((match) => match.bookId));
+      setEbookFilePathsByBookId(
+        Object.fromEntries(matches.map((match) => [match.bookId, match.filePaths]))
+      );
+    } catch (error) {
+      console.warn('[Ebook] Tự động cập nhật danh sách ebook thất bại:', error);
+      showToast('Không thể tự cập nhật ebook trên thiết bị. Hãy kiểm tra lại thư mục trong Cài đặt.', 'error');
+    } finally {
+      ebookAutoScanInProgressRef.current = false;
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (isLoading || Capacitor.getPlatform() !== 'android') return;
+
+    let isDisposed = false;
+    let appStateListener: PluginListenerHandle | null = null;
+    const listenerPromise = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) void refreshLocalEbooksIfDue();
+    });
+    listenerPromise
+      .then((listener) => {
+        if (isDisposed) {
+          void listener.remove();
+        } else {
+          appStateListener = listener;
+        }
+      })
+      .catch((error) => {
+        console.warn('[Ebook] Không thể đăng ký kiểm tra ebook khi mở lại app:', error);
+      });
+
+    const startupTimer = window.setTimeout(() => {
+      void refreshLocalEbooksIfDue();
+    }, 5000);
+
+    return () => {
+      isDisposed = true;
+      window.clearTimeout(startupTimer);
+      if (appStateListener) void appStateListener.remove();
+    };
+  }, [isLoading, refreshLocalEbooksIfDue]);
 
   useEffect(() => {
     if (isLoading || ebookPathsMigrationAttemptedRef.current) return;
@@ -317,6 +398,11 @@ export default function App() {
   // Modals state
   const [isAddEditModalOpen, setIsAddEditModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<BookRecord | null>(null);
+  const [readerFile, setReaderFile] = useState<{
+    title: string;
+    filePath: string;
+    folderUri?: string;
+  } | null>(null);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isFamilyShareModalOpen, setIsFamilyShareModalOpen] = useState(false);
@@ -406,6 +492,14 @@ export default function App() {
       return true;
     });
   }, [isAddEditModalOpen]);
+
+  useEffect(() => {
+    if (!readerFile) return;
+    return registerBackButtonHandler(() => {
+      setReaderFile(null);
+      return true;
+    });
+  }, [readerFile]);
 
   useEffect(() => {
     if (currentTab === 'table') return;
@@ -2001,6 +2095,15 @@ export default function App() {
         onSave={handleSaveBook}
         initialBook={editingBook}
         ebookFilePaths={editingBook ? ebookFilePathsByBookId[editingBook.id] || [] : []}
+        hasEbook={editingBook ? ebookBookIds.includes(editingBook.id) : false}
+        onOpenEbook={(filePath) => {
+          if (!editingBook) return;
+          setReaderFile({
+            title: editingBook.title,
+            filePath,
+            folderUri: loadLocalEbookSelection().folderUri,
+          });
+        }}
         categories={currentCategories}
         books={books}
       />}
@@ -2205,6 +2308,14 @@ export default function App() {
           currentVersion={CURRENT_APP_VERSION}
           updateInfo={updateInfo}
           onClose={closeUpdateModal}
+        />
+      )}
+      {readerFile && (
+        <ReaderView
+          title={readerFile.title}
+          filePath={readerFile.filePath}
+          folderUri={readerFile.folderUri}
+          onClose={() => setReaderFile(null)}
         />
       )}
       </Suspense>

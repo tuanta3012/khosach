@@ -79,6 +79,7 @@ import { downloadLogs } from '../utils/logger';
 import {
   loadLocalEbookSelection,
   saveLocalEbookSelection,
+  saveLocalEbookLastScanAt,
   LocalEbookSelection,
 } from '../utils/localEbookStorage';
 import {
@@ -1052,6 +1053,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setEbookScanError('');
     try {
       saveLocalEbookSelection(selection);
+      saveLocalEbookLastScanAt(0);
     } catch {
       showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
     }
@@ -1089,6 +1091,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setEbookScanError('');
       try {
         saveLocalEbookSelection(selection);
+        saveLocalEbookLastScanAt(0);
       } catch {
         showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
       }
@@ -1131,6 +1134,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const filePathsByBookId: LocalEbookFilePaths = Object.fromEntries(
         matches.map((match) => [match.bookId, match.filePaths])
       );
+      saveLocalEbookLastScanAt();
       onEbookBookIdsChange(matchedIds);
       onEbookFilePathsByBookIdChange(filePathsByBookId);
       setEbookScanResult({
@@ -1879,7 +1883,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="text-[10px] text-slate-500">
                 {isSelectingEbookFolder && ebookFolderScanProgress
                   ? `Đang đọc ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} ebook`
-                  : `${localEbookBookCount} sách có ebook - Chọn lại để cập nhật tệp`}
+                  : Capacitor.getPlatform() === 'android'
+                    ? `${localEbookBookCount} sách có ebook · tự cập nhật khi mở app (12 giờ/lần)`
+                    : `${localEbookBookCount} sách có ebook · chọn lại để cập nhật`}
               </span>
             </div>
 

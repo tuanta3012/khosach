@@ -24,6 +24,8 @@ interface AddEditBookModalProps {
   categories: string[];
   books?: BookRecord[];
   ebookFilePaths?: string[];
+  hasEbook?: boolean;
+  onOpenEbook?: (filePath: string) => void;
 }
 
 export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
@@ -34,6 +36,8 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   categories,
   books = [],
   ebookFilePaths = [],
+  hasEbook = false,
+  onOpenEbook,
 }) => {
   const { showToast } = useToast();
   const [title, setTitle] = useState('');
@@ -47,6 +51,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   const [isSearchingCovers, setIsSearchingCovers] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isEnriching, setIsEnriching] = useState(false);
+  const [showEbookPathsDialog, setShowEbookPathsDialog] = useState(false);
 
   const duplicateMatch = useMemo(() => {
     if (!isEditMode || !title.trim() || !books || books.length === 0) return null;
@@ -332,6 +337,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     title={title || 'Sách'}
                     author={author}
                     category={category}
+                    hasEbook={hasEbook}
                     size="grid"
                     className="w-full h-full"
                   />
@@ -541,14 +547,20 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               </div>
             ) : (
               <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between shrink-0">
-                {initialBook && ebookFilePaths.length > 0 ? (
+                {initialBook && (hasEbook || ebookFilePaths.length > 0) ? (
                   <button
                     type="button"
                     data-ebook-path={ebookFilePaths[0]}
                     data-ebook-paths={JSON.stringify(ebookFilePaths)}
                     title={ebookFilePaths.join('\n')}
-                    aria-label="Xem đường dẫn tệp ebook"
-                    onClick={() => showToast(ebookFilePaths.join('\n'), 'info', 7000)}
+                    aria-label="Mở ebook"
+                    onClick={() => {
+                      if (ebookFilePaths.length === 1 && onOpenEbook) {
+                        onOpenEbook(ebookFilePaths[0]);
+                      } else {
+                        setShowEbookPathsDialog(true);
+                      }
+                    }}
                     className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
                   >
                     <BookOpenCheck className="w-4 h-4" />
@@ -567,6 +579,59 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
           </div>
         )}
       </div>
+      {showEbookPathsDialog && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60"
+          role="presentation"
+          onClick={(event) => {
+            event.stopPropagation();
+            setShowEbookPathsDialog(false);
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ebook-paths-title"
+            className="w-full max-w-md max-h-[75vh] overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header className="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3">
+              <div>
+                <h3 id="ebook-paths-title" className="text-sm font-bold text-slate-900">Đường dẫn ebook</h3>
+                <p className="mt-0.5 text-xs text-slate-500">{title}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEbookPathsDialog(false)}
+                aria-label="Đóng đường dẫn ebook"
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </header>
+            <div className="max-h-[55vh] space-y-2 overflow-y-auto p-4">
+              {ebookFilePaths.length > 0 ? ebookFilePaths.map((filePath) => (
+                <button
+                  key={filePath}
+                  type="button"
+                  onClick={() => {
+                    setShowEbookPathsDialog(false);
+                    onOpenEbook?.(filePath);
+                  }}
+                  className="flex w-full items-center gap-3 rounded-lg bg-slate-50 p-2.5 text-left text-xs text-slate-700 hover:bg-emerald-50"
+                >
+                  <span className="min-w-0 flex-1 break-all font-mono">{filePath}</span>
+                  <span className="shrink-0 font-sans font-bold text-emerald-700">Đọc</span>
+                </button>
+              )) : (
+                <p className="text-sm text-slate-600">
+                  Chưa có đường dẫn ebook đã lưu. Hãy đối chiếu lại thư mục trong Cài đặt.
+                </p>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,6 +1,7 @@
 const LOCAL_EBOOK_BOOK_IDS_KEY = 'local_ebook_book_ids_v1';
 const LOCAL_EBOOK_SELECTION_KEY = 'local_ebook_selection_v1';
 const LOCAL_EBOOK_FILE_PATHS_KEY = 'local_ebook_file_paths_v1';
+const LOCAL_EBOOK_LAST_SCAN_AT_KEY = 'local_ebook_last_scan_at_v1';
 
 export interface LocalEbookSelection {
   folderName: string;
@@ -66,6 +67,27 @@ export function saveLocalEbookSelection(selection: LocalEbookSelection): void {
     localStorage.setItem(LOCAL_EBOOK_SELECTION_KEY, JSON.stringify(selection));
   } catch (error) {
     console.warn('[Ebook] Không thể lưu thư mục ebook đã chọn:', error);
+    throw error;
+  }
+}
+
+export function loadLocalEbookLastScanAt(): number {
+  try {
+    const saved = localStorage.getItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY);
+    if (!saved) return 0;
+    const timestamp = Number(saved);
+    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
+  } catch (error) {
+    console.warn('[Ebook] Không thể đọc thời điểm đối chiếu gần nhất:', error);
+    return 0;
+  }
+}
+
+export function saveLocalEbookLastScanAt(timestamp = Date.now()): void {
+  try {
+    localStorage.setItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY, String(timestamp));
+  } catch (error) {
+    console.warn('[Ebook] Không thể lưu thời điểm đối chiếu gần nhất:', error);
     throw error;
   }
 }

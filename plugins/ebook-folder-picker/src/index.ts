@@ -17,9 +17,15 @@ export interface EbookFolderScanProgress {
   ebookCount: number;
 }
 
+export interface CachedEbookFile {
+  fileName: string;
+}
+
 export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
+  cacheEbook(options: { uri: string; relativePath: string }): Promise<CachedEbookFile>;
+  deleteCachedEbook(options: { fileName: string }): Promise<void>;
   addListener(
     eventName: 'scanProgress',
     listenerFunc: (progress: EbookFolderScanProgress) => void
