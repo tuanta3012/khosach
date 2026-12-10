@@ -118,6 +118,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
+  const progressRestoreRef = useRef<Promise<void> | null>(null);
   const speechAbortRef = useRef<AbortController | null>(null);
   const speechAudioRef = useRef<HTMLAudioElement | null>(null);
   const speechAudioUrlRef = useRef<string | null>(null);
@@ -282,6 +283,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     const loadReader = async () => {
       userInteractedRef.current = false;
+      progressRestoreRef.current = null;
       latestLocationRef.current = null;
       ttsPositionRef.current = null;
       ttsUnitsRef.current = [];
@@ -401,13 +403,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             if (!currentEngine) return;
             cancelTtsSession(true, 'idle', '');
             userInteractedRef.current = true;
-            const navigation = action === 'previous'
-              ? currentEngine.previous()
-              : currentEngine.next();
-            void navigation.catch((error: unknown) => {
-              console.error('[Reader] Thao tác chạm chuyển vị trí thất bại:', error);
-              setSaveError('Không thể chuyển đến vị trí này.');
-            });
+            const restore = progressRestoreRef.current;
+            void Promise.resolve(restore)
+              .catch(() => undefined)
+              .then(() => action === 'previous'
+                ? currentEngine.previous()
+                : currentEngine.next())
+              .catch((error: unknown) => {
+                console.error('[Reader] Thao tác chạm chuyển vị trí thất bại:', error);
+                setSaveError('Không thể chuyển đến vị trí này.');
+              });
           },
         );
         engine = activeEngine;
@@ -433,12 +438,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             pendingLocation = null;
             try {
               console.info(`[Reader][${attemptId}] phase=progress.restore event=start`);
-              await traceStage(
+              const restore = traceStage(
                 'progress.restore',
                 () => activeEngine.goTo(savedProgress.locator),
                 20000,
                 'Quá thời gian khôi phục vị trí đọc.',
               );
+              progressRestoreRef.current = restore;
+              try {
+                await restore;
+              } finally {
+                if (progressRestoreRef.current === restore) {
+                  progressRestoreRef.current = null;
+                }
+              }
               ttsPositionRef.current =
                 savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
               log.tts('reader.progress.restored', {
@@ -543,6 +556,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     cancelTtsSession(true, 'idle', '');
     userInteractedRef.current = true;
     try {
+      await progressRestoreRef.current?.catch(() => undefined);
       await action(engine);
     } catch (error) {
       console.error('[Reader] Thao tác đọc sách thất bại:', error);
@@ -1191,7 +1205,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div
             ref={contentRef}
-            className={`reader-content relative min-h-0 flex-1 box-border overflow-auto overscroll-contain scroll-smooth touch-pan-y ${
+            className={`reader-content relative min-h-0 flex-1 box-border overflow-auto overscroll-contain scroll-auto touch-pan-y ${
               controlsVisible ? '' : 'p-3'
             }`}
             onPointerDown={() => {

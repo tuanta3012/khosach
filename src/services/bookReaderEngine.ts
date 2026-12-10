@@ -105,7 +105,15 @@ function resolveEpubTocTarget(
   const suffixIndex = href.search(/[?#]/);
   const hrefPath = suffixIndex < 0 ? href : href.slice(0, suffixIndex);
   const fragmentIndex = href.indexOf('#');
-  const fragment = fragmentIndex < 0 ? '' : href.slice(fragmentIndex);
+  let fragment = fragmentIndex < 0 ? '' : href.slice(fragmentIndex + 1);
+  if (fragment) {
+    try {
+      fragment = decodeURIComponent(fragment);
+    } catch (error) {
+      console.warn('[Reader] Không thể giải mã fragment mục lục EPUB:', { href, error });
+    }
+    if (/^epubcfi\(/i.test(fragment)) return fragment;
+  }
   let targetPath = hrefPath;
 
   try {
@@ -122,7 +130,7 @@ function resolveEpubTocTarget(
   const section = spine.find(
     (item) => item.href && normalizeEpubPath(item.href) === normalizedTarget,
   );
-  if (section?.href) return `${section.href}${fragment}`;
+  if (section?.href) return `${section.href}${fragment ? `#${fragment}` : ''}`;
 
   console.warn('[Reader] Không tìm thấy chương EPUB trong spine:', { href, targetPath });
   return href;
@@ -405,26 +413,27 @@ class EpubReaderEngine implements BookReaderEngine {
     const book = this.book;
     if (!rendition || !book) return null;
     const location = await rendition.currentLocation();
-    const contents = this.contentRanges.get(location.index);
-    if (!contents) {
-      const section = book.spine.get(location.index);
-      if (!section) return null;
-      const range = rendition.getRange(location.cfi);
-      const document = range.startContainer.ownerDocument || await section.load(book.load.bind(book));
-      return this.createTextUnit(
-        location.index,
-        document,
-        (textRange) => section.cfiFromRange(textRange),
-        range,
-        location.cfi,
-      );
+    if (!location?.cfi) return null;
+    const section = book.spine.get(location.index);
+    if (!section) return null;
+    const visibleRange = rendition.getRange(location.cfi);
+    const range = visibleRange || await book.getRange(location.cfi);
+    if (!visibleRange) {
+      console.warn('[Reader] CFI không nằm trong view EPUB hiện tại; đã lấy Range trực tiếp từ sách.', {
+        index: location.index,
+        cfi: location.cfi,
+      });
     }
-
-    const range = rendition.getRange(location.cfi);
+    const document = range.startContainer.ownerDocument ||
+      await section.load(book.load.bind(book));
+    const contents = this.contentRanges.get(location.index);
+    const cfiFromRange = contents?.document === document
+      ? contents.cfiFromRange
+      : (textRange: Range) => section.cfiFromRange(textRange);
     return this.createTextUnit(
       location.index,
-      contents.document,
-      contents.cfiFromRange,
+      document,
+      cfiFromRange,
       range,
       location.cfi,
     );
