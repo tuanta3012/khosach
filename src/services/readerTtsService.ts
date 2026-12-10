@@ -60,7 +60,7 @@ export const READER_TTS_PRESETS = [
   },
 ] as const;
 
-const DEFAULT_STYLE_TEXT = 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.';
+export const READER_TTS_DEFAULT_STYLE = 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.';
 
 const DEFAULT_SETTINGS: ReaderTtsSettings = {
   mode: 'single',
@@ -68,7 +68,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   narratorVoice: 'Sulafat',
   character1Voice: 'Charon',
   character2Voice: 'Kore',
-  style: DEFAULT_STYLE_TEXT,
+  style: READER_TTS_DEFAULT_STYLE,
 };
 
 interface ApiResponse {
@@ -447,7 +447,7 @@ export function buildEffectiveTtsStyle(settings: ReaderTtsSettings): string {
     ? 'Đọc tiếng Việt chuẩn giọng miền Nam (Sài Gòn), phát âm tự nhiên, mềm mại, truyền cảm, rõ lời và đúng nhịp câu.'
     : 'Đọc tiếng Việt chuẩn giọng miền Bắc (Hà Nội), phát âm rõ ràng, chuẩn thanh điệu, tự nhiên, truyền cảm và đúng nhịp câu.';
   const customStyle = settings.style?.trim();
-  if (!customStyle || customStyle === DEFAULT_STYLE_TEXT) {
+  if (!customStyle || customStyle === READER_TTS_DEFAULT_STYLE) {
     return regionInstruction;
   }
   const merged = `${regionInstruction} ${customStyle}`;
