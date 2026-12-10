@@ -251,7 +251,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         });
         const contentElement = contentRef.current;
         const canvas = canvasRef.current;
-        if (!contentElement || !canvas || cancelled) return;
+        if (cancelled) return;
+        if (!contentElement || !canvas) {
+          throw new Error('Không khởi tạo được vùng hiển thị ebook.');
+        }
 
         const activeEngine = createBookReaderEngine(format, contentElement, canvas, persistLocation);
         engine = activeEngine;
@@ -430,8 +433,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </header>
       )}
 
-      {status === 'ready' && (
-        <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          className={`flex min-h-0 flex-1 flex-col ${
+            status === 'ready' ? '' : 'invisible pointer-events-none'
+          }`}
+          aria-hidden={status !== 'ready'}
+        >
           {controlsVisible && (
             <div className="z-10 flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
               {contents.length > 0 && (
@@ -550,39 +558,39 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </footer>
           )}
         </div>
-      )}
 
-      {status === 'loading' && (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-          <LoaderCircle className="h-8 w-8 animate-spin text-sky-600" />
-          <p className="text-sm font-semibold">{loadingMessage}</p>
-          <p className="max-w-sm text-xs text-slate-500">Tệp được đọc cục bộ trên thiết bị.</p>
-        </div>
-      )}
-
-      {status === 'error' && (
-        <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-          <BookOpen className="h-10 w-10 text-rose-500" />
-          <p className="max-w-md text-sm text-slate-700">{errorMessage}</p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setRetryIndex((value) => value + 1)}
-              className="flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
-            >
-              <RotateCcw className="h-4 w-4" />
-              Thử lại
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-white"
-            >
-              Quay lại
-            </button>
+        {status === 'loading' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <LoaderCircle className="h-8 w-8 animate-spin text-sky-600" />
+            <p className="text-sm font-semibold">{loadingMessage}</p>
+            <p className="max-w-sm text-xs text-slate-500">Tệp được đọc cục bộ trên thiết bị.</p>
           </div>
-        </div>
-      )}
+        )}
+
+        {status === 'error' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center">
+            <BookOpen className="h-10 w-10 text-rose-500" />
+            <p className="max-w-md text-sm text-slate-700">{errorMessage}</p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setRetryIndex((value) => value + 1)}
+                className="flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Thử lại
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-white"
+              >
+                Quay lại
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </section>
   );
 };
