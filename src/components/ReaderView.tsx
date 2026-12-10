@@ -6,8 +6,6 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
-  Eye,
-  EyeOff,
   List,
   LoaderCircle,
   Minus,
@@ -24,6 +22,7 @@ import {
   type ReaderContentsItem,
   type ReaderFormat,
   type ReaderLocation,
+  type ReaderTapAction,
   type ReaderTheme,
 } from '../services/bookReaderEngine';
 import { loadReaderProgress, saveReaderProgress } from '../utils/readerProgressStorage';
@@ -279,14 +278,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           contentElement,
           canvas,
           persistLocation,
-          (direction) => {
+          (action: ReaderTapAction) => {
+            if (action === 'toggle-controls') {
+              setControlsVisible((visible) => !visible);
+              return;
+            }
             const currentEngine = engineRef.current;
             if (!currentEngine) return;
             userInteractedRef.current = true;
-            const action = direction === 'previous'
+            const navigation = action === 'previous'
               ? currentEngine.previous()
               : currentEngine.next();
-            void action.catch((error: unknown) => {
+            void navigation.catch((error: unknown) => {
               console.error('[Reader] Thao tác chạm chuyển vị trí thất bại:', error);
               setSaveError('Không thể chuyển đến vị trí này.');
             });
@@ -395,12 +398,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     const contentElement = contentRef.current;
-    if (!contentElement || format !== 'pdf' || status !== 'ready') return;
+    if (!contentElement || (format !== 'pdf' && format !== 'epub') || status !== 'ready') return;
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => engineRef.current?.resize?.());
     observer.observe(contentElement);
+    engineRef.current?.resize?.();
     return () => observer.disconnect();
-  }, [format, status]);
+  }, [controlsVisible, format, status]);
 
   const runEngineAction = async (action: (engine: BookReaderEngine) => Promise<void>) => {
     const engine = engineRef.current;
@@ -457,14 +461,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <h1 className="truncate text-sm font-bold">{safeTitle}</h1>
             <p className="text-[11px] text-sky-100">{progressLabel}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => setControlsVisible(false)}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-white/15"
-            aria-label="Ẩn thanh công cụ"
-          >
-            <EyeOff className="h-5 w-5" />
-          </button>
         </header>
       )}
 
@@ -476,7 +472,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           aria-hidden={status !== 'ready'}
         >
           {controlsVisible && (
-            <div className="relative z-30 flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div className="relative z-50 isolate flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
               {contents.length > 0 && (
                 <div className="relative shrink-0">
                   <button
@@ -485,7 +481,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     aria-expanded={contentsOpen}
                     title="Mục lục"
                     onClick={() => setContentsOpen((open) => !open)}
-                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                    className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                   >
                     <List className="h-5 w-5" />
                   </button>
@@ -506,7 +502,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             setContentsOpen(false);
                             void runEngineAction((engine) => engine.goTo(item.locator));
                           }}
-                          className={`block w-full truncate rounded-lg py-2 pr-3 text-left text-sm ${
+                          className={`block min-h-11 w-full truncate rounded-lg py-2 pr-3 text-left text-sm ${
                             selectedTocLocator === item.locator
                               ? 'bg-sky-50 font-semibold text-sky-700'
                               : 'text-slate-700 hover:bg-slate-50'
@@ -526,7 +522,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={() => adjustTextSize(-1)}
                   aria-label={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
                   title={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                 >
                   <Minus className="h-4 w-4" />
                 </button>
@@ -535,7 +531,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={() => adjustTextSize(1)}
                   aria-label={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
                   title={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -552,7 +548,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       aria-label={option.label}
                       title={option.label}
                       aria-pressed={theme === option.value}
-                      className={`flex h-8 w-8 items-center justify-center rounded-md ${
+                      className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-md ${
                         theme === option.value
                           ? 'bg-white text-sky-700 shadow-sm'
                           : 'text-slate-600 hover:bg-white/70'
@@ -568,17 +564,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div
             ref={contentRef}
-            className="reader-content relative min-h-0 flex-1 overflow-auto overscroll-contain scroll-smooth touch-pan-y"
+            className={`reader-content relative min-h-0 flex-1 box-border overflow-auto overscroll-contain scroll-smooth touch-pan-y ${
+              controlsVisible ? '' : 'p-3'
+            }`}
             onPointerDown={() => {
               userInteractedRef.current = true;
             }}
             onClick={(event) => {
-              if (controlsVisible) return;
               if (
                 event.target instanceof Element &&
-                event.target.closest('[data-reader-tap-zone="true"]')
+                event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')
               ) return;
-              setControlsVisible(true);
+              const bounds = event.currentTarget.getBoundingClientRect();
+              const segment = Math.floor(
+                ((event.clientX - bounds.left) / Math.max(bounds.width, 1)) * 3,
+              );
+              if (segment === 0) {
+                void runEngineAction((engine) => engine.previous());
+              } else if (segment === 1) {
+                setControlsVisible((visible) => !visible);
+              } else {
+                void runEngineAction((engine) => engine.next());
+              }
             }}
           >
             {format === 'pdf' ? (
@@ -587,26 +594,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </div>
             ) : (
               <canvas ref={canvasRef} className="hidden" />
-            )}
-            {status === 'ready' && format !== 'epub' && (
-              <div className="pointer-events-none absolute inset-0 z-20 flex justify-between">
-                <button
-                  type="button"
-                  data-reader-tap-zone="true"
-                  aria-label="Trang trước"
-                  title="Trang trước"
-                  onClick={() => void runEngineAction((engine) => engine.previous())}
-                  className="pointer-events-auto h-full w-1/2 touch-pan-y bg-transparent"
-                />
-                <button
-                  type="button"
-                  data-reader-tap-zone="true"
-                  aria-label="Trang sau"
-                  title="Trang sau"
-                  onClick={() => void runEngineAction((engine) => engine.next())}
-                  className="pointer-events-auto h-full w-1/2 touch-pan-y bg-transparent"
-                />
-              </div>
             )}
           </div>
 
@@ -649,19 +636,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </footer>
           )}
         </div>
-
-        {status === 'ready' && !controlsVisible && (
-          <button
-            type="button"
-            onClick={() => setControlsVisible(true)}
-            aria-label="Hiện thanh điều khiển"
-            title="Hiện thanh điều khiển"
-            className="absolute right-3 z-30 flex h-10 w-10 items-center justify-center rounded-full bg-slate-900/35 text-white shadow backdrop-blur-sm hover:bg-slate-900/55"
-            style={{ top: 'calc(var(--sat) + 0.75rem)' }}
-          >
-            <Eye className="h-5 w-5" />
-          </button>
-        )}
 
         {status === 'loading' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">

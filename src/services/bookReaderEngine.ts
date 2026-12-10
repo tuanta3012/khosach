@@ -10,6 +10,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 export type ReaderFormat = 'epub' | 'pdf' | 'mobi' | 'azw3' | 'prc' | 'azw' | 'unsupported';
 export type ReaderTheme = 'light' | 'sepia' | 'dark';
+export type ReaderTapAction = 'previous' | 'next' | 'toggle-controls';
 
 export interface ReaderContentsItem {
   label: string;
@@ -51,24 +52,76 @@ export function createBookReaderEngine(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   onLocationChange: (location: ReaderLocation) => void,
-  onEpubTapNavigation: (direction: 'previous' | 'next') => void,
+  onReaderTapAction: (action: ReaderTapAction) => void,
 ): BookReaderEngine {
   if (format === 'epub') {
-    return new EpubReaderEngine(container, onLocationChange, onEpubTapNavigation);
+    return new EpubReaderEngine(container, onLocationChange, onReaderTapAction);
   }
   if (format === 'pdf') {
     return new PdfReaderEngine(container, canvas, onLocationChange);
   }
   if (format === 'mobi' || format === 'azw3' || format === 'prc' || format === 'azw') {
-    return new KindleReaderEngine(container, onLocationChange);
+    return new KindleReaderEngine(container, onLocationChange, onReaderTapAction);
   }
   throw new Error('Định dạng ebook này chưa được hỗ trợ.');
 }
 
-function flattenEpubToc(items: NavItem[], depth = 0): ReaderContentsItem[] {
+function getReaderTapAction(contentDocument: Document, event: MouseEvent): ReaderTapAction | null {
+  const ElementConstructor = contentDocument.defaultView?.Element;
+  if (
+    event.defaultPrevented ||
+    !ElementConstructor ||
+    !(event.target instanceof ElementConstructor)
+  ) return null;
+  if (event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')) return null;
+  const segment = Math.floor(
+    (event.clientX / Math.max(contentDocument.documentElement.clientWidth, 1)) * 3,
+  );
+  return segment === 0 ? 'previous' : segment === 1 ? 'toggle-controls' : 'next';
+}
+
+function resolveEpubTocTarget(book: Book, href: string, navigationPath: string): string {
+  const candidates: Array<{ path: string; suffix: string }> = [];
+  if (navigationPath) {
+    try {
+      const navigationUrl = new URL(navigationPath, 'https://epub.local/');
+      const resolvedUrl = new URL(href, navigationUrl);
+      if (resolvedUrl.origin === 'https://epub.local') {
+        candidates.push({
+          path: resolvedUrl.pathname.replace(/^\/+/, ''),
+          suffix: `${resolvedUrl.search}${resolvedUrl.hash}`,
+        });
+      }
+    } catch (error) {
+      console.warn('[Reader] Không thể chuẩn hóa đường dẫn mục lục EPUB:', { href, error });
+    }
+  }
+  const suffixIndex = href.search(/[?#]/);
+  candidates.push({
+    path: suffixIndex < 0 ? href : href.slice(0, suffixIndex),
+    suffix: suffixIndex < 0 ? '' : href.slice(suffixIndex),
+  });
+
+  for (const candidate of candidates) {
+    try {
+      const section = book.spine.get(candidate.path);
+      if (section) return `${section.href}${candidate.suffix}`;
+    } catch (error) {
+      console.warn('[Reader] Bỏ qua đường dẫn mục lục EPUB không hợp lệ:', { href, error });
+    }
+  }
+  return href;
+}
+
+function flattenEpubToc(
+  items: NavItem[],
+  book: Book,
+  navigationPath: string,
+  depth = 0,
+): ReaderContentsItem[] {
   return items.flatMap((item) => [
-    { label: item.label, locator: item.href, depth },
-    ...flattenEpubToc(item.subitems || [], depth + 1),
+    { label: item.label, locator: resolveEpubTocTarget(book, item.href, navigationPath), depth },
+    ...flattenEpubToc(item.subitems || [], book, navigationPath, depth + 1),
   ]);
 }
 
@@ -85,7 +138,7 @@ class EpubReaderEngine implements BookReaderEngine {
   constructor(
     private readonly container: HTMLElement,
     private readonly onLocationChange: (location: ReaderLocation) => void,
-    private readonly onTapNavigation: (direction: 'previous' | 'next') => void,
+    private readonly onTapNavigation: (action: ReaderTapAction) => void,
   ) {}
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
@@ -100,7 +153,11 @@ class EpubReaderEngine implements BookReaderEngine {
     ]);
     if (this.destroyed) return;
     this.spineCount = spine.length;
-    this.contents = flattenEpubToc(navigation.toc);
+    this.contents = flattenEpubToc(
+      navigation.toc,
+      book,
+      book.packaging.navPath || book.packaging.ncxPath,
+    );
     const isFixedLayout = metadata.layout === 'pre-paginated';
 
     const rendition = book.renderTo(this.container, {
@@ -116,7 +173,7 @@ class EpubReaderEngine implements BookReaderEngine {
         color: '#0f172a !important',
         background: '#ffffff !important',
         margin: '0 !important',
-        padding: '0 0.65em !important',
+        padding: '0.9em 1em !important',
       },
     });
     rendition.themes.register('reader-sepia', {
@@ -124,7 +181,7 @@ class EpubReaderEngine implements BookReaderEngine {
         color: '#433b2c !important',
         background: '#f4ecd8 !important',
         margin: '0 !important',
-        padding: '0 0.65em !important',
+        padding: '0.9em 1em !important',
       },
     });
     rendition.themes.register('reader-dark', {
@@ -132,7 +189,7 @@ class EpubReaderEngine implements BookReaderEngine {
         color: '#e2e8f0 !important',
         background: '#0f172a !important',
         margin: '0 !important',
-        padding: '0 0.65em !important',
+        padding: '0.9em 1em !important',
       },
     });
     this.applyTheme();
@@ -159,15 +216,8 @@ class EpubReaderEngine implements BookReaderEngine {
       const contentDocument = view.contents?.document;
       if (!contentDocument || this.contentClickListeners.has(contentDocument)) return;
       const handleClick = (event: MouseEvent) => {
-        const ElementConstructor = contentDocument.defaultView?.Element;
-        if (
-          event.defaultPrevented ||
-          !ElementConstructor ||
-          !(event.target instanceof ElementConstructor)
-        ) return;
-        if (event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')) return;
-        const midpoint = contentDocument.documentElement.clientWidth / 2;
-        this.onTapNavigation(event.clientX < midpoint ? 'previous' : 'next');
+        const action = getReaderTapAction(contentDocument, event);
+        if (action) this.onTapNavigation(action);
       };
       contentDocument.addEventListener('click', handleClick);
       this.contentClickListeners.set(contentDocument, handleClick);
@@ -203,6 +253,10 @@ class EpubReaderEngine implements BookReaderEngine {
 
   async previous(): Promise<void> {
     await this.rendition?.prev();
+  }
+
+  resize(): void {
+    this.rendition?.resize(this.container.clientWidth, this.container.clientHeight);
   }
 
   async goTo(locator: string): Promise<void> {
@@ -472,6 +526,7 @@ class KindleReaderEngine implements BookReaderEngine {
   private view: FoliateViewElement | null = null;
   private contents: ReaderContentsItem[] = [];
   private contentDocuments = new Set<Document>();
+  private readonly contentClickListeners = new Map<Document, (event: MouseEvent) => void>();
   private readonly closedViews = new WeakSet<FoliateViewElement>();
   private fontSize = 18;
   private theme: ReaderTheme = 'light';
@@ -485,6 +540,7 @@ class KindleReaderEngine implements BookReaderEngine {
   constructor(
     private readonly container: HTMLElement,
     onLocationChange: (location: ReaderLocation) => void,
+    private readonly onTapAction: (action: ReaderTapAction) => void,
   ) {
     this.onLocationChange = onLocationChange;
   }
@@ -504,6 +560,14 @@ class KindleReaderEngine implements BookReaderEngine {
       if (detail?.doc) {
         this.contentDocuments.add(detail.doc);
         this.applyContentSettings(detail.doc);
+        if (!this.contentClickListeners.has(detail.doc)) {
+          const handleClick = (clickEvent: MouseEvent) => {
+            const action = getReaderTapAction(detail.doc, clickEvent);
+            if (action) this.onTapAction(action);
+          };
+          detail.doc.addEventListener('click', handleClick);
+          this.contentClickListeners.set(detail.doc, handleClick);
+        }
       }
     });
     view.addEventListener('relocate', (event) => {
@@ -591,6 +655,10 @@ class KindleReaderEngine implements BookReaderEngine {
     this.rejectFirstRelocation = null;
     if (view) this.disposeView(view, this.hasRelocated);
     this.view = null;
+    for (const [contentDocument, listener] of this.contentClickListeners) {
+      contentDocument.removeEventListener('click', listener);
+    }
+    this.contentClickListeners.clear();
     this.contentDocuments.clear();
     this.container.replaceChildren();
   }
