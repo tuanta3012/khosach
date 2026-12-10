@@ -287,10 +287,14 @@ interface EpubInternalManager {
   scrollTop?: number;
   scrollLeft?: number;
   trimTimeout?: number;
+  afterScrolled?: number;
+  scrollTimeout?: number;
   _bounds?: unknown;
   _stageSize?: { width: number; height: number };
   viewSettings?: { width?: number; height?: number };
   layout?: { height?: number; width?: number; calculate?: (w: number, h: number, gap?: number) => void };
+  q?: { clear?: () => void };
+  stage?: { size?: (width?: number, height?: number) => { width: number; height: number } };
   fill?: () => Promise<void>;
   visible?: () => EpubInternalView[];
   views?: {
@@ -302,6 +306,7 @@ interface EpubInternalManager {
   scrollTo?: (x: number, y: number, silent?: boolean) => void;
   scrollBy?: (x: number, y: number, silent?: boolean) => void;
   counter?: (bounds: { widthDelta?: number; heightDelta?: number }) => void;
+  resize?: (width?: number, height?: number, epubcfi?: string) => void;
   bounds?: () => unknown;
   moveTo?: (offset: { left: number; top: number }, width: number) => void;
   __patchedByKhoSach?: boolean;
@@ -355,7 +360,6 @@ class EpubReaderEngine implements BookReaderEngine {
   private spineItems: Array<{ href?: string; index?: number }> = [];
   private navigationGeneration = 0;
   private lastLayoutWidth = 0;
-  private suspendCounterAdjustment = false;
   private cancelActivePin: (() => void) | null = null;
   private latestStartLocation: { cfi: string; index: number } | null = null;
   private readonly renderedWaiters = new Map<number, Array<() => void>>();
@@ -638,6 +642,22 @@ class EpubReaderEngine implements BookReaderEngine {
     );
     const existingView = manager?.views?.find?.(targetSection);
 
+    if (manager) {
+      if (typeof manager.trimTimeout === 'number') {
+        window.clearTimeout(manager.trimTimeout);
+        manager.trimTimeout = undefined;
+      }
+      if (typeof manager.afterScrolled === 'number') {
+        window.clearTimeout(manager.afterScrolled);
+        manager.afterScrolled = undefined;
+      }
+      if (typeof manager.scrollTimeout === 'number') {
+        window.clearTimeout(manager.scrollTimeout);
+        manager.scrollTimeout = undefined;
+      }
+      manager.q?.clear?.();
+    }
+
     if (isScrolledVertical && this.isViewLive(existingView)) {
       await this.scrollViewToTarget(
         existingView!,
@@ -662,18 +682,20 @@ class EpubReaderEngine implements BookReaderEngine {
 
     // Pass numeric section.index instead of href#fragment for non-CFI scrolled views
     // so epub.js spine.get() never trips on section index 0 falsiness or URI encoding,
-    // and reset manager scrollTop before clear/fill so ContinuousViewManager never uses
-    // the previous chapter's scroll offset while assembling surrounding views.
+    // and reset manager scrollTop silently before clear/fill so ContinuousViewManager never
+    // reads a stale offset from the previous chapter while assembling surrounding views.
     if (manager) {
-      if (typeof manager.trimTimeout === 'number') {
-        window.clearTimeout(manager.trimTimeout);
-      }
-      manager.ignore = false;
-      manager.scrollTop = 0;
-      manager.scrollLeft = 0;
-      if (manager.container) {
+      if (manager.container && !manager.settings?.fullsize) {
+        const hadScroll = manager.container.scrollTop !== 0 || manager.container.scrollLeft !== 0;
+        manager.ignore = hadScroll;
         manager.container.scrollTop = 0;
         manager.container.scrollLeft = 0;
+        manager.scrollTop = manager.container.scrollTop;
+        manager.scrollLeft = manager.container.scrollLeft;
+      } else {
+        manager.ignore = false;
+        manager.scrollTop = 0;
+        manager.scrollLeft = 0;
       }
     }
 
@@ -685,45 +707,38 @@ class EpubReaderEngine implements BookReaderEngine {
             ? `${targetSection.href}#${fragment}`
             : targetSection.index);
 
-    this.suspendCounterAdjustment = isScrolledVertical;
-    try {
-      await rendition.display(displayArg as unknown as string);
+    await rendition.display(displayArg as unknown as string);
+    if (this.destroyed || generation !== this.navigationGeneration) return;
+
+    if (isScrolledVertical) {
+      await this.waitForViewRendered(targetSection.index, generation);
+      if (this.destroyed || generation !== this.navigationGeneration) return;
+      await this.waitForSurroundingViewsSettled(targetSection.index, generation);
       if (this.destroyed || generation !== this.navigationGeneration) return;
 
-      if (isScrolledVertical) {
-        await this.waitForViewRendered(targetSection.index, generation);
+      let renderedView = this.getViewManager()?.views?.find?.(targetSection);
+      for (let attempt = 0; attempt < 8 && !this.isViewLive(renderedView); attempt += 1) {
+        await nextAnimationFrameOrTick();
         if (this.destroyed || generation !== this.navigationGeneration) return;
-        await this.waitForSurroundingViewsSettled(targetSection.index, generation);
-        if (this.destroyed || generation !== this.navigationGeneration) return;
-
-        let renderedView = this.getViewManager()?.views?.find?.(targetSection);
-        for (let attempt = 0; attempt < 8 && !this.isViewLive(renderedView); attempt += 1) {
-          await nextAnimationFrameOrTick();
-          if (this.destroyed || generation !== this.navigationGeneration) return;
-          renderedView = this.getViewManager()?.views?.find?.(targetSection);
-        }
-        if (this.isViewLive(renderedView)) {
-          await this.scrollViewToTarget(
-            renderedView!,
-            isCfi ? trimmed : '',
-            fragment,
-            generation,
-          );
-        }
-      } else if (fragment && targetSection.index === 0) {
-        await this.waitForViewRendered(targetSection.index, generation);
-        if (this.destroyed || generation !== this.navigationGeneration) return;
-        const renderedView = this.getViewManager()?.views?.find?.(targetSection);
-        const doc = renderedView?.contents?.document;
-        if (renderedView && doc && manager?.moveTo) {
-          const offset = this.findTargetOffsetInDocument(doc, '', fragment, renderedView.contents);
-          manager.moveTo(offset, renderedView.width?.() || 0);
-          await rendition.reportLocation();
-        }
+        renderedView = this.getViewManager()?.views?.find?.(targetSection);
       }
-    } finally {
-      if (generation === this.navigationGeneration) {
-        this.suspendCounterAdjustment = false;
+      if (this.isViewLive(renderedView)) {
+        await this.scrollViewToTarget(
+          renderedView!,
+          isCfi ? trimmed : '',
+          fragment,
+          generation,
+        );
+      }
+    } else if (fragment && targetSection.index === 0) {
+      await this.waitForViewRendered(targetSection.index, generation);
+      if (this.destroyed || generation !== this.navigationGeneration) return;
+      const renderedView = this.getViewManager()?.views?.find?.(targetSection);
+      const doc = renderedView?.contents?.document;
+      if (renderedView && doc && manager?.moveTo) {
+        const offset = this.findTargetOffsetInDocument(doc, '', fragment, renderedView.contents);
+        manager.moveTo(offset, renderedView.width?.() || 0);
+        await rendition.reportLocation();
       }
     }
   }
@@ -1088,14 +1103,18 @@ class EpubReaderEngine implements BookReaderEngine {
         const prevTop = container?.scrollTop ?? 0;
         const prevLeft = container?.scrollLeft ?? 0;
         originalScrollTo(x, y, silent);
-        if (
-          silent &&
-          container &&
-          !manager.settings?.fullsize &&
-          Math.abs(container.scrollTop - prevTop) < 1 &&
-          Math.abs(container.scrollLeft - prevLeft) < 1
-        ) {
-          manager.ignore = false;
+        if (container && !manager.settings?.fullsize) {
+          // Đồng bộ ngay scrollTop/scrollLeft để ContinuousViewManager.check() trong microtask
+          // không đọc nhầm offset cũ trước khi sự kiện DOM 'scroll' kịp phát sinh.
+          manager.scrollTop = container.scrollTop;
+          manager.scrollLeft = container.scrollLeft;
+          if (
+            silent &&
+            Math.abs(container.scrollTop - prevTop) < 1 &&
+            Math.abs(container.scrollLeft - prevLeft) < 1
+          ) {
+            manager.ignore = false;
+          }
         }
       };
     }
@@ -1107,23 +1126,42 @@ class EpubReaderEngine implements BookReaderEngine {
         const prevTop = container?.scrollTop ?? 0;
         const prevLeft = container?.scrollLeft ?? 0;
         originalScrollBy(x, y, silent);
-        if (
-          silent &&
-          container &&
-          !manager.settings?.fullsize &&
-          Math.abs(container.scrollTop - prevTop) < 1 &&
-          Math.abs(container.scrollLeft - prevLeft) < 1
-        ) {
-          manager.ignore = false;
+        if (container && !manager.settings?.fullsize) {
+          manager.scrollTop = container.scrollTop;
+          manager.scrollLeft = container.scrollLeft;
+          if (
+            silent &&
+            Math.abs(container.scrollTop - prevTop) < 1 &&
+            Math.abs(container.scrollLeft - prevLeft) < 1
+          ) {
+            manager.ignore = false;
+          }
         }
       };
     }
 
-    const originalCounter = manager.counter?.bind(manager);
-    if (originalCounter) {
-      manager.counter = (bounds: { widthDelta?: number; heightDelta?: number }) => {
-        if (this.suspendCounterAdjustment) return;
-        originalCounter(bounds);
+    const originalResize = manager.resize?.bind(manager);
+    if (originalResize) {
+      manager.resize = (width?: number, height?: number, epubcfi?: string) => {
+        const isScrolledVertical = !manager.isPaginated && manager.settings?.axis !== 'horizontal';
+        if (
+          isScrolledVertical &&
+          width === undefined &&
+          height === undefined &&
+          manager._stageSize?.width &&
+          manager._stageSize.width > 0 &&
+          (manager.views?.all?.()?.length ?? 0) > 0
+        ) {
+          const nextStageSize = manager.stage?.size?.();
+          if (nextStageSize && Math.abs(nextStageSize.width - manager._stageSize.width) < 2) {
+            manager._stageSize.height = nextStageSize.height;
+            manager._bounds = manager.bounds?.() ?? manager._bounds;
+            if (manager.viewSettings) manager.viewSettings.height = nextStageSize.height;
+            if (manager.layout) manager.layout.height = nextStageSize.height;
+            return;
+          }
+        }
+        originalResize(width, height, epubcfi);
       };
     }
   }
@@ -1310,14 +1348,12 @@ class EpubReaderEngine implements BookReaderEngine {
     if (!manager || !doc || !container) return;
 
     this.cancelActivePin?.();
-    this.suspendCounterAdjustment = true;
 
     let lastSignature = '';
     for (let pass = 0; pass < 6; pass += 1) {
       this.expandDisplayedViews(manager);
       await nextAnimationFrameOrTick();
       if (this.destroyed || generation !== this.navigationGeneration) {
-        this.suspendCounterAdjustment = false;
         return;
       }
       const probeOffset = this.findTargetOffsetInDocument(doc, cfi, fragment, view.contents);
@@ -1337,15 +1373,18 @@ class EpubReaderEngine implements BookReaderEngine {
     const applyScroll = () => {
       if (typeof manager.trimTimeout === 'number') {
         window.clearTimeout(manager.trimTimeout);
+        manager.trimTimeout = undefined;
       }
       const targetTop = computeTargetTop();
       const prevTop = container.scrollTop;
-      manager.ignore = Math.abs(targetTop - prevTop) >= 1;
-      container.scrollTop = targetTop;
-      manager.scrollTop = targetTop;
-      if (Math.abs(container.scrollTop - prevTop) < 1) {
-        manager.ignore = false;
+      if (Math.abs(targetTop - prevTop) >= 1) {
+        manager.ignore = true;
+        container.scrollTop = targetTop;
+        if (Math.abs(container.scrollTop - prevTop) < 1) {
+          manager.ignore = false;
+        }
       }
+      manager.scrollTop = container.scrollTop;
       return targetTop;
     };
 
@@ -1354,13 +1393,11 @@ class EpubReaderEngine implements BookReaderEngine {
     if (typeof manager.fill === 'function') {
       await manager.fill();
       if (this.destroyed || generation !== this.navigationGeneration) {
-        this.suspendCounterAdjustment = false;
         return;
       }
       this.expandDisplayedViews(manager);
       await nextAnimationFrameOrTick();
       if (this.destroyed || generation !== this.navigationGeneration) {
-        this.suspendCounterAdjustment = false;
         return;
       }
       const expectedTop = computeTargetTop();
@@ -1373,7 +1410,6 @@ class EpubReaderEngine implements BookReaderEngine {
 
     await nextAnimationFrameOrTick();
     if (this.destroyed || generation !== this.navigationGeneration) {
-      this.suspendCounterAdjustment = false;
       return;
     }
     applyScroll();
@@ -1390,7 +1426,6 @@ class EpubReaderEngine implements BookReaderEngine {
     const cleanupPin = () => {
       if (!active) return;
       active = false;
-      this.suspendCounterAdjustment = false;
       if (this.cancelActivePin === cleanupPin) {
         this.cancelActivePin = null;
       }
