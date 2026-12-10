@@ -51,9 +51,10 @@ export function createBookReaderEngine(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   onLocationChange: (location: ReaderLocation) => void,
+  onEpubTapNavigation: (direction: 'previous' | 'next') => void,
 ): BookReaderEngine {
   if (format === 'epub') {
-    return new EpubReaderEngine(container, onLocationChange);
+    return new EpubReaderEngine(container, onLocationChange, onEpubTapNavigation);
   }
   if (format === 'pdf') {
     return new PdfReaderEngine(container, canvas, onLocationChange);
@@ -79,10 +80,12 @@ class EpubReaderEngine implements BookReaderEngine {
   private theme: ReaderTheme = 'light';
   private destroyed = false;
   private spineCount = 0;
+  private readonly contentClickListeners = new Map<Document, (event: MouseEvent) => void>();
 
   constructor(
     private readonly container: HTMLElement,
     private readonly onLocationChange: (location: ReaderLocation) => void,
+    private readonly onTapNavigation: (direction: 'previous' | 'next') => void,
   ) {}
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
@@ -109,13 +112,28 @@ class EpubReaderEngine implements BookReaderEngine {
     });
     this.rendition = rendition;
     rendition.themes.register('reader-light', {
-      body: { color: '#0f172a !important', background: '#ffffff !important' },
+      body: {
+        color: '#0f172a !important',
+        background: '#ffffff !important',
+        margin: '0 !important',
+        padding: '0 0.65em !important',
+      },
     });
     rendition.themes.register('reader-sepia', {
-      body: { color: '#433b2c !important', background: '#f4ecd8 !important' },
+      body: {
+        color: '#433b2c !important',
+        background: '#f4ecd8 !important',
+        margin: '0 !important',
+        padding: '0 0.65em !important',
+      },
     });
     rendition.themes.register('reader-dark', {
-      body: { color: '#e2e8f0 !important', background: '#0f172a !important' },
+      body: {
+        color: '#e2e8f0 !important',
+        background: '#0f172a !important',
+        margin: '0 !important',
+        padding: '0 0.65em !important',
+      },
     });
     this.applyTheme();
     this.applyFontSize();
@@ -137,6 +155,23 @@ class EpubReaderEngine implements BookReaderEngine {
         : (location.start.index + pageProgress) / sectionCount;
       this.onLocationChange({ locator: location.start.cfi, progress });
     });
+    rendition.on('rendered', (_section: unknown, view: { contents?: { document?: Document } }) => {
+      const contentDocument = view.contents?.document;
+      if (!contentDocument || this.contentClickListeners.has(contentDocument)) return;
+      const handleClick = (event: MouseEvent) => {
+        const ElementConstructor = contentDocument.defaultView?.Element;
+        if (
+          event.defaultPrevented ||
+          !ElementConstructor ||
+          !(event.target instanceof ElementConstructor)
+        ) return;
+        if (event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')) return;
+        const midpoint = contentDocument.documentElement.clientWidth / 2;
+        this.onTapNavigation(event.clientX < midpoint ? 'previous' : 'next');
+      };
+      contentDocument.addEventListener('click', handleClick);
+      this.contentClickListeners.set(contentDocument, handleClick);
+    });
     await rendition.display(savedLocator || undefined);
     if (this.destroyed) return;
 
@@ -151,6 +186,10 @@ class EpubReaderEngine implements BookReaderEngine {
 
   destroy(): void {
     this.destroyed = true;
+    for (const [contentDocument, listener] of this.contentClickListeners) {
+      contentDocument.removeEventListener('click', listener);
+    }
+    this.contentClickListeners.clear();
     this.rendition?.destroy();
     this.book?.destroy();
     this.rendition = null;
@@ -433,9 +472,15 @@ class KindleReaderEngine implements BookReaderEngine {
   private view: FoliateViewElement | null = null;
   private contents: ReaderContentsItem[] = [];
   private contentDocuments = new Set<Document>();
+  private readonly closedViews = new WeakSet<FoliateViewElement>();
   private fontSize = 18;
   private theme: ReaderTheme = 'light';
   private onLocationChange: (location: ReaderLocation) => void;
+  private destroyed = false;
+  private hasRelocated = false;
+  private firstRelocationTimer: number | null = null;
+  private firstRelocationListener: (() => void) | null = null;
+  private rejectFirstRelocation: ((error: Error) => void) | null = null;
 
   constructor(
     private readonly container: HTMLElement,
@@ -445,12 +490,16 @@ class KindleReaderEngine implements BookReaderEngine {
   }
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
+    this.destroyed = false;
+    this.hasRelocated = false;
     await import('foliate-js/view.js');
+    if (this.destroyed) return;
     const view = document.createElement('foliate-view') as FoliateViewElement;
     this.view = view;
     this.container.replaceChildren(view);
 
     view.addEventListener('load', (event) => {
+      if (this.destroyed) return;
       const detail = (event as CustomEvent<{ doc: Document }>).detail;
       if (detail?.doc) {
         this.contentDocuments.add(detail.doc);
@@ -458,22 +507,35 @@ class KindleReaderEngine implements BookReaderEngine {
       }
     });
     view.addEventListener('relocate', (event) => {
+      this.hasRelocated = true;
+      if (this.destroyed) {
+        this.disposeView(view, true);
+        return;
+      }
       const detail = (event as CustomEvent<FoliateLocationDetail>).detail;
       const progress = Math.min(1, Math.max(0, detail.fraction || 0));
       const locator = detail.cfi || `fraction:${progress}`;
       this.onLocationChange({ locator, progress });
     });
 
-    let firstRelocationTimer = 0;
-    let onFirstRelocation: (() => void) | null = null;
     const firstRelocation = new Promise<void>((resolve, reject) => {
-      onFirstRelocation = () => {
-        window.clearTimeout(firstRelocationTimer);
+      const onFirstRelocation = () => {
+        if (this.firstRelocationTimer !== null) {
+          window.clearTimeout(this.firstRelocationTimer);
+          this.firstRelocationTimer = null;
+        }
+        this.firstRelocationListener = null;
+        this.rejectFirstRelocation = null;
         resolve();
       };
+      this.firstRelocationListener = onFirstRelocation;
+      this.rejectFirstRelocation = reject;
       view.addEventListener('relocate', onFirstRelocation, { once: true });
-      firstRelocationTimer = window.setTimeout(() => {
-        if (onFirstRelocation) view.removeEventListener('relocate', onFirstRelocation);
+      this.firstRelocationTimer = window.setTimeout(() => {
+        view.removeEventListener('relocate', onFirstRelocation);
+        this.firstRelocationListener = null;
+        this.rejectFirstRelocation = null;
+        this.firstRelocationTimer = null;
         reject(new Error('Tệp ebook không phản hồi hoặc không đúng định dạng.'));
       }, 30000);
     });
@@ -484,10 +546,18 @@ class KindleReaderEngine implements BookReaderEngine {
         firstRelocation,
       ]);
     } catch (error) {
-      window.clearTimeout(firstRelocationTimer);
-      if (onFirstRelocation) view.removeEventListener('relocate', onFirstRelocation);
+      if (this.firstRelocationTimer !== null) {
+        window.clearTimeout(this.firstRelocationTimer);
+        this.firstRelocationTimer = null;
+      }
+      if (this.firstRelocationListener) {
+        view.removeEventListener('relocate', this.firstRelocationListener);
+        this.firstRelocationListener = null;
+      }
+      this.rejectFirstRelocation = null;
       throw error;
     }
+    if (this.destroyed || this.view !== view) return;
     this.contents = flattenFoliateToc(view.book?.toc || []);
     this.setTheme(this.theme);
     this.setFontSize(this.fontSize);
@@ -507,8 +577,19 @@ class KindleReaderEngine implements BookReaderEngine {
   }
 
   destroy(): void {
-    this.view?.close();
-    this.view?.remove();
+    this.destroyed = true;
+    if (this.firstRelocationTimer !== null) {
+      window.clearTimeout(this.firstRelocationTimer);
+      this.firstRelocationTimer = null;
+    }
+    const view = this.view;
+    if (view && this.firstRelocationListener) {
+      view.removeEventListener('relocate', this.firstRelocationListener);
+      this.firstRelocationListener = null;
+    }
+    this.rejectFirstRelocation?.(new Error('Đã đóng trình đọc trước khi ebook sẵn sàng.'));
+    this.rejectFirstRelocation = null;
+    if (view) this.disposeView(view, this.hasRelocated);
     this.view = null;
     this.contentDocuments.clear();
     this.container.replaceChildren();
@@ -547,6 +628,18 @@ class KindleReaderEngine implements BookReaderEngine {
 
   getContents(): ReaderContentsItem[] {
     return this.contents;
+  }
+
+  private disposeView(view: FoliateViewElement, close: boolean): void {
+    if (close && !this.closedViews.has(view)) {
+      this.closedViews.add(view);
+      try {
+        view.close();
+      } catch (error) {
+        console.error('[Reader] Không thể đóng hoàn chỉnh bộ giải mã Kindle:', error);
+      }
+    }
+    view.remove();
   }
 
   private applyContentSettings(contentDocument: Document): void {

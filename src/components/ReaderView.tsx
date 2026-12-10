@@ -63,6 +63,15 @@ function getReaderErrorMessage(error: unknown, format: ReaderFormat): string {
   return 'Định dạng ebook này chưa được hỗ trợ.';
 }
 
+function destroyReaderEngineSafely(engine: BookReaderEngine | null, reason: string): void {
+  if (!engine) return;
+  try {
+    engine.destroy();
+  } catch (error) {
+    console.error(`[Reader] Không thể dọn trình đọc (${reason}):`, error);
+  }
+}
+
 export const ReaderView: React.FC<ReaderViewProps> = ({
   title,
   filePath,
@@ -270,6 +279,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           contentElement,
           canvas,
           persistLocation,
+          (direction) => {
+            const currentEngine = engineRef.current;
+            if (!currentEngine) return;
+            userInteractedRef.current = true;
+            const action = direction === 'previous'
+              ? currentEngine.previous()
+              : currentEngine.next();
+            void action.catch((error: unknown) => {
+              console.error('[Reader] Thao tác chạm chuyển vị trí thất bại:', error);
+              setSaveError('Không thể chuyển đến vị trí này.');
+            });
+          },
         );
         engine = activeEngine;
         engineRef.current = activeEngine;
@@ -318,7 +339,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         });
       } catch (error) {
         if (cancelled) return;
-        engine?.destroy();
+        destroyReaderEngineSafely(engine, 'mở sách thất bại');
         engine = null;
         engineRef.current = null;
         if (cachedFileName) {
@@ -353,7 +374,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }).catch(reportSaveError);
         }
       }
-      engine?.destroy();
+      destroyReaderEngineSafely(engine, 'đóng màn hình');
       if (engineRef.current === engine) engineRef.current = null;
       if (cachedFileName) {
         void EbookFolderPicker.deleteCachedEbook({ fileName: cachedFileName })
@@ -455,7 +476,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           aria-hidden={status !== 'ready'}
         >
           {controlsVisible && (
-            <div className="z-10 flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div className="relative z-30 flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
               {contents.length > 0 && (
                 <div className="relative shrink-0">
                   <button
@@ -567,7 +588,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ) : (
               <canvas ref={canvasRef} className="hidden" />
             )}
-            {status === 'ready' && (
+            {status === 'ready' && format !== 'epub' && (
               <div className="pointer-events-none absolute inset-0 z-20 flex justify-between">
                 <button
                   type="button"
