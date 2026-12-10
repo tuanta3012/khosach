@@ -1,5 +1,3 @@
-import { Preferences } from '@capacitor/preferences';
-
 export interface ReaderProgress {
   fileKey: string;
   format: string;
@@ -12,48 +10,92 @@ export interface ReaderProgress {
   };
 }
 
-function getStorageKey(fileKey: string): string {
-  let firstHash = 2166136261;
-  let secondHash = 0x9e3779b9;
-  for (let index = 0; index < fileKey.length; index += 1) {
-    const character = fileKey.charCodeAt(index);
-    firstHash = Math.imul(firstHash ^ character, 16777619);
-    secondHash = Math.imul(secondHash ^ character, 2246822519);
+const DATABASE_NAME = 'khosach-reader';
+const DATABASE_VERSION = 1;
+const STORE_NAME = 'progress';
+
+let databasePromise: Promise<IDBDatabase> | null = null;
+
+function openDatabase(): Promise<IDBDatabase> {
+  if (databasePromise) return databasePromise;
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB không khả dụng trên thiết bị này.'));
   }
-  return `reader_progress_${(firstHash >>> 0).toString(16)}_${(secondHash >>> 0).toString(16)}`;
+
+  databasePromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(STORE_NAME)) {
+        database.createObjectStore(STORE_NAME, { keyPath: 'fileKey' });
+      }
+    };
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = null;
+      };
+      resolve(database);
+    };
+    request.onerror = () => {
+      databasePromise = null;
+      reject(request.error || new Error('Không thể mở cơ sở dữ liệu vị trí đọc.'));
+    };
+    request.onblocked = () => {
+      databasePromise = null;
+      reject(new Error('Cơ sở dữ liệu vị trí đọc đang bị chặn.'));
+    };
+  });
+  return databasePromise;
+}
+
+function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgress {
+  if (typeof value !== 'object' || value === null) return false;
+  const progress = value as Partial<ReaderProgress>;
+  return progress.fileKey === fileKey &&
+    typeof progress.format === 'string' &&
+    typeof progress.locator === 'string' &&
+    typeof progress.progress === 'number' &&
+    typeof progress.updatedAt === 'number';
 }
 
 export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {
-  const { value } = await Preferences.get({ key: getStorageKey(fileKey) });
-  if (!value) return null;
-
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (
-      typeof parsed !== 'object' ||
-      parsed === null ||
-      !('fileKey' in parsed) ||
-      !('format' in parsed) ||
-      !('locator' in parsed) ||
-      !('progress' in parsed) ||
-      typeof parsed.fileKey !== 'string' ||
-      typeof parsed.format !== 'string' ||
-      typeof parsed.locator !== 'string' ||
-      typeof parsed.progress !== 'number' ||
-      parsed.fileKey !== fileKey
-    ) {
-      return null;
-    }
-    return parsed as ReaderProgress;
-  } catch (error) {
-    console.warn('[Reader] Không thể đọc vị trí đọc đã lưu:', error);
-    return null;
-  }
+  const database = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly');
+    const request = transaction.objectStore(STORE_NAME).get(fileKey);
+    request.onsuccess = () => {
+      const value: unknown = request.result;
+      if (value === undefined) {
+        resolve(null);
+      } else if (isReaderProgress(value, fileKey)) {
+        resolve(value);
+      } else {
+        console.warn('[Reader] Bỏ qua vị trí đọc đã lưu không hợp lệ.');
+        resolve(null);
+      }
+    };
+    request.onerror = () => {
+      reject(request.error || new Error('Không thể đọc vị trí đọc đã lưu.'));
+    };
+    transaction.onabort = () => {
+      reject(transaction.error || new Error('Giao dịch đọc vị trí đã bị hủy.'));
+    };
+  });
 }
 
 export async function saveReaderProgress(progress: ReaderProgress): Promise<void> {
-  await Preferences.set({
-    key: getStorageKey(progress.fileKey),
-    value: JSON.stringify(progress),
+  const database = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    transaction.objectStore(STORE_NAME).put(progress);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => {
+      reject(transaction.error || new Error('Không thể lưu vị trí đọc.'));
+    };
+    transaction.onabort = () => {
+      reject(transaction.error || new Error('Giao dịch lưu vị trí đã bị hủy.'));
+    };
   });
 }

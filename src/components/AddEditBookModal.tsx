@@ -474,6 +474,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     title={title || 'Sách'}
                     author={author}
                     category={category}
+                    hasEbook={hasEbook}
                     size="grid"
                     className="w-full h-full"
                   />
