@@ -1,3 +1,5 @@
+import { isSupportedEbookFileName } from './ebookMatcher';
+
 const LOCAL_EBOOK_BOOK_IDS_KEY = 'local_ebook_book_ids_v1';
 const LOCAL_EBOOK_SELECTION_KEY = 'local_ebook_selection_v1';
 const LOCAL_EBOOK_FILE_PATHS_KEY = 'local_ebook_file_paths_v1';
@@ -17,7 +19,10 @@ export function loadLocalEbookBookIds(): string[] {
     if (!saved) return [];
     const parsed: unknown = JSON.parse(saved);
     if (!Array.isArray(parsed)) return [];
-    return Array.from(new Set(parsed.filter((id): id is string => typeof id === 'string')));
+    const savedIds = Array.from(new Set(parsed.filter((id): id is string => typeof id === 'string')));
+    const supportedPaths = loadLocalEbookFilePaths();
+    const hasSupportedSelection = loadLocalEbookSelection().fileNames.length > 0;
+    return savedIds.filter((id) => Boolean(supportedPaths[id]?.length) || hasSupportedSelection);
   } catch (error) {
     console.warn('[Ebook] Không thể đọc danh sách ebook cục bộ:', error);
     return [];
@@ -50,7 +55,9 @@ export function loadLocalEbookSelection(): LocalEbookSelection {
     }
     const selection: LocalEbookSelection = {
       folderName: parsed.folderName,
-      fileNames: parsed.fileNames.filter((name): name is string => typeof name === 'string'),
+      fileNames: parsed.fileNames.filter(
+        (name): name is string => typeof name === 'string' && isSupportedEbookFileName(name),
+      ),
     };
     if ('folderUri' in parsed && typeof parsed.folderUri === 'string') {
       selection.folderUri = parsed.folderUri;
@@ -102,7 +109,10 @@ export function loadLocalEbookFilePaths(): LocalEbookFilePaths {
     const filePaths: LocalEbookFilePaths = {};
     for (const [bookId, paths] of Object.entries(parsed)) {
       if (Array.isArray(paths)) {
-        filePaths[bookId] = Array.from(new Set(paths.filter((path): path is string => typeof path === 'string')));
+        filePaths[bookId] = Array.from(new Set(paths.filter(
+          (path): path is string => typeof path === 'string' && isSupportedEbookFileName(path),
+        )));
+        if (filePaths[bookId].length === 0) delete filePaths[bookId];
       }
     }
     return filePaths;

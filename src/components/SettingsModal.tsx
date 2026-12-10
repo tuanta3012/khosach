@@ -1870,7 +1870,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                   type="file"
                   multiple
-                  accept=".epub,.pdf,.mobi,.azw,.azw3,.prc,.fb2,.txt,.djvu,.cbz,.cbr"
+                  accept=".epub,.pdf"
                   className="hidden"
                   aria-label="Chọn thư mục ebook"
                   onChange={(event) => {

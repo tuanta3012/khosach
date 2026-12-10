@@ -50,9 +50,6 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 
 function getReaderErrorMessage(error: unknown, format: ReaderFormat): string {
   const detail = error instanceof Error ? error.message : 'Lỗi không xác định.';
-  if (format === 'mobi' || format === 'azw3' || format === 'prc' || format === 'azw') {
-    return `Không thể mở tệp Kindle này. Tệp có thể được bảo vệ DRM hoặc không đúng định dạng. (${detail})`;
-  }
   if (format === 'pdf') {
     return `Không thể đọc tệp PDF. Hãy kiểm tra tệp có bị hỏng hoặc được bảo vệ hay không. (${detail})`;
   }

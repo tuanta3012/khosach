@@ -8,7 +8,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   window.location.href
 ).toString();
 
-export type ReaderFormat = 'epub' | 'pdf' | 'mobi' | 'azw3' | 'prc' | 'azw' | 'unsupported';
+export type ReaderFormat = 'epub' | 'pdf' | 'unsupported';
 export type ReaderTheme = 'light' | 'sepia' | 'dark';
 export type ReaderTapAction = 'previous' | 'next' | 'toggle-controls';
 
@@ -40,8 +40,7 @@ export interface BookReaderEngine {
 
 export function getReaderFormat(filePath: string): ReaderFormat {
   const extension = filePath.split('.').pop()?.toLowerCase();
-  if (extension === 'epub' || extension === 'pdf' || extension === 'mobi' ||
-      extension === 'azw3' || extension === 'prc' || extension === 'azw') {
+  if (extension === 'epub' || extension === 'pdf') {
     return extension;
   }
   return 'unsupported';
@@ -59,9 +58,6 @@ export function createBookReaderEngine(
   }
   if (format === 'pdf') {
     return new PdfReaderEngine(container, canvas, onLocationChange);
-  }
-  if (format === 'mobi' || format === 'azw3' || format === 'prc' || format === 'azw') {
-    return new KindleReaderEngine(container, onLocationChange, onReaderTapAction);
   }
   throw new Error('Định dạng ebook này chưa được hỗ trợ.');
 }
@@ -305,7 +301,6 @@ class EpubReaderEngine implements BookReaderEngine {
     this.rendition?.themes.fontSize(`${this.fontSize}px`);
   }
 }
-
 class PdfReaderEngine implements BookReaderEngine {
   private document: PDFDocumentProxy | null = null;
   private loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
@@ -482,245 +477,5 @@ class PdfReaderEngine implements BookReaderEngine {
     };
     if (outline) await visit(outline, 0);
     return contents;
-  }
-}
-
-interface FoliateTocItem {
-  label?: string;
-  href?: string;
-  subitems?: FoliateTocItem[];
-}
-
-interface FoliateLocationDetail {
-  cfi?: string;
-  fraction?: number;
-  tocItem?: { label?: string };
-}
-
-interface FoliateViewElement extends HTMLElement {
-  book?: { toc?: FoliateTocItem[] };
-  open(book: Blob): Promise<void>;
-  close(): void;
-  next(): Promise<void>;
-  prev(): Promise<void>;
-  goTo(target: string): Promise<void>;
-  goToFraction(fraction: number): Promise<void>;
-  goToTextStart(): Promise<void>;
-}
-
-function flattenFoliateToc(
-  items: FoliateTocItem[],
-  depth = 0,
-): ReaderContentsItem[] {
-  return items.flatMap((item) => [
-    ...(item.href ? [{
-      label: item.label || 'Mục lục',
-      locator: item.href,
-      depth,
-    }] : []),
-    ...flattenFoliateToc(item.subitems || [], depth + 1),
-  ]);
-}
-
-class KindleReaderEngine implements BookReaderEngine {
-  private view: FoliateViewElement | null = null;
-  private contents: ReaderContentsItem[] = [];
-  private contentDocuments = new Set<Document>();
-  private readonly contentClickListeners = new Map<Document, (event: MouseEvent) => void>();
-  private readonly closedViews = new WeakSet<FoliateViewElement>();
-  private fontSize = 18;
-  private theme: ReaderTheme = 'light';
-  private onLocationChange: (location: ReaderLocation) => void;
-  private destroyed = false;
-  private hasRelocated = false;
-  private firstRelocationTimer: number | null = null;
-  private firstRelocationListener: (() => void) | null = null;
-  private rejectFirstRelocation: ((error: Error) => void) | null = null;
-
-  constructor(
-    private readonly container: HTMLElement,
-    onLocationChange: (location: ReaderLocation) => void,
-    private readonly onTapAction: (action: ReaderTapAction) => void,
-  ) {
-    this.onLocationChange = onLocationChange;
-  }
-
-  async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
-    this.destroyed = false;
-    this.hasRelocated = false;
-    await import('foliate-js/view.js');
-    if (this.destroyed) return;
-    const view = document.createElement('foliate-view') as FoliateViewElement;
-    this.view = view;
-    this.container.replaceChildren(view);
-
-    view.addEventListener('load', (event) => {
-      if (this.destroyed) return;
-      const detail = (event as CustomEvent<{ doc: Document }>).detail;
-      if (detail?.doc) {
-        this.contentDocuments.add(detail.doc);
-        this.applyContentSettings(detail.doc);
-        if (!this.contentClickListeners.has(detail.doc)) {
-          const handleClick = (clickEvent: MouseEvent) => {
-            const action = getReaderTapAction(detail.doc, clickEvent);
-            if (action) this.onTapAction(action);
-          };
-          detail.doc.addEventListener('click', handleClick);
-          this.contentClickListeners.set(detail.doc, handleClick);
-        }
-      }
-    });
-    view.addEventListener('relocate', (event) => {
-      this.hasRelocated = true;
-      if (this.destroyed) {
-        this.disposeView(view, true);
-        return;
-      }
-      const detail = (event as CustomEvent<FoliateLocationDetail>).detail;
-      const progress = Math.min(1, Math.max(0, detail.fraction || 0));
-      const locator = detail.cfi || `fraction:${progress}`;
-      this.onLocationChange({ locator, progress });
-    });
-
-    const firstRelocation = new Promise<void>((resolve, reject) => {
-      const onFirstRelocation = () => {
-        if (this.firstRelocationTimer !== null) {
-          window.clearTimeout(this.firstRelocationTimer);
-          this.firstRelocationTimer = null;
-        }
-        this.firstRelocationListener = null;
-        this.rejectFirstRelocation = null;
-        resolve();
-      };
-      this.firstRelocationListener = onFirstRelocation;
-      this.rejectFirstRelocation = reject;
-      view.addEventListener('relocate', onFirstRelocation, { once: true });
-      this.firstRelocationTimer = window.setTimeout(() => {
-        view.removeEventListener('relocate', onFirstRelocation);
-        this.firstRelocationListener = null;
-        this.rejectFirstRelocation = null;
-        this.firstRelocationTimer = null;
-        reject(new Error('Tệp ebook không phản hồi hoặc không đúng định dạng.'));
-      }, 30000);
-    });
-
-    try {
-      await Promise.all([
-        view.open(new File([source], 'book.mobi')),
-        firstRelocation,
-      ]);
-    } catch (error) {
-      if (this.firstRelocationTimer !== null) {
-        window.clearTimeout(this.firstRelocationTimer);
-        this.firstRelocationTimer = null;
-      }
-      if (this.firstRelocationListener) {
-        view.removeEventListener('relocate', this.firstRelocationListener);
-        this.firstRelocationListener = null;
-      }
-      this.rejectFirstRelocation = null;
-      throw error;
-    }
-    if (this.destroyed || this.view !== view) return;
-    this.contents = flattenFoliateToc(view.book?.toc || []);
-    this.setTheme(this.theme);
-    this.setFontSize(this.fontSize);
-
-    if (savedLocator) {
-      try {
-        if (savedLocator.startsWith('fraction:')) {
-          await view.goToFraction(Number(savedLocator.slice('fraction:'.length)));
-        } else {
-          await view.goTo(savedLocator);
-        }
-      } catch (error) {
-        console.warn('[Reader] Không thể khôi phục vị trí Kindle đã lưu:', error);
-        await view.goToTextStart();
-      }
-    }
-  }
-
-  destroy(): void {
-    this.destroyed = true;
-    if (this.firstRelocationTimer !== null) {
-      window.clearTimeout(this.firstRelocationTimer);
-      this.firstRelocationTimer = null;
-    }
-    const view = this.view;
-    if (view && this.firstRelocationListener) {
-      view.removeEventListener('relocate', this.firstRelocationListener);
-      this.firstRelocationListener = null;
-    }
-    this.rejectFirstRelocation?.(new Error('Đã đóng trình đọc trước khi ebook sẵn sàng.'));
-    this.rejectFirstRelocation = null;
-    if (view) this.disposeView(view, this.hasRelocated);
-    this.view = null;
-    for (const [contentDocument, listener] of this.contentClickListeners) {
-      contentDocument.removeEventListener('click', listener);
-    }
-    this.contentClickListeners.clear();
-    this.contentDocuments.clear();
-    this.container.replaceChildren();
-  }
-
-  async next(): Promise<void> {
-    await this.view?.next();
-  }
-
-  async previous(): Promise<void> {
-    await this.view?.prev();
-  }
-
-  async goTo(locator: string): Promise<void> {
-    await this.view?.goTo(locator);
-  }
-
-  async goToProgress(progress: number): Promise<void> {
-    await this.view?.goToFraction(Math.min(1, Math.max(0, progress)));
-  }
-
-  setFontSize(size: number): void {
-    this.fontSize = size;
-    for (const contentDocument of this.contentDocuments) {
-      this.applyContentSettings(contentDocument);
-    }
-  }
-
-  setTheme(theme: ReaderTheme): void {
-    this.theme = theme;
-    this.view?.setAttribute('data-theme', theme);
-    for (const contentDocument of this.contentDocuments) {
-      this.applyContentSettings(contentDocument);
-    }
-  }
-
-  getContents(): ReaderContentsItem[] {
-    return this.contents;
-  }
-
-  private disposeView(view: FoliateViewElement, close: boolean): void {
-    if (close && !this.closedViews.has(view)) {
-      this.closedViews.add(view);
-      try {
-        view.close();
-      } catch (error) {
-        console.error('[Reader] Không thể đóng hoàn chỉnh bộ giải mã Kindle:', error);
-      }
-    }
-    view.remove();
-  }
-
-  private applyContentSettings(contentDocument: Document): void {
-    const colors = this.theme === 'dark'
-      ? { background: '#0f172a', color: '#e2e8f0' }
-      : this.theme === 'sepia'
-        ? { background: '#f4ecd8', color: '#433b2c' }
-        : { background: '#ffffff', color: '#0f172a' };
-    for (const element of [contentDocument.documentElement, contentDocument.body]) {
-      if (!element) continue;
-      element.style.setProperty('background-color', colors.background, 'important');
-      element.style.setProperty('color', colors.color, 'important');
-      element.style.setProperty('font-size', `${this.fontSize}px`, 'important');
-    }
   }
 }

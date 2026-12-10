@@ -30,7 +30,7 @@ import java.util.concurrent.Executors;
 @CapacitorPlugin(name = "EbookFolderPicker")
 public class EbookFolderPickerPlugin extends Plugin {
     private static final Set<String> EBOOK_EXTENSIONS = new HashSet<>(Arrays.asList(
-        "epub", "pdf", "mobi", "azw", "azw3", "prc", "fb2", "txt", "djvu", "cbz", "cbr"
+        "epub", "pdf"
     ));
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
