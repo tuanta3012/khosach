@@ -41,6 +41,7 @@ export interface BookReaderEngine {
   previous(): Promise<void>;
   goTo(locator: string): Promise<void>;
   goToProgress(progress: number): Promise<void>;
+  syncTtsPosition?(locator: string, unitFraction?: number): Promise<void>;
   setFontSize(size: number): void;
   setTheme(theme: ReaderTheme): void;
   getCurrentText(): Promise<string>;
@@ -277,19 +278,45 @@ interface EpubInternalManager {
   ignore?: boolean;
   scrollTop?: number;
   scrollLeft?: number;
+  trimTimeout?: number;
   fill?: () => Promise<void>;
   visible?: () => EpubInternalView[];
   views?: {
     find?: (section: unknown) => EpubInternalView | undefined;
     displayed?: () => EpubInternalView[];
+    all?: () => EpubInternalView[];
   };
   moveTo?: (offset: { left: number; top: number }, width: number) => void;
 }
 
-function nextAnimationFrame(): Promise<void> {
+function nextAnimationFrameOrTick(): Promise<void> {
+  if (typeof document !== 'undefined' && document.hidden) {
+    return new Promise((resolve) => {
+      window.setTimeout(resolve, 16);
+    });
+  }
   return new Promise((resolve) => {
-    window.requestAnimationFrame(() => resolve());
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fallbackTimer = window.setTimeout(finish, 40);
+    window.requestAnimationFrame(() => {
+      window.clearTimeout(fallbackTimer);
+      finish();
+    });
   });
+}
+
+function getViewTopInContainer(container: HTMLElement, view: EpubInternalView): number {
+  const containerRect = container.getBoundingClientRect();
+  const viewRect = view.element.getBoundingClientRect();
+  if (containerRect.height > 0 && viewRect.height > 0) {
+    return container.scrollTop + (viewRect.top - containerRect.top);
+  }
+  return view.element.offsetTop;
 }
 
 function escapeCssSelectorValue(value: string): string {
@@ -515,7 +542,21 @@ class EpubReaderEngine implements BookReaderEngine {
 
     // Pass numeric section.index instead of href#fragment for non-CFI scrolled views
     // so epub.js spine.get() never trips on section index 0 falsiness or URI encoding,
-    // and so we compute the exact scroll position after theme & font reflow finish.
+    // and reset manager scrollTop before clear/fill so ContinuousViewManager never uses
+    // the previous chapter's scroll offset while assembling surrounding views.
+    if (manager) {
+      if (typeof manager.trimTimeout === 'number') {
+        window.clearTimeout(manager.trimTimeout);
+      }
+      manager.ignore = true;
+      manager.scrollTop = 0;
+      manager.scrollLeft = 0;
+      if (manager.container) {
+        manager.container.scrollTop = 0;
+        manager.container.scrollLeft = 0;
+      }
+    }
+
     const displayArg = isScrolledVertical
       ? (isCfi ? trimmed : targetSection.index)
       : (isCfi
@@ -545,11 +586,56 @@ class EpubReaderEngine implements BookReaderEngine {
       const renderedView = this.getViewManager()?.views?.find?.(targetSection);
       const doc = renderedView?.contents?.document;
       if (renderedView && doc && manager?.moveTo) {
-        const offset = this.findTargetOffsetInDocument(doc, '', fragment);
+        const offset = this.findTargetOffsetInDocument(doc, '', fragment, renderedView.contents);
         manager.moveTo(offset, renderedView.width?.() || 0);
         await rendition.reportLocation();
       }
     }
+  }
+
+  async syncTtsPosition(locator: string): Promise<void> {
+    if (this.destroyed || !this.rendition || !this.book) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const trimmed = locator.trim();
+    if (!trimmed) return;
+
+    const targetSection = this.book.spine.get(trimmed);
+    if (!targetSection) return;
+
+    const manager = this.getViewManager();
+    const isScrolledVertical = Boolean(
+      manager &&
+      !manager.isPaginated &&
+      manager.settings?.axis !== 'horizontal',
+    );
+    const view = manager?.views?.find?.(targetSection);
+    const container = manager?.container;
+    const doc = view?.contents?.document;
+
+    if (!isScrolledVertical || !view?.displayed || !doc || !container) {
+      await this.goTo(trimmed);
+      return;
+    }
+
+    const offset = this.findTargetOffsetInDocument(doc, trimmed, '', view.contents);
+    const targetY = Math.round(getViewTopInContainer(container, view) + offset.top);
+    const viewTop = container.scrollTop;
+    const viewHeight = Math.max(container.clientHeight, 1);
+
+    if (targetY >= viewTop + 8 && targetY <= viewTop + viewHeight * 0.72) {
+      return;
+    }
+
+    const nextTop = Math.max(0, Math.round(targetY - viewHeight * 0.14));
+    const maxScroll = Math.max(0, container.scrollHeight - viewHeight);
+    const clampedTop = maxScroll > 0 ? Math.min(nextTop, maxScroll) : nextTop;
+    if (Math.abs(clampedTop - viewTop) < 12) return;
+
+    manager.ignore = true;
+    container.scrollTo({ top: clampedTop, behavior: 'smooth' });
+    manager.scrollTop = clampedTop;
+    void manager.fill?.();
+    void this.rendition.reportLocation();
   }
 
   async goToProgress(progress: number): Promise<void> {
@@ -843,9 +929,9 @@ class EpubReaderEngine implements BookReaderEngine {
       });
     }
     if (this.destroyed || generation !== this.navigationGeneration) return;
-    await nextAnimationFrame();
+    await nextAnimationFrameOrTick();
     if (this.destroyed || generation !== this.navigationGeneration) return;
-    await nextAnimationFrame();
+    await nextAnimationFrameOrTick();
   }
 
   private findTargetOffsetInDocument(
@@ -935,9 +1021,10 @@ class EpubReaderEngine implements BookReaderEngine {
           } catch {
             // ignore
           }
-          if (rect.height === 0 && rect.top === 0) {
-            const fallbackEl = targetEl.nextElementSibling || targetEl.parentElement;
-            if (fallbackEl) rect = fallbackEl.getBoundingClientRect();
+          let probe: Element | null = targetEl;
+          for (let step = 0; step < 5 && probe && rect.height === 0 && rect.top === 0; step += 1) {
+            probe = probe.firstElementChild || probe.nextElementSibling || probe.parentElement;
+            if (probe) rect = probe.getBoundingClientRect();
           }
         }
         return { left: rect.left + baseScrollX, top: rect.top + baseScrollY };
@@ -945,6 +1032,16 @@ class EpubReaderEngine implements BookReaderEngine {
     }
 
     return { left: 0, top: 0 };
+  }
+
+  private expandDisplayedViews(manager: EpubInternalManager): void {
+    const displayed = manager.views?.all?.() || manager.views?.displayed?.() || [];
+    for (const item of displayed) {
+      if (item.displayed && item.contents?.document) {
+        this.applyThemeToDocument(item.contents.document);
+        item.expand?.();
+      }
+    }
   }
 
   private async scrollViewToTarget(
@@ -958,15 +1055,27 @@ class EpubReaderEngine implements BookReaderEngine {
     const container = manager?.container;
     if (!manager || !doc || !container) return;
 
-    this.applyThemeToDocument(doc);
-    view.expand?.();
-    await nextAnimationFrame();
-    if (this.destroyed || generation !== this.navigationGeneration) return;
+    let lastSignature = '';
+    for (let pass = 0; pass < 6; pass += 1) {
+      this.expandDisplayedViews(manager);
+      await nextAnimationFrameOrTick();
+      if (this.destroyed || generation !== this.navigationGeneration) return;
+      const probeOffset = this.findTargetOffsetInDocument(doc, cfi, fragment, view.contents);
+      const signature = `${Math.round(getViewTopInContainer(container, view))}:${Math.round(view.element.offsetHeight)}:${Math.round(probeOffset.top)}`;
+      if (pass > 0 && signature === lastSignature) break;
+      lastSignature = signature;
+    }
 
-    const offset = this.findTargetOffsetInDocument(doc, cfi, fragment, view.contents);
-    const margin = offset.top > 12 ? 8 : 0;
+    const computeTargetTop = () => {
+      const currentOffset = this.findTargetOffsetInDocument(doc, cfi, fragment, view.contents);
+      const margin = currentOffset.top > 12 ? 8 : 0;
+      const rawTargetTop = Math.max(0, Math.round(getViewTopInContainer(container, view) + currentOffset.top - margin));
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+      return maxScroll > 0 ? Math.min(rawTargetTop, maxScroll) : rawTargetTop;
+    };
+
     const applyScroll = () => {
-      const targetTop = Math.max(0, Math.round(view.element.offsetTop + offset.top - margin));
+      const targetTop = computeTargetTop();
       manager.ignore = true;
       container.scrollTop = targetTop;
       manager.scrollTop = targetTop;
@@ -978,10 +1087,10 @@ class EpubReaderEngine implements BookReaderEngine {
     if (typeof manager.fill === 'function') {
       await manager.fill();
       if (this.destroyed || generation !== this.navigationGeneration) return;
-      view.expand?.();
-      await nextAnimationFrame();
+      this.expandDisplayedViews(manager);
+      await nextAnimationFrameOrTick();
       if (this.destroyed || generation !== this.navigationGeneration) return;
-      const expectedTop = Math.max(0, Math.round(view.element.offsetTop + offset.top - margin));
+      const expectedTop = computeTargetTop();
       if (Math.abs(container.scrollTop - expectedTop) > 2) {
         applyScroll();
       } else {
@@ -989,10 +1098,47 @@ class EpubReaderEngine implements BookReaderEngine {
       }
     }
 
-    await nextAnimationFrame();
+    await nextAnimationFrameOrTick();
     if (this.destroyed || generation !== this.navigationGeneration) return;
-    manager.scrollTop = container.scrollTop;
+    applyScroll();
     await this.rendition?.reportLocation();
+
+    // Guard against epub.js delayed trimTimeout (250ms) and late iframe layout/image expansions
+    // on newly prepended neighbor chapters shifting scrollTop right after goTo() finishes.
+    let userScrolledManually = false;
+    const cancelPin = () => {
+      userScrolledManually = true;
+    };
+    container.addEventListener('pointerdown', cancelPin, { once: true, passive: true });
+    container.addEventListener('touchstart', cancelPin, { once: true, passive: true });
+    container.addEventListener('wheel', cancelPin, { once: true, passive: true });
+
+    const verifyLater = (delayMs: number, cleanupListeners: boolean) => {
+      window.setTimeout(() => {
+        if (cleanupListeners) {
+          container.removeEventListener('pointerdown', cancelPin);
+          container.removeEventListener('touchstart', cancelPin);
+          container.removeEventListener('wheel', cancelPin);
+        }
+        if (
+          userScrolledManually ||
+          this.destroyed ||
+          generation !== this.navigationGeneration ||
+          !view.element.isConnected ||
+          !view.contents?.document
+        ) return;
+
+        this.expandDisplayedViews(manager);
+        const expectedTop = computeTargetTop();
+        if (Math.abs(container.scrollTop - expectedTop) > 3) {
+          applyScroll();
+          void this.rendition?.reportLocation();
+        }
+      }, delayMs);
+    };
+
+    verifyLater(140, false);
+    verifyLater(320, true);
   }
 
   private applyThemeToDocument(contentDocument: Document): void {
@@ -1167,6 +1313,26 @@ class PdfReaderEngine implements BookReaderEngine {
     this.currentPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
     this.container.scrollTop = 0;
     await this.renderPage();
+  }
+
+  async syncTtsPosition(locator: string, unitFraction = 0): Promise<void> {
+    if (this.destroyed || !this.document) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const page = Number(locator);
+    if (!Number.isFinite(page)) return;
+    const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    if (targetPage !== this.currentPage) {
+      await this.goTo(String(targetPage));
+      return;
+    }
+    const scrollable = this.container.scrollHeight - this.container.clientHeight;
+    if (scrollable > 24) {
+      const clampedFraction = Math.min(1, Math.max(0, unitFraction));
+      const desiredTop = Math.round(scrollable * clampedFraction);
+      if (Math.abs(desiredTop - this.container.scrollTop) > this.container.clientHeight * 0.35) {
+        this.container.scrollTo({ top: desiredTop, behavior: 'smooth' });
+      }
+    }
   }
 
   async goToProgress(progress: number): Promise<void> {

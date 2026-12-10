@@ -18,8 +18,11 @@ const MIN_REQUEST_INTERVAL_MS = 20_000;
 
 export { chunkReaderText };
 
+export type ReaderTtsRegion = 'north' | 'south';
+
 export interface ReaderTtsSettings {
   mode: 'single' | 'dialogue';
+  region: ReaderTtsRegion;
   narratorVoice: string;
   character1Voice: string;
   character2Voice: string;
@@ -32,27 +35,40 @@ export interface ReaderDialogueSegment {
 }
 
 export const READER_TTS_VOICES = [
-  { id: 'Sulafat', description: 'Nữ ấm áp, giàu cảm xúc; hợp kể chuyện và tình cảm.' },
   { id: 'Charon', description: 'Nam trầm ổn, điềm đạm; hợp sách dài và trinh thám.' },
+  { id: 'Vindemiatrix', description: 'Nữ nhẹ nhàng, dịu êm; hợp thư giãn và nghe ban đêm.' },
+  { id: 'Sulafat', description: 'Nữ ấm áp, giàu cảm xúc; hợp kể chuyện và tình cảm.' },
+  { id: 'Gacrux', description: 'Nam trưởng thành, chững chạc; hợp tiểu thuyết và lịch sử.' },
   { id: 'Kore', description: 'Nữ rõ ràng, mạch lạc; hợp kiến thức và khảo cứu.' },
   { id: 'Puck', description: 'Nam tươi tắn, linh hoạt; hợp phiêu lưu và truyện nhẹ nhàng.' },
-  { id: 'Gacrux', description: 'Nam trưởng thành, chững chạc; hợp tiểu thuyết và lịch sử.' },
-  { id: 'Vindemiatrix', description: 'Nữ nhẹ nhàng, dịu êm; hợp thư giãn và nghe ban đêm.' },
-  { id: 'Achernar', description: 'Nữ mềm mại, tự nhiên; hợp tản văn và truyện đời thường.' },
-  { id: 'Achird', description: 'Nam gần gũi, thân thiện; hợp sách phổ thông.' },
   { id: 'Algenib', description: 'Nam sâu, giàu nội lực; hợp truyện kịch tính.' },
-  { id: 'Aoede', description: 'Nữ sáng, biểu cảm; hợp truyện thiếu nhi và phiêu lưu.' },
-  { id: 'Fenrir', description: 'Nam mạnh mẽ, dứt khoát; hợp hành động và kỳ ảo.' },
-  { id: 'Leda', description: 'Nữ trẻ trung, thanh thoát; hợp truyện ngắn.' },
   { id: 'Zephyr', description: 'Nữ tươi sáng, nhẹ nhàng; hợp nội dung thư giãn.' },
 ] as const;
 
+export const READER_TTS_PRESETS = [
+  {
+    id: 'night-male',
+    name: 'Nam trầm ấm — Phong cách kể chuyện đêm khuya',
+    voice: 'Charon',
+    style: 'Giọng nam trầm ấm, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, đặc trưng kể chuyện đêm khuya.',
+  },
+  {
+    id: 'night-female',
+    name: 'Nữ dịu êm — Phong cách kể chuyện đêm khuya',
+    voice: 'Vindemiatrix',
+    style: 'Giọng nữ dịu êm, mềm mại, sâu lắng, nhẹ nhàng, thư giãn, đặc trưng kể chuyện đêm khuya.',
+  },
+] as const;
+
+const DEFAULT_STYLE_TEXT = 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.';
+
 const DEFAULT_SETTINGS: ReaderTtsSettings = {
   mode: 'single',
+  region: 'north',
   narratorVoice: 'Sulafat',
   character1Voice: 'Charon',
   character2Voice: 'Kore',
-  style: 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.',
+  style: DEFAULT_STYLE_TEXT,
 };
 
 interface ApiResponse {
@@ -109,10 +125,11 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       ...DEFAULT_SETTINGS,
       ...stored,
       mode: stored.mode === 'dialogue' ? 'dialogue' : 'single',
+      region: stored.region === 'south' ? 'south' : 'north',
       narratorVoice: readVoice(stored.narratorVoice, DEFAULT_SETTINGS.narratorVoice),
       character1Voice: readVoice(stored.character1Voice, DEFAULT_SETTINGS.character1Voice),
       character2Voice: readVoice(stored.character2Voice, DEFAULT_SETTINGS.character2Voice),
-      style: typeof stored.style === 'string' ? stored.style : DEFAULT_SETTINGS.style,
+      style: typeof stored.style === 'string' && stored.style.trim() ? stored.style : DEFAULT_SETTINGS.style,
     };
   } catch (error) {
     console.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -425,11 +442,35 @@ async function generateAudioForSegments(
   throw asReaderError(lastError, 'Không thể tạo âm thanh đọc sách.');
 }
 
+export function buildEffectiveTtsStyle(settings: ReaderTtsSettings): string {
+  const regionInstruction = settings.region === 'south'
+    ? 'Đọc tiếng Việt chuẩn giọng miền Nam (Sài Gòn), phát âm tự nhiên, mềm mại, truyền cảm, rõ lời và đúng nhịp câu.'
+    : 'Đọc tiếng Việt chuẩn giọng miền Bắc (Hà Nội), phát âm rõ ràng, chuẩn thanh điệu, tự nhiên, truyền cảm và đúng nhịp câu.';
+  const customStyle = settings.style?.trim();
+  if (!customStyle || customStyle === DEFAULT_STYLE_TEXT) {
+    return regionInstruction;
+  }
+  const merged = `${regionInstruction} ${customStyle}`;
+  return merged.length <= 235 ? merged : regionInstruction;
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function buildTtsPayload(
   segments: ReaderDialogueSegment[],
   settings: ReaderTtsSettings,
 ): { content: Array<Record<string, unknown>>; speechConfig: Array<Record<string, string>> | Record<string, unknown> } {
   const multiSpeaker = settings.mode === 'dialogue';
+  const effectiveStyle = buildEffectiveTtsStyle(settings);
   const speakers = Array.from(new Set(segments.map((segment) => segment.speaker)));
   const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
     if (speaker === 'Character1') return settings.character1Voice;
@@ -443,7 +484,7 @@ function buildTtsPayload(
     text: segment.text,
     annotations: [{
       type: 'speech_metadata',
-      style: settings.style,
+      style: effectiveStyle,
       ...(multiSpeaker ? { speaker: toApiSpeaker(segment.speaker) } : {}),
     }],
   }));
@@ -786,10 +827,11 @@ async function createAudioCacheKey(
   const source = JSON.stringify({
     text: text.replace(/\s+/g, ' ').trim(),
     mode: settings.mode,
+    region: settings.region,
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
     character2Voice: settings.character2Voice,
-    style: settings.style,
+    style: buildEffectiveTtsStyle(settings),
     model,
   });
   const bytes = new TextEncoder().encode(source);

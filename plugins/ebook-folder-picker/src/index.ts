@@ -32,4 +32,54 @@ export interface EbookFolderPickerPlugin {
   ): Promise<PluginListenerHandle>;
 }
 
+export interface BackgroundReaderPlaybackProgress {
+  playbackId: string;
+  currentTime: number;
+  duration: number;
+}
+
+export interface BackgroundReaderPlaybackId {
+  playbackId: string;
+}
+
+export interface BackgroundReaderPlaybackError {
+  playbackId: string;
+  message: string;
+}
+
+export interface BackgroundReaderMediaAction {
+  action: 'play' | 'pause' | 'next' | 'previous' | 'stop';
+}
+
+export interface BackgroundReaderAudioPlugin {
+  startSession(options: { title: string; subtitle: string; state?: string }): Promise<void>;
+  updateMetadata(options: { title?: string; subtitle?: string; state?: string }): Promise<void>;
+  playAudio(options: {
+    base64: string;
+    mimeType?: string;
+    title: string;
+    subtitle: string;
+  }): Promise<BackgroundReaderPlaybackId>;
+  pauseAudio(): Promise<void>;
+  resumeAudio(): Promise<void>;
+  stopSession(): Promise<void>;
+  addListener(
+    eventName: 'playbackProgress',
+    listenerFunc: (event: BackgroundReaderPlaybackProgress) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'playbackEnded',
+    listenerFunc: (event: BackgroundReaderPlaybackId) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'playbackError',
+    listenerFunc: (event: BackgroundReaderPlaybackError) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'mediaAction',
+    listenerFunc: (event: BackgroundReaderMediaAction) => void
+  ): Promise<PluginListenerHandle>;
+}
+
 export const EbookFolderPicker = registerPlugin<EbookFolderPickerPlugin>('EbookFolderPicker');
+export const BackgroundReaderAudio = registerPlugin<BackgroundReaderAudioPlugin>('BackgroundReaderAudio');

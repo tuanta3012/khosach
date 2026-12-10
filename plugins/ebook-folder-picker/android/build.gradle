@@ -5,12 +5,18 @@ android {
     compileSdk project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 34
 
     defaultConfig {
-        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 22
+        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 23
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 }
 
 dependencies {
     implementation project(':capacitor-android')
     implementation 'androidx.activity:activity:1.8.0'
+    implementation 'androidx.core:core:1.12.0'
     implementation 'androidx.documentfile:documentfile:1.0.1'
 }

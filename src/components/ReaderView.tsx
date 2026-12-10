@@ -21,7 +21,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import { BackgroundReaderAudio, EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import {
   createBookReaderEngine,
   getReaderFormat,
@@ -40,6 +40,8 @@ import {
 } from '../utils/readerProgressStorage';
 import {
   READER_TTS_VOICES,
+  READER_TTS_PRESETS,
+  blobToBase64,
   chunkReaderText,
   generateReaderTtsAudio,
   loadReaderTtsSettings,
@@ -125,6 +127,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const speechAbortRef = useRef<AbortController | null>(null);
   const speechAudioRef = useRef<HTMLAudioElement | null>(null);
   const speechAudioUrlRef = useRef<string | null>(null);
+  const nativePlaybackIdRef = useRef<string | null>(null);
+  const playbackProgressSyncAtRef = useRef(0);
+  const lastSyncedOffsetRef = useRef(-1);
+  const lastProgressSaveAtRef = useRef(0);
+  const toggleTtsPlaybackRef = useRef<() => Promise<void>>(async () => undefined);
+  const moveTtsChunkRef = useRef<(direction: -1 | 1) => Promise<void>>(async () => undefined);
+  const cancelTtsSessionRef = useRef<(clearCursor: boolean, status: TtsPlayerStatus, message: string) => void>(() => undefined);
   const ttsPositionRef = useRef<ReaderProgress['tts'] | null>(null);
   const ttsUnitsRef = useRef<PreparedReaderUnit[]>([]);
   const ttsCursorRef = useRef({ unitIndex: 0, chunkIndex: 0 });
@@ -134,6 +143,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     promise: ReturnType<typeof generateReaderTtsAudio>;
   } | null>(null);
   const ttsPlayerStatusRef = useRef<TtsPlayerStatus>('idle');
+  const isNativeBackgroundAudio = useMemo(
+    () => Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android',
+    [],
+  );
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
@@ -174,6 +187,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const clearTtsAudio = () => {
+    nativePlaybackIdRef.current = null;
     speechAudioRef.current?.pause();
     if (speechAudioRef.current) {
       speechAudioRef.current.removeAttribute('src');
@@ -198,11 +212,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     speechAbortRef.current?.abort();
     speechAbortRef.current = null;
     clearTtsAudio();
+    if (isNativeBackgroundAudio) {
+      void BackgroundReaderAudio.stopSession().catch(() => undefined);
+    }
     prefetchedAudioRef.current = null;
     if (clearCursor) {
       ttsPositionRef.current = null;
       ttsUnitsRef.current = [];
       ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+      lastSyncedOffsetRef.current = -1;
       setTtsChunkLabel('');
     }
     updateTtsPlayerState(status, message);
@@ -613,7 +631,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         progress: position.progress,
         current: position.current,
         total: position.total,
-        resumeOffset: format === 'pdf' ? chunk.startOffset : 0,
+        resumeOffset: chunk.startOffset,
       };
     }));
     log.tts('reader.unit.prepared', {
@@ -704,6 +722,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const tts = { locator: chunk.locator, offset: chunk.resumeOffset };
     ttsPositionRef.current = tts;
     latestLocationRef.current = nextPosition;
+    lastSyncedOffsetRef.current = chunk.startOffset;
     setLocation(nextPosition);
     log.tts('reader.position.sync.start', {
       format,
@@ -716,9 +735,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ttsPositionRef.current.offset === tts.offset;
     const operation = ttsNavigationQueueRef.current.catch(() => undefined).then(async () => {
       if (!isCurrentPosition()) return;
-      const engine = engineRef.current;
-      if (engine) await engine.goTo(chunk.locator);
-      if (!isCurrentPosition()) return;
       try {
         await saveReaderProgress({
           fileKey,
@@ -728,6 +744,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           updatedAt: Date.now(),
           tts,
         });
+        lastProgressSaveAtRef.current = Date.now();
         log.tts('reader.position.sync.success', {
           format,
           locator: chunk.locator,
@@ -742,13 +759,183 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         });
         setSaveError('Không lưu được vị trí nghe sách.');
       }
+      if (!isCurrentPosition()) return;
+      if (typeof document === 'undefined' || !document.hidden) {
+        const engine = engineRef.current;
+        if (engine) await engine.goTo(chunk.locator);
+      }
     });
     ttsNavigationQueueRef.current = operation;
     await operation;
   };
 
-  const playReaderAudio = (audioBlob: Blob, signal: AbortSignal): Promise<void> => {
-    if (signal.aborted) return Promise.reject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
+  const syncLivePlaybackPosition = async (
+    currentTime: number,
+    duration: number,
+    chunk?: PreparedReaderChunk,
+    unit?: PreparedReaderUnit,
+  ) => {
+    if (!chunk || !unit || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
+      return;
+    }
+    const now = Date.now();
+    if (now - playbackProgressSyncAtRef.current < 1800) return;
+
+    const fraction = Math.min(1, Math.max(0, currentTime / duration));
+    const spokenOffset = Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
+    if (
+      lastSyncedOffsetRef.current >= 0 &&
+      Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 160 &&
+      fraction < 0.96
+    ) {
+      return;
+    }
+
+    playbackProgressSyncAtRef.current = now;
+    lastSyncedOffsetRef.current = spokenOffset;
+
+    try {
+      const pos = await unit.source.positionAtOffset(spokenOffset);
+      const nextTts = { locator: pos.locator, offset: spokenOffset };
+      ttsPositionRef.current = nextTts;
+      latestLocationRef.current = pos;
+      setLocation(pos);
+
+      if (typeof document === 'undefined' || !document.hidden) {
+        const unitFraction = spokenOffset / Math.max(1, unit.source.text.length);
+        void engineRef.current?.syncTtsPosition?.(pos.locator, unitFraction);
+      }
+
+      if (now - lastProgressSaveAtRef.current >= 5000) {
+        lastProgressSaveAtRef.current = now;
+        void saveReaderProgress({
+          fileKey,
+          format,
+          locator: pos.locator,
+          progress: pos.progress,
+          updatedAt: now,
+          tts: nextTts,
+        }).catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn('[Reader TTS] Không thể đồng bộ vị trí trang theo audio:', error);
+    }
+  };
+
+  const playReaderAudio = async (
+    audioBlob: Blob,
+    signal: AbortSignal,
+    context?: {
+      subtitle?: string;
+      chunk?: PreparedReaderChunk;
+      unit?: PreparedReaderUnit;
+    },
+  ): Promise<void> => {
+    if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+
+    if (isNativeBackgroundAudio) {
+      const base64 = await blobToBase64(audioBlob);
+      if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+      const bookTitle = title || filePath.split('/').pop() || 'Kho sách';
+      const subtitle = context?.subtitle || 'Đang phát đọc sách';
+
+      let activePlaybackId = '';
+      const listeners: Array<{ remove: () => Promise<void> }> = [];
+      let cleanedUp = false;
+
+      const cleanupListeners = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (nativePlaybackIdRef.current === activePlaybackId) {
+          nativePlaybackIdRef.current = null;
+        }
+        for (const handle of listeners) {
+          void handle.remove().catch(() => undefined);
+        }
+      };
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', handleAbort);
+          cleanupListeners();
+          resolve();
+        };
+        const finishReject = (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', handleAbort);
+          cleanupListeners();
+          reject(error);
+        };
+        const handleAbort = () => {
+          log.tts('audio.playback.aborted', { format, audioBytes: audioBlob.size, native: true });
+          void BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+          finishReject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
+        };
+        signal.addEventListener('abort', handleAbort, { once: true });
+
+        void (async () => {
+          try {
+            listeners.push(
+              await BackgroundReaderAudio.addListener('playbackProgress', (event) => {
+                if (event.playbackId !== activePlaybackId) return;
+                void syncLivePlaybackPosition(
+                  event.currentTime,
+                  event.duration,
+                  context?.chunk,
+                  context?.unit,
+                );
+              }),
+              await BackgroundReaderAudio.addListener('playbackEnded', (event) => {
+                if (event.playbackId !== activePlaybackId) return;
+                log.tts('audio.playback.ended', { format, audioBytes: audioBlob.size, native: true });
+                finishResolve();
+              }),
+              await BackgroundReaderAudio.addListener('playbackError', (event) => {
+                if (event.playbackId !== activePlaybackId) return;
+                log.tts('audio.playback.error', {
+                  format,
+                  audioBytes: audioBlob.size,
+                  message: event.message,
+                  native: true,
+                });
+                finishReject(new Error(event.message || 'Không phát được âm thanh nền trên thiết bị.'));
+              }),
+            );
+
+            if (signal.aborted) {
+              handleAbort();
+              return;
+            }
+
+            log.tts('audio.playback.start', {
+              format,
+              audioBytes: audioBlob.size,
+              mimeType: audioBlob.type,
+              native: true,
+            });
+            const started = await BackgroundReaderAudio.playAudio({
+              base64,
+              mimeType: audioBlob.type || 'audio/wav',
+              title: bookTitle,
+              subtitle,
+            });
+            activePlaybackId = started.playbackId;
+            nativePlaybackIdRef.current = started.playbackId;
+            if (signal.aborted) {
+              handleAbort();
+            }
+          } catch (error) {
+            finishReject(error);
+          }
+        })();
+      });
+      return;
+    }
+
     const audioUrl = URL.createObjectURL(audioBlob);
     speechAudioUrlRef.current = audioUrl;
     const audio = new Audio(audioUrl);
@@ -757,12 +944,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const cleanup = () => {
         audio.removeEventListener('ended', handleEnded);
         audio.removeEventListener('error', handleError);
+        audio.removeEventListener('timeupdate', handleTimeUpdate);
         signal.removeEventListener('abort', handleAbort);
         if (speechAudioRef.current === audio) speechAudioRef.current = null;
         if (speechAudioUrlRef.current === audioUrl) {
           URL.revokeObjectURL(audioUrl);
           speechAudioUrlRef.current = null;
         }
+      };
+      const handleTimeUpdate = () => {
+        void syncLivePlaybackPosition(
+          audio.currentTime,
+          audio.duration,
+          context?.chunk,
+          context?.unit,
+        );
       };
       const handleEnded = () => {
         log.tts('audio.playback.ended', { format, audioBytes: audioBlob.size });
@@ -784,6 +980,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         cleanup();
         reject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
       };
+      audio.addEventListener('timeupdate', handleTimeUpdate);
       audio.addEventListener('ended', handleEnded, { once: true });
       audio.addEventListener('error', handleError, { once: true });
       signal.addEventListener('abort', handleAbort, { once: true });
@@ -805,16 +1002,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const runTtsPlaylist = async (controller: AbortController) => {
     let cursor = { ...ttsCursorRef.current };
+    const bookTitle = title || filePath.split('/').pop() || 'Kho sách';
     try {
       while (!controller.signal.aborted) {
         const unit = ttsUnitsRef.current[cursor.unitIndex];
         const chunk = unit?.chunks[cursor.chunkIndex];
         if (!chunk) {
+          if (isNativeBackgroundAudio) {
+            void BackgroundReaderAudio.stopSession().catch(() => undefined);
+          }
           updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
           return;
         }
         ttsCursorRef.current = cursor;
-        setTtsChunkLabel(`Đoạn ${cursor.chunkIndex + 1}/${unit.chunks.length}`);
+        const label = `Đoạn ${cursor.chunkIndex + 1}/${unit.chunks.length}`;
+        setTtsChunkLabel(label);
         log.tts('playlist.chunk.start', {
           format,
           sourceId: unit.source.id,
@@ -825,6 +1027,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           offset: chunk.resumeOffset,
         });
         updateTtsPlayerState('loading', 'Đang tải âm thanh…');
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.updateMetadata({
+            title: bookTitle,
+            subtitle: `${label} · Đang tải âm thanh…`,
+            state: 'loading',
+          }).catch(() => undefined);
+        }
         await saveTtsPosition(chunk);
         const audio = await getChunkAudio(chunk, controller.signal);
         if (controller.signal.aborted) return;
@@ -855,10 +1064,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         updateTtsPlayerState('playing', audio.cached
           ? 'Đang phát (đã dùng cache cục bộ).'
           : `Đang phát · ${audio.model}`);
-        await playReaderAudio(audio.blob, controller.signal);
+        await playReaderAudio(audio.blob, controller.signal, {
+          subtitle: label,
+          chunk,
+          unit,
+        });
         if (controller.signal.aborted) return;
         const next = await nextChunkPromise;
         if (!next) {
+          if (isNativeBackgroundAudio) {
+            void BackgroundReaderAudio.stopSession().catch(() => undefined);
+          }
           updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
           return;
         }
@@ -869,6 +1085,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!controller.signal.aborted) {
         const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
         console.error('[Reader TTS] Không thể phát playlist:', error);
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.stopSession().catch(() => undefined);
+        }
         updateTtsPlayerState('error', message);
       }
     } finally {
@@ -898,6 +1117,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const controller = new AbortController();
     speechAbortRef.current = controller;
     updateTtsPlayerState('loading', 'Đang chuẩn bị nội dung…');
+    if (isNativeBackgroundAudio) {
+      void BackgroundReaderAudio.startSession({
+        title: title || filePath.split('/').pop() || 'Kho sách',
+        subtitle: 'Đang chuẩn bị nội dung…',
+        state: 'loading',
+      }).catch(() => undefined);
+    }
     try {
       if (!ttsUnitsRef.current.length) {
         const engine = engineRef.current;
@@ -905,8 +1131,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (controller.signal.aborted) return;
         if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
         const savedTts = ttsPositionRef.current;
-        const startOffset = format === 'pdf' && savedTts?.locator === source.locator
-          ? savedTts.offset
+        const startOffset = savedTts?.locator === source.locator
+          ? Math.max(source.startOffset, savedTts.offset)
           : source.startOffset;
         const unit = await prepareReaderUnit(source, startOffset);
         if (controller.signal.aborted) return;
@@ -924,6 +1150,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           message,
           locator: latestLocationRef.current?.locator || undefined,
         });
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.stopSession().catch(() => undefined);
+        }
         updateTtsPlayerState('error', message);
       }
     } finally {
@@ -936,7 +1165,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const toggleTtsPlayback = async () => {
     if (ttsPlayerStatusRef.current === 'playing') {
       log.tts('player.pause.request', { format });
-      speechAudioRef.current?.pause();
+      if (isNativeBackgroundAudio) {
+        await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+      } else {
+        speechAudioRef.current?.pause();
+      }
       updateTtsPlayerState('paused', 'Đã tạm dừng.');
       return;
     }
@@ -946,13 +1179,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       speechAbortRef.current = null;
       prefetchedAudioRef.current = null;
       clearTtsAudio();
+      if (isNativeBackgroundAudio) {
+        await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+      }
       updateTtsPlayerState('paused', 'Đã tạm dừng.');
       return;
     }
-    if (speechAudioRef.current && speechAbortRef.current && !speechAbortRef.current.signal.aborted) {
+    if (
+      speechAbortRef.current &&
+      !speechAbortRef.current.signal.aborted &&
+      (isNativeBackgroundAudio ? nativePlaybackIdRef.current !== null : speechAudioRef.current !== null)
+    ) {
       log.tts('player.resume.request', { format });
       try {
-        await speechAudioRef.current.play();
+        if (isNativeBackgroundAudio) {
+          await BackgroundReaderAudio.resumeAudio();
+        } else if (speechAudioRef.current) {
+          await speechAudioRef.current.play();
+        }
         updateTtsPlayerState('playing', 'Đang phát.');
       } catch (error) {
         updateTtsPlayerState(
@@ -977,13 +1221,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     speechAbortRef.current = null;
     clearTtsAudio();
     prefetchedAudioRef.current = null;
+    if (isNativeBackgroundAudio && !wasPlaying) {
+      void BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+    }
     try {
       if (!ttsUnitsRef.current.length) {
         const source = await engineRef.current?.getCurrentTextUnit();
         if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
         const savedTts = ttsPositionRef.current;
-        const startOffset = format === 'pdf' && savedTts?.locator === source.locator
-          ? savedTts.offset
+        const startOffset = savedTts?.locator === source.locator
+          ? Math.max(source.startOffset, savedTts.offset)
           : source.startOffset;
         const unit = await prepareReaderUnit(source, startOffset);
         ttsUnitsRef.current = [unit];
@@ -1037,16 +1284,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       );
       if (controller.signal.aborted) return;
       updateTtsPlayerState('playing', 'Đang phát thử giọng…');
-      await playReaderAudio(result.blob, controller.signal);
+      await playReaderAudio(result.blob, controller.signal, {
+        subtitle: `Nghe thử · ${previewVoice} (${ttsSettings.region === 'south' ? 'Miền Nam' : 'Miền Bắc'})`,
+      });
       if (!controller.signal.aborted) {
         log.tts('voice-preview.success', { audioBytes: result.blob.size, model: result.model });
-        updateTtsPlayerState('finished', 'Đã phát xong giọng thử.');
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.stopSession().catch(() => undefined);
+        }
+        updateTtsPlayerState('idle', 'Đã phát xong giọng thử.');
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         log.tts('voice-preview.failure', {
           message: error instanceof Error ? error.message : String(error),
         });
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.stopSession().catch(() => undefined);
+        }
         updateTtsPlayerState('error', error instanceof Error ? error.message : 'Không thể nghe thử giọng.');
       }
     } finally {
@@ -1057,6 +1312,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const updateTtsSettings = (updates: Partial<ReaderTtsSettings>) => {
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
       cancelTtsSession(false, 'paused', 'Đã tạm dừng để áp dụng cấu hình mới.');
+    } else {
+      speechAbortRef.current?.abort();
+      speechAbortRef.current = null;
+      clearTtsAudio();
+      prefetchedAudioRef.current = null;
     }
     const updated = { ...ttsSettings, ...updates };
     try {
@@ -1067,12 +1327,113 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
+  toggleTtsPlaybackRef.current = toggleTtsPlayback;
+  moveTtsChunkRef.current = moveTtsChunk;
+  cancelTtsSessionRef.current = cancelTtsSession;
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      const session = navigator.mediaSession;
+      if (typeof MediaMetadata !== 'undefined') {
+        session.metadata = new MediaMetadata({
+          title: title || filePath.split('/').pop() || 'Kho sách',
+          artist: ttsChunkLabel || 'Đọc sách thành tiếng',
+          album: 'Kho sách',
+        });
+      }
+      session.playbackState = ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading'
+        ? 'playing'
+        : ttsPlayerStatus === 'paused'
+          ? 'paused'
+          : 'none';
+    }
+  }, [filePath, title, ttsChunkLabel, ttsPlayerStatus]);
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      const session = navigator.mediaSession;
+      session.setActionHandler('play', () => {
+        if (ttsPlayerStatusRef.current === 'paused' || ttsPlayerStatusRef.current === 'idle') {
+          void toggleTtsPlaybackRef.current();
+        }
+      });
+      session.setActionHandler('pause', () => {
+        if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
+          void toggleTtsPlaybackRef.current();
+        }
+      });
+      session.setActionHandler('previoustrack', () => {
+        void moveTtsChunkRef.current(-1);
+      });
+      session.setActionHandler('nexttrack', () => {
+        void moveTtsChunkRef.current(1);
+      });
+      return () => {
+        session.setActionHandler('play', null);
+        session.setActionHandler('pause', null);
+        session.setActionHandler('previoustrack', null);
+        session.setActionHandler('nexttrack', null);
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const latestTtsLocator = ttsPositionRef.current?.locator;
+      if (
+        latestTtsLocator &&
+        (ttsPlayerStatusRef.current === 'playing' ||
+          ttsPlayerStatusRef.current === 'loading' ||
+          ttsPlayerStatusRef.current === 'paused')
+      ) {
+        void engineRef.current?.goTo(latestTtsLocator).catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (!isNativeBackgroundAudio) {
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      };
+    }
+
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+    void BackgroundReaderAudio.addListener('mediaAction', ({ action }) => {
+      if (action === 'play') {
+        if (ttsPlayerStatusRef.current === 'paused' || ttsPlayerStatusRef.current === 'idle') {
+          void toggleTtsPlaybackRef.current();
+        }
+      } else if (action === 'pause') {
+        if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
+          void toggleTtsPlaybackRef.current();
+        }
+      } else if (action === 'next') {
+        void moveTtsChunkRef.current(1);
+      } else if (action === 'previous') {
+        void moveTtsChunkRef.current(-1);
+      } else if (action === 'stop') {
+        cancelTtsSessionRef.current(false, 'paused', 'Đã dừng phát đọc sách.');
+      }
+    }).then((handle) => {
+      listenerHandle = handle;
+    }).catch(() => undefined);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      void listenerHandle?.remove().catch(() => undefined);
+    };
+  }, [isNativeBackgroundAudio]);
+
   useEffect(() => () => {
     speechAbortRef.current?.abort();
     speechAudioRef.current?.pause();
     if (speechAudioUrlRef.current) URL.revokeObjectURL(speechAudioUrlRef.current);
     prefetchedAudioRef.current = null;
-  }, []);
+    if (isNativeBackgroundAudio) {
+      void BackgroundReaderAudio.stopSession().catch(() => undefined);
+    }
+  }, [isNativeBackgroundAudio]);
 
   const handleCloseReader = () => {
     cancelTtsSession(false, 'idle', '');
@@ -1229,7 +1590,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div
             ref={contentRef}
-            className={`reader-content relative min-h-0 flex-1 box-border overflow-auto overscroll-contain scroll-auto touch-pan-y ${
+            className={`reader-content relative min-h-0 flex-1 box-border overscroll-contain touch-pan-y ${
+              format === 'pdf' ? 'overflow-auto scroll-auto' : 'overflow-hidden'
+            } ${
               controlsVisible ? '' : 'p-3'
             }`}
             onPointerDown={() => {
@@ -1463,14 +1826,98 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   )}
                 </fieldset>
 
-                {/* 2. Chọn giọng đọc */}
+                {/* 2. Vùng miền giọng đọc */}
+                <fieldset className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs space-y-2.5">
+                  <legend className="text-xs font-black text-slate-800 px-0.5">Vùng miền giọng đọc</legend>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { value: 'north', label: 'Giọng miền Bắc', hint: 'Mặc định · Chuẩn Hà Nội' },
+                      { value: 'south', label: 'Giọng miền Nam', hint: 'Chuẩn Sài Gòn' },
+                    ] as const).map((option) => {
+                      const active = ttsSettings.region === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateTtsSettings({ region: option.value })}
+                          className={`min-h-12 rounded-xl border px-3 py-2 text-left transition active:scale-[0.98] cursor-pointer ${
+                            active
+                              ? 'border-[#0284C7] bg-sky-50 text-[#0284C7] shadow-3xs'
+                              : 'border-slate-200 bg-slate-50/70 text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="block text-xs font-bold leading-tight">{option.label}</span>
+                          <span className={`block text-[10px] mt-0.5 leading-tight ${active ? 'text-sky-700/80' : 'text-slate-400'}`}>
+                            {option.hint}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+
+                {/* 3. Phong cách kể chuyện đêm khuya (Presets) */}
+                <div className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs space-y-2">
+                  <span className="text-xs font-black text-slate-800">Phong cách đêm khuya mặc định</span>
+                  <div className="space-y-1.5">
+                    {READER_TTS_PRESETS.map((preset) => {
+                      const isSelected = ttsSettings[currentRole] === preset.voice && ttsSettings.style === preset.style;
+                      const isMale = preset.voice === 'Charon';
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => updateTtsSettings({ [currentRole]: preset.voice, style: preset.style })}
+                          className={`w-full min-h-12 rounded-xl border px-3 py-2 text-left transition flex items-center gap-2.5 active:scale-[0.99] cursor-pointer ${
+                            isSelected
+                              ? 'border-[#0284C7] bg-sky-50/75 shadow-3xs'
+                              : 'border-slate-100 bg-slate-50/60 hover:border-slate-200 hover:bg-white'
+                          }`}
+                        >
+                          <div
+                            className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 transition ${
+                              isSelected
+                                ? 'border-[#0284C7] bg-[#0284C7] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className={`text-xs font-extrabold ${isSelected ? 'text-[#0284C7]' : 'text-slate-800'}`}>
+                                {preset.name}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded-md text-[10px] font-bold border ${
+                                  isMale
+                                    ? 'bg-sky-50 text-sky-700 border-sky-200/70'
+                                    : 'bg-rose-50 text-rose-700 border-rose-200/70'
+                                }`}
+                              >
+                                {isMale ? 'Nam' : 'Nữ'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 leading-snug mt-0.5 truncate">
+                              {preset.style}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4. Chọn giọng đọc */}
                 <div className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-black text-slate-800">
                       {ttsSettings.mode === 'dialogue' ? 'Phân vai giọng đọc' : 'Giọng kể chuyện'}
                     </span>
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-sky-50 text-[#0284C7] border border-sky-200/80">
-                      {selectedVoiceId}
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-sky-50 text-[#0284C7] border border-sky-200/80 truncate max-w-[55%]">
+                      {selectedVoiceId} · {ttsSettings.region === 'south' ? 'Miền Nam' : 'Miền Bắc'}
                     </span>
                   </div>
 
