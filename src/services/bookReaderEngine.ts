@@ -308,6 +308,7 @@ interface EpubInternalManager {
     find?: (section: unknown) => EpubInternalView | undefined;
     displayed?: () => EpubInternalView[];
     all?: () => EpubInternalView[];
+    first?: () => EpubInternalView | undefined;
   };
   createView?: (section: unknown, forceRight?: boolean) => EpubInternalView;
   erase?: (view: EpubInternalView, above?: unknown) => void;
@@ -592,14 +593,19 @@ class EpubReaderEngine implements BookReaderEngine {
       manager.settings?.axis !== 'horizontal',
     );
 
+    const currentWidth = (this.lastLayoutWidth > 1 ? this.lastLayoutWidth : 0) ||
+      manager?._stageSize?.width ||
+      nextWidth;
+
     // Trong chế độ cuộn dọc EPUB, thay đổi chiều cao container (ẩn/hiện thanh công cụ, đổi dòng thông báo TTS)
     // không làm đổi cách ngắt dòng văn bản; tránh gọi rendition.resize() vì epub.js sẽ xóa sạch và nạp lại trang gây nhảy dòng.
     if (
       isScrolledVertical &&
       manager &&
-      this.lastLayoutWidth > 0 &&
-      Math.abs(nextWidth - this.lastLayoutWidth) < 2
+      currentWidth > 0 &&
+      Math.abs(nextWidth - currentWidth) < 4
     ) {
+      this.lastLayoutWidth = nextWidth;
       if (manager.container) {
         manager.container.style.height = `${nextHeight}px`;
         manager._bounds = manager.bounds?.() ?? manager._bounds;
@@ -1319,24 +1325,44 @@ class EpubReaderEngine implements BookReaderEngine {
       };
     }
 
+    const originalMoveTo = manager.moveTo?.bind(manager);
+    if (originalMoveTo) {
+      manager.moveTo = (offset: { left: number; top: number }, width: number) => {
+        if (!manager.isPaginated && manager.settings?.axis !== 'horizontal' && manager.container) {
+          const currentView = manager.views?.first?.();
+          const viewTop = currentView ? getViewTopInContainer(manager.container, currentView) : 0;
+          const targetTop = Math.max(0, Math.round(viewTop + (offset?.top ?? 0)));
+          manager.scrollTo?.(0, targetTop, true);
+          return;
+        }
+        originalMoveTo(offset, width);
+      };
+    }
+
     const originalResize = manager.resize?.bind(manager);
     if (originalResize) {
       manager.resize = (width?: number, height?: number, epubcfi?: string) => {
         const isScrolledVertical = !manager.isPaginated && manager.settings?.axis !== 'horizontal';
-        if (
-          isScrolledVertical &&
-          width === undefined &&
-          height === undefined &&
-          manager._stageSize?.width &&
-          manager._stageSize.width > 0 &&
-          (manager.views?.all?.()?.length ?? 0) > 0
-        ) {
-          const nextStageSize = manager.stage?.size?.();
-          if (nextStageSize && Math.abs(nextStageSize.width - manager._stageSize.width) < 2) {
-            manager._stageSize.height = nextStageSize.height;
-            manager._bounds = manager.bounds?.() ?? manager._bounds;
-            if (manager.viewSettings) manager.viewSettings.height = nextStageSize.height;
-            if (manager.layout) manager.layout.height = nextStageSize.height;
+        if (isScrolledVertical && (manager.views?.all?.()?.length ?? 0) > 0) {
+          const stageSize = manager.stage?.size?.();
+          const currentStageWidth = manager._stageSize?.width ?? stageSize?.width ?? 0;
+          const targetWidth = typeof width === 'number' && width > 0
+            ? width
+            : stageSize?.width ?? currentStageWidth;
+          const targetHeight = typeof height === 'number' && height > 0
+            ? height
+            : stageSize?.height ?? manager._stageSize?.height ?? 0;
+
+          if (currentStageWidth > 0 && targetWidth > 0 && Math.abs(targetWidth - currentStageWidth) < 4) {
+            if (manager._stageSize) {
+              manager._stageSize.height = targetHeight;
+            }
+            if (manager.container) {
+              manager.container.style.height = `${targetHeight}px`;
+              manager._bounds = manager.bounds?.() ?? manager._bounds;
+            }
+            if (manager.viewSettings) manager.viewSettings.height = targetHeight;
+            if (manager.layout) manager.layout.height = targetHeight;
             return;
           }
         }

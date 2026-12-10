@@ -1602,8 +1602,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ref={contentRef}
             className={`reader-content relative min-h-0 flex-1 box-border overscroll-contain touch-pan-y ${
               format === 'pdf' ? 'overflow-auto scroll-auto' : 'overflow-hidden'
-            } ${
-              controlsVisible ? '' : 'p-3'
             }`}
             onPointerDown={() => {
               userInteractedRef.current = true;
