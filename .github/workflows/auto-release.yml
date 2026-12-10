@@ -34,6 +34,9 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
 
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+
       # 2. Xác thực cấu hình phát hành và chỉ đọc version/buildAab từ package.json
       - name: Determine Auto Version
         id: auto_version
@@ -313,7 +316,7 @@ jobs:
           cd android
           echo "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8" >> gradle.properties
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          bash ../scripts/gradle-retry.sh assembleRelease
           cd ..
 
       - name: "[Luồng 1 - APK] Collect and Rename APK"
@@ -375,7 +378,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew bundleRelease --no-daemon
+          bash ../scripts/gradle-retry.sh bundleRelease
           cd ..
 
       - name: "[Luồng 2 - AAB] Collect and Rename AAB"
