@@ -6,6 +6,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Eye,
   EyeOff,
   LoaderCircle,
   RotateCcw,
@@ -17,6 +18,7 @@ import {
   type BookReaderEngine,
   type ReaderContentsItem,
   type ReaderFormat,
+  type ReaderFlow,
   type ReaderLocation,
   type ReaderTheme,
 } from '../services/bookReaderEngine';
@@ -34,6 +36,17 @@ const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
   { value: 'sepia', label: 'Sepia' },
   { value: 'dark', label: 'Tối' },
 ];
+
+function getInitialReaderFlow(): ReaderFlow {
+  try {
+    return localStorage.getItem('reader_flow_mode') === 'scrolled-doc'
+      ? 'scrolled-doc'
+      : 'paginated';
+  } catch (error) {
+    console.warn('[Reader] Không đọc được chế độ đọc đã lưu:', error);
+    return 'paginated';
+  }
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timeoutId = 0;
@@ -71,6 +84,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
+  const [readingFlow, setReadingFlow] = useState<ReaderFlow>(getInitialReaderFlow);
+  const readingFlowRef = useRef(readingFlow);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
@@ -162,7 +177,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setContents([]);
       setLocation({ locator: '', progress: 0 });
       updateLoadingStage('Đang chuẩn bị mở ebook…');
-      console.info(`[Reader][${attemptId}] event=open format=${format}`);
+      console.info(
+        `[Reader][${attemptId}] event=open format=${format} flow=${readingFlowRef.current}`,
+      );
 
       try {
         if (format === 'unsupported') {
@@ -256,7 +273,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           throw new Error('Không khởi tạo được vùng hiển thị ebook.');
         }
 
-        const activeEngine = createBookReaderEngine(format, contentElement, canvas, persistLocation);
+        const activeEngine = createBookReaderEngine(
+          format,
+          contentElement,
+          canvas,
+          persistLocation,
+          readingFlowRef.current,
+        );
         engine = activeEngine;
         engineRef.current = activeEngine;
         updateLoadingStage('Đang phân tích nội dung sách…');
@@ -391,6 +414,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setFontSize(nextSize);
   };
 
+  const changeReadingFlow = (nextFlow: ReaderFlow) => {
+    readingFlowRef.current = nextFlow;
+    setReadingFlow(nextFlow);
+    console.info(`[Reader] Chuyển chế độ EPUB sang ${nextFlow}.`);
+    try {
+      localStorage.setItem('reader_flow_mode', nextFlow);
+    } catch (error) {
+      console.warn('[Reader] Không lưu được chế độ đọc:', error);
+    }
+    try {
+      engineRef.current?.setFlow?.(nextFlow);
+    } catch (error) {
+      console.error('[Reader] Không thể đổi chế độ đọc:', error);
+    }
+  };
+
   const progressPercent = Math.min(1000, Math.max(0, Math.round(location.progress * 1000)));
   const progressLabel = format === 'pdf' && location.total
     ? `${location.current || 1} / ${location.total}`
@@ -461,6 +500,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ))}
                 </select>
               )}
+              {format === 'epub' && (
+                <div
+                  className="flex shrink-0 rounded-lg bg-slate-100 p-0.5"
+                  role="group"
+                  aria-label="Chế độ đọc EPUB"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={readingFlow === 'paginated'}
+                    onClick={() => changeReadingFlow('paginated')}
+                    className={`rounded-md px-2 py-1.5 text-[11px] font-semibold ${
+                      readingFlow === 'paginated' ? 'bg-white text-sky-700 shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    Trang
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={readingFlow === 'scrolled-doc'}
+                    onClick={() => changeReadingFlow('scrolled-doc')}
+                    className={`rounded-md px-2 py-1.5 text-[11px] font-semibold ${
+                      readingFlow === 'scrolled-doc' ? 'bg-white text-sky-700 shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    Cuộn
+                  </button>
+                </div>
+              )}
               <div className="ml-auto flex items-center gap-1">
                 <button
                   type="button"
@@ -500,12 +567,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div
             ref={contentRef}
-            className="reader-content min-h-0 flex-1 overflow-auto"
+            className={`reader-content relative min-h-0 flex-1 overflow-auto ${
+              format === 'epub' && readingFlow === 'scrolled-doc'
+                ? 'overscroll-contain touch-pan-y'
+                : ''
+            }`}
             onPointerDown={() => {
               userInteractedRef.current = true;
             }}
-            onClick={() => {
-              if (!controlsVisible) setControlsVisible(true);
+            onClick={(event) => {
+              if (controlsVisible) return;
+              if (
+                event.target instanceof Element &&
+                event.target.closest('[data-reader-tap-zone="true"]')
+              ) return;
+              setControlsVisible(true);
             }}
           >
             {format === 'pdf' ? (
@@ -517,6 +593,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <canvas ref={canvasRef} className="hidden" />
               </div>
             )}
+            {status === 'ready' &&
+              (format !== 'epub' || readingFlow === 'paginated') && (
+                <div className="pointer-events-none absolute inset-0 z-20 flex justify-between">
+                  <button
+                    type="button"
+                    data-reader-tap-zone="true"
+                    aria-label="Trang trước"
+                    title="Trang trước"
+                    onClick={() => void runEngineAction((engine) => engine.previous())}
+                    className="pointer-events-auto h-full w-[18%] touch-pan-y bg-transparent"
+                  />
+                  {!controlsVisible && format === 'epub' && (
+                    <button
+                      type="button"
+                      data-reader-tap-zone="true"
+                      aria-label="Hiện thanh điều khiển"
+                      onClick={() => setControlsVisible(true)}
+                      className="pointer-events-auto absolute inset-y-0 left-[18%] right-[18%] touch-pan-y bg-transparent"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    data-reader-tap-zone="true"
+                    aria-label="Trang sau"
+                    title="Trang sau"
+                    onClick={() => void runEngineAction((engine) => engine.next())}
+                    className="pointer-events-auto h-full w-[18%] touch-pan-y bg-transparent"
+                  />
+                </div>
+              )}
           </div>
 
           {controlsVisible && (
@@ -558,6 +664,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </footer>
           )}
         </div>
+
+        {status === 'ready' && !controlsVisible && (
+          <button
+            type="button"
+            onClick={() => setControlsVisible(true)}
+            aria-label="Hiện thanh điều khiển"
+            title="Hiện thanh điều khiển"
+            className="absolute right-3 z-30 flex h-10 w-10 items-center justify-center rounded-full bg-slate-900/35 text-white shadow backdrop-blur-sm hover:bg-slate-900/55"
+            style={{ top: 'calc(var(--sat) + 0.75rem)' }}
+          >
+            <Eye className="h-5 w-5" />
+          </button>
+        )}
 
         {status === 'loading' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
