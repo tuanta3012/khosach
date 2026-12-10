@@ -1,20 +1,26 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import { getEffectiveGeminiKeys } from './geminiService';
+import { getEffectiveGeminiKeys, isServerKeyToken } from './geminiService';
 import { chunkReaderText } from './readerTextChunker';
+import {
+  DIALOGUE_MODEL,
+  FALLBACK_TTS_MODEL,
+  PRIMARY_TTS_MODEL,
+  TtsApiCoordinator,
+  classifyTtsApiError,
+  fingerprintKey,
+} from './readerTtsCoordinator';
+import { normalizeForSpeech } from './textSanitizer';
 import { log } from '../utils/logger';
 
 const SETTINGS_STORAGE_KEY = 'khosach_reader_tts_settings_v1';
-const QUOTA_STORAGE_KEY = 'khosach_reader_tts_quota_v1';
 const AUDIO_DB_NAME = 'khosach-reader-audio';
 const AUDIO_STORE_NAME = 'audio';
-const PRIMARY_TTS_MODEL = 'gemini-3.8-flash-tts';
-const FALLBACK_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-const DIALOGUE_MODEL = 'gemini-3.5-flash-lite';
-const RPM_LIMIT = 3;
-const RPD_LIMIT = 10;
-const TPM_LIMIT = 10_000;
-const RPM_WINDOW_MS = 60_000;
-const MIN_REQUEST_INTERVAL_MS = 20_000;
+
+const ttsCoordinator = new TtsApiCoordinator({
+  onEvent: (event, details) => {
+    log.tts(event, details);
+  },
+});
 
 export { chunkReaderText };
 
@@ -78,27 +84,6 @@ interface ApiResponse {
   data: unknown;
 }
 
-interface ReaderApiError extends Error {
-  status?: number;
-  retryAfterMs?: number;
-  quotaKind?: string;
-}
-
-interface TtsKeyState {
-  day: string;
-  timestamps: number[];
-  dailyRequests: number;
-  tokens: Array<{ at: number; count: number }>;
-  lastUsedAt: number;
-  cooldownUntil: number;
-  exhaustedToday: boolean;
-}
-
-interface TtsQuotaStore {
-  channels: Record<string, TtsKeyState>;
-  roundRobinIndex: number;
-}
-
 interface CachedAudio {
   key: string;
   blob: Blob;
@@ -111,7 +96,6 @@ interface ReaderAudioResult {
   cached: boolean;
 }
 
-let quotaStore: TtsQuotaStore | null = null;
 let audioDatabasePromise: Promise<IDBDatabase> | null = null;
 
 export function loadReaderTtsSettings(): ReaderTtsSettings {
@@ -147,7 +131,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
 }
 
 export function splitReaderText(text: string): string[] {
-  return chunkReaderText(text).map((chunk) => chunk.text);
+  return chunkReaderText(normalizeForSpeech(text)).map((chunk) => chunk.text);
 }
 
 export async function segmentReaderDialogue(
@@ -175,54 +159,65 @@ export async function segmentReaderDialogue(
     'Không thêm lời dẫn, không bỏ sót văn bản.',
     text,
   ].join('\n\n');
-  let lastError: unknown;
-  const start = nextRoundRobinIndex(keys.length);
 
-  for (let attempt = 0; attempt < keys.length; attempt += 1) {
-    const keyIndex = (start + attempt) % keys.length;
-    const keyHash = fingerprint(keys[keyIndex]);
-    log.tts('dialogue.segment.attempt', {
+  try {
+    const { result } = await ttsCoordinator.executeAcrossModels({
+      keys,
+      models: [DIALOGUE_MODEL],
+      estimatedTokens: estimateTokens(prompt),
+      signal,
       requestId,
-      attempt: attempt + 1,
-      keyHash,
+      execute: async (key, model, attempt) => {
+        const keyHash = fingerprintKey(key);
+        log.tts('dialogue.segment.attempt', {
+          requestId,
+          attempt,
+          keyHash,
+        });
+        try {
+          const response = await postReaderApi('/api/gemini/tts/segment', {
+            model,
+            prompt,
+            text,
+            generationConfig: { responseMimeType: 'application/json' },
+          }, key, signal);
+          const segments = extractDialogueSegments(response.data);
+          if (!segments.length) throw new Error('Gemini không trả về các lượt thoại.');
+          log.tts('dialogue.segment.success', {
+            requestId,
+            keyHash,
+            segmentCount: segments.length,
+            durationMs: Date.now() - startedAt,
+          });
+          return segments;
+        } catch (error) {
+          if (!signal?.aborted) {
+            log.tts('dialogue.segment.failure', {
+              requestId,
+              keyHash,
+              attempt,
+              status: (error as { status?: number }).status,
+              quotaKind: (error as { quotaKind?: string }).quotaKind,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          throw error;
+        }
+      },
     });
-    try {
-      const response = await postReaderApi('/api/gemini/tts/segment', {
-        model: DIALOGUE_MODEL,
-        prompt,
-        text,
-        generationConfig: { responseMimeType: 'application/json' },
-      }, keys[keyIndex], signal);
-      const segments = extractDialogueSegments(response.data);
-      if (!segments.length) throw new Error('Gemini không trả về các lượt thoại.');
-      log.tts('dialogue.segment.success', {
-        requestId,
-        keyHash,
-        segmentCount: segments.length,
-        durationMs: Date.now() - startedAt,
-      });
-      return segments;
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      lastError = error;
-      log.tts('dialogue.segment.failure', {
-        requestId,
-        keyHash,
-        attempt: attempt + 1,
-        status: (error as ReaderApiError).status,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      if (!shouldTryAnotherKey(error)) throw error;
-    }
+    return result;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw asReaderError(error, 'Không thể phân vai lời thoại bằng Gemini.');
   }
-  throw asReaderError(lastError, 'Không thể phân vai lời thoại bằng Gemini.');
 }
 
 export async function generateReaderTtsAudio(
-  text: string,
+  rawText: string,
   settings: ReaderTtsSettings,
   signal?: AbortSignal,
 ): Promise<ReaderAudioResult> {
+  const text = normalizeForSpeech(rawText);
   const requestId = createRequestId();
   const startedAt = Date.now();
   log.tts('audio.request.start', {
@@ -328,118 +323,94 @@ async function generateAudioForSegments(
     mode: settings.mode,
   });
   const payload = buildTtsPayload(segments, settings);
-  let lastError: unknown;
-  const blockedModels: string[] = [];
+  const effectiveStyle = buildEffectiveTtsStyle(settings);
+  const estimatedTokens = estimateTokens(text, effectiveStyle);
 
-  for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
-    const model = models[modelIndex];
-    const excluded = new Set<string>();
-    const estimatedTokens = estimateTokens(text);
-    if (modelIndex > 0) {
-      log.tts('model.fallback.start', {
-        requestId,
-        model,
-        previousModel: models[modelIndex - 1],
-        reason: 'primary-model-unavailable-or-failed',
-      });
-    } else {
-      log.tts('model.primary.start', { requestId, model });
-    }
-    while (excluded.size < keys.length) {
-      const key = selectAvailableKey(keys, model, excluded, estimatedTokens);
-      if (!key) {
-        blockedModels.push(model);
-        log.tts('quota.no-key-available', {
+  try {
+    const { result } = await ttsCoordinator.executeAcrossModels({
+      keys,
+      models,
+      estimatedTokens,
+      signal,
+      requestId,
+      execute: async (key, model, attempt, state) => {
+        const keyHash = fingerprintKey(key);
+        const apiStartedAt = Date.now();
+        log.tts('api.request.start', {
           requestId,
           model,
-          keyStates: getQuotaSummary(keys, model),
-        });
-        break;
-      }
-      excluded.add(key);
-      reserveQuota(key, model, estimatedTokens);
-      const keyHash = fingerprint(key);
-      const apiStartedAt = Date.now();
-      const state = getQuotaState(key, model);
-      log.tts('api.request.start', {
-        requestId,
-        model,
-        transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
-        keyHash,
-        attempt: excluded.size,
-        textCharacters: text.length,
-        estimatedTokens,
-        rpmUsed: state.timestamps.length,
-        rpdUsed: state.dailyRequests,
-        tpmUsed: state.tokens.reduce((total, entry) => total + entry.count, 0),
-        lastUsedAt: state.lastUsedAt,
-      });
-      try {
-        const response = await postReaderApi('/api/gemini/tts', {
-          model,
-          content: payload.content,
-          speechConfig: payload.speechConfig,
-        }, key, signal);
-        const audio = responseToAudioBlob(response.data);
-        if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
-        await writeCachedAudio(cacheKeys[modelIndex], audio);
-        log.tts('api.request.success', {
-          requestId,
-          model,
+          transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
           keyHash,
-          status: response.status,
-          audioBytes: audio.size,
-          audioMimeType: audio.type,
-          durationMs: Date.now() - apiStartedAt,
+          attempt,
+          textCharacters: text.length,
+          estimatedTokens,
+          rpmUsed: state.timestamps.length,
+          tpmUsed: state.tokens.reduce((total, entry) => total + entry.count, 0),
+          lastUsedAt: state.lastUsedAt,
         });
-        log.tts('audio.cache.write', {
-          requestId,
-          model,
-          cacheKeyPrefix: cacheKeys[modelIndex].slice(0, 10),
-          audioBytes: audio.size,
-        });
-        return { blob: audio, model, cached: false };
-      } catch (error) {
-        if (signal?.aborted || (error as Error)?.name === 'AbortError') {
-          log.tts('api.request.aborted', {
+        try {
+          const response = await postReaderApi('/api/gemini/tts', {
+            model,
+            content: payload.content,
+            speechConfig: payload.speechConfig,
+          }, key, signal);
+          const audio = responseToAudioBlob(response.data);
+          if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+          const modelIndex = models.indexOf(model);
+          if (modelIndex >= 0) {
+            await writeCachedAudio(cacheKeys[modelIndex], audio);
+            log.tts('audio.cache.write', {
+              requestId,
+              model,
+              cacheKeyPrefix: cacheKeys[modelIndex].slice(0, 10),
+              audioBytes: audio.size,
+            });
+          }
+          log.tts('api.request.success', {
             requestId,
             model,
             keyHash,
+            status: response.status,
+            audioBytes: audio.size,
+            audioMimeType: audio.type,
             durationMs: Date.now() - apiStartedAt,
+          });
+          return { blob: audio, model, cached: false };
+        } catch (error) {
+          if (signal?.aborted || (error as Error)?.name === 'AbortError') {
+            log.tts('api.request.aborted', {
+              requestId,
+              model,
+              keyHash,
+              durationMs: Date.now() - apiStartedAt,
+            });
+            throw error;
+          }
+          log.tts('api.request.failure', {
+            requestId,
+            model,
+            keyHash,
+            status: (error as { status?: number }).status,
+            retryAfterMs: (error as { retryAfterMs?: number }).retryAfterMs,
+            quotaKind: (error as { quotaKind?: string }).quotaKind,
+            durationMs: Date.now() - apiStartedAt,
+            message: error instanceof Error ? error.message : String(error),
           });
           throw error;
         }
-        lastError = error;
-        recordQuotaFailure(key, model, error);
-        log.tts('api.request.failure', {
-          requestId,
-          model,
-          keyHash,
-          status: (error as ReaderApiError).status,
-          retryAfterMs: (error as ReaderApiError).retryAfterMs,
-          quotaKind: (error as ReaderApiError).quotaKind,
-          durationMs: Date.now() - apiStartedAt,
-          message: error instanceof Error ? error.message : String(error),
-        });
-        if (!shouldTryAnotherKey(error)) break;
-        log.tts('api.request.failover', {
-          requestId,
-          model,
-          failedKeyHash: keyHash,
-          nextKeyAttempt: excluded.size + 1,
-        });
-      }
+      },
+    });
+    return result;
+  } catch (error) {
+    if (!signal?.aborted) {
+      log.tts('audio.request.failure', {
+        requestId,
+        durationMs: Date.now() - startedAt,
+        message: error instanceof Error ? error.message : 'unknown-error',
+      });
     }
+    throw asReaderError(error, 'Không thể tạo âm thanh đọc sách.');
   }
-
-  const message = getPoolExhaustionMessage(keys, models, blockedModels);
-  log.tts('audio.request.failure', {
-    requestId,
-    durationMs: Date.now() - startedAt,
-    message: message || (lastError instanceof Error ? lastError.message : 'unknown-error'),
-  });
-  if (message) throw new Error(message);
-  throw asReaderError(lastError, 'Không thể tạo âm thanh đọc sách.');
 }
 
 export function buildEffectiveTtsStyle(settings: ReaderTtsSettings): string {
@@ -560,6 +531,12 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
+function resolveServerKeySlot(key: string): number {
+  const match = key.match(/^__SERVER_KEY_(\d+)__$/);
+  const parsed = match ? Number(match[1]) : 0;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
 async function postReaderApi(
   path: string,
   body: Record<string, unknown>,
@@ -588,7 +565,7 @@ async function postReaderApi(
     if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
     const responseData = typeof response.data === 'string' ? parseJson(response.data) || response.data : response.data;
     if (response.status < 200 || response.status >= 300) {
-      throw createApiError(response.status, responseData, response.headers as Record<string, string> | undefined);
+      throw classifyTtsApiError(response.status, responseData, response.headers as Record<string, string> | undefined);
     }
     return { ok: true, status: response.status, headers: response.headers as Record<string, string>, data: responseData };
   }
@@ -597,15 +574,24 @@ async function postReaderApi(
   const timeout = window.setTimeout(() => controller.abort(), 120_000);
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const requestBody = { ...body };
+  if (isServerKeyToken(apiKey)) {
+    requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
+  } else if (apiKey.trim()) {
+    headers['x-gemini-api-key'] = apiKey.trim();
+  }
   try {
     const response = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-gemini-api-key': apiKey },
-      body: JSON.stringify(body),
+      headers,
+      body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
     const data = await response.json().catch(() => null);
-    if (!response.ok) throw createApiError(response.status, data, Object.fromEntries(response.headers.entries()));
+    if (!response.ok) {
+      throw classifyTtsApiError(response.status, data, Object.fromEntries(response.headers.entries()));
+    }
     return { ok: true, status: response.status, headers: Object.fromEntries(response.headers.entries()), data };
   } catch (error) {
     if (signal?.aborted || controller.signal.aborted) {
@@ -618,205 +604,8 @@ async function postReaderApi(
   }
 }
 
-function createApiError(status: number, data: unknown, headers?: Record<string, string>): ReaderApiError {
-  const message = extractErrorMessage(data);
-  const error = new Error(message || `Gemini API trả về HTTP ${status}.`) as ReaderApiError;
-  error.status = status;
-  error.quotaKind = data && typeof data === 'object'
-    ? String((data as { failureKind?: unknown }).failureKind || '')
-    : '';
-  const retryAfter = headers?.['retry-after'] || headers?.['Retry-After'];
-  if (retryAfter) {
-    const seconds = Number(retryAfter);
-    error.retryAfterMs = Number.isFinite(seconds)
-      ? seconds * 1000
-      : Math.max(0, Date.parse(retryAfter) - Date.now());
-  }
-  const retrySeconds = message.match(/retry(?:\s+in|\s*delay["':\s]+)(\d+(?:\.\d+)?)\s*s/i);
-  if (!error.retryAfterMs && retrySeconds) error.retryAfterMs = Number(retrySeconds[1]) * 1000;
-  return error;
-}
-
-function extractErrorMessage(data: unknown): string {
-  if (!data || typeof data !== 'object') return '';
-  const error = (data as { error?: { message?: unknown } }).error;
-  return typeof error?.message === 'string' ? error.message : '';
-}
-
-function shouldTryAnotherKey(error: unknown): boolean {
-  const apiError = error as ReaderApiError;
-  return apiError.status === 401 || apiError.status === 403 || apiError.status === 429 ||
-    /quota|rate.?limit|resource exhausted/i.test(apiError.message || '');
-}
-
-function recordQuotaFailure(key: string, model: string, error: unknown): void {
-  const state = getQuotaState(key, model);
-  const apiError = error as ReaderApiError;
-  const message = apiError.message || '';
-  if (apiError.status === 429 && (
-    apiError.quotaKind === 'RPD' ||
-    /requests per day|per day|daily|rpd|daily quota/i.test(message)
-  )) {
-    state.dailyRequests = RPD_LIMIT;
-    state.exhaustedToday = true;
-  } else {
-    const cooldown = apiError.retryAfterMs || (apiError.status === 429 ? 35_000 : 20_000);
-    state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + cooldown);
-  }
-  saveQuotaStore();
-  log.tts('quota.key.updated-after-failure', {
-    model,
-    keyHash: fingerprint(key),
-    rpdUsed: state.dailyRequests,
-    exhaustedToday: state.exhaustedToday,
-    cooldownUntil: state.cooldownUntil || null,
-    cooldownRemainingMs: Math.max(0, state.cooldownUntil - Date.now()),
-    quotaKind: apiError.quotaKind,
-  });
-}
-
-function reserveQuota(key: string, model: string, tokens: number): void {
-  const state = getQuotaState(key, model);
-  const now = Date.now();
-  state.timestamps = state.timestamps.filter((timestamp) => now - timestamp < RPM_WINDOW_MS);
-  state.tokens = state.tokens.filter((entry) => now - entry.at < RPM_WINDOW_MS);
-  state.timestamps.push(now);
-  state.tokens.push({ at: now, count: tokens });
-  state.dailyRequests += 1;
-  state.lastUsedAt = now;
-  saveQuotaStore();
-}
-
-function selectAvailableKey(
-  keys: string[],
-  model: string,
-  excluded: Set<string>,
-  estimatedTokens: number,
-): string | null {
-  const store = getQuotaStore();
-  const start = store.roundRobinIndex % keys.length;
-  const now = Date.now();
-  for (let offset = 0; offset < keys.length; offset += 1) {
-    const index = (start + offset) % keys.length;
-    const key = keys[index];
-    if (excluded.has(key)) continue;
-    const state = getQuotaState(key, model);
-    state.timestamps = state.timestamps.filter((timestamp) => now - timestamp < RPM_WINDOW_MS);
-    state.tokens = state.tokens.filter((entry) => now - entry.at < RPM_WINDOW_MS);
-    const usedTokens = state.tokens.reduce((total, entry) => total + entry.count, 0);
-    if (
-      state.exhaustedToday ||
-      state.dailyRequests >= RPD_LIMIT ||
-      now < state.cooldownUntil ||
-      state.timestamps.length >= RPM_LIMIT ||
-      (state.timestamps.length > 0 && now - state.lastUsedAt < MIN_REQUEST_INTERVAL_MS) ||
-      usedTokens + estimatedTokens > TPM_LIMIT
-    ) continue;
-    store.roundRobinIndex = (index + 1) % keys.length;
-    saveQuotaStore();
-    return key;
-  }
-  return null;
-}
-
-function getPoolExhaustionMessage(keys: string[], models: string[], blockedModels: string[]): string {
-  const allDailyExhausted = models.every((model) =>
-    keys.every((key) => {
-      const state = getQuotaState(key, model);
-      return state.exhaustedToday || state.dailyRequests >= RPD_LIMIT;
-    }),
-  );
-  if (allDailyExhausted) return 'Đã hết hạn ngạch gọi API hôm nay cho toàn bộ key và model TTS.';
-  const earliestCooldown = Math.min(...models.flatMap((model) =>
-    keys.map((key) => getQuotaState(key, model).cooldownUntil),
-  ));
-  if (earliestCooldown > Date.now()) {
-    const seconds = Math.ceil((earliestCooldown - Date.now()) / 1000);
-    return `Tất cả key đang tạm nghỉ theo giới hạn gọi API. Thử lại sau khoảng ${seconds} giây.`;
-  }
-  if (blockedModels.length) return 'Các key hiện đã chạm giới hạn RPM/TPM; vui lòng đợi hạn ngạch phút được làm mới.';
-  return '';
-}
-
-function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 2) + 1_000;
-}
-
-function getQuotaSummary(keys: string[], model: string): Array<Record<string, unknown>> {
-  const now = Date.now();
-  return keys.map((key) => {
-    const state = getQuotaState(key, model);
-    state.timestamps = state.timestamps.filter((timestamp) => now - timestamp < RPM_WINDOW_MS);
-    state.tokens = state.tokens.filter((entry) => now - entry.at < RPM_WINDOW_MS);
-    return {
-      keyHash: fingerprint(key),
-      rpmUsed: state.timestamps.length,
-      rpdUsed: state.dailyRequests,
-      tpmUsed: state.tokens.reduce((total, entry) => total + entry.count, 0),
-      lastUsedAt: state.lastUsedAt || null,
-      cooldownRemainingMs: Math.max(0, state.cooldownUntil - now),
-      exhaustedToday: state.exhaustedToday,
-    };
-  });
-}
-
-function getQuotaStore(): TtsQuotaStore {
-  if (quotaStore) return quotaStore;
-  try {
-    const parsed = JSON.parse(localStorage.getItem(QUOTA_STORAGE_KEY) || '{}') as Partial<TtsQuotaStore>;
-    quotaStore = {
-      channels: parsed.channels && typeof parsed.channels === 'object' ? parsed.channels : {},
-      roundRobinIndex: Number.isInteger(parsed.roundRobinIndex) ? parsed.roundRobinIndex! : 0,
-    };
-  } catch (error) {
-    console.warn('[Reader TTS] Không thể đọc bộ đếm hạn ngạch đã lưu:', error);
-    quotaStore = { channels: {}, roundRobinIndex: 0 };
-  }
-  return quotaStore;
-}
-
-function getQuotaState(key: string, model: string): TtsKeyState {
-  const store = getQuotaStore();
-  const channelKey = `${fingerprint(key)}:${model}`;
-  const day = new Date().toISOString().slice(0, 10);
-  let state = store.channels[channelKey];
-  if (!state || state.day !== day) {
-    state = {
-      day,
-      timestamps: [],
-      dailyRequests: 0,
-      tokens: [],
-      lastUsedAt: 0,
-      cooldownUntil: 0,
-      exhaustedToday: false,
-    };
-    store.channels[channelKey] = state;
-  }
-  return state;
-}
-
-function saveQuotaStore(): void {
-  try {
-    localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(getQuotaStore()));
-  } catch (error) {
-    console.error('[Reader TTS] Không thể lưu bộ đếm hạn ngạch:', error);
-  }
-}
-
-function fingerprint(value: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-function nextRoundRobinIndex(keyCount: number): number {
-  const store = getQuotaStore();
-  const index = keyCount ? store.roundRobinIndex % keyCount : 0;
-  store.roundRobinIndex = keyCount ? (index + 1) % keyCount : 0;
-  saveQuotaStore();
-  return index;
+function estimateTokens(text: string, style = ''): number {
+  return Math.ceil((text.length + style.length) / 2) + 500;
 }
 
 async function createAudioCacheKey(

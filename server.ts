@@ -59,7 +59,7 @@ function getOrCreateChannelState(keyFp: string, model: string): ServerChannelSta
 }
 
 function extractRetryDelayMs(errText: string): number {
-  const secMatch = errText.match(/retry(?:\s+in|\s*delay["':\s]+)(\d+(?:\.\d+)?)\s*s/i);
+  const secMatch = errText.match(/retry(?:\s+in\s+|\s*delay["':\s]+)(\d+(?:\.\d+)?)\s*s/i);
   if (secMatch) {
     const parsed = Math.ceil(Number(secMatch[1]) * 1000);
     if (Number.isFinite(parsed) && parsed > 0) {
@@ -198,7 +198,7 @@ type FailureKind = 'RPD' | 'RPM' | 'AUTH' | 'MODEL_NOT_FOUND' | 'NON_RETRYABLE' 
 function classifyGeminiError(err: unknown): FailureKind {
   const errMsg = getErrorText(err);
   if (
-    /per.?day|daily|free_tier_daily_limit|requests_per_day|requests per day|perday/.test(errMsg) ||
+    /per.?day|daily|free_tier_daily_limit|requests_per_day|requests per day|perday|tokens.?per.?day|\brpd\b|\btpd\b/.test(errMsg) ||
     (/\blimit\s*[:=]?\s*500\b/.test(errMsg) && /requests|generate_content/.test(errMsg))
   ) {
     return 'RPD';
@@ -516,7 +516,14 @@ async function startServer() {
           ? (data as { error?: { message?: string } }).error
           : undefined;
         const errorMessage = apiError?.message || `Gemini TTS trả về HTTP ${response.status}.`;
-        const failureKind = classifyGeminiError(new Error(errorMessage));
+        const failureKind = classifyGeminiError({
+          message: errorMessage,
+          status: response.status,
+          response: data,
+        });
+        if (response.status === 429 && failureKind === 'RPM') {
+          recordServerRpm429(apiKey, model, `${errorMessage} ${JSON.stringify(data || '')}`);
+        }
         if (response.status === 429) {
           const upstreamRetryAfter = response.headers.get('retry-after');
           const retryAfterMs = upstreamRetryAfter

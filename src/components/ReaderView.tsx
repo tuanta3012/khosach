@@ -563,11 +563,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const contentElement = contentRef.current;
     if (!contentElement || (format !== 'pdf' && format !== 'epub') || status !== 'ready') return;
     if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => engineRef.current?.resize?.());
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        engineRef.current?.resize?.();
+      });
+    });
     observer.observe(contentElement);
-    engineRef.current?.resize?.();
-    return () => observer.disconnect();
-  }, [controlsVisible, format, status]);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [format, status]);
 
   const runEngineAction = async (action: (engine: BookReaderEngine) => Promise<void>) => {
     const engine = engineRef.current;
@@ -632,7 +641,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         progress: position.progress,
         current: position.current,
         total: position.total,
-        resumeOffset: chunk.startOffset,
+        resumeOffset: position.resumeOffset ?? chunk.startOffset,
       };
     }));
     log.tts('reader.unit.prepared', {
@@ -797,13 +806,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     try {
       const pos = await unit.source.positionAtOffset(spokenOffset);
-      const nextTts = { locator: pos.locator, offset: spokenOffset };
+      const nextTts = { locator: pos.locator, offset: pos.resumeOffset ?? spokenOffset };
       ttsPositionRef.current = nextTts;
       latestLocationRef.current = pos;
       setLocation(pos);
 
       if (typeof document === 'undefined' || !document.hidden) {
-        const unitFraction = spokenOffset / Math.max(1, unit.source.text.length);
+        const unitFraction = pos.locatorProgress ?? (spokenOffset / Math.max(1, unit.source.text.length));
         void engineRef.current?.syncTtsPosition?.(pos.locator, unitFraction);
       }
 

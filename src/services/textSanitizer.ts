@@ -1,0 +1,656 @@
+export interface SanitizedTextWithMap<T> {
+  text: string;
+  points: Array<T | null>;
+}
+
+export interface PdfPageInput {
+  pageNumber: number;
+  text: string;
+}
+
+export interface PdfCleanOptions {
+  /** Minimum number of pages a running header/footer line must repeat on to be removed. Default: 3 */
+  minRepeatedPages?: number;
+  /** Max length of a line considered as running header/footer. Default: 59 (< 60 chars) */
+  maxHeaderFooterLength?: number;
+  /** Number of non-empty lines inspected at the top and bottom of each page. Default: 2 */
+  edgeLineCount?: number;
+  /** Optional index range [startIndex, endIndex] (inclusive) within `pages` to emit while using all pages as context. */
+  emitPageRange?: { startIndex: number; endIndex: number };
+}
+
+export interface PdfSanitizedResult {
+  text: string;
+  /** Character-aligned source page number for each character in `text`. */
+  pageMap: Array<number | null>;
+  removedHeadersFooters: number;
+}
+
+interface MappedState<T> {
+  text: string;
+  points: Array<T | null>;
+}
+
+const SENTENCE_END_REGEX = /[.!?\u2026:»”"')\]]\s*$/;
+const DIALOGUE_START_REGEX = /^\s*(?:[-–—]\s+|["“«])/;
+const CHAPTER_HEADING_REGEX =
+  /^(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|đoạn|chapter|part|book|section|act|scene)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|đầu|cuối|tiếp(?:\s+theo)?|mở\s*đầu|kết(?:\s+thúc)?)(?:[ \t]*[:.\-–—][ \t]*.*)?|(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu|bạt|cảm\s*ơn|kết)|mở\s*đầu|nhập\s*đề|kết\s*(?:luận|thúc)|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|introduction|afterword)(?:[ \t]*[:.\-–—][ \t]*.*)?)$/i;
+const DECORATIVE_DIVIDER_LINE_REGEX = /^[ \t]*(?:[*•·♦~_=—–\-+◈❖✧✦]{1}[ \t]*){3,}[ \t]*$/;
+const INLINE_DECORATIVE_DIVIDER_REGEX = /[ \t]*(?:\*[ \t]*){3,}[ \t]*|[ \t]*(?:[•·♦❖✧✦][ \t]*){3,}[ \t]*/g;
+const STANDALONE_PAGE_NUMBER_REGEX =
+  /^\s*(?:[-–—|•·[\](]?\s*\d{1,5}\s*[-–—|•·[\])]?|(?:trang|page|tr\.?|pg\.?|p\.?)\s*\d{1,5}(?:\s*(?:\/|trên|of)\s*\d{1,5})?|\d{1,5}\s*\/\s*\d{1,5})\s*$/i;
+const RAW_URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
+const INLINE_FOOTNOTE_REF_REGEX = /(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\))/g;
+const SUPERSCRIPT_DIGIT_REGEX = /[\u00B2\u00B3\u00B9\u2070\u2074-\u2079]+/g;
+
+const HTML_IGNORED_BLOCKS_REGEX =
+  /<(nav|aside|footer|script|style|noscript|head|svg|audio|video|canvas|button)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_IGNORED_ATTR_BLOCKS_REGEX =
+  /<([a-z0-9:-]+)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|epub:type\s*=\s*["'][^"']*(?:pagebreak|toc|noteref)[^"']*["']|role\s*=\s*["'](?:doc-pagebreak|doc-toc|doc-noteref)["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_SUP_CITATION_REGEX =
+  /<sup\b[^>]*>\s*(?:<a\b[^>]*>)?\s*(?:[\[(]?\d{1,3}[\])]?|[*†‡]+)\s*(?:<\/a>)?\s*<\/sup>/gi;
+const HTML_PAGENUM_CLASS_REGEX =
+  /<(span|div|p|a)\b[^>]*(?:class|id)\s*=\s*["'][^"']*\b(?:page[-_]?break|page[-_]?num(?:ber)?|pagenum|pageNo|toc[-_]?hidden)\b[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi;
+
+const HTML_ENTITY_MAP: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  '#39': "'",
+  ldquo: '"',
+  rdquo: '"',
+  lsquo: "'",
+  rsquo: "'",
+  hellip: '…',
+  mdash: '—',
+  ndash: '–',
+  bull: '•',
+  middot: '·',
+  copy: '©',
+};
+
+function decodeHtmlEntities(input: string): string {
+  return input.replace(/&([a-zA-Z0-9#]+);/g, (full, entity: string) => {
+    const lower = entity.toLowerCase();
+    if (lower in HTML_ENTITY_MAP) return HTML_ENTITY_MAP[lower];
+    if (lower.startsWith('#x')) {
+      const code = Number.parseInt(lower.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+    }
+    if (lower.startsWith('#')) {
+      const code = Number.parseInt(lower.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+    }
+    return full;
+  });
+}
+
+function isChapterHeadingLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 120) return false;
+  if (/[,;]$/.test(trimmed)) return false;
+  return CHAPTER_HEADING_REGEX.test(trimmed);
+}
+
+function isDialogueLine(line: string): boolean {
+  return DIALOGUE_START_REGEX.test(line);
+}
+
+function isDecorativeLine(line: string): boolean {
+  return DECORATIVE_DIVIDER_LINE_REGEX.test(line);
+}
+
+function normalizeHeaderFooterSignature(line: string): string {
+  return line
+    .trim()
+    .toLowerCase()
+    .replace(/\d+/g, '#')
+    .replace(/[|•·\-–—_/\\[\]()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function applyMappedReplacement<T>(
+  state: MappedState<T>,
+  regex: RegExp,
+  replacer: (...args: string[]) => string,
+): MappedState<T> {
+  const globalRegex = regex.global
+    ? new RegExp(regex.source, regex.flags)
+    : new RegExp(regex.source, `${regex.flags}g`);
+
+  let nextText = '';
+  const nextPoints: Array<T | null> = [];
+  let lastIndex = 0;
+
+  for (const match of state.text.matchAll(globalRegex)) {
+    const matchStart = match.index ?? 0;
+    const matchedString = match[0];
+    const matchEnd = matchStart + matchedString.length;
+
+    if (matchStart > lastIndex) {
+      nextText += state.text.slice(lastIndex, matchStart);
+      for (let i = lastIndex; i < matchStart; i += 1) {
+        nextPoints.push(state.points[i] ?? null);
+      }
+    }
+
+    const replacement = replacer(...match);
+    if (replacement.length > 0) {
+      let anchorPoint: T | null = null;
+      for (let i = matchStart; i < matchEnd; i += 1) {
+        if (state.points[i] !== null && state.points[i] !== undefined) {
+          anchorPoint = state.points[i];
+          break;
+        }
+      }
+      if (anchorPoint === null && matchStart > 0) {
+        anchorPoint = state.points[matchStart - 1] ?? null;
+      }
+      nextText += replacement;
+      for (let k = 0; k < replacement.length; k += 1) {
+        nextPoints.push(anchorPoint);
+      }
+    }
+
+    lastIndex = matchEnd;
+  }
+
+  if (lastIndex < state.text.length) {
+    nextText += state.text.slice(lastIndex);
+    for (let i = lastIndex; i < state.text.length; i += 1) {
+      nextPoints.push(state.points[i] ?? null);
+    }
+  }
+
+  return { text: nextText, points: nextPoints };
+}
+
+function normalizeMappedLines<T>(
+  text: string,
+  points: Array<T | null>,
+  lineTransform: (lines: Array<{ text: string; points: Array<T | null> }>) => Array<{ text: string; points: Array<T | null> }>,
+): MappedState<T> {
+  const lines: Array<{ text: string; points: Array<T | null> }> = [];
+  let lineStart = 0;
+  for (let i = 0; i <= text.length; i += 1) {
+    if (i === text.length || text[i] === '\n') {
+      lines.push({
+        text: text.slice(lineStart, i),
+        points: points.slice(lineStart, i),
+      });
+      lineStart = i + 1;
+    }
+  }
+
+  const transformed = lineTransform(lines);
+  let outText = '';
+  const outPoints: Array<T | null> = [];
+  for (let i = 0; i < transformed.length; i += 1) {
+    if (i > 0) {
+      const anchor = transformed[i].points.find((p) => p !== null && p !== undefined) ??
+        transformed[i - 1].points[transformed[i - 1].points.length - 1] ??
+        null;
+      outText += '\n';
+      outPoints.push(anchor);
+    }
+    outText += transformed[i].text;
+    for (const point of transformed[i].points) {
+      outPoints.push(point ?? null);
+    }
+  }
+  return { text: outText, points: outPoints };
+}
+
+/**
+ * Pipeline C: Chuẩn hóa văn bản đọc tự nhiên, giữ nguyên bản đồ vị trí ký tự (tương thích Unified Reading Position).
+ */
+export function normalizeForSpeechWithMap<T>(
+  input: string,
+  sourcePoints?: Array<T | null>,
+): SanitizedTextWithMap<T> {
+  const initialPoints: Array<T | null> = sourcePoints && sourcePoints.length === input.length
+    ? sourcePoints.slice()
+    : Array.from({ length: input.length }, () => null);
+
+  let state: MappedState<T> = { text: input, points: initialPoints };
+
+  // 1. Chuẩn hóa xuống dòng & ký tự ẩn
+  state = applyMappedReplacement(state, /\r\n?/g, () => '\n');
+  state = applyMappedReplacement(state, /[\u200B-\u200D\uFEFF]/g, () => '');
+  state = applyMappedReplacement(state, /\u00A0/g, () => ' ');
+
+  // 2. Xóa các ký hiệu tham chiếu chú thích & URL thô (phòng trường hợp nguồn TXT/PDF cũng dính)
+  state = applyMappedReplacement(state, RAW_URL_REGEX, () => '');
+  state = applyMappedReplacement(state, INLINE_FOOTNOTE_REF_REGEX, () => '');
+  state = applyMappedReplacement(state, SUPERSCRIPT_DIGIT_REGEX, () => '');
+
+  // 3. Dọn khoảng trắng thừa bên trong ngoặc kép cong rồi chuẩn hóa ngoặc kép & dấu ba chấm
+  state = applyMappedReplacement(state, /([“„«])[ \t]+/g, (_all, q: string) => q);
+  state = applyMappedReplacement(state, /[ \t]+([”‟»])/g, (_all, q: string) => q);
+  state = applyMappedReplacement(state, /[“”„‟«»]/g, () => '"');
+  state = applyMappedReplacement(state, /[‘’]/g, () => "'");
+  state = applyMappedReplacement(state, /\.{3,}|\.\s+\.\s+\./g, () => '…');
+
+  // 4. Dọn dải ký tự phân cảnh / trang trí thành ngắt đoạn sạch
+  state = normalizeMappedLines(state.text, state.points, (lines) =>
+    lines.flatMap((line) => {
+      if (isDecorativeLine(line.text)) {
+        return [{ text: '', points: [] }, { text: '', points: [] }];
+      }
+      return [line];
+    }),
+  );
+  state = applyMappedReplacement(state, INLINE_DECORATIVE_DIVIDER_REGEX, () => '\n\n');
+
+  // 5. Chuẩn hóa gạch đầu dòng hội thoại & khoảng trắng từng dòng
+  state = normalizeMappedLines(state.text, state.points, (lines) => {
+    const result: Array<{ text: string; points: Array<T | null> }> = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      let lineState: MappedState<T> = { text: lines[i].text, points: lines[i].points };
+      // Trim đầu và cuối dòng
+      lineState = applyMappedReplacement(lineState, /^[ \t]+|[ \t]+$/g, () => '');
+      // Gom nhiều dấu cách thành 1
+      lineState = applyMappedReplacement(lineState, /[ \t]{2,}/g, () => ' ');
+      // Xóa khoảng trắng thừa trước dấu câu: "xin chào ," -> "xin chào,"
+      lineState = applyMappedReplacement(lineState, /[ \t]+([,.;:!?…])/g, (_all, punct: string) => punct);
+      // Chuẩn hóa gạch đầu dòng hội thoại (- , – )
+      lineState = applyMappedReplacement(lineState, /^(--|[—−])[ \t]*(?=\S)/g, () => '– ');
+      lineState = applyMappedReplacement(lineState, /^([-–])[ \t]*(?=\S)/g, (_all, dash: string) => `${dash} `);
+
+      if (isChapterHeadingLine(lineState.text)) {
+        const trimmedHeading = lineState.text.replace(/[:\s]+$/, '').trim();
+        const needsPeriod = trimmedHeading.length > 0 && !/[.!?\u2026]$/.test(trimmedHeading);
+        const finalHeading = needsPeriod ? `${trimmedHeading}.` : trimmedHeading;
+        const anchor = lineState.points.find((p) => p !== null && p !== undefined) ??
+          lineState.points[0] ??
+          null;
+        const headingPoints = lineState.points.slice(0, trimmedHeading.length);
+        while (headingPoints.length < finalHeading.length) {
+          headingPoints.push(anchor);
+        }
+
+        if (result.length > 0 && result[result.length - 1].text !== '') {
+          result.push({ text: '', points: [] });
+        }
+        result.push({ text: finalHeading, points: headingPoints });
+        if (i + 1 < lines.length && lines[i + 1].text.trim() !== '') {
+          result.push({ text: '', points: [] });
+        }
+      } else {
+        result.push(lineState);
+      }
+    }
+    return result;
+  });
+
+  // 6. Gom nhiều dòng trống liên tiếp về chuẩn \n\n và cắt khoảng trắng hai đầu văn bản
+  state = applyMappedReplacement(state, /\n{3,}/g, () => '\n\n');
+  state = applyMappedReplacement(state, /^\n+|\n+$/g, () => '');
+
+  return state;
+}
+
+/**
+ * Pipeline C (standalone): Chuẩn hóa văn bản đọc tự nhiên cho TTS.
+ */
+export function normalizeForSpeech(text: string): string {
+  return normalizeForSpeechWithMap(text).text;
+}
+
+/**
+ * Pipeline A (có bản đồ số trang): Làm sạch danh sách trang PDF trước khi chia đoạn và đọc TTS.
+ */
+export function cleanPdfPagesWithMap(
+  pages: Array<string | PdfPageInput>,
+  options: PdfCleanOptions = {},
+): PdfSanitizedResult {
+  const minRepeatedPages = Math.max(2, options.minRepeatedPages ?? 3);
+  const maxHeaderFooterLength = options.maxHeaderFooterLength ?? 59;
+  const edgeLineCount = Math.max(1, options.edgeLineCount ?? 2);
+
+  const normalizedPages = pages.map((entry, idx) =>
+    typeof entry === 'string'
+      ? { pageNumber: idx + 1, text: entry }
+      : entry,
+  );
+
+  if (normalizedPages.length === 0) {
+    return { text: '', pageMap: [], removedHeadersFooters: 0 };
+  }
+
+  // Bước 1: Thống kê dòng đầu & cuối mỗi trang trên toàn bộ cửa sổ trang để nhận diện Header/Footer lặp >= 3 trang
+  const topSignaturePages = new Map<string, Set<number>>();
+  const bottomSignaturePages = new Map<string, Set<number>>();
+
+  const parsedPages = normalizedPages.map((page) => {
+    const rawLines = page.text.replace(/\r\n?/g, '\n').split('\n');
+    const nonEmptyIndices: number[] = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      if (rawLines[i].trim().length > 0) {
+        nonEmptyIndices.push(i);
+      }
+    }
+    const topIndices = new Set(nonEmptyIndices.slice(0, edgeLineCount));
+    const bottomIndices = new Set(nonEmptyIndices.slice(-edgeLineCount));
+
+    for (const idx of topIndices) {
+      const trimmed = rawLines[idx].trim();
+      if (trimmed.length > 0 && trimmed.length <= maxHeaderFooterLength) {
+        const sig = normalizeHeaderFooterSignature(trimmed);
+        if (sig) {
+          if (!topSignaturePages.has(sig)) topSignaturePages.set(sig, new Set());
+          topSignaturePages.get(sig)!.add(page.pageNumber);
+        }
+      }
+    }
+
+    for (const idx of bottomIndices) {
+      const trimmed = rawLines[idx].trim();
+      if (trimmed.length > 0 && trimmed.length <= maxHeaderFooterLength) {
+        const sig = normalizeHeaderFooterSignature(trimmed);
+        if (sig) {
+          if (!bottomSignaturePages.has(sig)) bottomSignaturePages.set(sig, new Set());
+          bottomSignaturePages.get(sig)!.add(page.pageNumber);
+        }
+      }
+    }
+
+    return {
+      pageNumber: page.pageNumber,
+      rawLines,
+      topIndices,
+      bottomIndices,
+    };
+  });
+
+  const emitStart = Math.max(0, options.emitPageRange?.startIndex ?? 0);
+  const emitEnd = Math.min(parsedPages.length - 1, options.emitPageRange?.endIndex ?? parsedPages.length - 1);
+
+  let removedHeadersFooters = 0;
+  const lineEntries: Array<{ text: string; pageNumber: number; isBlank: boolean }> = [];
+
+  for (let p = emitStart; p <= emitEnd; p += 1) {
+    const page = parsedPages[p];
+    const keptLines: string[] = [];
+
+    for (let lineIdx = 0; lineIdx < page.rawLines.length; lineIdx += 1) {
+      const line = page.rawLines[lineIdx];
+      const trimmed = line.trim();
+      const isEdge = page.topIndices.has(lineIdx) || page.bottomIndices.has(lineIdx);
+
+      if (trimmed && isEdge) {
+        if (STANDALONE_PAGE_NUMBER_REGEX.test(trimmed)) {
+          removedHeadersFooters += 1;
+          continue;
+        }
+        if (trimmed.length <= maxHeaderFooterLength) {
+          const sig = normalizeHeaderFooterSignature(trimmed);
+          const isRepeatedTop =
+            page.topIndices.has(lineIdx) &&
+            (topSignaturePages.get(sig)?.size ?? 0) >= minRepeatedPages;
+          const isRepeatedBottom =
+            page.bottomIndices.has(lineIdx) &&
+            (bottomSignaturePages.get(sig)?.size ?? 0) >= minRepeatedPages;
+          if (isRepeatedTop || isRepeatedBottom) {
+            removedHeadersFooters += 1;
+            continue;
+          }
+        }
+      }
+
+      keptLines.push(line);
+    }
+
+    // Cắt bỏ các dòng trống đầu/cuối trang sau khi đã xóa header/footer để có thể nối câu vắt qua trang
+    while (keptLines.length > 0 && keptLines[0].trim() === '') keptLines.shift();
+    while (keptLines.length > 0 && keptLines[keptLines.length - 1].trim() === '') keptLines.pop();
+
+    for (const line of keptLines) {
+      lineEntries.push({
+        text: line.trim(),
+        pageNumber: page.pageNumber,
+        isBlank: line.trim() === '',
+      });
+    }
+  }
+
+  // Bước 2 & 3: Nối từ ngắt gạch nối (Dehyphenation) + Gom dòng thông minh (Smart Line Unwrapping)
+  let joinedText = '';
+  const joinedPageMap: Array<number | null> = [];
+
+  const appendChars = (segment: string, pageNumber: number) => {
+    joinedText += segment;
+    for (let i = 0; i < segment.length; i += 1) {
+      joinedPageMap.push(pageNumber);
+    }
+  };
+
+  let lastNonBlankText = '';
+  let lastNonBlankHadBlankAfter = false;
+
+  for (let i = 0; i < lineEntries.length; i += 1) {
+    const entry = lineEntries[i];
+    if (entry.isBlank) {
+      lastNonBlankHadBlankAfter = true;
+      continue;
+    }
+
+    if (!lastNonBlankText) {
+      appendChars(entry.text, entry.pageNumber);
+      lastNonBlankText = entry.text;
+      lastNonBlankHadBlankAfter = false;
+      continue;
+    }
+
+    const prevLine = lastNonBlankText;
+    const nextLine = entry.text;
+
+    // Kiểm tra ngắt từ bằng dấu gạch nối ở cuối dòng trước (chữ + '-' hoặc soft-hyphen)
+    const endsWithBrokenHyphen = /[^\s\-–—][-\u00AD]$/.test(prevLine);
+    const startsWithWordTail = /^[a-zà-ỹđ]|^[A-ZÀ-ỸĐ]{2,}/u.test(nextLine);
+
+    if (endsWithBrokenHyphen && startsWithWordTail && !isDecorativeLine(prevLine) && !isChapterHeadingLine(prevLine)) {
+      // Xóa dấu gạch nối cuối cùng đã thêm trước đó rồi nối thẳng từ
+      joinedText = joinedText.slice(0, -1);
+      joinedPageMap.pop();
+      appendChars(nextLine, entry.pageNumber);
+      lastNonBlankText = prevLine.slice(0, -1) + nextLine;
+      lastNonBlankHadBlankAfter = false;
+      continue;
+    }
+
+    const shouldKeepLineBreak =
+      lastNonBlankHadBlankAfter ||
+      SENTENCE_END_REGEX.test(prevLine) ||
+      isChapterHeadingLine(prevLine) ||
+      isChapterHeadingLine(nextLine) ||
+      isDialogueLine(nextLine) ||
+      isDecorativeLine(prevLine) ||
+      isDecorativeLine(nextLine);
+
+    if (shouldKeepLineBreak) {
+      appendChars('\n\n', entry.pageNumber);
+      appendChars(nextLine, entry.pageNumber);
+    } else {
+      appendChars(' ', entry.pageNumber);
+      appendChars(nextLine, entry.pageNumber);
+    }
+
+    lastNonBlankText = nextLine;
+    lastNonBlankHadBlankAfter = false;
+  }
+
+  const normalized = normalizeForSpeechWithMap(joinedText, joinedPageMap);
+  return {
+    text: normalized.text,
+    pageMap: normalized.points,
+    removedHeadersFooters,
+  };
+}
+
+/**
+ * Pipeline A (standalone): Làm sạch mảng trang văn bản PDF và chuẩn hóa cho TTS.
+ */
+export function cleanPdfPages(pages: string[], options?: PdfCleanOptions): string {
+  return cleanPdfPagesWithMap(pages, options).text;
+}
+
+/**
+ * Pipeline B: Làm sạch mã HTML/XHTML của EPUB (hỗ trợ cả Browser DOMParser và môi trường Node.js).
+ */
+export function cleanEpubHtml(html: string): string {
+  if (!html || !html.trim()) return '';
+
+  let extracted = '';
+  if (typeof DOMParser !== 'undefined') {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    const root = doc.body || doc.documentElement;
+    if (root) {
+      extracted = extractCleanTextFromEpubElement(root);
+    }
+  } else {
+    let working = html;
+    // Bảo vệ <br> trước khi dọn thẻ tự đóng (ví dụ <span epub:type="pagebreak" />)
+    working = working
+      .replace(/<br\s*\/?>/gi, '{{READER_BR}}')
+      .replace(/<[a-z0-9:-]+\b[^>]*\/\s*>/gi, '');
+
+    // Lặp vài lượt để xử lý trường hợp thẻ lồng nhau
+    for (let pass = 0; pass < 3; pass += 1) {
+      const next = working
+        .replace(HTML_IGNORED_BLOCKS_REGEX, '\n\n')
+        .replace(HTML_IGNORED_ATTR_BLOCKS_REGEX, '\n\n')
+        .replace(HTML_PAGENUM_CLASS_REGEX, (full) => {
+          const textOnly = full.replace(/<[^>]+>/g, '').trim();
+          return textOnly.length <= 24 ? '' : full;
+        })
+        .replace(HTML_SUP_CITATION_REGEX, '');
+      if (next === working) break;
+      working = next;
+    }
+
+    // Trong HTML, xuống dòng/tab bên trong cùng một thẻ inline tương đương khoảng trắng đơn
+    working = working.replace(/[ \t\r\n\f\v]+/g, ' ');
+
+    extracted = working
+      .replace(/\{\{READER_BR\}\}/g, '\n')
+      .replace(/<\/(?:p|div|h[1-6]|li|blockquote|section|article|tr|dd|dt|figcaption|pre)>/gi, '\n\n')
+      .replace(/<(?:p|div|h[1-6]|li|blockquote|section|article|tr|dd|dt|figcaption|pre)\b[^>]*>/gi, '\n\n')
+      .replace(/<[^>]+>/g, '');
+
+    extracted = decodeHtmlEntities(extracted);
+    extracted = extracted
+      .replace(/[ \t\f\v]+/g, ' ')
+      .replace(/ *\n */g, '\n');
+  }
+
+  return normalizeForSpeech(extracted);
+}
+
+const EPUB_BLOCK_TAGS = new Set([
+  'ADDRESS', 'ARTICLE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION',
+  'FIGURE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'LI', 'MAIN',
+  'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TD', 'TH', 'TR', 'UL',
+]);
+
+const EPUB_IGNORED_TAGS = new Set([
+  'ASIDE', 'AUDIO', 'BUTTON', 'CANVAS', 'FOOTER', 'HEAD', 'NAV', 'NOSCRIPT',
+  'SCRIPT', 'STYLE', 'SVG', 'VIDEO',
+]);
+
+export function shouldIgnoreEpubElement(element: Element): boolean {
+  const tagName = element.tagName.toUpperCase();
+  if (EPUB_IGNORED_TAGS.has(tagName)) return true;
+  if (element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true') return true;
+
+  const styleAttr = element.getAttribute('style') || '';
+  if (/\bdisplay\s*:\s*none\b|\bvisibility\s*:\s*hidden\b/i.test(styleAttr)) return true;
+
+  const epubType = (
+    element.getAttribute('epub:type') ||
+    element.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type') ||
+    ''
+  ).toLowerCase();
+  const role = (element.getAttribute('role') || '').toLowerCase();
+
+  if (/\b(pagebreak|toc|noteref)\b/.test(epubType)) return true;
+  if (/\bdoc-(?:pagebreak|toc|noteref)\b/.test(role)) return true;
+
+  const classAndId = `${element.getAttribute('class') || ''} ${element.getAttribute('id') || ''}`;
+  if (
+    /(?:^|[-_\s])(page[-_]?break|page[-_]?num(?:ber)?|pagenum|pageNo|toc[-_]?hidden)(?:$|[-_\s])/i.test(classAndId)
+  ) {
+    const trimmed = (element.textContent || '').trim();
+    if (trimmed.length <= 24) return true;
+  }
+
+  if (tagName === 'SUP') {
+    const trimmed = (element.textContent || '').trim();
+    if (/^[\[(]?(?:\d{1,3}|[*†‡]+)[\])]?$/.test(trimmed)) return true;
+  }
+
+  if (tagName === 'A' && /\b(?:note[-_]?ref|footnote|endnote)\b/i.test(classAndId)) {
+    const trimmed = (element.textContent || '').trim();
+    if (/^[\[(]?(?:\d{1,3}|[*†‡]+)[\])]?$/.test(trimmed)) return true;
+  }
+
+  return false;
+}
+
+export function isEpubBlockTag(tagName: string): boolean {
+  return EPUB_BLOCK_TAGS.has(tagName.toUpperCase());
+}
+
+function extractCleanTextFromEpubElement(root: Element): string {
+  let rawText = '';
+  const appendLineBreaks = (count: number) => {
+    if (!rawText) return;
+    const trailing = rawText.match(/\n*$/)?.[0].length ?? 0;
+    for (let i = trailing; i < count; i += 1) {
+      rawText += '\n';
+    }
+  };
+
+  const visit = (node: Node, insidePre = false): void => {
+    if (node.nodeType === 3) {
+      const value = node.nodeValue || '';
+      rawText += insidePre ? value : value.replace(/[ \t\r\n]+/g, ' ');
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node as Element;
+    if (shouldIgnoreEpubElement(element)) return;
+
+    const tagName = element.tagName.toUpperCase();
+    if (tagName === 'BR') {
+      appendLineBreaks(1);
+      return;
+    }
+
+    const isBlock = isEpubBlockTag(tagName);
+    if (isBlock) appendLineBreaks(2);
+    const nextPre = insidePre || tagName === 'PRE';
+    for (const child of Array.from(element.childNodes)) {
+      visit(child, nextPre);
+    }
+    if (isBlock) appendLineBreaks(2);
+  };
+
+  visit(root, false);
+  return rawText;
+}
+
+export const TextSanitizer = {
+  cleanPdfPages,
+  cleanPdfPagesWithMap,
+  cleanEpubHtml,
+  normalizeForSpeech,
+  normalizeForSpeechWithMap,
+  shouldIgnoreEpubElement,
+  isEpubBlockTag,
+};
