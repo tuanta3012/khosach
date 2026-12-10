@@ -35,6 +35,14 @@ const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
   { value: 'dark', label: 'Tối' },
 ];
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timeoutId = 0;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timeoutId));
+}
+
 function getReaderErrorMessage(error: unknown, format: ReaderFormat): string {
   const detail = error instanceof Error ? error.message : 'Lỗi không xác định.';
   if (format === 'mobi' || format === 'azw3' || format === 'prc' || format === 'azw') {
@@ -63,6 +71,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
   const [location, setLocation] = useState<ReaderLocation>({
     locator: '',
@@ -103,12 +112,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }, 700);
     };
 
+    const updateLoadingStage = (message: string) => {
+      setLoadingMessage(message);
+      console.info(`[Reader] ${message} (${format})`);
+    };
+
     const loadReader = async () => {
       latestLocationRef.current = null;
       setStatus('loading');
       setErrorMessage('');
       setContents([]);
       setLocation({ locator: '', progress: 0 });
+      updateLoadingStage('Đang chuẩn bị mở ebook…');
 
       try {
         if (format === 'unsupported') {
@@ -121,9 +136,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           throw new Error('Chưa có quyền truy cập thư mục ebook. Hãy chọn lại thư mục trong Cài đặt.');
         }
 
-        const cacheResult = await EbookFolderPicker.cacheEbook({
+        updateLoadingStage('Đang sao chép tệp từ thư mục…');
+        const cachePromise = EbookFolderPicker.cacheEbook({
           uri: folderUri,
           relativePath: filePath,
+        });
+        const cacheResult = await withTimeout(
+          cachePromise,
+          90000,
+          'Quá thời gian đọc tệp từ thư mục. Hãy kiểm tra quyền truy cập và thử lại.',
+        ).catch((error: unknown) => {
+          void cachePromise
+            .then((result) => EbookFolderPicker.deleteCachedEbook({ fileName: result.fileName }))
+            .catch((cleanupError: unknown) => {
+              console.error('[Reader] Không thể dọn tệp ebook tạm sau timeout:', cleanupError);
+            });
+          throw error;
         });
         cachedFileName = cacheResult.fileName;
         if (cancelled) {
@@ -135,20 +163,45 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
 
-        const cacheUri = await Filesystem.getUri({
-          path: cacheResult.fileName,
-          directory: Directory.Cache,
-        });
-        const response = await fetch(Capacitor.convertFileSrc(cacheUri.uri));
-        if (!response.ok) {
-          throw new Error(`Không thể đọc tệp tạm (${response.status}).`);
+        updateLoadingStage('Đang nạp dữ liệu tệp…');
+        const cacheUri = await withTimeout(
+          Filesystem.getUri({
+            path: cacheResult.fileName,
+            directory: Directory.Cache,
+          }),
+          15000,
+          'Quá thời gian truy cập tệp tạm trên thiết bị.',
+        );
+        const controller = new AbortController();
+        let response: Response;
+        let source: ArrayBuffer;
+        try {
+          response = await withTimeout(
+            fetch(Capacitor.convertFileSrc(cacheUri.uri), { signal: controller.signal }),
+            90000,
+            'Quá thời gian nạp tệp ebook cục bộ.',
+          );
+          if (!response.ok) {
+            throw new Error(`Không thể đọc tệp tạm (${response.status}).`);
+          }
+          source = await withTimeout(
+            response.arrayBuffer(),
+            90000,
+            'Quá thời gian đọc dữ liệu ebook.',
+          );
+        } finally {
+          controller.abort();
         }
-        const source = await response.arrayBuffer();
         if (cancelled) return;
 
+        updateLoadingStage('Đang khôi phục vị trí đọc…');
         let savedProgress = null;
         try {
-          savedProgress = await loadReaderProgress(fileKey);
+          savedProgress = await withTimeout(
+            loadReaderProgress(fileKey),
+            10000,
+            'Quá thời gian đọc vị trí đã lưu.',
+          );
         } catch (error) {
           console.error('[Reader] Không thể khôi phục vị trí đọc đã lưu:', error);
           setSaveError('Không tải được vị trí cũ; sẽ mở từ đầu.');
@@ -159,14 +212,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         engine = createBookReaderEngine(format, contentElement, canvas, persistLocation);
         engineRef.current = engine;
-        await engine.open(
-          source,
-          savedProgress?.format === format ? savedProgress.locator : null,
+        updateLoadingStage('Đang phân tích nội dung sách…');
+        await withTimeout(
+          engine.open(source, savedProgress?.format === format ? savedProgress.locator : null),
+          90000,
+          'Quá thời gian phân tích ebook. Tệp có thể bị lỗi hoặc quá lớn.',
         );
         if (cancelled) return;
 
         setContents(engine.getContents());
         setStatus('ready');
+        console.info(`[Reader] Đã mở ebook thành công (${format}).`);
       } catch (error) {
         if (cancelled) return;
         engine?.destroy();
@@ -417,7 +473,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {status === 'loading' && (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
           <LoaderCircle className="h-8 w-8 animate-spin text-sky-600" />
-          <p className="text-sm font-semibold">Đang mở ebook…</p>
+          <p className="text-sm font-semibold">{loadingMessage}</p>
           <p className="max-w-sm text-xs text-slate-500">Tệp được đọc cục bộ trên thiết bị.</p>
         </div>
       )}

@@ -89,8 +89,10 @@ class EpubReaderEngine implements BookReaderEngine {
     const book = ePub(source);
     this.book = book;
     await book.ready;
+    if (this.destroyed) return;
     const navigation = await book.loaded.navigation;
     const spine = await book.loaded.spine;
+    if (this.destroyed) return;
     this.spineCount = spine.length;
     this.contents = flattenEpubToc(navigation.toc);
 
@@ -131,6 +133,7 @@ class EpubReaderEngine implements BookReaderEngine {
       this.onLocationChange({ locator: location.start.cfi, progress });
     });
     await rendition.display(savedLocator || undefined);
+    if (this.destroyed) return;
 
     void book.locations.generate(1200)
       .then(() => {
@@ -224,7 +227,12 @@ class PdfReaderEngine implements BookReaderEngine {
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
     this.loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(source) });
-    this.document = await this.loadingTask.promise;
+    const document = await this.loadingTask.promise;
+    if (this.destroyed) {
+      await this.loadingTask.destroy();
+      return;
+    }
+    this.document = document;
     const savedPage = Number(savedLocator);
     this.currentPage = Number.isFinite(savedPage)
       ? Math.min(this.document.numPages, Math.max(1, Math.floor(savedPage)))
@@ -452,20 +460,29 @@ class KindleReaderEngine implements BookReaderEngine {
     });
 
     let firstRelocationTimer = 0;
+    let onFirstRelocation: (() => void) | null = null;
     const firstRelocation = new Promise<void>((resolve, reject) => {
-      const onFirstRelocation = () => {
+      onFirstRelocation = () => {
         window.clearTimeout(firstRelocationTimer);
         resolve();
       };
       view.addEventListener('relocate', onFirstRelocation, { once: true });
       firstRelocationTimer = window.setTimeout(() => {
-        view.removeEventListener('relocate', onFirstRelocation);
+        if (onFirstRelocation) view.removeEventListener('relocate', onFirstRelocation);
         reject(new Error('Tệp ebook không phản hồi hoặc không đúng định dạng.'));
       }, 30000);
     });
 
-    await view.open(new File([source], 'book.mobi'));
-    await firstRelocation;
+    try {
+      await Promise.all([
+        view.open(new File([source], 'book.mobi')),
+        firstRelocation,
+      ]);
+    } catch (error) {
+      window.clearTimeout(firstRelocationTimer);
+      if (onFirstRelocation) view.removeEventListener('relocate', onFirstRelocation);
+      throw error;
+    }
     this.contents = flattenFoliateToc(view.book?.toc || []);
     this.setTheme(this.theme);
     this.setFontSize(this.fontSize);
