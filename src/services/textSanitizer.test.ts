@@ -163,3 +163,79 @@ test('chunkReaderText splits sanitized long text into 2200-3000 char chunks at c
     assert.match(chunk.text, /[.!?\u2026]["”’»\)\]]?$/, 'Non-final chunk should break at complete sentence');
   }
 });
+
+test('cleanEpubHtml strips inline TOC blocks, author/title/publisher metadata and merges chapter headings', () => {
+  const dirtyHtml = `
+    <html>
+      <body>
+        <div class="toc">
+          <h2>Mục lục</h2>
+          <ol>
+            <li><a href="c1.xhtml">Chương 1: Khởi đầu</a></li>
+            <li><a href="c2.xhtml">Chương 2: Biến cố</a></li>
+          </ol>
+        </div>
+        <div class="mucluc">
+          <p>Mục lục phụ</p>
+        </div>
+        <div class="running-header">Thời xa vắng - Lê Lựu</div>
+        <p class="author">Tác giả: Lê Lựu</p>
+        <h2 class="book-title">Thời xa vắng</h2>
+        <div class="publisher">Nhà xuất bản Hội Nhà Văn</div>
+        <h1>Chương 1</h1>
+        <h1>Chương 1: Khởi đầu</h1>
+        <p>Mặt trời vừa ló rạng trên triền đê sông Đáy, sương sớm vẫn còn đọng trên những ngọn cỏ non.</p>
+      </body>
+    </html>
+  `;
+
+  const cleaned = cleanEpubHtml(dirtyHtml);
+
+  assert.equal(cleaned.includes('Mục lục'), false, 'TOC heading and block must be completely stripped');
+  assert.equal(cleaned.includes('Mục lục phụ'), false, 'mucluc block must be stripped');
+  assert.equal(cleaned.includes('Chương 2: Biến cố'), false, 'TOC chapter link must not leak into audio text');
+  assert.equal(cleaned.includes('Lê Lựu'), false, 'Author metadata must be stripped');
+  assert.equal(cleaned.includes('Thời xa vắng'), false, 'Book title metadata must be stripped');
+  assert.equal(cleaned.includes('Hội Nhà Văn'), false, 'Publisher metadata must be stripped');
+
+  // Should deduplicate "Chương 1" and "Chương 1: Khởi đầu" into a single heading
+  assert.match(cleaned, /^Chương 1: Khởi đầu\.\n\n/);
+  assert.equal(
+    cleaned.includes('Mặt trời vừa ló rạng trên triền đê sông Đáy'),
+    true,
+    'Story prose must be cleanly retained',
+  );
+});
+
+test('cleanPdfPages strips entire TOC pages and standalone TOC dotted lines', () => {
+  const pages = [
+    [
+      'MỤC LỤC',
+      'Lời nói đầu .......................................... 5',
+      'Chương 1: Tuổi thơ ................................... 15',
+      'Chương 2: Đi học ..................................... 45',
+      'Chương 3: Ra đi ...................................... 80',
+    ].join('\n'),
+    [
+      'Chương 1',
+      'Tuổi thơ',
+      'Những ký ức đầu đời của tôi gắn liền với dòng sông quê hương.',
+      'Dòng nước mát lành đã nuôi lớn biết bao thế hệ.',
+      '15',
+    ].join('\n'),
+  ];
+
+  const cleaned = cleanPdfPages(pages);
+
+  assert.equal(cleaned.includes('MỤC LỤC'), false, 'PDF TOC page must not be read');
+  assert.equal(cleaned.includes('Lời nói đầu'), false, 'TOC entries must not be read');
+  assert.equal(cleaned.includes('Chương 2: Đi học'), false, 'TOC entries from page 1 must be excluded');
+  assert.equal(cleaned.includes('15'), false, 'Page number must be stripped');
+
+  // "Chương 1" followed by subtitle "Tuổi thơ" should merge into "Chương 1: Tuổi thơ."
+  assert.match(cleaned, /^Chương 1: Tuổi thơ\.\n\n/);
+  assert.equal(
+    cleaned.includes('Những ký ức đầu đời của tôi gắn liền với dòng sông quê hương.'),
+    true,
+  );
+});

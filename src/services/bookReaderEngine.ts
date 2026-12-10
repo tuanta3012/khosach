@@ -5,6 +5,7 @@ import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import {
   cleanPdfPagesWithMap,
   isEpubBlockTag,
+  isPdfTocPage,
   normalizeForSpeechWithMap,
   shouldIgnoreEpubElement,
 } from './textSanitizer';
@@ -964,6 +965,7 @@ class EpubReaderEngine implements BookReaderEngine {
       }
 
       if (!doc) continue;
+      if (this.isTocSection(section, doc)) continue;
       const root = doc.body || doc.querySelector('body') || doc.documentElement;
       if (!root) continue;
 
@@ -1022,6 +1024,7 @@ class EpubReaderEngine implements BookReaderEngine {
         doc = this.resolveSectionDocument(section, loaded);
       }
       if (!doc) continue;
+      if (this.isTocSection(section, doc)) continue;
 
       const root = doc.body || doc.querySelector('body') || doc.documentElement;
       if (!root) continue;
@@ -1051,6 +1054,65 @@ class EpubReaderEngine implements BookReaderEngine {
 
   getContents(): ReaderContentsItem[] {
     return this.contents;
+  }
+
+  private isTocSection(
+    section: { href?: string; properties?: unknown },
+    doc?: Document | null,
+  ): boolean {
+    const href = section.href || '';
+    const navPath = this.book?.packaging?.navPath;
+    const ncxPath = this.book?.packaging?.ncxPath;
+    if (navPath && normalizeEpubPath(href) === normalizeEpubPath(navPath)) return true;
+    if (ncxPath && normalizeEpubPath(href) === normalizeEpubPath(ncxPath)) return true;
+
+    const cleanHref = href.toLowerCase().replace(/[#?].*$/, '');
+    const fileName = cleanHref.split('/').pop() || '';
+    if (/^(?:nav|toc|mucluc|muc[-_]?luc|table[-_]?of[-_]?contents|contents)\b/i.test(fileName)) {
+      return true;
+    }
+
+    const properties = Array.isArray(section.properties)
+      ? section.properties.join(' ')
+      : typeof section.properties === 'string'
+        ? section.properties
+        : '';
+    if (/\b(?:nav|toc)\b/i.test(properties)) return true;
+
+    if (doc) {
+      const title = (doc.title || '').trim().toLowerCase();
+      if (/^(?:mục\s*lục|table\s*of\s*contents|contents|nội\s*dung\s*(?:sách)?)$/i.test(title)) {
+        return true;
+      }
+      const body = doc.body || doc.querySelector('body') || doc.documentElement;
+      if (body) {
+        const tocNav = body.querySelector(
+          'nav[epub\\:type~="toc"], nav[role~="doc-toc"], nav.toc, div.toc, div#toc, div.mucluc',
+        );
+        if (tocNav) {
+          const bodyLen = (body.textContent || '').trim().length;
+          const navLen = (tocNav.textContent || '').trim().length;
+          if (bodyLen > 0 && navLen / bodyLen > 0.6) return true;
+        }
+        const links = body.querySelectorAll('a[href]');
+        if (links.length >= 4) {
+          let linkTextLen = 0;
+          for (const link of Array.from(links)) {
+            linkTextLen += (link.textContent || '').trim().length;
+          }
+          const totalTextLen = (body.textContent || '').trim().length;
+          if (totalTextLen > 0 && linkTextLen / totalTextLen > 0.5) {
+            const firstHeading =
+              body.querySelector('h1, h2, h3, h4, p')?.textContent?.trim().toLowerCase() || '';
+            if (/^(?:mục\s*lục|table\s*of\s*contents|contents|nội\s*dung|danh\s*mục)/i.test(firstHeading)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
   }
 
   private getViewManager(): EpubInternalManager | undefined {
@@ -2019,11 +2081,11 @@ class PdfReaderEngine implements BookReaderEngine {
     const document = this.document;
     if (!document || anchorPage < 1 || anchorPage > document.numPages) return null;
 
-    // Bỏ qua các trang ảnh/trống khi bắt đầu hoặc chuyển sang vùng lân cận
+    // Bỏ qua các trang ảnh/trống hoặc trang Mục lục khi bắt đầu hoặc chuyển sang vùng lân cận
     let firstNonEmptyPage = anchorPage;
     while (firstNonEmptyPage >= 1 && firstNonEmptyPage <= document.numPages) {
       const probe = await this.extractPdfPageRawText(firstNonEmptyPage);
-      if (probe.trim().length > 0) break;
+      if (probe.trim().length > 0 && !isPdfTocPage(probe)) break;
       firstNonEmptyPage += direction;
     }
     if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages) return null;
@@ -2033,12 +2095,18 @@ class PdfReaderEngine implements BookReaderEngine {
     const collectedPages: number[] = [firstNonEmptyPage];
     let roughLength = (await this.extractPdfPageRawText(firstNonEmptyPage)).length;
 
+    let probeOffset = 1;
     while (collectedPages.length < maxPagesPerUnit && roughLength < targetRawChars) {
       const nextPage = direction > 0
-        ? collectedPages[collectedPages.length - 1] + 1
-        : collectedPages[0] - 1;
+        ? collectedPages[collectedPages.length - 1] + probeOffset
+        : collectedPages[0] - probeOffset;
       if (nextPage < 1 || nextPage > document.numPages) break;
       const raw = await this.extractPdfPageRawText(nextPage);
+      if (isPdfTocPage(raw)) {
+        probeOffset += 1;
+        continue;
+      }
+      probeOffset = 1;
       if (direction > 0) {
         collectedPages.push(nextPage);
       } else {

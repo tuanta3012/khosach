@@ -33,8 +33,18 @@ interface MappedState<T> {
 
 const SENTENCE_END_REGEX = /[.!?\u2026:»”"')\]]\s*$/;
 const DIALOGUE_START_REGEX = /^\s*(?:[-–—]\s+|["“«])/;
-const CHAPTER_HEADING_REGEX =
-  /^(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|đoạn|chapter|part|book|section|act|scene)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|đầu|cuối|tiếp(?:\s+theo)?|mở\s*đầu|kết(?:\s+thúc)?)(?:[ \t]*[:.\-–—][ \t]*.*)?|(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu|bạt|cảm\s*ơn|kết)|mở\s*đầu|nhập\s*đề|kết\s*(?:luận|thúc)|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|introduction|afterword)(?:[ \t]*[:.\-–—][ \t]*.*)?)$/i;
+export const CHAPTER_HEADING_REGEX =
+  /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book|act|scene)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|đầu|cuối|tiếp(?:\s+theo)?|mở\s*đầu|kết(?:\s+thúc)?)(?:[ \t]*[:.\-–—][ \t]*.*)?|(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu|bạt|cảm\s*ơn|kết)|mở\s*đầu|nhập\s*đề|kết\s*(?:luận|thúc)|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|introduction|afterword)(?:[ \t]*[:.\-–—][ \t]*.*)?)$/i;
+
+export const TOC_HEADING_REGEX =
+  /^[ \t]*(?:mục\s*lục|table\s*of\s*contents|contents|nội\s*dung\s*(?:sách|chính)?|danh\s*mục\s*(?:chương|nội\s*dung)?|chỉ\s*mục)[ \t]*[:.\-–—]?[ \t]*$/i;
+
+export const TOC_LINE_REGEX =
+  /^[ \t]*(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]|[^\n]{2,80}?)[ \t]*[.·•\-_~]{2,}[ \t]*\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|chapter|part)\s+(?:\d+|[ivxlcdm]+)\b.*?[ \t]{3,}\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]).*?\b(?:trang|page|tr\.?|p\.?)\s*\d{1,5}[ \t]*$)/i;
+
+export const METADATA_LINE_REGEX =
+  /^[ \t]*(?:(?:tác\s*giả|author)\s*[:.\-–—]\s*.{1,60}|(?:nhà\s*xuất\s*bản|nxb|xuất\s*bản\s*bởi|nxb\b)\s*[:.\-–—]?\s*.{1,60}|(?:chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|biên\s*tập\s*viên|trình\s*bày\s*bìa|chế\s*bản|bản\s*quyền\s*thuộc\s*về|in\s*tại|giấy\s*phép\s*xuất\s*bản|isbn\b)\b.*)$/i;
+
 const DECORATIVE_DIVIDER_LINE_REGEX = /^[ \t]*(?:[*•·♦~_=—–\-+◈❖✧✦]{1}[ \t]*){3,}[ \t]*$/;
 const INLINE_DECORATIVE_DIVIDER_REGEX = /[ \t]*(?:\*[ \t]*){3,}[ \t]*|[ \t]*(?:[•·♦❖✧✦][ \t]*){3,}[ \t]*/g;
 const STANDALONE_PAGE_NUMBER_REGEX =
@@ -46,9 +56,11 @@ const SUPERSCRIPT_DIGIT_REGEX = /[\u00B2\u00B3\u00B9\u2070\u2074-\u2079]+/g;
 const HTML_IGNORED_BLOCKS_REGEX =
   /<(nav|aside|footer|script|style|noscript|head|svg|audio|video|canvas|button)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const HTML_IGNORED_ATTR_BLOCKS_REGEX =
-  /<([a-z0-9:-]+)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|epub:type\s*=\s*["'][^"']*(?:pagebreak|toc|noteref)[^"']*["']|role\s*=\s*["'](?:doc-pagebreak|doc-toc|doc-noteref)["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
+  /<([a-z0-9:-]+)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|epub:type\s*=\s*["'][^"']*(?:pagebreak|toc|noteref|landmarks|lot|loi)[^"']*["']|role\s*=\s*["'](?:doc-pagebreak|doc-toc|doc-noteref|doc-biblioentry|navigation)["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
 const HTML_SUP_CITATION_REGEX =
   /<sup\b[^>]*>\s*(?:<a\b[^>]*>)?\s*(?:[\[(]?\d{1,3}[\])]?|[*†‡]+)\s*(?:<\/a>)?\s*<\/sup>/gi;
+const HTML_TOC_AND_META_CLASS_REGEX =
+  /<(section|article|header|div|p|span|ol|ul|li|h[1-6]|a)\b[^>]*(?:class|id)\s*=\s*["'][^"']*\b(?:toc|table[-_]?of[-_]?contents|tableofcontents|mucluc|muc[-_]?luc|catalogue?|running[-_]?(?:head|header)|page[-_]?(?:head|header|footer)|book[-_]?(?:author|title|info|meta)|booktitle|doc[-_]?(?:author|title)|author|tac[-_]?gia|tacgia|publisher(?:[-_]?(?:info|name))?|publishing(?:[-_]?(?:info|house))?|nxb|copyright(?:[-_]?(?:info))?|isbn|page[-_]?break|page[-_]?num(?:ber)?|pagenum|pageNo)\b[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi;
 const HTML_PAGENUM_CLASS_REGEX =
   /<(span|div|p|a)\b[^>]*(?:class|id)\s*=\s*["'][^"']*\b(?:page[-_]?break|page[-_]?num(?:ber)?|pagenum|pageNo|toc[-_]?hidden)\b[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi;
 
@@ -88,11 +100,43 @@ function decodeHtmlEntities(input: string): string {
   });
 }
 
-function isChapterHeadingLine(line: string): boolean {
+export function isChapterHeadingLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed || trimmed.length > 120) return false;
   if (/[,;]$/.test(trimmed)) return false;
   return CHAPTER_HEADING_REGEX.test(trimmed);
+}
+
+export function isTocLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return TOC_HEADING_REGEX.test(trimmed) || TOC_LINE_REGEX.test(trimmed);
+}
+
+export function isPdfTocPage(text: string): boolean {
+  const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
+  const lines = rawLines.map((l) => l.trim()).filter((l) => l.length > 0);
+  if (lines.length === 0) return false;
+
+  let hasTocTitle = false;
+  let tocLineCount = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (TOC_HEADING_REGEX.test(line)) {
+      hasTocTitle = true;
+      continue;
+    }
+    if (TOC_LINE_REGEX.test(line)) {
+      tocLineCount += 1;
+    }
+  }
+
+  if (hasTocTitle && (tocLineCount >= 1 || lines.length <= 15)) return true;
+  if (tocLineCount >= 3) return true;
+  if (lines.length >= 4 && tocLineCount / lines.length >= 0.35) return true;
+
+  return false;
 }
 
 function isDialogueLine(line: string): boolean {
@@ -246,9 +290,21 @@ export function normalizeForSpeechWithMap<T>(
   );
   state = applyMappedReplacement(state, INLINE_DECORATIVE_DIVIDER_REGEX, () => '\n\n');
 
-  // 5. Chuẩn hóa gạch đầu dòng hội thoại & khoảng trắng từng dòng
+  // 4b. Loại bỏ các dòng Mục lục (TOC), danh sách trang chấm chấm và masthead xuất bản/tác giả rác
   state = normalizeMappedLines(state.text, state.points, (lines) => {
-    const result: Array<{ text: string; points: Array<T | null> }> = [];
+    return lines.filter((line) => {
+      const trimmed = line.text.trim();
+      if (!trimmed) return true;
+      if (TOC_HEADING_REGEX.test(trimmed)) return false;
+      if (TOC_LINE_REGEX.test(trimmed)) return false;
+      if (METADATA_LINE_REGEX.test(trimmed)) return false;
+      return true;
+    });
+  });
+
+  // 5. Chuẩn hóa gạch đầu dòng hội thoại, làm sạch khoảng trắng và hợp nhất/chuẩn hóa tiêu đề chương
+  state = normalizeMappedLines(state.text, state.points, (lines) => {
+    const cleanedLines: Array<{ text: string; points: Array<T | null> }> = [];
     for (let i = 0; i < lines.length; i += 1) {
       let lineState: MappedState<T> = { text: lines[i].text, points: lines[i].points };
       // Trim đầu và cuối dòng
@@ -260,15 +316,73 @@ export function normalizeForSpeechWithMap<T>(
       // Chuẩn hóa gạch đầu dòng hội thoại (- , – )
       lineState = applyMappedReplacement(lineState, /^(--|[—−])[ \t]*(?=\S)/g, () => '– ');
       lineState = applyMappedReplacement(lineState, /^([-–])[ \t]*(?=\S)/g, (_all, dash: string) => `${dash} `);
+      cleanedLines.push(lineState);
+    }
 
-      if (isChapterHeadingLine(lineState.text)) {
-        const trimmedHeading = lineState.text.replace(/[:\s]+$/, '').trim();
-        const needsPeriod = trimmedHeading.length > 0 && !/[.!?\u2026]$/.test(trimmedHeading);
+    const result: Array<{ text: string; points: Array<T | null> }> = [];
+
+    for (let i = 0; i < cleanedLines.length; i += 1) {
+      const current = cleanedLines[i];
+      const trimmed = current.text.trim();
+      if (!trimmed) {
+        result.push(current);
+        continue;
+      }
+
+      if (isChapterHeadingLine(trimmed)) {
+        // Kiểm tra xem dòng kế tiếp có phải là cùng 1 tiêu đề bị lặp hoặc là tiêu đề phụ của chương này
+        let nextNonEmptyIndex = i + 1;
+        while (nextNonEmptyIndex < cleanedLines.length && cleanedLines[nextNonEmptyIndex].text.trim() === '') {
+          nextNonEmptyIndex += 1;
+        }
+
+        if (nextNonEmptyIndex < cleanedLines.length) {
+          const nextTrimmed = cleanedLines[nextNonEmptyIndex].text.trim();
+          const normalizedCurr = trimmed.toLowerCase().replace(/[:.\-–—\s]+$/, '');
+          const normalizedNext = nextTrimmed.toLowerCase();
+
+          // Trường hợp 1: Dòng sau lặp lại tiêu đề dòng trước (vd: "Chương 1" rồi "Chương 1: Làng quê")
+          if (
+            normalizedNext.startsWith(normalizedCurr) &&
+            normalizedNext.length > normalizedCurr.length &&
+            isChapterHeadingLine(nextTrimmed)
+          ) {
+            continue; // Bỏ qua dòng hiện tại, để dòng sau đại diện
+          }
+
+          // Trường hợp 2: Dòng trước là "Chương 1", dòng sau là tiêu đề phụ "Làng quê"
+          const isNextSubtitle =
+            !isChapterHeadingLine(nextTrimmed) &&
+            !isDialogueLine(nextTrimmed) &&
+            !isDecorativeLine(nextTrimmed) &&
+            nextTrimmed.length > 0 &&
+            nextTrimmed.length <= 60 &&
+            !SENTENCE_END_REGEX.test(nextTrimmed);
+
+          if (isNextSubtitle) {
+            const combinedText = `${trimmed.replace(/[:.\-–—\s]+$/, '')}: ${nextTrimmed.replace(/[:.\-–—\s]+$/, '')}.`;
+            const combinedPoints = [...current.points, ...cleanedLines[nextNonEmptyIndex].points];
+            const anchor = combinedPoints.find((p) => p !== null && p !== undefined) ?? null;
+            while (combinedPoints.length < combinedText.length) combinedPoints.push(anchor);
+
+            if (result.length > 0 && result[result.length - 1].text !== '') {
+              result.push({ text: '', points: [] });
+            }
+            result.push({ text: combinedText, points: combinedPoints.slice(0, combinedText.length) });
+            result.push({ text: '', points: [] });
+
+            i = nextNonEmptyIndex; // Đã gộp dòng kế tiếp
+            continue;
+          }
+        }
+
+        const trimmedHeading = trimmed.replace(/[:\s]+$/, '');
+        const needsPeriod = !/[.!?\u2026]$/.test(trimmedHeading);
         const finalHeading = needsPeriod ? `${trimmedHeading}.` : trimmedHeading;
-        const anchor = lineState.points.find((p) => p !== null && p !== undefined) ??
-          lineState.points[0] ??
+        const anchor = current.points.find((p) => p !== null && p !== undefined) ??
+          current.points[0] ??
           null;
-        const headingPoints = lineState.points.slice(0, trimmedHeading.length);
+        const headingPoints = current.points.slice(0, trimmedHeading.length);
         while (headingPoints.length < finalHeading.length) {
           headingPoints.push(anchor);
         }
@@ -277,11 +391,11 @@ export function normalizeForSpeechWithMap<T>(
           result.push({ text: '', points: [] });
         }
         result.push({ text: finalHeading, points: headingPoints });
-        if (i + 1 < lines.length && lines[i + 1].text.trim() !== '') {
+        if (i + 1 < cleanedLines.length && cleanedLines[i + 1].text.trim() !== '') {
           result.push({ text: '', points: [] });
         }
       } else {
-        result.push(lineState);
+        result.push(current);
       }
     }
     return result;
@@ -375,12 +489,21 @@ export function cleanPdfPagesWithMap(
 
   for (let p = emitStart; p <= emitEnd; p += 1) {
     const page = parsedPages[p];
+    if (isPdfTocPage(page.rawLines.join('\n'))) {
+      removedHeadersFooters += page.rawLines.length;
+      continue;
+    }
     const keptLines: string[] = [];
 
     for (let lineIdx = 0; lineIdx < page.rawLines.length; lineIdx += 1) {
       const line = page.rawLines[lineIdx];
       const trimmed = line.trim();
       const isEdge = page.topIndices.has(lineIdx) || page.bottomIndices.has(lineIdx);
+
+      if (trimmed && (isTocLine(trimmed) || METADATA_LINE_REGEX.test(trimmed))) {
+        removedHeadersFooters += 1;
+        continue;
+      }
 
       if (trimmed && isEdge) {
         if (STANDALONE_PAGE_NUMBER_REGEX.test(trimmed)) {
@@ -463,6 +586,39 @@ export function cleanPdfPagesWithMap(
       continue;
     }
 
+    // Kiểm tra trường hợp tiêu đề chương + phụ đề hoặc lặp lại trong PDF (vd: dòng 1 "Chương 1", dòng 2 "Tuổi thơ")
+    if (isChapterHeadingLine(prevLine)) {
+      const normalizedCurr = prevLine.toLowerCase().replace(/[:.\-–—\s]+$/, '');
+      const normalizedNext = nextLine.toLowerCase().replace(/[:.\-–—\s]+$/, '');
+      if (normalizedNext.startsWith(normalizedCurr) && isChapterHeadingLine(nextLine)) {
+        const cutLen = prevLine.length;
+        joinedText = joinedText.slice(0, joinedText.length - cutLen);
+        for (let k = 0; k < cutLen; k += 1) joinedPageMap.pop();
+        appendChars(nextLine, entry.pageNumber);
+        lastNonBlankText = nextLine;
+        lastNonBlankHadBlankAfter = false;
+        continue;
+      }
+
+      const prevHasSubtitle = /[:.\-–—]/.test(prevLine.replace(/^[^\s:]+/, ''));
+      const isNextSubtitle =
+        !prevHasSubtitle &&
+        !isChapterHeadingLine(nextLine) &&
+        !isDialogueLine(nextLine) &&
+        !isDecorativeLine(nextLine) &&
+        nextLine.length > 0 &&
+        nextLine.length <= 60 &&
+        !SENTENCE_END_REGEX.test(nextLine);
+
+      if (isNextSubtitle) {
+        appendChars(': ', entry.pageNumber);
+        appendChars(nextLine, entry.pageNumber);
+        lastNonBlankText = `${prevLine.replace(/[:.\-–—\s]+$/, '')}: ${nextLine}`;
+        lastNonBlankHadBlankAfter = false;
+        continue;
+      }
+    }
+
     const shouldKeepLineBreak =
       lastNonBlankHadBlankAfter ||
       SENTENCE_END_REGEX.test(prevLine) ||
@@ -525,10 +681,8 @@ export function cleanEpubHtml(html: string): string {
       const next = working
         .replace(HTML_IGNORED_BLOCKS_REGEX, '\n\n')
         .replace(HTML_IGNORED_ATTR_BLOCKS_REGEX, '\n\n')
-        .replace(HTML_PAGENUM_CLASS_REGEX, (full) => {
-          const textOnly = full.replace(/<[^>]+>/g, '').trim();
-          return textOnly.length <= 24 ? '' : full;
-        })
+        .replace(HTML_TOC_AND_META_CLASS_REGEX, '\n\n')
+        .replace(HTML_PAGENUM_CLASS_REGEX, '')
         .replace(HTML_SUP_CITATION_REGEX, '');
       if (next === working) break;
       working = next;
@@ -578,15 +732,44 @@ export function shouldIgnoreEpubElement(element: Element): boolean {
   ).toLowerCase();
   const role = (element.getAttribute('role') || '').toLowerCase();
 
-  if (/\b(pagebreak|toc|noteref)\b/.test(epubType)) return true;
-  if (/\bdoc-(?:pagebreak|toc|noteref)\b/.test(role)) return true;
+  // Bỏ qua các loại cấu trúc điều hướng hoặc không thuộc mạch truyện chính
+  if (/\b(pagebreak|toc|noteref|landmarks|lot|loi|colophon)\b/.test(epubType)) return true;
+  if (/\bdoc-(?:pagebreak|toc|noteref|biblioentry)\b|navigation/.test(role)) return true;
 
   const classAndId = `${element.getAttribute('class') || ''} ${element.getAttribute('id') || ''}`;
+
+  // 1. Toàn bộ khối Mục lục (TOC / mucluc) inline
+  if (
+    /\b(?:toc|table[-_]?of[-_]?contents|tableofcontents|mucluc|muc[-_]?luc|catalogue?|nav[-_]?toc|index[-_]?toc)\b/i.test(
+      classAndId,
+    )
+  ) {
+    return true;
+  }
+
+  // 2. Dòng đầu/chân trang chạy (Running Header, Running Head, Page Header)
+  if (
+    /\b(?:running[-_]?(?:head|header)|page[-_]?(?:head|header|footer)|header[-_]?bar|top[-_]?bar)\b/i.test(
+      classAndId,
+    )
+  ) {
+    return true;
+  }
+
+  // 3. Đánh dấu ngắt trang hoặc số trang in chèn trong sách
   if (
     /(?:^|[-_\s])(page[-_]?break|page[-_]?num(?:ber)?|pagenum|pageNo|toc[-_]?hidden)(?:$|[-_\s])/i.test(classAndId)
   ) {
-    const trimmed = (element.textContent || '').trim();
-    if (trimmed.length <= 24) return true;
+    return true;
+  }
+
+  // 4. Khối metadata đầu chương: tên tác giả, tên sách, nhà xuất bản, bản quyền
+  if (
+    /\b(?:doc[-_]?(?:author|title)|book[-_]?(?:author|title|info|meta)|booktitle|author|tac[-_]?gia|tacgia|publisher(?:[-_]?(?:info|name))?|publishing(?:[-_]?(?:info|house))?|nxb|copyright(?:[-_]?(?:info))?|isbn)\b/i.test(
+      classAndId,
+    )
+  ) {
+    return true;
   }
 
   if (tagName === 'SUP') {
@@ -653,4 +836,10 @@ export const TextSanitizer = {
   normalizeForSpeechWithMap,
   shouldIgnoreEpubElement,
   isEpubBlockTag,
+  isTocLine,
+  isPdfTocPage,
+  isChapterHeadingLine,
+  TOC_HEADING_REGEX,
+  TOC_LINE_REGEX,
+  METADATA_LINE_REGEX,
 };
