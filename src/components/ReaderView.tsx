@@ -10,9 +10,13 @@ import {
   LoaderCircle,
   Minus,
   Moon,
+  Pause,
   Plus,
+  Play,
   RotateCcw,
   Sun,
+  Volume2,
+  X,
 } from 'lucide-react';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import {
@@ -22,10 +26,25 @@ import {
   type ReaderContentsItem,
   type ReaderFormat,
   type ReaderLocation,
+  type ReaderTextUnit,
   type ReaderTapAction,
   type ReaderTheme,
 } from '../services/bookReaderEngine';
-import { loadReaderProgress, saveReaderProgress } from '../utils/readerProgressStorage';
+import {
+  loadReaderProgress,
+  saveReaderProgress,
+  type ReaderProgress,
+} from '../utils/readerProgressStorage';
+import {
+  READER_TTS_VOICES,
+  chunkReaderText,
+  generateReaderTtsAudio,
+  loadReaderTtsSettings,
+  saveReaderTtsSettings,
+  type ReaderTtsSettings,
+} from '../services/readerTtsService';
+import type { ReaderTextChunk } from '../services/readerTextChunker';
+import { log } from '../utils/logger';
 
 interface ReaderViewProps {
   title: string;
@@ -39,6 +58,23 @@ const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
   { value: 'sepia', label: 'Sepia' },
   { value: 'dark', label: 'Tối' },
 ];
+
+type TtsPlayerStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'error' | 'finished';
+
+interface PreparedReaderChunk extends ReaderTextChunk {
+  unitId: string;
+  locator: string;
+  progress: number;
+  current?: number;
+  total?: number;
+  resumeOffset: number;
+}
+
+interface PreparedReaderUnit {
+  source: ReaderTextUnit;
+  chunks: PreparedReaderChunk[];
+  firstChunkIndex: number;
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timeoutId = 0;
@@ -82,6 +118,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
+  const speechAbortRef = useRef<AbortController | null>(null);
+  const speechAudioRef = useRef<HTMLAudioElement | null>(null);
+  const speechAudioUrlRef = useRef<string | null>(null);
+  const ttsPositionRef = useRef<ReaderProgress['tts'] | null>(null);
+  const ttsUnitsRef = useRef<PreparedReaderUnit[]>([]);
+  const ttsCursorRef = useRef({ unitIndex: 0, chunkIndex: 0 });
+  const ttsNavigationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const prefetchedAudioRef = useRef<{
+    key: string;
+    promise: ReturnType<typeof generateReaderTtsAudio>;
+  } | null>(null);
+  const ttsPlayerStatusRef = useRef<TtsPlayerStatus>('idle');
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
@@ -98,6 +146,62 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [saveError, setSaveError] = useState('');
   const [retryIndex, setRetryIndex] = useState(0);
+  const [ttsSettings, setTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
+  const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
+  const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
+  const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
+  const [ttsChunkLabel, setTtsChunkLabel] = useState('');
+
+  const updateTtsPlayerState = (nextStatus: TtsPlayerStatus, message: string) => {
+    const previousStatus = ttsPlayerStatusRef.current;
+    ttsPlayerStatusRef.current = nextStatus;
+    setTtsPlayerStatus(nextStatus);
+    setTtsPlayerMessage(message);
+    if (previousStatus !== nextStatus || message) {
+      log.tts('player.state', {
+        from: previousStatus,
+        to: nextStatus,
+        message,
+        format,
+        locator: latestLocationRef.current?.locator || undefined,
+      });
+    }
+  };
+
+  const clearTtsAudio = () => {
+    speechAudioRef.current?.pause();
+    if (speechAudioRef.current) {
+      speechAudioRef.current.removeAttribute('src');
+      speechAudioRef.current.load();
+    }
+    speechAudioRef.current = null;
+    if (speechAudioUrlRef.current) {
+      URL.revokeObjectURL(speechAudioUrlRef.current);
+      speechAudioUrlRef.current = null;
+    }
+  };
+
+  const cancelTtsSession = (clearCursor: boolean, status: TtsPlayerStatus, message: string) => {
+    if (speechAbortRef.current || ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
+      log.tts('player.session.cancel', {
+        clearCursor,
+        status,
+        format,
+        locator: latestLocationRef.current?.locator || undefined,
+      });
+    }
+    speechAbortRef.current?.abort();
+    speechAbortRef.current = null;
+    clearTtsAudio();
+    prefetchedAudioRef.current = null;
+    if (clearCursor) {
+      ttsPositionRef.current = null;
+      ttsUnitsRef.current = [];
+      ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+      setTtsChunkLabel('');
+    }
+    updateTtsPlayerState(status, message);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -116,6 +220,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
         const startedAt = Date.now();
+        const tts = ttsPositionRef.current;
         console.info(`[Reader][${attemptId}] phase=progress.save event=start`);
         void saveReaderProgress({
           fileKey,
@@ -123,6 +228,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           locator: nextLocation.locator,
           progress: nextLocation.progress,
           updatedAt: Date.now(),
+          ...(tts ? { tts } : {}),
         }).then(() => {
           console.info(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
         }).catch(reportSaveError);
@@ -133,6 +239,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       latestLocationRef.current = nextLocation;
       setLocation(nextLocation);
       setSaveError('');
+      log.tts('reader.location.changed', {
+        format,
+        locator: nextLocation.locator,
+        progress: nextLocation.progress,
+        page: nextLocation.current,
+        total: nextLocation.total,
+        hasTtsCursor: Boolean(ttsPositionRef.current),
+      });
       if (!positionRestoreSettled) {
         pendingLocation = nextLocation;
         return;
@@ -169,6 +283,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const loadReader = async () => {
       userInteractedRef.current = false;
       latestLocationRef.current = null;
+      ttsPositionRef.current = null;
+      ttsUnitsRef.current = [];
       setStatus('loading');
       setErrorMessage('');
       setContents([]);
@@ -276,12 +392,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           canvas,
           persistLocation,
           (action: ReaderTapAction) => {
+            log.tts('reader.tap-navigation', { format, action });
             if (action === 'toggle-controls') {
               setControlsVisible((visible) => !visible);
               return;
             }
             const currentEngine = engineRef.current;
             if (!currentEngine) return;
+            cancelTtsSession(true, 'idle', '');
             userInteractedRef.current = true;
             const navigation = action === 'previous'
               ? currentEngine.previous()
@@ -321,6 +439,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 20000,
                 'Quá thời gian khôi phục vị trí đọc.',
               );
+              ttsPositionRef.current =
+                savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
+              log.tts('reader.progress.restored', {
+                format,
+                locator: savedProgress.locator,
+                progress: savedProgress.progress,
+                hasTtsCursor: Boolean(ttsPositionRef.current),
+                ttsOffset: ttsPositionRef.current?.offset,
+              });
             } catch (error) {
               console.error(`[Reader][${attemptId}] phase=progress.restore fallback=current-position`, error);
               setSaveError('Không thể khôi phục vị trí cũ; tiếp tục tại vị trí hiện tại.');
@@ -371,6 +498,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             locator: latestLocationRef.current.locator,
             progress: latestLocationRef.current.progress,
             updatedAt: Date.now(),
+            ...(ttsPositionRef.current ? { tts: ttsPositionRef.current } : {}),
           }).catch(reportSaveError);
         }
       }
@@ -387,11 +515,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     if (status !== 'ready') return;
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setTheme(theme);
-    engine.setFontSize(format === 'pdf' ? pdfZoom : fontSize);
-  }, [fontSize, format, pdfZoom, status, theme]);
+    engineRef.current?.setTheme(theme);
+  }, [status, theme]);
+
+  useEffect(() => {
+    if (status !== 'ready') return;
+    engineRef.current?.setFontSize(format === 'pdf' ? pdfZoom : fontSize);
+  }, [fontSize, format, pdfZoom, status]);
 
   useEffect(() => {
     const contentElement = contentRef.current;
@@ -406,6 +536,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const runEngineAction = async (action: (engine: BookReaderEngine) => Promise<void>) => {
     const engine = engineRef.current;
     if (!engine) return;
+    log.tts('reader.manual-navigation', {
+      format,
+      fromLocator: latestLocationRef.current?.locator || undefined,
+    });
+    cancelTtsSession(true, 'idle', '');
     userInteractedRef.current = true;
     try {
       await action(engine);
@@ -425,6 +560,492 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     const nextSize = Math.min(30, Math.max(12, fontSize + direction * 2));
     setFontSize(nextSize);
+  };
+
+  const prepareReaderUnit = async (
+    source: ReaderTextUnit,
+    startOffset = source.startOffset,
+  ): Promise<PreparedReaderUnit> => {
+    if (startOffset >= source.text.length) {
+      log.tts('reader.unit.empty-from-position', {
+        format,
+        sourceId: source.id,
+        textCharacters: source.text.length,
+        startOffset,
+      });
+      return { source, chunks: [], firstChunkIndex: 0 };
+    }
+    const textChunks = chunkReaderText(source.text);
+    let firstChunkIndex = textChunks.findIndex((chunk) => chunk.endOffset > startOffset);
+    if (firstChunkIndex < 0 && textChunks.length) firstChunkIndex = textChunks.length - 1;
+    if (firstChunkIndex > 0 || (firstChunkIndex === 0 && startOffset > textChunks[0].startOffset)) {
+      const currentChunk = textChunks[firstChunkIndex];
+      textChunks[firstChunkIndex] = {
+        ...currentChunk,
+        text: source.text.slice(startOffset, currentChunk.endOffset),
+        startOffset,
+      };
+    }
+    const chunks = await Promise.all(textChunks.map(async (chunk) => {
+      const position = await source.positionAtOffset(chunk.startOffset);
+      return {
+        ...chunk,
+        unitId: source.id,
+        locator: position.locator,
+        progress: position.progress,
+        current: position.current,
+        total: position.total,
+        resumeOffset: format === 'pdf' ? chunk.startOffset : 0,
+      };
+    }));
+    log.tts('reader.unit.prepared', {
+      format,
+      sourceId: source.id,
+      textCharacters: source.text.length,
+      startOffset,
+      chunkCount: chunks.length,
+      chunkLengths: chunks.map((chunk) => chunk.text.length),
+    });
+    return { source, chunks, firstChunkIndex: Math.max(0, firstChunkIndex) };
+  };
+
+  const ensureAdjacentUnit = async (
+    unitIndex: number,
+    direction: -1 | 1,
+  ): Promise<{ unit: PreparedReaderUnit; index: number } | null> => {
+    const units = ttsUnitsRef.current;
+    if (direction > 0) {
+      if (units[unitIndex + 1]) return { unit: units[unitIndex + 1], index: unitIndex + 1 };
+      const current = units[unitIndex];
+      if (!current || unitIndex !== units.length - 1) return null;
+      const source = await engineRef.current?.getAdjacentTextUnit(current.source.id, 1);
+      if (!source) return null;
+      const next = await prepareReaderUnit(source);
+      if (!next.chunks.length) return null;
+      units.push(next);
+      return { unit: next, index: units.length - 1 };
+    }
+
+    if (unitIndex > 0 && units[unitIndex - 1]) {
+      return { unit: units[unitIndex - 1], index: unitIndex - 1 };
+    }
+    const current = units[unitIndex];
+    if (!current || unitIndex !== 0) return null;
+    const source = await engineRef.current?.getAdjacentTextUnit(current.source.id, -1);
+    if (!source) return null;
+    const previous = await prepareReaderUnit(source);
+    if (!previous.chunks.length) return null;
+    units.unshift(previous);
+    ttsCursorRef.current = {
+      ...ttsCursorRef.current,
+      unitIndex: ttsCursorRef.current.unitIndex + 1,
+    };
+    return { unit: previous, index: 0 };
+  };
+
+  const getAdjacentChunk = async (
+    cursor: { unitIndex: number; chunkIndex: number },
+    direction: -1 | 1,
+  ): Promise<{ chunk: PreparedReaderChunk; cursor: { unitIndex: number; chunkIndex: number } } | null> => {
+    const unit = ttsUnitsRef.current[cursor.unitIndex];
+    if (!unit) return null;
+    const sameUnitIndex = cursor.chunkIndex + direction;
+    if (sameUnitIndex >= 0 && sameUnitIndex < unit.chunks.length) {
+      return {
+        chunk: unit.chunks[sameUnitIndex],
+        cursor: { unitIndex: cursor.unitIndex, chunkIndex: sameUnitIndex },
+      };
+    }
+    const adjacent = await ensureAdjacentUnit(cursor.unitIndex, direction);
+    if (!adjacent) return null;
+    const chunkIndex = direction > 0 ? 0 : adjacent.unit.chunks.length - 1;
+    return {
+      chunk: adjacent.unit.chunks[chunkIndex],
+      cursor: { unitIndex: adjacent.index, chunkIndex },
+    };
+  };
+
+  const getAudioKey = (chunk: PreparedReaderChunk) =>
+    `${chunk.unitId}:${chunk.startOffset}:${JSON.stringify(ttsSettings)}`;
+
+  const getChunkAudio = (
+    chunk: PreparedReaderChunk,
+    signal: AbortSignal,
+  ): ReturnType<typeof generateReaderTtsAudio> => {
+    const key = getAudioKey(chunk);
+    if (prefetchedAudioRef.current?.key === key) {
+      const prefetched = prefetchedAudioRef.current.promise;
+      prefetchedAudioRef.current = null;
+      return prefetched;
+    }
+    return generateReaderTtsAudio(chunk.text, ttsSettings, signal);
+  };
+
+  const saveTtsPosition = async (chunk: PreparedReaderChunk) => {
+    const nextPosition = { locator: chunk.locator, progress: chunk.progress, current: chunk.current, total: chunk.total };
+    const tts = { locator: chunk.locator, offset: chunk.resumeOffset };
+    ttsPositionRef.current = tts;
+    latestLocationRef.current = nextPosition;
+    setLocation(nextPosition);
+    log.tts('reader.position.sync.start', {
+      format,
+      locator: chunk.locator,
+      progress: chunk.progress,
+      offset: chunk.resumeOffset,
+    });
+    const isCurrentPosition = () =>
+      ttsPositionRef.current?.locator === tts.locator &&
+      ttsPositionRef.current.offset === tts.offset;
+    const operation = ttsNavigationQueueRef.current.catch(() => undefined).then(async () => {
+      if (!isCurrentPosition()) return;
+      const engine = engineRef.current;
+      if (engine) await engine.goTo(chunk.locator);
+      if (!isCurrentPosition()) return;
+      try {
+        await saveReaderProgress({
+          fileKey,
+          format,
+          locator: chunk.locator,
+          progress: chunk.progress,
+          updatedAt: Date.now(),
+          tts,
+        });
+        log.tts('reader.position.sync.success', {
+          format,
+          locator: chunk.locator,
+          offset: chunk.resumeOffset,
+        });
+      } catch (error) {
+        console.error('[Reader TTS] Không thể lưu vị trí nghe:', error);
+        log.tts('reader.position.sync.failure', {
+          format,
+          locator: chunk.locator,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        setSaveError('Không lưu được vị trí nghe sách.');
+      }
+    });
+    ttsNavigationQueueRef.current = operation;
+    await operation;
+  };
+
+  const playReaderAudio = (audioBlob: Blob, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) return Promise.reject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
+    const audioUrl = URL.createObjectURL(audioBlob);
+    speechAudioUrlRef.current = audioUrl;
+    const audio = new Audio(audioUrl);
+    speechAudioRef.current = audio;
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        audio.removeEventListener('ended', handleEnded);
+        audio.removeEventListener('error', handleError);
+        signal.removeEventListener('abort', handleAbort);
+        if (speechAudioRef.current === audio) speechAudioRef.current = null;
+        if (speechAudioUrlRef.current === audioUrl) {
+          URL.revokeObjectURL(audioUrl);
+          speechAudioUrlRef.current = null;
+        }
+      };
+      const handleEnded = () => {
+        log.tts('audio.playback.ended', { format, audioBytes: audioBlob.size });
+        cleanup();
+        resolve();
+      };
+      const handleError = () => {
+        log.tts('audio.playback.error', {
+          format,
+          audioBytes: audioBlob.size,
+          audioErrorCode: audio.error?.code || null,
+        });
+        cleanup();
+        reject(new Error('Không phát được âm thanh Gemini TTS trên thiết bị.'));
+      };
+      const handleAbort = () => {
+        log.tts('audio.playback.aborted', { format, audioBytes: audioBlob.size });
+        audio.pause();
+        cleanup();
+        reject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
+      };
+      audio.addEventListener('ended', handleEnded, { once: true });
+      audio.addEventListener('error', handleError, { once: true });
+      signal.addEventListener('abort', handleAbort, { once: true });
+      log.tts('audio.playback.start', {
+        format,
+        audioBytes: audioBlob.size,
+        mimeType: audioBlob.type,
+      });
+      void audio.play().catch((error: unknown) => {
+        log.tts('audio.playback.start-failure', {
+          format,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        cleanup();
+        reject(error);
+      });
+    });
+  };
+
+  const runTtsPlaylist = async (controller: AbortController) => {
+    let cursor = { ...ttsCursorRef.current };
+    try {
+      while (!controller.signal.aborted) {
+        const unit = ttsUnitsRef.current[cursor.unitIndex];
+        const chunk = unit?.chunks[cursor.chunkIndex];
+        if (!chunk) {
+          updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
+          return;
+        }
+        ttsCursorRef.current = cursor;
+        setTtsChunkLabel(`Đoạn ${cursor.chunkIndex + 1}/${unit.chunks.length}`);
+        log.tts('playlist.chunk.start', {
+          format,
+          sourceId: unit.source.id,
+          chunkIndex: cursor.chunkIndex,
+          chunkCount: unit.chunks.length,
+          textCharacters: chunk.text.length,
+          locator: chunk.locator,
+          offset: chunk.resumeOffset,
+        });
+        updateTtsPlayerState('loading', 'Đang tải âm thanh…');
+        await saveTtsPosition(chunk);
+        const audio = await getChunkAudio(chunk, controller.signal);
+        if (controller.signal.aborted) return;
+
+        const nextChunkPromise = getAdjacentChunk(cursor, 1).then((next) => {
+          if (!next || controller.signal.aborted) return next;
+          const key = getAudioKey(next.chunk);
+          const promise = generateReaderTtsAudio(next.chunk.text, ttsSettings, controller.signal);
+          prefetchedAudioRef.current = { key, promise };
+          log.tts('playlist.prefetch.start', {
+            sourceId: ttsUnitsRef.current[next.cursor.unitIndex]?.source.id,
+            chunkIndex: next.cursor.chunkIndex,
+            textCharacters: next.chunk.text.length,
+          });
+          void promise.catch((error: unknown) => {
+            if (!controller.signal.aborted) {
+              log.tts('playlist.prefetch.failure', {
+                sourceId: ttsUnitsRef.current[next.cursor.unitIndex]?.source.id,
+                chunkIndex: next.cursor.chunkIndex,
+                message: error instanceof Error ? error.message : String(error),
+              });
+              console.warn('[Reader TTS] Nạp trước đoạn kế tiếp thất bại:', error);
+            }
+          });
+          return next;
+        });
+        void nextChunkPromise.catch(() => undefined);
+        updateTtsPlayerState('playing', audio.cached
+          ? 'Đang phát (đã dùng cache cục bộ).'
+          : `Đang phát · ${audio.model}`);
+        await playReaderAudio(audio.blob, controller.signal);
+        if (controller.signal.aborted) return;
+        const next = await nextChunkPromise;
+        if (!next) {
+          updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
+          return;
+        }
+        cursor = next.cursor;
+        ttsCursorRef.current = cursor;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
+        console.error('[Reader TTS] Không thể phát playlist:', error);
+        updateTtsPlayerState('error', message);
+      }
+    } finally {
+      if (speechAbortRef.current === controller) {
+        speechAbortRef.current = null;
+        if (controller.signal.aborted) {
+          clearTtsAudio();
+          prefetchedAudioRef.current = null;
+        }
+      }
+    }
+  };
+
+  const startReadingAloud = async () => {
+    if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
+    log.tts('player.play.request', {
+      format,
+      locator: latestLocationRef.current?.locator || undefined,
+      hasSavedTtsPosition: Boolean(ttsPositionRef.current),
+    });
+    const controller = new AbortController();
+    speechAbortRef.current = controller;
+    updateTtsPlayerState('loading', 'Đang chuẩn bị nội dung…');
+    try {
+      if (!ttsUnitsRef.current.length) {
+        const engine = engineRef.current;
+        const source = await engine?.getCurrentTextUnit();
+        if (controller.signal.aborted) return;
+        if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
+        const savedTts = ttsPositionRef.current;
+        const startOffset = format === 'pdf' && savedTts?.locator === source.locator
+          ? savedTts.offset
+          : source.startOffset;
+        const unit = await prepareReaderUnit(source, startOffset);
+        if (controller.signal.aborted) return;
+        if (!unit.chunks.length) throw new Error('Không tìm thấy nội dung để đọc từ vị trí hiện tại.');
+        ttsUnitsRef.current = [unit];
+        ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
+      }
+      if (controller.signal.aborted) return;
+      void runTtsPlaylist(controller);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
+        log.tts('player.play.initialization-failure', {
+          format,
+          message,
+          locator: latestLocationRef.current?.locator || undefined,
+        });
+        updateTtsPlayerState('error', message);
+      }
+    } finally {
+      if (controller.signal.aborted && speechAbortRef.current === controller) {
+        speechAbortRef.current = null;
+      }
+    }
+  };
+
+  const toggleTtsPlayback = async () => {
+    if (ttsPlayerStatusRef.current === 'playing') {
+      log.tts('player.pause.request', { format });
+      speechAudioRef.current?.pause();
+      updateTtsPlayerState('paused', 'Đã tạm dừng.');
+      return;
+    }
+    if (ttsPlayerStatusRef.current === 'loading') {
+      log.tts('player.pause-during-load.request', { format });
+      speechAbortRef.current?.abort();
+      speechAbortRef.current = null;
+      prefetchedAudioRef.current = null;
+      clearTtsAudio();
+      updateTtsPlayerState('paused', 'Đã tạm dừng.');
+      return;
+    }
+    if (speechAudioRef.current && speechAbortRef.current && !speechAbortRef.current.signal.aborted) {
+      log.tts('player.resume.request', { format });
+      try {
+        await speechAudioRef.current.play();
+        updateTtsPlayerState('playing', 'Đang phát.');
+      } catch (error) {
+        updateTtsPlayerState(
+          'error',
+          error instanceof Error ? error.message : 'Không thể tiếp tục phát âm thanh.',
+        );
+      }
+      return;
+    }
+    await startReadingAloud();
+  };
+
+  const moveTtsChunk = async (direction: -1 | 1) => {
+    const wasPlaying = ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading';
+    log.tts('player.chunk-navigation.request', {
+      format,
+      direction,
+      cursor: ttsCursorRef.current,
+      wasPlaying,
+    });
+    speechAbortRef.current?.abort();
+    speechAbortRef.current = null;
+    clearTtsAudio();
+    prefetchedAudioRef.current = null;
+    try {
+      if (!ttsUnitsRef.current.length) {
+        const source = await engineRef.current?.getCurrentTextUnit();
+        if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
+        const savedTts = ttsPositionRef.current;
+        const startOffset = format === 'pdf' && savedTts?.locator === source.locator
+          ? savedTts.offset
+          : source.startOffset;
+        const unit = await prepareReaderUnit(source, startOffset);
+        ttsUnitsRef.current = [unit];
+        ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
+      }
+      const target = await getAdjacentChunk(ttsCursorRef.current, direction);
+      if (!target) {
+        log.tts('player.chunk-navigation.boundary', { format, direction });
+        updateTtsPlayerState('paused', direction < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
+        return;
+      }
+      ttsCursorRef.current = target.cursor;
+      await saveTtsPosition(target.chunk);
+      const targetUnit = ttsUnitsRef.current[target.cursor.unitIndex];
+      setTtsChunkLabel(`Đoạn ${target.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
+      log.tts('player.chunk-navigation.success', {
+        format,
+        direction,
+        cursor: target.cursor,
+        locator: target.chunk.locator,
+      });
+      updateTtsPlayerState('paused', direction < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
+      if (wasPlaying) await startReadingAloud();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Không thể chuyển đoạn nghe.';
+      updateTtsPlayerState('error', message);
+    }
+  };
+
+  const startVoicePreview = async () => {
+    log.tts('voice-preview.start', {
+      format,
+      narratorVoice: ttsSettings.narratorVoice,
+      mode: ttsSettings.mode,
+    });
+    cancelTtsSession(false, 'loading', 'Đang tạo giọng đọc thử…');
+    const controller = new AbortController();
+    speechAbortRef.current = controller;
+    try {
+      const result = await generateReaderTtsAudio(
+        'Xin chào, đây là giọng đọc thử. Chúc bạn có những phút giây thư giãn cùng cuốn sách.',
+        { ...ttsSettings, mode: 'single' },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      updateTtsPlayerState('playing', 'Đang phát thử giọng…');
+      await playReaderAudio(result.blob, controller.signal);
+      if (!controller.signal.aborted) {
+        log.tts('voice-preview.success', { audioBytes: result.blob.size, model: result.model });
+        updateTtsPlayerState('finished', 'Đã phát xong giọng thử.');
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        log.tts('voice-preview.failure', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        updateTtsPlayerState('error', error instanceof Error ? error.message : 'Không thể nghe thử giọng.');
+      }
+    } finally {
+      if (speechAbortRef.current === controller) speechAbortRef.current = null;
+    }
+  };
+
+  const updateTtsSettings = (updates: Partial<ReaderTtsSettings>) => {
+    if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
+      cancelTtsSession(false, 'paused', 'Đã tạm dừng để áp dụng cấu hình mới.');
+    }
+    const updated = { ...ttsSettings, ...updates };
+    try {
+      saveReaderTtsSettings(updated);
+      setTtsSettings(updated);
+    } catch (error) {
+      updateTtsPlayerState('error', error instanceof Error ? error.message : 'Không thể lưu cấu hình giọng đọc.');
+    }
+  };
+
+  useEffect(() => () => {
+    speechAbortRef.current?.abort();
+    speechAudioRef.current?.pause();
+    if (speechAudioUrlRef.current) URL.revokeObjectURL(speechAudioUrlRef.current);
+    prefetchedAudioRef.current = null;
+  }, []);
+
+  const handleCloseReader = () => {
+    cancelTtsSession(false, 'idle', '');
+    onClose();
   };
 
   const progressPercent = Math.min(1000, Math.max(0, Math.round(location.progress * 1000)));
@@ -448,7 +1069,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         >
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseReader}
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-white/15"
             aria-label="Quay lại"
           >
@@ -514,6 +1135,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
               <div className="ml-auto flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setTtsSettingsOpen(true)}
+                  aria-label="Cấu hình AI đọc sách"
+                  title="Cấu hình AI đọc sách"
+                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                >
+                  <Volume2 className="h-4 w-4" />
+                </button>
                 <button
                   type="button"
                   onClick={() => adjustTextSize(-1)}
@@ -599,6 +1229,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               className="z-10 shrink-0 border-t border-slate-200 bg-white px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)]"
               style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
             >
+              <div className="mb-2 flex items-center gap-2 rounded-xl bg-slate-50 px-2 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => void moveTtsChunk(-1)}
+                  aria-label="Đoạn nghe trước"
+                  disabled={status !== 'ready'}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void toggleTtsPlayback()}
+                  aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Nghe sách'}
+                  disabled={status !== 'ready'}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-sm hover:bg-sky-700 disabled:opacity-40"
+                >
+                  {ttsPlayerStatus === 'loading'
+                    ? <LoaderCircle className="h-4 w-4 animate-spin" />
+                    : ttsPlayerStatus === 'playing'
+                      ? <Pause className="h-4 w-4 fill-current" />
+                      : <Play className="h-4 w-4 fill-current" />}
+                </button>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-bold text-slate-800">
+                    {ttsChunkLabel || 'Đọc sách thành tiếng'}
+                  </p>
+                  <p
+                    role="status"
+                    className={`truncate text-[11px] ${
+                      ttsPlayerStatus === 'error' ? 'text-rose-600' : 'text-slate-500'
+                    }`}
+                  >
+                    {ttsPlayerMessage || 'Bắt đầu từ vị trí sách đang mở'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void moveTtsChunk(1)}
+                  aria-label="Đoạn nghe sau"
+                  disabled={status !== 'ready'}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                >
+                  <ChevronRight className="h-5 w-5" />
+                </button>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -666,6 +1342,116 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         )}
       </div>
+      {ttsSettingsOpen && (
+        <div className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/45 p-3 sm:items-center">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reader-tts-title"
+            className="max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-4 shadow-2xl"
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <h2 id="reader-tts-title" className="text-base font-bold text-slate-900">
+                  Cấu hình AI đọc sách
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Gemini 3.8 Flash TTS, tự chuyển sang Flash-Lite TTS nếu cần.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTtsSettingsOpen(false)}
+                aria-label="Đóng cấu hình giọng đọc"
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <fieldset className="mb-3">
+              <legend className="mb-1.5 text-xs font-bold text-slate-700">Cách đọc</legend>
+              <div className="grid grid-cols-2 gap-2">
+                {([
+                  { value: 'single', label: 'Một giọng kể' },
+                  { value: 'dialogue', label: 'Nhiều giọng đối thoại' },
+                ] as const).map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={ttsSettings.mode === option.value}
+                    onClick={() => updateTtsSettings({ mode: option.value })}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                      ttsSettings.mode === option.value
+                        ? 'border-sky-600 bg-sky-50 text-sky-700'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+
+            <div className="space-y-2.5">
+              {([
+                { key: 'narratorVoice', label: 'Giọng kể chuyện' },
+                ...(ttsSettings.mode === 'dialogue'
+                  ? [
+                      { key: 'character1Voice', label: 'Giọng nhân vật 1' },
+                      { key: 'character2Voice', label: 'Giọng nhân vật 2' },
+                    ]
+                  : []),
+              ] as Array<{ key: 'narratorVoice' | 'character1Voice' | 'character2Voice'; label: string }>).map((field) => (
+                <label key={field.key} className="block text-xs font-semibold text-slate-700">
+                  {field.label}
+                  <select
+                    value={ttsSettings[field.key]}
+                    onChange={(event) => updateTtsSettings({ [field.key]: event.target.value })}
+                    className="mt-1 block min-h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
+                  >
+                    {READER_TTS_VOICES.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.id} — {voice.description}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+
+            </div>
+
+            {ttsSettings.mode === 'dialogue' && (
+              <p className="mt-2 rounded-lg bg-violet-50 px-3 py-2 text-[11px] leading-relaxed text-violet-800">
+                Gemini sẽ phân biệt lời dẫn và tối đa hai nhân vật trong từng đoạn; nội dung được giữ nguyên trước khi tạo giọng.
+              </p>
+            )}
+
+            {ttsPlayerMessage && (
+              <p role="status" className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                {ttsPlayerMessage}
+              </p>
+            )}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void startVoicePreview()}
+                className="flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Nghe thử giọng
+              </button>
+              <button
+                type="button"
+                onClick={() => setTtsSettingsOpen(false)}
+                className="flex min-h-10 items-center gap-2 rounded-xl bg-sky-600 px-3.5 text-xs font-bold text-white hover:bg-sky-700"
+              >
+                Xong
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </section>
   );
 };

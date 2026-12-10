@@ -3,13 +3,20 @@ import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 
 const LOG_STORAGE_KEY = 'app_debug_logs';
-const LOG_DATE_KEY = 'app_debug_log_date';
+const LEGACY_LOG_DATE_KEY = 'app_debug_log_date';
 const MAX_LOG_CHARS = 160_000;
 const FLUSH_DEBOUNCE_MS = 1_200;
+const LOG_RETENTION_MS = 60 * 60 * 1000;
 
-let logBuffer = '';
+interface StoredLogEntry {
+  timestamp: number;
+  line: string;
+}
+
+let logEntries: StoredLogEntry[] = [];
 let bufferInitialized = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let pruneTimer: ReturnType<typeof setTimeout> | null = null;
 
 function getVietnamDateParts(date = new Date()): Record<string, string> {
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -35,26 +42,65 @@ function formatVietnamTimestamp(date = new Date()): string {
   return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second}.${milliseconds} GMT+07:00`;
 }
 
-function getTodayString(): string {
-  const parts = getVietnamDateParts();
-  return `${parts.year}-${parts.month}-${parts.day}`;
+function pruneLogEntries(now = Date.now()): void {
+  const cutoff = now - LOG_RETENTION_MS;
+  logEntries = logEntries.filter((entry) =>
+    Number.isFinite(entry.timestamp) &&
+    typeof entry.line === 'string' &&
+    entry.timestamp >= cutoff,
+  );
+  logEntries.sort((left, right) => left.timestamp - right.timestamp);
+  let retainedCharacters = logEntries.reduce((total, entry) => total + entry.line.length, 0);
+  while (logEntries.length > 0 && retainedCharacters > MAX_LOG_CHARS) {
+    const removed = logEntries.shift();
+    retainedCharacters -= removed?.line.length || 0;
+  }
+}
+
+function schedulePrune(): void {
+  if (pruneTimer) clearTimeout(pruneTimer);
+  if (logEntries.length === 0) {
+    pruneTimer = null;
+    return;
+  }
+  const nextExpiry = logEntries[0].timestamp + LOG_RETENTION_MS;
+  pruneTimer = setTimeout(() => {
+    pruneTimer = null;
+    pruneLogEntries();
+    flushLogsToStorage();
+    schedulePrune();
+  }, Math.max(1_000, nextExpiry - Date.now()));
 }
 
 function ensureBufferLoaded() {
   if (bufferInitialized) return;
   bufferInitialized = true;
   try {
-    const today = getTodayString();
-    const storedDate = localStorage.getItem(LOG_DATE_KEY);
-    if (storedDate !== today) {
-      logBuffer = '';
-      localStorage.setItem(LOG_DATE_KEY, today);
-      localStorage.removeItem(LOG_STORAGE_KEY);
-    } else {
-      logBuffer = (localStorage.getItem(LOG_STORAGE_KEY) || '').slice(-MAX_LOG_CHARS);
+    const stored = localStorage.getItem(LOG_STORAGE_KEY);
+    if (stored) {
+      const parsed: unknown = JSON.parse(stored);
+      if (Array.isArray(parsed)) {
+        logEntries = parsed.filter((entry): entry is StoredLogEntry =>
+          typeof entry === 'object' &&
+          entry !== null &&
+          typeof (entry as StoredLogEntry).timestamp === 'number' &&
+          typeof (entry as StoredLogEntry).line === 'string',
+        );
+      } else {
+        logEntries = [];
+      }
     }
-  } catch {
-    logBuffer = '';
+    localStorage.removeItem(LEGACY_LOG_DATE_KEY);
+    pruneLogEntries();
+    schedulePrune();
+  } catch (error) {
+    logEntries = [];
+    try {
+      localStorage.removeItem(LOG_STORAGE_KEY);
+    } catch (storageError) {
+      originalConsole.warn('[Logger] Could not clear legacy log storage.', storageError);
+    }
+    originalConsole.warn('[Logger] Could not load stored diagnostic logs.', error);
   }
 }
 
@@ -65,9 +111,11 @@ export function flushLogsToStorage(): void {
     flushTimer = null;
   }
   try {
-    localStorage.setItem(LOG_STORAGE_KEY, logBuffer.slice(-MAX_LOG_CHARS));
-  } catch {
+    pruneLogEntries();
+    localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(logEntries));
+  } catch (error) {
     // ignore storage quota errors
+    originalConsole.warn('[Logger] Could not persist diagnostic logs.', error);
   }
 }
 
@@ -79,32 +127,65 @@ function scheduleFlush(): void {
   }, FLUSH_DEBOUNCE_MS);
 }
 
-function formatArg(arg: any): string {
-  if (arg === null) return 'null';
-  if (arg === undefined) return 'undefined';
-  if (arg instanceof Error) return `${arg.name}: ${arg.message}${arg.stack ? `\n${arg.stack}` : ''}`;
-  if (typeof arg === 'object') {
-    try {
-      return JSON.stringify(arg);
-    } catch {
-      return String(arg);
-    }
-  }
-  return String(arg);
+function sanitizeLogText(value: string): string {
+  return value
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/((?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token)\s*[:=]\s*)[^\s,;"']+/gi, '$1[REDACTED]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
-function appendLog(level: string, message: string, ...args: any[]) {
+function sanitizeLogValue(value: unknown, seen = new WeakSet<object>(), depth = 0): unknown {
+  if (typeof value === 'string') return sanitizeLogText(value);
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: sanitizeLogText(value.message),
+      ...(value.stack ? { stack: sanitizeLogText(value.stack) } : {}),
+    };
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  if (depth >= 5) return '[MaxDepth]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeLogValue(item, seen, depth + 1));
+  }
+  const sanitized: Record<string, unknown> = {};
+  Object.entries(value).forEach(([key, item]) => {
+    if (/api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password/i.test(key)) {
+      sanitized[key] = '[REDACTED]';
+    } else {
+      sanitized[key] = sanitizeLogValue(item, seen, depth + 1);
+    }
+  });
+  return sanitized;
+}
+
+function formatArg(arg: unknown): string {
+  if (arg === null) return 'null';
+  if (arg === undefined) return 'undefined';
+  const sanitized = sanitizeLogValue(arg);
+  if (typeof sanitized === 'string') return sanitized;
+  if (typeof sanitized === 'object') {
+    try {
+      return JSON.stringify(sanitized);
+    } catch {
+      return String(sanitized);
+    }
+  }
+  return String(sanitized);
+}
+
+function appendLog(level: string, message: string, ...args: unknown[]) {
   try {
     ensureBufferLoaded();
-    const today = getTodayString();
-    const storedDate = localStorage.getItem(LOG_DATE_KEY);
-    if (storedDate !== today) {
-      logBuffer = '';
-      localStorage.setItem(LOG_DATE_KEY, today);
-    }
+    const timestamp = Date.now();
+    pruneLogEntries(timestamp);
     const formattedArgs = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
-    const entry = `[${level}] ${formatVietnamTimestamp()}: ${message}${formattedArgs}\n`;
-    logBuffer = (logBuffer + entry).slice(-MAX_LOG_CHARS);
+    const entry = `[${level}] ${formatVietnamTimestamp(new Date(timestamp))}: ${sanitizeLogText(message)}${formattedArgs}\n`;
+    logEntries.push({ timestamp, line: entry });
+    pruneLogEntries(timestamp);
+    schedulePrune();
     if (level === 'ERROR') {
       flushLogsToStorage();
     } else {
@@ -124,17 +205,22 @@ const originalConsole = {
 };
 
 export const log = {
-  info: (message: string, ...args: any[]) => {
+  info: (message: string, ...args: unknown[]) => {
     appendLog('INFO', message, ...args);
     originalConsole.info(message, ...args);
   },
-  warn: (message: string, ...args: any[]) => {
+  warn: (message: string, ...args: unknown[]) => {
     appendLog('WARN', message, ...args);
     originalConsole.warn(message, ...args);
   },
-  error: (message: string, ...args: any[]) => {
+  error: (message: string, ...args: unknown[]) => {
     appendLog('ERROR', message, ...args);
     originalConsole.error(message, ...args);
+  },
+  tts: (event: string, details: Record<string, unknown> = {}) => {
+    const message = `[ReaderTTS] ${event}`;
+    appendLog('INFO', message, details);
+    originalConsole.info(message, details);
   },
 };
 
@@ -192,24 +278,34 @@ export function getStoredLogsText(appVersion?: string): string {
     `Platform: ${platform}`,
     `ConfiguredKeys: ${storedKeyCount}`,
     `ActiveModel: gemini-3.5-flash-lite`,
+    'LogRetention: rolling 1 hour',
     '=========================================',
     '',
   ].join('\n');
 
-  const body = logBuffer.trim() ? logBuffer : '(Chưa có log nào được ghi nhận.)\n';
+  const body = logEntries.map((entry) => entry.line).join('').trim()
+    ? logEntries.map((entry) => entry.line).join('')
+    : '(Chưa có log nào trong vòng 1 giờ gần nhất.)\n';
   return `${header}${body}`;
 }
 
 export function clearStoredLogs(): void {
-  logBuffer = '';
+  logEntries = [];
   bufferInitialized = true;
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
+  if (pruneTimer) {
+    clearTimeout(pruneTimer);
+    pruneTimer = null;
+  }
   try {
     localStorage.removeItem(LOG_STORAGE_KEY);
-  } catch {}
+    localStorage.removeItem(LEGACY_LOG_DATE_KEY);
+  } catch (error) {
+    originalConsole.warn('[Logger] Could not clear diagnostic logs.', error);
+  }
 }
 
 export interface ExportLogsResult {

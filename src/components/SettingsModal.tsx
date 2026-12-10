@@ -18,8 +18,6 @@ import {
   ExternalLink,
   Plus,
   Trash2,
-  CheckCircle2,
-  XCircle,
   Sliders,
   Filter,
   AlertTriangle,
@@ -48,7 +46,6 @@ import {
   getEffectiveGeminiKeys,
   saveStoredGeminiApiKeys,
   saveStoredSharedGeminiApiKeys,
-  testGeminiApiKey,
   testAllGeminiApiKeys,
   ensureGeminiAccessAvailable,
 } from '../services/geminiService';
@@ -306,15 +303,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  // States cho danh sách Gemini API Keys cá nhân (hoàn toàn do người dùng nhập, không có key mặc định)
-  const [newKeyInput, setNewKeyInput] = useState<string>('');
-  
   const getCleanKeys = () => {
     const raw = settings.geminiApiKeys && settings.geminiApiKeys.length > 0
       ? settings.geminiApiKeys
       : getStoredGeminiApiKeys();
     return (raw || []).map((k: string) => String(k || '').trim()).filter(Boolean);
   };
+
+  // Keep the complete personal key group in one editable field.
+  const [newKeyInput, setNewKeyInput] = useState<string>(() => getCleanKeys().join('\n'));
+  const [keyTestSummary, setKeyTestSummary] = useState('');
 
   const [isKeySectionExpanded, setIsKeySectionExpanded] = useState<boolean>(() => {
     return initialExpandKeySection || getCleanKeys().length === 0;
@@ -345,93 +343,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const latest = getCleanKeys();
     if (latest.length > 0 && apiKeys.length === 0) {
       setApiKeys(latest);
+      setNewKeyInput(latest.join('\n'));
     }
   }, [isOpen, settings.geminiApiKeys]);
 
-  const [testingKeysMap, setTestingKeysMap] = useState<Record<string, boolean>>({});
-  const [testResultsMap, setTestResultsMap] = useState<Record<string, { success: boolean; message: string }>>({});
-
-  const handleTestSingleKey = async (keyToTest: string, silentToast = false) => {
-    const clean = keyToTest.trim();
-    if (!clean) return;
-
-    setTestingKeysMap((prev) => ({ ...prev, [clean]: true }));
-    try {
-      const res = await testGeminiApiKey(clean);
-      setTestResultsMap((prev) => ({ ...prev, [clean]: res }));
-      if (!silentToast) {
-        if (res.success) {
-          showToast('Key hoạt động tốt.', 'success');
-        } else {
-          showToast(res.message || 'Key lỗi. Chờ hoặc thay key mới.', 'error');
-        }
-      }
-    } catch (err: any) {
-      setTestResultsMap((prev) => ({
-        ...prev,
-        [clean]: { success: false, message: 'Key lỗi. Chờ hoặc thay key mới.' },
-      }));
-      if (!silentToast) {
-        showToast('Key lỗi. Chờ hoặc thay key mới.', 'error');
-      }
-    } finally {
-      setTestingKeysMap((prev) => ({ ...prev, [clean]: false }));
-    }
-  };
-
-  const handleTestAllKeys = async () => {
-    if (apiKeys.length === 0) return;
-    const pendingMap: Record<string, boolean> = {};
-    for (const k of apiKeys) pendingMap[k] = true;
-    setTestingKeysMap((prev) => ({ ...prev, ...pendingMap }));
-    try {
-      const results = await testAllGeminiApiKeys(apiKeys);
-      setTestResultsMap((prev) => ({ ...prev, ...results }));
-      const okCount = Object.values(results).filter((r) => r.success).length;
-      showToast(
-        okCount === apiKeys.length
-          ? `${okCount}/${apiKeys.length} Key hoạt động tốt.`
-          : `${okCount}/${apiKeys.length} Key OK.`,
-        okCount > 0 ? 'info' : 'error'
-      );
-    } finally {
-      const doneMap: Record<string, boolean> = {};
-      for (const k of apiKeys) doneMap[k] = false;
-      setTestingKeysMap((prev) => ({ ...prev, ...doneMap }));
-    }
-  };
+  const [isTestingKeyGroup, setIsTestingKeyGroup] = useState(false);
+  const draftKeyCount = new Set(
+    newKeyInput.split(/[,\r\n]+/).map((key) => key.trim()).filter(Boolean),
+  ).size;
 
   const handleAddKey = async () => {
     const parsedCandidates = newKeyInput
-      .split(/[,;\r\n]+/)
+      .split(/[,\r\n]+/)
       .map((item) => item.trim())
-      .filter(Boolean);
+      .filter((item) => Boolean(item));
 
     if (parsedCandidates.length === 0) return;
 
-    const existingSet = new Set(apiKeys);
-    const newlyAdded: string[] = [];
-    for (const candidate of parsedCandidates) {
-      if (!existingSet.has(candidate)) {
-        existingSet.add(candidate);
-        newlyAdded.push(candidate);
-      }
-    }
-
-    if (newlyAdded.length === 0) {
-      showToast('API Key này đã tồn tại trong danh sách!', 'warning');
-      return;
-    }
-
-    const updatedKeys = [...apiKeys, ...newlyAdded];
+    const updatedKeys = Array.from(new Set(parsedCandidates));
     saveStoredGeminiApiKeys(updatedKeys);
     setApiKeys(updatedKeys);
-    setNewKeyInput(''); // Xóa trắng ô nhập sau khi hoàn thành
+    setNewKeyInput(updatedKeys.join('\n'));
+    setKeyTestSummary('');
     await onSaveSettings({ ...settings, geminiApiKeys: updatedKeys });
-
-    if (newlyAdded.length > 1) {
-      showToast(`Đã thêm ${newlyAdded.length} Gemini API Key mới!`, 'success');
-    }
 
     // Tự động đồng bộ lên Google Sheet Config nếu người dùng là Admin hoặc Editor
     if (
@@ -457,21 +391,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }).catch(() => {});
     }
 
-    // Tự động kiểm tra các key vừa thêm
-    if (newlyAdded.length === 1) {
-      handleTestSingleKey(newlyAdded[0]);
-    } else {
-      Promise.all(newlyAdded.map((k) => handleTestSingleKey(k, true))).catch(() => {});
+    setIsTestingKeyGroup(true);
+    try {
+      const results = await testAllGeminiApiKeys(updatedKeys);
+      const successfulKeys = updatedKeys.filter((key) => results[key]?.success);
+      const failedResults = updatedKeys
+        .map((key) => results[key])
+        .filter((result) => result && !result.success);
+      const summary =
+        `${successfulKeys.length}/${updatedKeys.length} key hoạt động` +
+        (failedResults.length
+          ? `; ${failedResults.length} key lỗi: ${failedResults[0].message}`
+          : '.');
+      setKeyTestSummary(summary);
+      showToast(summary, successfulKeys.length > 0 ? 'success' : 'error');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Không thể kiểm tra nhóm API Key.';
+      setKeyTestSummary(`Không thể kiểm tra nhóm key: ${message}`);
+      showToast(`Không thể kiểm tra nhóm API Key: ${message}`, 'error');
+    } finally {
+      setIsTestingKeyGroup(false);
     }
   };
 
-  const handleDeleteKey = async (keyToDelete: string) => {
-    const updatedKeys = apiKeys.filter((k) => k !== keyToDelete);
+  const handleClearKeyGroup = async () => {
+    const updatedKeys: string[] = [];
     saveStoredGeminiApiKeys(updatedKeys);
     setApiKeys(updatedKeys);
+    setNewKeyInput('');
+    setKeyTestSummary('');
     await onSaveSettings({ ...settings, geminiApiKeys: updatedKeys });
 
-    // Đồng bộ lại danh sách sau khi xóa lên Sheet Config nếu là Admin hoặc Editor
     if (
       currentUser &&
       (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR') &&
@@ -480,7 +430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ) {
       getAccessToken().then(async (token) => {
         if (token && spreadsheetInfo?.id) {
-          await saveUserApiKeyToSheetConfig(
+          const synced = await saveUserApiKeyToSheetConfig(
             token,
             spreadsheetInfo.id,
             currentUser.email,
@@ -488,11 +438,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             shareKeys,
             currentUser.userRole
           );
+          if (!synced) throw new Error('Không đồng bộ được nhóm API Key lên Google Sheet.');
         }
-      }).catch(() => {});
+      }).catch((error: unknown) => {
+        console.error('[Settings] Không thể đồng bộ nhóm Gemini API Key sau khi xóa:', error);
+      });
     }
-
-    showToast('Đã xóa Gemini API Key!', 'info');
+    showToast('Đã xóa toàn bộ Gemini API Key cá nhân.', 'info');
   };
 
   // Tự động đồng bộ nạp API Key cá nhân & kho key chia sẻ của nhóm từ Google Sheet Config
@@ -514,6 +466,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (remoteKeys && remoteKeys.length > 0) {
           effectivePersonal = remoteKeys;
           setApiKeys(remoteKeys);
+          setNewKeyInput(remoteKeys.join('\n'));
           saveStoredGeminiApiKeys(remoteKeys);
           await onSaveSettings({ ...settings, geminiApiKeys: remoteKeys });
           showToast('✨ Đã tự động nhận Gemini API Key của bạn từ Google Sheet!', 'info');
@@ -1640,154 +1593,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </a>
                     </div>
                     <form
-                      role="search"
-                      onSubmit={(e) => e.preventDefault()}
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void handleAddKey();
+                      }}
                       autoComplete="off"
-                      className="flex gap-1.5"
+                      className="space-y-1.5"
                     >
-                      <div className="relative flex-1">
-                        <input
-                          type="text"
-                          name="nomatch_key"
-                          id="book-api-input-search"
-                          autoComplete="new-password"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          inputMode="text"
-                          data-lpignore="true"
-                          data-1p-ignore="true"
-                          data-form-type="other"
-                          value={newKeyInput}
-                          onChange={(e) => setNewKeyInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && newKeyInput.trim()) {
-                              e.preventDefault();
-                              handleAddKey();
-                            }
-                          }}
-                          placeholder="Dán 1 hoặc nhiều Key (cách nhau dấu phẩy)..."
-                          className="w-full px-3 py-1.5 text-xs bg-slate-50 focus:bg-white border border-slate-200 focus:border-[#653f96] rounded-xl focus:ring-2 focus:ring-[#653f96]/20 focus:outline-none transition font-medium text-slate-800"
-                        />
-                        {newKeyInput && (
+                      <textarea
+                        name="gemini-api-key-group"
+                        id="gemini-api-key-group"
+                        autoComplete="new-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
+                        value={newKeyInput}
+                        onChange={(event) => {
+                          setNewKeyInput(event.target.value);
+                          setKeyTestSummary('');
+                        }}
+                        placeholder={'Dán một hoặc nhiều API Key\nMỗi dòng một key hoặc phân cách bằng dấu phẩy'}
+                        rows={Math.min(6, Math.max(3, draftKeyCount))}
+                        className="w-full resize-y rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs font-medium text-slate-800 transition focus:border-[#653f96] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#653f96]/20"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400">
+                          {draftKeyCount ? `${draftKeyCount} key trong ô nhập` : 'Ô nhập đang trống'}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {apiKeys.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void handleClearKeyGroup()}
+                              disabled={isTestingKeyGroup}
+                              className="rounded-lg border border-rose-200 px-2.5 py-1.5 text-[10px] font-bold text-rose-600 transition hover:bg-rose-50 disabled:opacity-50"
+                            >
+                              Xóa hết
+                            </button>
+                          )}
                           <button
-                            type="button"
-                            onClick={() => setNewKeyInput('')}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1 rounded-full bg-slate-200/60 transition"
+                            type="submit"
+                            disabled={!newKeyInput.trim() || isTestingKeyGroup}
+                            className="flex min-w-16 items-center justify-center gap-1.5 rounded-xl bg-[#653f96] px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-[#52327c] disabled:opacity-40"
                           >
-                            <X className="w-3 h-3" />
+                            {isTestingKeyGroup && <Loader2 className="h-3 w-3 animate-spin" />}
+                            {isTestingKeyGroup ? 'Đang test' : 'Thêm'}
                           </button>
-                        )}
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleAddKey}
-                        disabled={!newKeyInput.trim()}
-                        className="px-3.5 py-1.5 bg-[#653f96] hover:bg-[#52327c] text-white text-xs font-bold rounded-xl transition disabled:opacity-40 cursor-pointer shrink-0"
-                      >
-                        Thêm
-                      </button>
+                      {keyTestSummary && (
+                        <p
+                          role="status"
+                          className={`rounded-lg px-2.5 py-1.5 text-[10px] font-semibold ${
+                            keyTestSummary.includes('key lỗi') || keyTestSummary.includes('Không thể')
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {keyTestSummary}
+                        </p>
+                      )}
                     </form>
                   </div>
-
-                  {/* Danh sách các Keys đã lưu */}
-                  {apiKeys.length > 0 && (
-                    <div className="space-y-1 pt-1 border-t border-dashed border-slate-100">
-                      <div className="flex items-center justify-between px-0.5">
-                        <span className="text-[10px] text-slate-400 font-bold">
-                          Đã lưu ({apiKeys.length}):
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleTestAllKeys}
-                          disabled={apiKeys.some((k) => testingKeysMap[k])}
-                          className="text-[10px] font-bold text-[#653f96] hover:text-[#52327c] disabled:opacity-50 cursor-pointer"
-                        >
-                          Test tất cả
-                        </button>
-                      </div>
-                      <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                        {apiKeys.map((key, idx) => {
-                          const testing = testingKeysMap[key] || false;
-                          const result = testResultsMap[key];
-                          const masked = `${key.slice(0, 6)}••••••••${key.slice(-4)}`;
-
-                          return (
-                            <div key={key} className="bg-slate-50 border border-slate-200/70 rounded-xl px-2.5 py-1.5 space-y-1 transition">
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className="font-mono text-slate-700 text-[10.5px] font-semibold truncate flex-1 min-w-0">
-                                  #{idx + 1}: {masked}
-                                </span>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleTestSingleKey(key);
-                                    }}
-                                    disabled={testing}
-                                    title={
-                                      testing
-                                        ? 'Đang kiểm tra key...'
-                                        : result?.success === true
-                                        ? 'Key hoạt động tốt (Bấm để thử lại)'
-                                        : result?.success === false
-                                        ? `Lỗi: ${result.message || 'Không hợp lệ'} (Bấm để thử lại)`
-                                        : 'Bấm để kiểm tra key'
-                                    }
-                                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold transition active:scale-95 disabled:opacity-60 flex items-center gap-1 cursor-pointer ${
-                                      testing
-                                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                        : result?.success === true
-                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100'
-                                        : result?.success === false
-                                        ? 'bg-rose-50 text-rose-700 border border-rose-300 hover:bg-rose-100'
-                                        : 'bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200'
-                                    }`}
-                                  >
-                                    {testing ? (
-                                      <>
-                                        <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-600" />
-                                        <span>Thử...</span>
-                                      </>
-                                    ) : result?.success === true ? (
-                                      <>
-                                        <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600" />
-                                        <span>OK</span>
-                                      </>
-                                    ) : result?.success === false ? (
-                                      <>
-                                        <XCircle className="w-2.5 h-2.5 text-rose-600" />
-                                        <span>Lỗi</span>
-                                      </>
-                                    ) : (
-                                      <span>Test</span>
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleDeleteKey(key);
-                                    }}
-                                    title="Xóa Key này"
-                                    className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition active:scale-95 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-                              {result?.success === false && result.message && (
-                                <p className="text-[10px] text-rose-600 font-medium leading-tight">
-                                  {result.message}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
             </div>

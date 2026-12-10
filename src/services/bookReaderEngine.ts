@@ -25,6 +25,14 @@ export interface ReaderLocation {
   total?: number;
 }
 
+export interface ReaderTextUnit {
+  id: string;
+  locator: string;
+  text: string;
+  startOffset: number;
+  positionAtOffset(offset: number): Promise<ReaderLocation>;
+}
+
 export interface BookReaderEngine {
   open(source: ArrayBuffer, savedLocator: string | null): Promise<void>;
   destroy(): void;
@@ -35,6 +43,9 @@ export interface BookReaderEngine {
   goToProgress(progress: number): Promise<void>;
   setFontSize(size: number): void;
   setTheme(theme: ReaderTheme): void;
+  getCurrentText(): Promise<string>;
+  getCurrentTextUnit(): Promise<ReaderTextUnit | null>;
+  getAdjacentTextUnit(sourceId: string, direction: -1 | 1): Promise<ReaderTextUnit | null>;
   getContents(): ReaderContentsItem[];
 }
 
@@ -76,49 +87,138 @@ function getReaderTapAction(contentDocument: Document, event: MouseEvent): Reade
   return segment === 0 ? 'previous' : segment === 1 ? 'toggle-controls' : 'next';
 }
 
-function resolveEpubTocTarget(book: Book, href: string, navigationPath: string): string {
-  const candidates: Array<{ path: string; suffix: string }> = [];
-  if (navigationPath) {
-    try {
-      const navigationUrl = new URL(navigationPath, 'https://epub.local/');
-      const resolvedUrl = new URL(href, navigationUrl);
-      if (resolvedUrl.origin === 'https://epub.local') {
-        candidates.push({
-          path: resolvedUrl.pathname.replace(/^\/+/, ''),
-          suffix: `${resolvedUrl.search}${resolvedUrl.hash}`,
-        });
-      }
-    } catch (error) {
-      console.warn('[Reader] Không thể chuẩn hóa đường dẫn mục lục EPUB:', { href, error });
-    }
+function normalizeEpubPath(path: string): string {
+  try {
+    return decodeURIComponent(new URL(path, 'https://epub.local/').pathname).replace(/^\/+/, '');
+  } catch {
+    return path.split(/[?#]/, 1)[0].replace(/^\/+/, '');
   }
-  const suffixIndex = href.search(/[?#]/);
-  candidates.push({
-    path: suffixIndex < 0 ? href : href.slice(0, suffixIndex),
-    suffix: suffixIndex < 0 ? '' : href.slice(suffixIndex),
-  });
+}
 
-  for (const candidate of candidates) {
-    try {
-      const section = book.spine.get(candidate.path);
-      if (section) return `${section.href}${candidate.suffix}`;
-    } catch (error) {
-      console.warn('[Reader] Bỏ qua đường dẫn mục lục EPUB không hợp lệ:', { href, error });
+function resolveEpubTocTarget(
+  href: string,
+  navigationPath: string,
+  spine: Array<{ href?: string }>,
+): string {
+  if (/^epubcfi\(/i.test(href)) return href;
+
+  const suffixIndex = href.search(/[?#]/);
+  const hrefPath = suffixIndex < 0 ? href : href.slice(0, suffixIndex);
+  const fragmentIndex = href.indexOf('#');
+  const fragment = fragmentIndex < 0 ? '' : href.slice(fragmentIndex);
+  let targetPath = hrefPath;
+
+  try {
+    if (navigationPath) {
+      const targetUrl = new URL(hrefPath, new URL(navigationPath, 'https://epub.local/'));
+      if (targetUrl.origin !== 'https://epub.local') return href;
+      targetPath = targetUrl.pathname;
     }
+  } catch (error) {
+    console.warn('[Reader] Không thể chuẩn hóa đường dẫn mục lục EPUB:', { href, error });
   }
+
+  const normalizedTarget = normalizeEpubPath(targetPath);
+  const section = spine.find(
+    (item) => item.href && normalizeEpubPath(item.href) === normalizedTarget,
+  );
+  if (section?.href) return `${section.href}${fragment}`;
+
+  console.warn('[Reader] Không tìm thấy chương EPUB trong spine:', { href, targetPath });
   return href;
 }
 
 function flattenEpubToc(
   items: NavItem[],
-  book: Book,
   navigationPath: string,
+  spine: Array<{ href?: string }>,
   depth = 0,
 ): ReaderContentsItem[] {
   return items.flatMap((item) => [
-    { label: item.label, locator: resolveEpubTocTarget(book, item.href, navigationPath), depth },
-    ...flattenEpubToc(item.subitems || [], book, navigationPath, depth + 1),
+    {
+      label: item.label,
+      locator: resolveEpubTocTarget(item.href, navigationPath, spine),
+      depth,
+    },
+    ...flattenEpubToc(item.subitems || [], navigationPath, spine, depth + 1),
   ]);
+}
+
+interface TextPoint {
+  node: Text;
+  offset: number;
+}
+
+interface IndexedDocumentText {
+  text: string;
+  points: Array<TextPoint | null>;
+}
+
+const READER_BLOCK_TAGS = new Set([
+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION',
+  'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'LI', 'MAIN',
+  'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TD', 'TH', 'TR', 'UL',
+]);
+const READER_IGNORED_TAGS = new Set([
+  'AUDIO', 'BUTTON', 'CANVAS', 'HEAD', 'NAV', 'NOSCRIPT', 'SCRIPT', 'STYLE', 'SVG', 'VIDEO',
+]);
+
+function indexDocumentText(document: Document): IndexedDocumentText {
+  let rawText = '';
+  const rawPoints: Array<TextPoint | null> = [];
+  const appendBoundary = () => {
+    if (rawText && !/\s$/.test(rawText)) {
+      rawText += '\n';
+      rawPoints.push(null);
+    }
+  };
+  const visit = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      for (let offset = 0; offset < textNode.data.length; offset += 1) {
+        rawText += textNode.data[offset];
+        rawPoints.push({ node: textNode, offset });
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+    const tagName = element.tagName.toUpperCase();
+    if (
+      READER_IGNORED_TAGS.has(tagName) ||
+      element.hasAttribute('hidden') ||
+      element.getAttribute('aria-hidden') === 'true'
+    ) return;
+    if (tagName === 'BR') {
+      appendBoundary();
+      return;
+    }
+    const isBlock = READER_BLOCK_TAGS.has(tagName);
+    if (isBlock) appendBoundary();
+    for (const child of Array.from(element.childNodes)) visit(child);
+    if (isBlock) appendBoundary();
+  };
+  const root = document.body || document.documentElement;
+  if (root) visit(root);
+
+  let text = '';
+  const points: Array<TextPoint | null> = [];
+  let pendingWhitespace: TextPoint | null = null;
+  for (let index = 0; index < rawText.length; index += 1) {
+    const character = rawText[index];
+    if (/\s/.test(character)) {
+      if (text && !pendingWhitespace) pendingWhitespace = rawPoints[index];
+      continue;
+    }
+    if (pendingWhitespace) {
+      text += ' ';
+      points.push(pendingWhitespace);
+      pendingWhitespace = null;
+    }
+    text += character;
+    points.push(rawPoints[index]);
+  }
+  return { text, points };
 }
 
 class EpubReaderEngine implements BookReaderEngine {
@@ -130,6 +230,11 @@ class EpubReaderEngine implements BookReaderEngine {
   private destroyed = false;
   private spineCount = 0;
   private readonly contentClickListeners = new Map<Document, (event: MouseEvent) => void>();
+  private readonly contentSectionIndexes = new Map<Document, number>();
+  private readonly contentRanges = new Map<number, {
+    document: Document;
+    cfiFromRange: (range: Range) => string;
+  }>();
 
   constructor(
     private readonly container: HTMLElement,
@@ -151,8 +256,8 @@ class EpubReaderEngine implements BookReaderEngine {
     this.spineCount = spine.length;
     this.contents = flattenEpubToc(
       navigation.toc,
-      book,
       book.packaging.navPath || book.packaging.ncxPath,
+      spine,
     );
     const isFixedLayout = metadata.layout === 'pre-paginated';
 
@@ -164,31 +269,6 @@ class EpubReaderEngine implements BookReaderEngine {
       spread: 'none',
     });
     this.rendition = rendition;
-    rendition.themes.register('reader-light', {
-      body: {
-        color: '#0f172a !important',
-        background: '#ffffff !important',
-        margin: '0 !important',
-        padding: '0.9em 1em !important',
-      },
-    });
-    rendition.themes.register('reader-sepia', {
-      body: {
-        color: '#433b2c !important',
-        background: '#f4ecd8 !important',
-        margin: '0 !important',
-        padding: '0.9em 1em !important',
-      },
-    });
-    rendition.themes.register('reader-dark', {
-      body: {
-        color: '#e2e8f0 !important',
-        background: '#0f172a !important',
-        margin: '0 !important',
-        padding: '0.9em 1em !important',
-      },
-    });
-    this.applyTheme();
     this.applyFontSize();
     rendition.on('relocated', (location: {
       start: {
@@ -208,9 +288,24 @@ class EpubReaderEngine implements BookReaderEngine {
         : (location.start.index + pageProgress) / sectionCount;
       this.onLocationChange({ locator: location.start.cfi, progress });
     });
-    rendition.on('rendered', (_section: unknown, view: { contents?: { document?: Document } }) => {
+    rendition.on('rendered', (section: unknown, view: { contents?: { document?: Document } }) => {
       const contentDocument = view.contents?.document;
       if (!contentDocument || this.contentClickListeners.has(contentDocument)) return;
+      const sectionIndex = section && typeof section === 'object' &&
+        typeof (section as { index?: unknown }).index === 'number'
+        ? (section as { index: number }).index
+        : -1;
+      this.contentSectionIndexes.set(contentDocument, sectionIndex);
+      const cfiFromRange = view.contents && 'cfiFromRange' in view.contents
+        ? (view.contents as { cfiFromRange?: (range: Range) => string }).cfiFromRange
+        : undefined;
+      if (sectionIndex >= 0 && cfiFromRange) {
+        this.contentRanges.set(sectionIndex, {
+          document: contentDocument,
+          cfiFromRange: (range) => cfiFromRange.call(view.contents, range),
+        });
+      }
+      this.applyThemeToDocument(contentDocument);
       const handleClick = (event: MouseEvent) => {
         const action = getReaderTapAction(contentDocument, event);
         if (action) this.onTapNavigation(action);
@@ -236,6 +331,8 @@ class EpubReaderEngine implements BookReaderEngine {
       contentDocument.removeEventListener('click', listener);
     }
     this.contentClickListeners.clear();
+    this.contentSectionIndexes.clear();
+    this.contentRanges.clear();
     this.rendition?.destroy();
     this.book?.destroy();
     this.rendition = null;
@@ -252,7 +349,14 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   resize(): void {
-    this.rendition?.resize(this.container.clientWidth, this.container.clientHeight);
+    if (!this.rendition) return;
+    const style = window.getComputedStyle(this.container);
+    const horizontalPadding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    const verticalPadding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+    this.rendition.resize(
+      Math.max(1, this.container.clientWidth - horizontalPadding),
+      Math.max(1, this.container.clientHeight - verticalPadding),
+    );
   }
 
   async goTo(locator: string): Promise<void> {
@@ -285,20 +389,173 @@ class EpubReaderEngine implements BookReaderEngine {
 
   setTheme(theme: ReaderTheme): void {
     this.theme = theme;
-    this.applyTheme();
+    for (const contentDocument of this.contentClickListeners.keys()) {
+      this.applyThemeToDocument(contentDocument);
+    }
+  }
+
+  async getCurrentText(): Promise<string> {
+    const unit = await this.getCurrentTextUnit();
+    return unit?.text.slice(unit.startOffset) || '';
+  }
+
+  async getCurrentTextUnit(): Promise<ReaderTextUnit | null> {
+    const rendition = this.rendition;
+    const book = this.book;
+    if (!rendition || !book) return null;
+    const location = await rendition.currentLocation();
+    const contents = this.contentRanges.get(location.index);
+    if (!contents) {
+      const section = book.spine.get(location.index);
+      if (!section) return null;
+      const range = rendition.getRange(location.cfi);
+      const document = range.startContainer.ownerDocument || await section.load(book.load.bind(book));
+      return this.createTextUnit(
+        location.index,
+        document,
+        (textRange) => section.cfiFromRange(textRange),
+        range,
+        location.cfi,
+      );
+    }
+
+    const range = rendition.getRange(location.cfi);
+    return this.createTextUnit(
+      location.index,
+      contents.document,
+      contents.cfiFromRange,
+      range,
+      location.cfi,
+    );
+  }
+
+  async getAdjacentTextUnit(
+    sourceId: string,
+    direction: -1 | 1,
+  ): Promise<ReaderTextUnit | null> {
+    const book = this.book;
+    if (!book) return null;
+    const prefix = 'epub:';
+    const currentIndex = sourceId.startsWith(prefix)
+      ? Number(sourceId.slice(prefix.length))
+      : Number.NaN;
+    if (!Number.isInteger(currentIndex)) return null;
+    const nextIndex = currentIndex + direction;
+    if (nextIndex < 0 || nextIndex >= this.spineCount) return null;
+    const section = book.spine.get(nextIndex);
+    if (!section) return null;
+    const document = await section.load(book.load.bind(book));
+    const root = document.body || document.documentElement;
+    if (!root) return null;
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(direction > 0);
+    const locator = section.cfiFromRange(range);
+    return this.createTextUnit(
+      nextIndex,
+      document,
+      (textRange) => section.cfiFromRange(textRange),
+      range,
+      locator,
+      0,
+    );
   }
 
   getContents(): ReaderContentsItem[] {
     return this.contents;
   }
 
-  private applyTheme(): void {
-    if (!this.rendition) return;
-    this.rendition.themes.select(`reader-${this.theme}`);
+  private applyThemeToDocument(contentDocument: Document): void {
+    const colors = this.theme === 'dark'
+      ? { background: '#0f172a', color: '#e2e8f0' }
+      : this.theme === 'sepia'
+        ? { background: '#f4ecd8', color: '#433b2c' }
+        : { background: '#ffffff', color: '#0f172a' };
+    for (const element of [contentDocument.documentElement, contentDocument.body]) {
+      element.style.setProperty('background-color', colors.background, 'important');
+      element.style.setProperty('color', colors.color, 'important');
+    }
+    if (contentDocument.body) {
+      contentDocument.body.style.setProperty('box-sizing', 'border-box', 'important');
+      contentDocument.body.style.setProperty('width', '100%', 'important');
+      contentDocument.body.style.setProperty('max-width', '48rem', 'important');
+      contentDocument.body.style.setProperty('margin', '0 auto', 'important');
+      contentDocument.body.style.setProperty(
+        'padding',
+        '0.9em clamp(1rem, 5vw, 1.5rem)',
+        'important',
+      );
+    }
   }
 
   private applyFontSize(): void {
     this.rendition?.themes.fontSize(`${this.fontSize}px`);
+  }
+
+  private createTextUnit(
+    sectionIndex: number,
+    document: Document,
+    cfiFromRange: (range: Range) => string,
+    startRange: Range,
+    fallbackLocator: string,
+    forcedStartOffset?: number,
+  ): ReaderTextUnit {
+    const indexed = indexDocumentText(document);
+    const startNode = startRange.startContainer.nodeType === Node.TEXT_NODE
+      ? startRange.startContainer as Text
+      : null;
+    let startOffset = startNode
+      ? indexed.points.findIndex((point) =>
+          point?.node === startNode && point.offset >= startRange.startOffset)
+      : -1;
+    if (startOffset < 0) {
+      startOffset = indexed.points.findIndex((point) => {
+        if (!point) return false;
+        try {
+          return startRange.comparePoint(point.node, point.offset) >= 0;
+        } catch {
+          return false;
+        }
+      });
+    }
+    if (startOffset < 0) startOffset = 0;
+    while (startOffset < indexed.points.length && !indexed.points[startOffset]) startOffset += 1;
+    if (forcedStartOffset !== undefined) startOffset = forcedStartOffset;
+    const text = indexed.text;
+    const sourceLocator = fallbackLocator;
+    const sourceId = `epub:${sectionIndex}`;
+
+    return {
+      id: sourceId,
+      locator: sourceLocator,
+      text,
+      startOffset,
+      positionAtOffset: async (offset) => {
+        const pointIndex = Math.min(indexed.points.length - 1, Math.max(0, offset));
+        let point: TextPoint | null = indexed.points[pointIndex] || null;
+        for (let index = pointIndex; !point && index < indexed.points.length; index += 1) {
+          point = indexed.points[index] || null;
+        }
+        let locator = sourceLocator;
+        if (point) {
+          const range = document.createRange();
+          range.setStart(point.node, point.offset);
+          range.collapse(true);
+          locator = cfiFromRange(range);
+        }
+        let progress = (sectionIndex + Math.min(1, offset / Math.max(1, text.length))) /
+          Math.max(1, this.spineCount);
+        try {
+          if (this.book?.locations.length()) {
+            const percentage = this.book.locations.percentageFromCfi(locator);
+            if (Number.isFinite(percentage)) progress = percentage;
+          }
+        } catch (error) {
+          console.warn('[Reader] Không thể tính tiến độ CFI cho TTS:', error);
+        }
+        return { locator, progress: Math.min(1, Math.max(0, progress)) };
+      },
+    };
   }
 }
 class PdfReaderEngine implements BookReaderEngine {
@@ -397,6 +654,55 @@ class PdfReaderEngine implements BookReaderEngine {
 
   getContents(): ReaderContentsItem[] {
     return this.contents;
+  }
+
+  async getCurrentText(): Promise<string> {
+    const unit = await this.getCurrentTextUnit();
+    return unit?.text.slice(unit.startOffset) || '';
+  }
+
+  async getCurrentTextUnit(): Promise<ReaderTextUnit | null> {
+    const document = this.document;
+    if (!document) return null;
+    return this.getPageTextUnit(this.currentPage);
+  }
+
+  async getAdjacentTextUnit(
+    sourceId: string,
+    direction: -1 | 1,
+  ): Promise<ReaderTextUnit | null> {
+    const page = Number(sourceId.replace(/^pdf:/, ''));
+    if (!Number.isInteger(page)) return null;
+    return this.getPageTextUnit(page + direction);
+  }
+
+  private async getPageTextUnit(pageNumber: number): Promise<ReaderTextUnit | null> {
+    const document = this.document;
+    if (!document || pageNumber < 1 || pageNumber > document.numPages) return null;
+    const page = await document.getPage(pageNumber);
+    const textContent = await page.getTextContent();
+    const text = textContent.items
+      .map((item) => {
+        if (!('str' in item)) return '';
+        return `${item.str}${item.hasEOL ? '\n' : ' '}`;
+      })
+      .join('')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const progress = (pageNumber - 1) / Math.max(1, document.numPages - 1);
+    return {
+      id: `pdf:${pageNumber}`,
+      locator: String(pageNumber),
+      text,
+      startOffset: 0,
+      positionAtOffset: async () => ({
+        locator: String(pageNumber),
+        progress,
+        current: pageNumber,
+        total: document.numPages,
+      }),
+    };
   }
 
   private async renderPage(): Promise<void> {

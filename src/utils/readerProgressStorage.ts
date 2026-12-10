@@ -61,11 +61,20 @@ function openDatabase(): Promise<IDBDatabase> {
 function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgress {
   if (typeof value !== 'object' || value === null) return false;
   const progress = value as Partial<ReaderProgress>;
+  const validTtsPosition = progress.tts === undefined || (
+    typeof progress.tts === 'object' &&
+    progress.tts !== null &&
+    typeof progress.tts.locator === 'string' &&
+    typeof progress.tts.offset === 'number' &&
+    Number.isFinite(progress.tts.offset) &&
+    progress.tts.offset >= 0
+  );
   return progress.fileKey === fileKey &&
     typeof progress.format === 'string' &&
     typeof progress.locator === 'string' &&
     typeof progress.progress === 'number' &&
-    typeof progress.updatedAt === 'number';
+    typeof progress.updatedAt === 'number' &&
+    validTtsPosition;
 }
 
 export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {

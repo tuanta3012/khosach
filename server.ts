@@ -12,6 +12,17 @@ const ALLOWED_MODELS = new Set([
   'gemini-4-carbon',
   'gemini-4-argon',
 ]);
+const ALLOWED_TTS_MODELS = new Set([
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+]);
+const ALLOWED_TTS_VOICES = new Set([
+  'Achernar', 'Achird', 'Algenib', 'Algieba', 'Alnilam', 'Aoede', 'Autonoe',
+  'Callirrhoe', 'Charon', 'Despina', 'Enceladus', 'Erinome', 'Fenrir', 'Gacrux',
+  'Iapetus', 'Kore', 'Laomedeia', 'Leda', 'Orus', 'Pulcherrima', 'Puck',
+  'Rasalgethi', 'Sadachbia', 'Sadaltager', 'Schedar', 'Sulafat', 'Umbriel',
+  'Vindemiatrix', 'Zephyr', 'Zubenelgenubi',
+]);
 
 // Hạn mức an toàn phía cổng máy chủ (luôn thấp hơn trần 15 RPM của Google Free Tier để chừa vùng đệm độ trễ mạng)
 const SERVER_SAFE_RPM_LIMIT = 14;
@@ -339,6 +350,224 @@ async function startServer() {
         failureKind: lastFailureKind,
         message: lastErrMessage,
       });
+  });
+
+  app.post('/api/gemini/tts/segment', async (req: Request, res: Response) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
+    if (!text || text.length > 3600 || !prompt || prompt.length > 10000) {
+      res.status(400).json({ error: 'Đoạn văn bản đọc không hợp lệ.' });
+      return;
+    }
+
+    const apiKey = resolveRequestApiKey(req, req.body?.keySlotIndex);
+    if (!apiKey) {
+      res.status(503).json({ error: 'Chưa có Gemini API Key trong Cài đặt.' });
+      return;
+    }
+
+    let releaseSlot: ((completionMs?: number) => void) | null = null;
+    try {
+      const slot = await acquireServerRpmSlot(apiKey, 'gemini-3.5-flash-lite');
+      releaseSlot = slot.releaseTimestamp;
+      const ai = createServerGeminiClient(apiKey);
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: prompt,
+        config: { responseMimeType: 'application/json' },
+      });
+      releaseSlot();
+
+      const responseText = response.text?.trim() || '';
+      const jsonText = responseText.replace(/^```(?:json)?\s*|\s*```$/g, '');
+      const parsed: unknown = JSON.parse(jsonText);
+      const rawSegments = parsed && typeof parsed === 'object'
+        ? (parsed as { segments?: unknown }).segments
+        : null;
+      if (!Array.isArray(rawSegments)) {
+        res.status(502).json({ error: 'Gemini không trả về danh sách lượt thoại hợp lệ.' });
+        return;
+      }
+
+      const segments = rawSegments.filter((item): item is { speaker: string; text: string } => {
+        if (!item || typeof item !== 'object') return false;
+        const segment = item as { speaker?: unknown; text?: unknown };
+        return (
+          ['Narrator', 'Character 1', 'Character 2'].includes(String(segment.speaker)) &&
+          typeof segment.text === 'string' &&
+          Boolean(segment.text.trim())
+        );
+      });
+      const normalizedSource = text.replace(/\s+/g, '');
+      const normalizedSegments = segments.map((segment) => segment.text.replace(/\s+/g, '')).join('');
+      if (segments.length === 0 || normalizedSource !== normalizedSegments) {
+        res.status(422).json({
+          error: 'Không thể giữ nguyên văn bản khi phân vai. Hãy thử chế độ một giọng.',
+        });
+        return;
+      }
+
+      res.json({ segments });
+    } catch (error: unknown) {
+      releaseSlot?.();
+      const kind = classifyGeminiError(error);
+      const status = kind === 'AUTH' ? 401 : kind === 'RPM' || kind === 'RPD' ? 429 : 502;
+      res.status(status).json({
+        error: error instanceof Error ? error.message : 'Không thể phân tích lượt thoại.',
+        failureKind: kind,
+      });
+    }
+  });
+
+  app.post('/api/gemini/tts', async (req: Request, res: Response) => {
+    const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+    const content = req.body?.content;
+    const speechConfig = req.body?.speechConfig;
+    if (!ALLOWED_TTS_MODELS.has(model) || !Array.isArray(content) || content.length === 0) {
+      res.status(400).json({ error: 'Model hoặc nội dung Gemini TTS không hợp lệ.' });
+      return;
+    }
+
+    const totalCharacters = content.reduce((total: number, item: unknown) => {
+      if (!item || typeof item !== 'object') return total;
+      const text = (item as { text?: unknown }).text;
+      return total + (typeof text === 'string' ? text.length : 0);
+    }, 0);
+    const validContent = content.length <= 80 &&
+      totalCharacters <= 3600 &&
+      content.every((item: unknown) => {
+      if (!item || typeof item !== 'object') return false;
+      const segment = item as { type?: unknown; text?: unknown; annotations?: unknown };
+      if (segment.type !== 'text' || typeof segment.text !== 'string' || segment.text.length > 3600) {
+        return false;
+      }
+      if (!Array.isArray(segment.annotations) || segment.annotations.length !== 1) return false;
+      const annotation = segment.annotations[0] as {
+        type?: unknown;
+        style?: unknown;
+        speaker?: unknown;
+      };
+      return annotation.type === 'speech_metadata' &&
+        typeof annotation.style === 'string' &&
+        annotation.style.length <= 240 &&
+        (annotation.speaker === undefined ||
+          ['Narrator', 'Character 1', 'Character 2'].includes(String(annotation.speaker)));
+      });
+    const validSpeechConfig = Array.isArray(speechConfig)
+      ? speechConfig.length === 1 &&
+        typeof speechConfig[0]?.voice === 'string' &&
+        ALLOWED_TTS_VOICES.has(speechConfig[0].voice)
+      : Boolean(
+          speechConfig &&
+          typeof speechConfig === 'object' &&
+          Array.isArray(speechConfig.speakers) &&
+          speechConfig.speakers.length > 0 &&
+          speechConfig.speakers.length <= 3 &&
+          speechConfig.speakers.every((speaker: unknown) =>
+            Boolean(
+              speaker &&
+              typeof speaker === 'object' &&
+              ['Narrator', 'Character 1', 'Character 2'].includes(
+                String((speaker as { speaker?: unknown }).speaker),
+              ) &&
+              ALLOWED_TTS_VOICES.has(String((speaker as { voice?: unknown }).voice)),
+            ),
+          ),
+        );
+    if (!validContent || !validSpeechConfig) {
+      res.status(400).json({ error: 'Cấu hình giọng đọc Gemini TTS không hợp lệ.' });
+      return;
+    }
+
+    const apiKey = resolveRequestApiKey(req, req.body?.keySlotIndex);
+    if (!apiKey) {
+      res.status(503).json({ error: 'Chưa có Gemini API Key trong Cài đặt.' });
+      return;
+    }
+
+    let releaseSlot: ((completionMs?: number) => void) | null = null;
+    const upstreamController = new AbortController();
+    const upstreamTimeout = setTimeout(() => upstreamController.abort(), 110_000);
+    const abortWhenClientDisconnects = () => {
+      if (!res.writableEnded) upstreamController.abort();
+    };
+    res.on('close', abortWhenClientDisconnects);
+    try {
+      const slot = await acquireServerRpmSlot(apiKey, model);
+      releaseSlot = slot.releaseTimestamp;
+      const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        signal: upstreamController.signal,
+        body: JSON.stringify({
+          model,
+          input: [{ type: 'user_input', content }],
+          response_format: { type: 'audio' },
+          generation_config: { speech_config: speechConfig },
+        }),
+      });
+      const data: unknown = await response.json().catch(() => ({}));
+      releaseSlot();
+      if (!response.ok) {
+        const apiError = data && typeof data === 'object'
+          ? (data as { error?: { message?: string } }).error
+          : undefined;
+        const errorMessage = apiError?.message || `Gemini TTS trả về HTTP ${response.status}.`;
+        const failureKind = classifyGeminiError(new Error(errorMessage));
+        if (response.status === 429) {
+          const upstreamRetryAfter = response.headers.get('retry-after');
+          const retryAfterMs = upstreamRetryAfter
+            ? Number.isFinite(Number(upstreamRetryAfter))
+              ? Number(upstreamRetryAfter) * 1000
+              : Math.max(0, Date.parse(upstreamRetryAfter) - Date.now())
+            : extractRetryDelayMs(apiError?.message || '');
+          if (retryAfterMs > 0) {
+            res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+          }
+        }
+        res.status(response.status).json({
+          error: errorMessage,
+          failureKind,
+        });
+        return;
+      }
+
+      const responseData = data as {
+        output_audio?: { data?: unknown };
+        steps?: Array<{ content?: Array<{ type?: string; data?: unknown }> }>;
+      };
+      const stepAudio = responseData.steps
+        ?.flatMap((step) => step.content || [])
+        .find((item) => item.type === 'audio' && typeof item.data === 'string');
+      const audioData = typeof responseData.output_audio?.data === 'string'
+        ? responseData.output_audio.data
+        : typeof stepAudio?.data === 'string'
+          ? stepAudio.data
+          : '';
+      if (!audioData) {
+        res.status(502).json({ error: 'Gemini không trả về dữ liệu âm thanh.' });
+        return;
+      }
+      res.json({ audioData });
+    } catch (error: unknown) {
+      releaseSlot?.();
+      const kind = classifyGeminiError(error);
+      const status = kind === 'AUTH' ? 401 : kind === 'RPM' || kind === 'RPD' ? 429 : 502;
+      if (status === 429 && kind === 'RPM') {
+        const message = error instanceof Error ? error.message : '';
+        res.setHeader('Retry-After', String(Math.ceil(extractRetryDelayMs(message) / 1000)));
+      }
+      res.status(status).json({
+        error: error instanceof Error ? error.message : 'Không thể tạo giọng đọc Gemini TTS.',
+        failureKind: kind,
+      });
+    } finally {
+      clearTimeout(upstreamTimeout);
+      res.off('close', abortWhenClientDisconnects);
+    }
   });
 
   // 3. Proxy chuẩn cho tất cả tác vụ Gemini generateContent (OCR gáy sách, Chuẩn hóa, Tra cứu, Dịch EPUB)
