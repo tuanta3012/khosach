@@ -10,7 +10,6 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 export type ReaderFormat = 'epub' | 'pdf' | 'mobi' | 'azw3' | 'prc' | 'azw' | 'unsupported';
 export type ReaderTheme = 'light' | 'sepia' | 'dark';
-export type ReaderFlow = 'paginated' | 'scrolled-doc';
 
 export interface ReaderContentsItem {
   label: string;
@@ -35,7 +34,6 @@ export interface BookReaderEngine {
   goToProgress(progress: number): Promise<void>;
   setFontSize(size: number): void;
   setTheme(theme: ReaderTheme): void;
-  setFlow?(flow: ReaderFlow): void;
   getContents(): ReaderContentsItem[];
 }
 
@@ -53,10 +51,9 @@ export function createBookReaderEngine(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   onLocationChange: (location: ReaderLocation) => void,
-  flow: ReaderFlow = 'paginated',
 ): BookReaderEngine {
   if (format === 'epub') {
-    return new EpubReaderEngine(container, onLocationChange, flow);
+    return new EpubReaderEngine(container, onLocationChange);
   }
   if (format === 'pdf') {
     return new PdfReaderEngine(container, canvas, onLocationChange);
@@ -86,7 +83,6 @@ class EpubReaderEngine implements BookReaderEngine {
   constructor(
     private readonly container: HTMLElement,
     private readonly onLocationChange: (location: ReaderLocation) => void,
-    private flow: ReaderFlow,
   ) {}
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
@@ -94,16 +90,21 @@ class EpubReaderEngine implements BookReaderEngine {
     this.book = book;
     await book.ready;
     if (this.destroyed) return;
-    const navigation = await book.loaded.navigation;
-    const spine = await book.loaded.spine;
+    const [metadata, navigation, spine] = await Promise.all([
+      book.loaded.metadata,
+      book.loaded.navigation,
+      book.loaded.spine,
+    ]);
     if (this.destroyed) return;
     this.spineCount = spine.length;
     this.contents = flattenEpubToc(navigation.toc);
+    const isFixedLayout = metadata.layout === 'pre-paginated';
 
     const rendition = book.renderTo(this.container, {
       width: '100%',
       height: '100%',
-      flow: this.flow,
+      manager: isFixedLayout ? 'default' : 'continuous',
+      flow: isFixedLayout ? 'paginated' : 'scrolled-continuous',
       spread: 'none',
     });
     this.rendition = rendition;
@@ -196,11 +197,6 @@ class EpubReaderEngine implements BookReaderEngine {
   setTheme(theme: ReaderTheme): void {
     this.theme = theme;
     this.applyTheme();
-  }
-
-  setFlow(flow: ReaderFlow): void {
-    this.flow = flow;
-    this.rendition?.flow(flow);
   }
 
   getContents(): ReaderContentsItem[] {

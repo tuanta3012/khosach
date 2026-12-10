@@ -8,8 +8,13 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  List,
   LoaderCircle,
+  Minus,
+  Moon,
+  Plus,
   RotateCcw,
+  Sun,
 } from 'lucide-react';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import {
@@ -18,7 +23,6 @@ import {
   type BookReaderEngine,
   type ReaderContentsItem,
   type ReaderFormat,
-  type ReaderFlow,
   type ReaderLocation,
   type ReaderTheme,
 } from '../services/bookReaderEngine';
@@ -36,17 +40,6 @@ const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
   { value: 'sepia', label: 'Sepia' },
   { value: 'dark', label: 'Tối' },
 ];
-
-function getInitialReaderFlow(): ReaderFlow {
-  try {
-    return localStorage.getItem('reader_flow_mode') === 'scrolled-doc'
-      ? 'scrolled-doc'
-      : 'paginated';
-  } catch (error) {
-    console.warn('[Reader] Không đọc được chế độ đọc đã lưu:', error);
-    return 'paginated';
-  }
-}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timeoutId = 0;
@@ -84,8 +77,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveTimerRef = useRef<number | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
-  const [readingFlow, setReadingFlow] = useState<ReaderFlow>(getInitialReaderFlow);
-  const readingFlowRef = useRef(readingFlow);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingMessage, setLoadingMessage] = useState('Đang mở ebook…');
   const [errorMessage, setErrorMessage] = useState('');
@@ -98,6 +89,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [fontSize, setFontSize] = useState(18);
   const [pdfZoom, setPdfZoom] = useState(1);
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
+  const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [saveError, setSaveError] = useState('');
   const [retryIndex, setRetryIndex] = useState(0);
@@ -175,11 +167,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setStatus('loading');
       setErrorMessage('');
       setContents([]);
+      setContentsOpen(false);
+      setSelectedTocLocator('');
       setLocation({ locator: '', progress: 0 });
       updateLoadingStage('Đang chuẩn bị mở ebook…');
-      console.info(
-        `[Reader][${attemptId}] event=open format=${format} flow=${readingFlowRef.current}`,
-      );
+      console.info(`[Reader][${attemptId}] event=open format=${format}`);
 
       try {
         if (format === 'unsupported') {
@@ -278,7 +270,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           contentElement,
           canvas,
           persistLocation,
-          readingFlowRef.current,
         );
         engine = activeEngine;
         engineRef.current = activeEngine;
@@ -414,22 +405,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setFontSize(nextSize);
   };
 
-  const changeReadingFlow = (nextFlow: ReaderFlow) => {
-    readingFlowRef.current = nextFlow;
-    setReadingFlow(nextFlow);
-    console.info(`[Reader] Chuyển chế độ EPUB sang ${nextFlow}.`);
-    try {
-      localStorage.setItem('reader_flow_mode', nextFlow);
-    } catch (error) {
-      console.warn('[Reader] Không lưu được chế độ đọc:', error);
-    }
-    try {
-      engineRef.current?.setFlow?.(nextFlow);
-    } catch (error) {
-      console.error('[Reader] Không thể đổi chế độ đọc:', error);
-    }
-  };
-
   const progressPercent = Math.min(1000, Math.max(0, Math.round(location.progress * 1000)));
   const progressLabel = format === 'pdf' && location.total
     ? `${location.current || 1} / ${location.total}`
@@ -482,50 +457,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           {controlsVisible && (
             <div className="z-10 flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
               {contents.length > 0 && (
-                <select
-                  aria-label="Mục lục"
-                  value={selectedTocLocator}
-                  onChange={(event) => {
-                    const locator = event.target.value;
-                    setSelectedTocLocator(locator);
-                    void runEngineAction((engine) => engine.goTo(locator));
-                  }}
-                  className="min-w-0 max-w-[46%] flex-1 rounded-lg border border-slate-200 bg-white px-2 py-2 text-xs text-slate-700 outline-none focus:border-sky-500"
-                >
-                  <option value="">Mục lục</option>
-                  {contents.map((item, index) => (
-                    <option key={`${item.locator}-${index}`} value={item.locator}>
-                      {`${'　'.repeat(Math.min(item.depth, 3))}${item.label}`}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {format === 'epub' && (
-                <div
-                  className="flex shrink-0 rounded-lg bg-slate-100 p-0.5"
-                  role="group"
-                  aria-label="Chế độ đọc EPUB"
-                >
+                <div className="relative shrink-0">
                   <button
                     type="button"
-                    aria-pressed={readingFlow === 'paginated'}
-                    onClick={() => changeReadingFlow('paginated')}
-                    className={`rounded-md px-2 py-1.5 text-[11px] font-semibold ${
-                      readingFlow === 'paginated' ? 'bg-white text-sky-700 shadow-sm' : 'text-slate-600'
-                    }`}
+                    aria-label="Mục lục"
+                    aria-expanded={contentsOpen}
+                    title="Mục lục"
+                    onClick={() => setContentsOpen((open) => !open)}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                   >
-                    Trang
+                    <List className="h-5 w-5" />
                   </button>
-                  <button
-                    type="button"
-                    aria-pressed={readingFlow === 'scrolled-doc'}
-                    onClick={() => changeReadingFlow('scrolled-doc')}
-                    className={`rounded-md px-2 py-1.5 text-[11px] font-semibold ${
-                      readingFlow === 'scrolled-doc' ? 'bg-white text-sky-700 shadow-sm' : 'text-slate-600'
-                    }`}
-                  >
-                    Cuộn
-                  </button>
+                  {contentsOpen && (
+                    <div
+                      className="absolute left-0 top-full z-50 mt-2 max-h-[60vh] w-72 max-w-[85vw] overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
+                      role="menu"
+                      aria-label="Mục lục sách"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      {contents.map((item, index) => (
+                        <button
+                          key={`${item.locator}-${index}`}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setSelectedTocLocator(item.locator);
+                            setContentsOpen(false);
+                            void runEngineAction((engine) => engine.goTo(item.locator));
+                          }}
+                          className={`block w-full truncate rounded-lg py-2 pr-3 text-left text-sm ${
+                            selectedTocLocator === item.locator
+                              ? 'bg-sky-50 font-semibold text-sky-700'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                          style={{ paddingLeft: `${12 + Math.min(item.depth, 3) * 12}px` }}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
               <div className="ml-auto flex items-center gap-1">
@@ -533,45 +504,50 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   type="button"
                   onClick={() => adjustTextSize(-1)}
                   aria-label={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
-                  className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  title={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                 >
-                  {format === 'pdf' ? '−' : 'A−'}
+                  <Minus className="h-4 w-4" />
                 </button>
                 <button
                   type="button"
                   onClick={() => adjustTextSize(1)}
                   aria-label={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
-                  className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  title={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                 >
-                  {format === 'pdf' ? '+' : 'A+'}
+                  <Plus className="h-4 w-4" />
                 </button>
               </div>
-              <div className="flex shrink-0 rounded-lg bg-slate-100 p-0.5">
-                {READER_THEMES.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    onClick={() => {
-                      setTheme(option.value);
-                    }}
-                    className={`rounded-md px-2 py-1.5 text-[11px] font-semibold ${
-                      theme === option.value ? 'bg-white text-sky-700 shadow-sm' : 'text-slate-600'
-                    }`}
-                  >
-                    {option.label}
-                  </button>
-                ))}
+              <div className="flex shrink-0 rounded-lg bg-slate-100 p-0.5" role="group" aria-label="Giao diện đọc">
+                {READER_THEMES.map((option) => {
+                  const ThemeIcon = option.value === 'light' ? Sun :
+                    option.value === 'sepia' ? BookOpen : Moon;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => setTheme(option.value)}
+                      aria-label={option.label}
+                      title={option.label}
+                      aria-pressed={theme === option.value}
+                      className={`flex h-8 w-8 items-center justify-center rounded-md ${
+                        theme === option.value
+                          ? 'bg-white text-sky-700 shadow-sm'
+                          : 'text-slate-600 hover:bg-white/70'
+                      }`}
+                    >
+                      <ThemeIcon className="h-4 w-4" />
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
 
           <div
             ref={contentRef}
-            className={`reader-content relative min-h-0 flex-1 overflow-auto ${
-              format === 'epub' && readingFlow === 'scrolled-doc'
-                ? 'overscroll-contain touch-pan-y'
-                : ''
-            }`}
+            className="reader-content relative min-h-0 flex-1 overflow-auto overscroll-contain scroll-smooth touch-pan-y"
             onPointerDown={() => {
               userInteractedRef.current = true;
             }}
@@ -589,40 +565,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <canvas ref={canvasRef} className="h-auto max-w-none shadow-lg" />
               </div>
             ) : (
-              <div className="h-full min-h-[50vh] w-full">
-                <canvas ref={canvasRef} className="hidden" />
+              <canvas ref={canvasRef} className="hidden" />
+            )}
+            {status === 'ready' && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex justify-between">
+                <button
+                  type="button"
+                  data-reader-tap-zone="true"
+                  aria-label="Trang trước"
+                  title="Trang trước"
+                  onClick={() => void runEngineAction((engine) => engine.previous())}
+                  className="pointer-events-auto h-full w-1/2 touch-pan-y bg-transparent"
+                />
+                <button
+                  type="button"
+                  data-reader-tap-zone="true"
+                  aria-label="Trang sau"
+                  title="Trang sau"
+                  onClick={() => void runEngineAction((engine) => engine.next())}
+                  className="pointer-events-auto h-full w-1/2 touch-pan-y bg-transparent"
+                />
               </div>
             )}
-            {status === 'ready' &&
-              (format !== 'epub' || readingFlow === 'paginated') && (
-                <div className="pointer-events-none absolute inset-0 z-20 flex justify-between">
-                  <button
-                    type="button"
-                    data-reader-tap-zone="true"
-                    aria-label="Trang trước"
-                    title="Trang trước"
-                    onClick={() => void runEngineAction((engine) => engine.previous())}
-                    className="pointer-events-auto h-full w-[18%] touch-pan-y bg-transparent"
-                  />
-                  {!controlsVisible && format === 'epub' && (
-                    <button
-                      type="button"
-                      data-reader-tap-zone="true"
-                      aria-label="Hiện thanh điều khiển"
-                      onClick={() => setControlsVisible(true)}
-                      className="pointer-events-auto absolute inset-y-0 left-[18%] right-[18%] touch-pan-y bg-transparent"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    data-reader-tap-zone="true"
-                    aria-label="Trang sau"
-                    title="Trang sau"
-                    onClick={() => void runEngineAction((engine) => engine.next())}
-                    className="pointer-events-auto h-full w-[18%] touch-pan-y bg-transparent"
-                  />
-                </div>
-              )}
           </div>
 
           {controlsVisible && (
