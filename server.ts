@@ -536,22 +536,34 @@ async function startServer() {
       }
 
       const responseData = data as {
-        output_audio?: { data?: unknown };
-        steps?: Array<{ content?: Array<{ type?: string; data?: unknown }> }>;
+        output_audio?: { data?: unknown; mime_type?: unknown };
+        outputs?: Array<{ type?: string; data?: unknown; mime_type?: unknown }>;
+        steps?: Array<{ content?: Array<{ type?: string; data?: unknown; mime_type?: unknown }> }>;
       };
+      const outputAudio = responseData.outputs
+        ?.find((item) => item?.type === 'audio' && typeof item.data === 'string');
       const stepAudio = responseData.steps
         ?.flatMap((step) => step.content || [])
         .find((item) => item.type === 'audio' && typeof item.data === 'string');
       const audioData = typeof responseData.output_audio?.data === 'string'
         ? responseData.output_audio.data
-        : typeof stepAudio?.data === 'string'
-          ? stepAudio.data
-          : '';
+        : typeof outputAudio?.data === 'string'
+          ? outputAudio.data
+          : typeof stepAudio?.data === 'string'
+            ? stepAudio.data
+            : '';
+      const audioMimeType = typeof responseData.output_audio?.mime_type === 'string'
+        ? responseData.output_audio.mime_type
+        : typeof outputAudio?.mime_type === 'string'
+          ? outputAudio.mime_type
+          : typeof stepAudio?.mime_type === 'string'
+            ? stepAudio.mime_type
+            : 'audio/wav';
       if (!audioData) {
         res.status(502).json({ error: 'Gemini không trả về dữ liệu âm thanh.' });
         return;
       }
-      res.json({ audioData });
+      res.json({ audioData, audioMimeType });
     } catch (error: unknown) {
       releaseSlot?.();
       const kind = classifyGeminiError(error);

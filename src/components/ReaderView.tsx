@@ -4,6 +4,7 @@ import { Directory, Filesystem } from '@capacitor/filesystem';
 import {
   ArrowLeft,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
   List,
@@ -15,6 +16,8 @@ import {
   Play,
   RotateCcw,
   Sun,
+  User,
+  Users,
   Volume2,
   X,
 } from 'lucide-react';
@@ -149,6 +152,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [retryIndex, setRetryIndex] = useState(0);
   const [ttsSettings, setTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
+  const [activeVoiceRole, setActiveVoiceRole] = useState<'narratorVoice' | 'character1Voice' | 'character2Voice'>('narratorVoice');
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
@@ -880,6 +884,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const startReadingAloud = async () => {
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
+    if (ttsPlayerStatusRef.current === 'finished') {
+      ttsUnitsRef.current = [];
+      ttsPositionRef.current = null;
+      ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+      setTtsChunkLabel('');
+    }
     log.tts('player.play.request', {
       format,
       locator: latestLocationRef.current?.locator || undefined,
@@ -1003,19 +1013,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
-  const startVoicePreview = async () => {
+  const startVoicePreview = async (voiceOverride?: string) => {
+    if (ttsPlayerStatusRef.current === 'loading' || ttsPlayerStatusRef.current === 'playing') {
+      cancelTtsSession(false, 'paused', 'Đã dừng nghe thử giọng.');
+      return;
+    }
+    const previewVoice = voiceOverride || ttsSettings[
+      ttsSettings.mode === 'dialogue' ? activeVoiceRole : 'narratorVoice'
+    ];
     log.tts('voice-preview.start', {
       format,
-      narratorVoice: ttsSettings.narratorVoice,
+      narratorVoice: previewVoice,
       mode: ttsSettings.mode,
     });
-    cancelTtsSession(false, 'loading', 'Đang tạo giọng đọc thử…');
+    cancelTtsSession(false, 'loading', `Đang tạo giọng thử (${previewVoice})…`);
     const controller = new AbortController();
     speechAbortRef.current = controller;
     try {
       const result = await generateReaderTtsAudio(
         'Xin chào, đây là giọng đọc thử. Chúc bạn có những phút giây thư giãn cùng cuốn sách.',
-        { ...ttsSettings, mode: 'single' },
+        { ...ttsSettings, narratorVoice: previewVoice, mode: 'single' },
         controller.signal,
       );
       if (controller.signal.aborted) return;
@@ -1118,33 +1135,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <List className="h-5 w-5" />
                   </button>
                   {contentsOpen && (
-                    <div
-                      className="absolute left-0 top-full z-50 mt-2 max-h-[60vh] w-72 max-w-[85vw] overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl"
-                      role="menu"
-                      aria-label="Mục lục sách"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      {contents.map((item, index) => (
-                        <button
-                          key={`${item.locator}-${index}`}
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setSelectedTocLocator(item.locator);
-                            setContentsOpen(false);
-                            void runEngineAction((engine) => engine.goTo(item.locator));
-                          }}
-                          className={`block min-h-11 w-full truncate rounded-lg py-2 pr-3 text-left text-sm ${
-                            selectedTocLocator === item.locator
-                              ? 'bg-sky-50 font-semibold text-sky-700'
-                              : 'text-slate-700 hover:bg-slate-50'
-                          }`}
-                          style={{ paddingLeft: `${12 + Math.min(item.depth, 3) * 12}px` }}
-                        >
-                          {item.label}
-                        </button>
-                      ))}
-                    </div>
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setContentsOpen(false)}
+                        aria-hidden="true"
+                      />
+                      <div
+                        className="absolute left-0 top-full z-50 mt-2 max-h-[60vh] w-72 max-w-[85vw] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl"
+                        role="menu"
+                        aria-label="Mục lục sách"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        {contents.map((item, index) => (
+                          <button
+                            key={`${item.locator}-${index}`}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setSelectedTocLocator(item.locator);
+                              setContentsOpen(false);
+                              void runEngineAction((engine) => engine.goTo(item.locator));
+                            }}
+                            className={`block min-h-11 w-full truncate rounded-xl py-2 pr-3 text-left text-sm ${
+                              selectedTocLocator === item.locator
+                                ? 'bg-sky-50 font-semibold text-sky-700'
+                                : 'text-slate-700 hover:bg-slate-50'
+                            }`}
+                            style={{ paddingLeft: `${12 + Math.min(item.depth, 3) * 12}px` }}
+                          >
+                            {item.label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
                   )}
                 </div>
               )}
@@ -1356,116 +1380,232 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         )}
       </div>
-      {ttsSettingsOpen && (
-        <div className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/45 p-3 sm:items-center">
-          <section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="reader-tts-title"
-            className="max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-4 shadow-2xl"
-          >
-            <div className="mb-3 flex items-start justify-between gap-3">
-              <div>
-                <h2 id="reader-tts-title" className="text-base font-bold text-slate-900">
-                  Cấu hình AI đọc sách
-                </h2>
-                <p className="mt-1 text-xs text-slate-500">
-                  Gemini 3.8 Flash TTS, tự chuyển sang Flash-Lite TTS nếu cần.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTtsSettingsOpen(false)}
-                aria-label="Đóng cấu hình giọng đọc"
-                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+      {ttsSettingsOpen && (() => {
+        const currentRole = ttsSettings.mode === 'dialogue' ? activeVoiceRole : 'narratorVoice';
+        const selectedVoiceId = ttsSettings[currentRole];
+        const voiceRoleTabs = [
+          { key: 'narratorVoice' as const, label: 'Giọng kể' },
+          { key: 'character1Voice' as const, label: 'Nhân vật 1' },
+          { key: 'character2Voice' as const, label: 'Nhân vật 2' },
+        ];
+        const isPreviewBusy = ttsPlayerStatus === 'loading' || ttsPlayerStatus === 'playing';
 
-            <fieldset className="mb-3">
-              <legend className="mb-1.5 text-xs font-bold text-slate-700">Cách đọc</legend>
-              <div className="grid grid-cols-2 gap-2">
-                {([
-                  { value: 'single', label: 'Một giọng kể' },
-                  { value: 'dialogue', label: 'Nhiều giọng đối thoại' },
-                ] as const).map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={ttsSettings.mode === option.value}
-                    onClick={() => updateTtsSettings({ mode: option.value })}
-                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                      ttsSettings.mode === option.value
-                        ? 'border-sky-600 bg-sky-50 text-sky-700'
-                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+        return (
+          <div
+            className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200"
+            onClick={() => setTtsSettingsOpen(false)}
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="reader-tts-title"
+              onClick={(event) => event.stopPropagation()}
+              className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[88vh]"
+            >
+              {/* Header Ocean Blue chuẩn giao diện App */}
+              <div className="px-4 py-3 bg-[#0284C7] text-white flex items-center justify-between gap-2 shrink-0 border-b border-sky-700">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#10B981] text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <Volume2 className="w-4.5 h-4.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 id="reader-tts-title" className="text-sm font-extrabold text-white leading-tight truncate">
+                      Cấu hình AI đọc sách
+                    </h2>
+                    <p className="text-[11px] text-sky-100/90 leading-tight truncate">
+                      Chọn chế độ và giọng đọc sách
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTtsSettingsOpen(false)}
+                  aria-label="Đóng cấu hình giọng đọc"
+                  className="w-8 h-8 rounded-full inline-flex items-center justify-center text-sky-100 hover:text-white hover:bg-sky-600/70 active:scale-95 transition cursor-pointer shrink-0"
+                >
+                  <X className="w-4.5 h-4.5" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="p-4 space-y-3 overflow-y-auto flex-1 bg-slate-50/50">
+                {/* 1. Chế độ đọc */}
+                <fieldset className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs space-y-2.5">
+                  <legend className="text-xs font-black text-slate-800 px-0.5">Chế độ đọc</legend>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { value: 'single', label: 'Một giọng kể', Icon: User },
+                      { value: 'dialogue', label: 'Đối thoại nhiều giọng', Icon: Users },
+                    ] as const).map(({ value, label, Icon }) => {
+                      const active = ttsSettings.mode === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateTtsSettings({ mode: value })}
+                          className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-bold transition flex items-center justify-center gap-1.5 active:scale-[0.98] cursor-pointer ${
+                            active
+                              ? 'border-[#0284C7] bg-sky-50 text-[#0284C7] shadow-3xs'
+                              : 'border-slate-200 bg-slate-50/70 text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {ttsSettings.mode === 'dialogue' && (
+                    <p className="rounded-xl bg-sky-50/70 border border-sky-100 px-3 py-2 text-[11px] leading-relaxed text-sky-900">
+                      AI tự phân biệt lời dẫn và tối đa 2 nhân vật trong từng đoạn mà vẫn giữ nguyên nội dung sách.
+                    </p>
+                  )}
+                </fieldset>
+
+                {/* 2. Chọn giọng đọc */}
+                <div className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-slate-800">
+                      {ttsSettings.mode === 'dialogue' ? 'Phân vai giọng đọc' : 'Giọng kể chuyện'}
+                    </span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-sky-50 text-[#0284C7] border border-sky-200/80">
+                      {selectedVoiceId}
+                    </span>
+                  </div>
+
+                  {ttsSettings.mode === 'dialogue' && (
+                    <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
+                      {voiceRoleTabs.map((tab) => {
+                        const active = currentRole === tab.key;
+                        return (
+                          <button
+                            key={tab.key}
+                            type="button"
+                            onClick={() => setActiveVoiceRole(tab.key)}
+                            className={`rounded-lg px-2 py-1.5 text-center transition cursor-pointer ${
+                              active
+                                ? 'bg-white text-[#0284C7] shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-800'
+                            }`}
+                          >
+                            <span className="block text-[11px] font-bold leading-tight">{tab.label}</span>
+                            <span className="block text-[10px] font-medium text-slate-400 truncate">
+                              {ttsSettings[tab.key]}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    {READER_TTS_VOICES.map((voice) => {
+                      const isSelected = selectedVoiceId === voice.id;
+                      const isFemale = voice.description.startsWith('Nữ');
+                      const detailText = voice.description.replace(/^(Nữ|Nam)\s+/i, '');
+                      const formattedDetail = detailText.charAt(0).toUpperCase() + detailText.slice(1);
+                      return (
+                        <button
+                          key={voice.id}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => updateTtsSettings({ [currentRole]: voice.id })}
+                          className={`w-full min-h-12 rounded-xl border px-3 py-2 text-left transition flex items-center gap-2.5 active:scale-[0.99] cursor-pointer ${
+                            isSelected
+                              ? 'border-[#0284C7] bg-sky-50/75 shadow-3xs'
+                              : 'border-slate-100 bg-slate-50/60 hover:border-slate-200 hover:bg-white'
+                          }`}
+                        >
+                          <div
+                            className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 transition ${
+                              isSelected
+                                ? 'border-[#0284C7] bg-[#0284C7] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className={`text-xs font-extrabold ${isSelected ? 'text-[#0284C7]' : 'text-slate-800'}`}>
+                                {voice.id}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded-md text-[10px] font-bold border ${
+                                  isFemale
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200/70'
+                                    : 'bg-sky-50 text-sky-700 border-sky-200/70'
+                                }`}
+                              >
+                                {isFemale ? 'Nữ' : 'Nam'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                              {formattedDetail}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {ttsPlayerMessage && (
+                  <p
+                    role="status"
+                    className={`rounded-2xl border px-3 py-2 text-xs font-medium ${
+                      ttsPlayerStatus === 'error'
+                        ? 'bg-rose-50 border-rose-200 text-rose-700'
+                        : 'bg-white border-slate-200 text-slate-700'
                     }`}
                   >
-                    {option.label}
-                  </button>
-                ))}
+                    {ttsPlayerMessage}
+                  </p>
+                )}
               </div>
-            </fieldset>
 
-            <div className="space-y-2.5">
-              {([
-                { key: 'narratorVoice', label: 'Giọng kể chuyện' },
-                ...(ttsSettings.mode === 'dialogue'
-                  ? [
-                      { key: 'character1Voice', label: 'Giọng nhân vật 1' },
-                      { key: 'character2Voice', label: 'Giọng nhân vật 2' },
-                    ]
-                  : []),
-              ] as Array<{ key: 'narratorVoice' | 'character1Voice' | 'character2Voice'; label: string }>).map((field) => (
-                <label key={field.key} className="block text-xs font-semibold text-slate-700">
-                  {field.label}
-                  <select
-                    value={ttsSettings[field.key]}
-                    onChange={(event) => updateTtsSettings({ [field.key]: event.target.value })}
-                    className="mt-1 block min-h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                  >
-                    {READER_TTS_VOICES.map((voice) => (
-                      <option key={voice.id} value={voice.id}>
-                        {voice.id} — {voice.description}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ))}
-
-            </div>
-
-            {ttsSettings.mode === 'dialogue' && (
-              <p className="mt-2 rounded-lg bg-violet-50 px-3 py-2 text-[11px] leading-relaxed text-violet-800">
-                Gemini sẽ phân biệt lời dẫn và tối đa hai nhân vật trong từng đoạn; nội dung được giữ nguyên trước khi tạo giọng.
-              </p>
-            )}
-
-            {ttsPlayerMessage && (
-              <p role="status" className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                {ttsPlayerMessage}
-              </p>
-            )}
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => void startVoicePreview()}
-                className="flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Nghe thử giọng
-              </button>
-              <button
-                type="button"
-                onClick={() => setTtsSettingsOpen(false)}
-                className="flex min-h-10 items-center gap-2 rounded-xl bg-sky-600 px-3.5 text-xs font-bold text-white hover:bg-sky-700"
-              >
-                Xong
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
+              {/* Footer */}
+              <div className="px-4 py-3 bg-white border-t border-slate-100 flex items-center gap-2.5 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                <button
+                  type="button"
+                  onClick={() => void startVoicePreview(selectedVoiceId)}
+                  className={`flex-1 py-2.5 px-3 text-xs font-bold rounded-xl border transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer ${
+                    isPreviewBusy
+                      ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-sky-200 bg-sky-50 text-[#0284C7] hover:bg-sky-100'
+                  }`}
+                >
+                  {ttsPlayerStatus === 'loading' ? (
+                    <>
+                      <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
+                      <span>Dừng thử</span>
+                    </>
+                  ) : ttsPlayerStatus === 'playing' ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5 fill-current" />
+                      <span>Dừng thử</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Nghe thử giọng</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTtsSettingsOpen(false)}
+                  className="flex-1 py-2.5 px-4 text-xs font-bold text-white bg-[#0284C7] hover:bg-sky-700 rounded-xl shadow-xs transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Xong</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
     </section>
   );
 };

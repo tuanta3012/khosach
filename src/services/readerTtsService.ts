@@ -484,8 +484,9 @@ function responseToAudioBlob(data: unknown): Blob {
     audioData?: unknown;
     audioMimeType?: unknown;
     output_audio?: { data?: unknown; mime_type?: unknown };
+    outputs?: Array<{ type?: string; data?: unknown; mime_type?: unknown }>;
     candidates?: Array<{ content?: { parts?: Array<Record<string, unknown>> } }>;
-    steps?: Array<{ content?: Array<{ type?: string; data?: unknown }> }>;
+    steps?: Array<{ content?: Array<{ type?: string; data?: unknown; mime_type?: unknown }> }>;
   };
   if (typeof response?.audioData === 'string') {
     return base64ToBlob(response.audioData, typeof response.audioMimeType === 'string'
@@ -498,12 +499,15 @@ function responseToAudioBlob(data: unknown): Blob {
   if (typeof inlineData?.data === 'string') {
     return base64ToBlob(inlineData.data, String(inlineData.mimeType || inlineData.mime_type || 'audio/wav'));
   }
+  const outputAudio = response?.outputs
+    ?.find((item) => item?.type === 'audio' && typeof item.data === 'string');
   const stepAudio = response?.steps
     ?.flatMap((step) => step.content || [])
     .find((item) => item.type === 'audio' && typeof item.data === 'string');
-  const audioData = response?.output_audio?.data || stepAudio?.data;
+  const audioData = response?.output_audio?.data || outputAudio?.data || stepAudio?.data;
+  const audioMimeType = response?.output_audio?.mime_type || outputAudio?.mime_type || stepAudio?.mime_type || 'audio/wav';
   if (typeof audioData === 'string') {
-    return base64ToBlob(audioData, String(response?.output_audio?.mime_type || 'audio/wav'));
+    return base64ToBlob(audioData, String(audioMimeType));
   }
   throw new Error('Gemini TTS không trả về dữ liệu âm thanh.');
 }
