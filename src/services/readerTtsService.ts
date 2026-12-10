@@ -25,6 +25,7 @@ const ttsCoordinator = new TtsApiCoordinator({
 export { chunkReaderText };
 
 export type ReaderTtsRegion = 'north' | 'south';
+export type ReaderTtsGender = 'male' | 'female';
 
 export interface ReaderTtsSettings {
   mode: 'single' | 'dialogue';
@@ -40,15 +41,180 @@ export interface ReaderDialogueSegment {
   text: string;
 }
 
-export const READER_TTS_VOICES = [
-  { id: 'Charon', description: 'Nam trầm ổn, điềm đạm; hợp sách dài và trinh thám.' },
-  { id: 'Vindemiatrix', description: 'Nữ nhẹ nhàng, dịu êm; hợp thư giãn và nghe ban đêm.' },
-  { id: 'Sulafat', description: 'Nữ ấm áp, giàu cảm xúc; hợp kể chuyện và tình cảm.' },
-  { id: 'Gacrux', description: 'Nam trưởng thành, chững chạc; hợp tiểu thuyết và lịch sử.' },
-  { id: 'Kore', description: 'Nữ rõ ràng, mạch lạc; hợp kiến thức và khảo cứu.' },
-  { id: 'Puck', description: 'Nam tươi tắn, linh hoạt; hợp phiêu lưu và truyện nhẹ nhàng.' },
-  { id: 'Algenib', description: 'Nam sâu, giàu nội lực; hợp truyện kịch tính.' },
-  { id: 'Zephyr', description: 'Nữ tươi sáng, nhẹ nhàng; hợp nội dung thư giãn.' },
+export interface ReaderTtsVoice {
+  id: string;
+  name: string;
+  gender: ReaderTtsGender;
+  tone: string;
+  bestFor: string;
+  description: string;
+}
+
+export interface ReaderTtsGenre {
+  id: string;
+  name: string;
+  shortLabel: string;
+  iconName: string;
+  description: string;
+  style: string;
+  recommendedMaleVoice: string;
+  recommendedFemaleVoice: string;
+}
+
+export const READER_TTS_VOICES: readonly ReaderTtsVoice[] = [
+  // --- Giọng Nam ---
+  {
+    id: 'Charon',
+    name: 'Charon',
+    gender: 'male',
+    tone: 'Trầm ấm, điềm đạm',
+    bestFor: 'Đêm khuya, trinh thám, hồi ký',
+    description: 'Nam trầm ấm, điềm đạm, lắng đọng; hợp kể chuyện đêm khuya và trinh thám.',
+  },
+  {
+    id: 'Algenib',
+    name: 'Algenib',
+    gender: 'male',
+    tone: 'Trầm sâu, nội lực',
+    bestFor: 'Lịch sử, kiếm hiệp, sử thi',
+    description: 'Nam trầm sâu, dày dặn, giàu nội lực; hợp truyện lịch sử và kịch tính.',
+  },
+  {
+    id: 'Puck',
+    name: 'Puck',
+    gender: 'male',
+    tone: 'Tươi tắn, linh hoạt',
+    bestFor: 'Phiêu lưu, đời thường, truyện trẻ',
+    description: 'Nam trẻ trung, tươi tắn, linh hoạt; hợp truyện phiêu lưu và tản văn.',
+  },
+  {
+    id: 'Orus',
+    name: 'Orus',
+    gender: 'male',
+    tone: 'Đĩnh đạc, trang trọng',
+    bestFor: 'Kiến thức, khảo cứu, kinh doanh',
+    description: 'Nam đĩnh đạc, phát âm chuẩn mực; hợp sách kiến thức và học thuật.',
+  },
+  {
+    id: 'Fenrir',
+    name: 'Fenrir',
+    gender: 'male',
+    tone: 'Mạnh mẽ, kịch tính',
+    bestFor: 'Hành động, huyền huyễn',
+    description: 'Nam mạnh mẽ, dứt khoát, cảm xúc; hợp truyện hành động và huyền ảo.',
+  },
+  // --- Giọng Nữ ---
+  {
+    id: 'Vindemiatrix',
+    name: 'Vindemiatrix',
+    gender: 'female',
+    tone: 'Dịu êm, mềm mại',
+    bestFor: 'Đêm khuya, tản văn, thư giãn',
+    description: 'Nữ dịu êm, mềm mại, sâu lắng; đặc trưng kể chuyện đêm khuya và thư giãn.',
+  },
+  {
+    id: 'Sulafat',
+    name: 'Sulafat',
+    gender: 'female',
+    tone: 'Ấm áp, truyền cảm',
+    bestFor: 'Tiểu thuyết, tình cảm, tâm lý',
+    description: 'Nữ ấm áp, giàu cảm xúc, uyển chuyển; hợp tiểu thuyết và truyện tình cảm.',
+  },
+  {
+    id: 'Kore',
+    name: 'Kore',
+    gender: 'female',
+    tone: 'Rõ ràng, đĩnh đạc',
+    bestFor: 'Kiến thức, khoa học, kỹ năng',
+    description: 'Nữ rõ ràng, mạch lạc, tự tin; hợp sách khoa học, kỹ năng và kinh doanh.',
+  },
+  {
+    id: 'Aoede',
+    name: 'Aoede',
+    gender: 'female',
+    tone: 'Nhẹ nhàng, phóng khoáng',
+    bestFor: 'Du ký, truyện ngắn, hồi ức',
+    description: 'Nữ tự nhiên, thanh thoát, phóng khoáng; hợp du ký và truyện ngắn.',
+  },
+  {
+    id: 'Zephyr',
+    name: 'Zephyr',
+    gender: 'female',
+    tone: 'Trong trẻo, tươi sáng',
+    bestFor: 'Thiếu nhi, truyện hài, giải trí',
+    description: 'Nữ trong trẻo, tươi vui, thanh mảnh; hợp văn học thiếu nhi và truyện hài.',
+  },
+  {
+    id: 'Gacrux',
+    name: 'Gacrux',
+    gender: 'female',
+    tone: 'Trưởng thành, điềm tĩnh',
+    bestFor: 'Tiểu thuyết cổ điển, lịch sử',
+    description: 'Nữ trưởng thành, chín chắn, điềm đạm; hợp văn học cổ điển và tài liệu.',
+  },
+] as const;
+
+export const READER_TTS_GENRES: readonly ReaderTtsGenre[] = [
+  {
+    id: 'night',
+    name: 'Kể chuyện đêm khuya',
+    shortLabel: 'Đêm khuya',
+    iconName: 'Moon',
+    description: 'Trầm ấm, dịu êm, chậm rãi, thủ thỉ, sâu lắng, thư thái ngủ ngon',
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Vindemiatrix',
+  },
+  {
+    id: 'novel',
+    name: 'Tiểu thuyết & Tình cảm',
+    shortLabel: 'Tiểu thuyết',
+    iconName: 'BookOpen',
+    description: 'Truyền cảm, ấm áp, nhịp điệu cảm xúc, uyển chuyển theo mạch truyện',
+    style: 'Phong cách đọc tiểu thuyết truyền cảm, ấm áp, nhịp điệu giàu cảm xúc, nhấn nhá uyển chuyển theo diễn biến tâm lý nhân vật.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Sulafat',
+  },
+  {
+    id: 'detective',
+    name: 'Trinh thám & Kịch tính',
+    shortLabel: 'Trinh thám',
+    iconName: 'Sparkles',
+    description: 'Trầm ổn, hồi hộp, lôi cuốn, nhấn nhá tình tiết gay cấn ly kỳ',
+    style: 'Phong cách đọc truyện trinh thám trầm ổn, hồi hộp, gay cấn, lôi cuốn, nhấn nhá nhịp điệu dồn dập ở các khúc quanh kịch tính.',
+    recommendedMaleVoice: 'Algenib',
+    recommendedFemaleVoice: 'Kore',
+  },
+  {
+    id: 'knowledge',
+    name: 'Kiến thức & Khảo cứu',
+    shortLabel: 'Kiến thức',
+    iconName: 'Sparkles',
+    description: 'Rõ ràng, đĩnh đạc, rành mạch, điềm đạm, dễ tiếp thu kiến thức',
+    style: 'Phong cách đọc sách kiến thức và khảo cứu rõ ràng, đĩnh đạc, phát âm chuẩn xác từng thuật ngữ, nhịp vừa phải, dễ tiếp thu.',
+    recommendedMaleVoice: 'Orus',
+    recommendedFemaleVoice: 'Kore',
+  },
+  {
+    id: 'adventure',
+    name: 'Phiêu lưu & Đời thường',
+    shortLabel: 'Phiêu lưu',
+    iconName: 'Sparkles',
+    description: 'Tươi tắn, linh hoạt, sôi nổi, tự nhiên, sinh động và gần gũi',
+    style: 'Phong cách đọc truyện phiêu lưu và đời thường tươi tắn, linh hoạt, sôi nổi, mang lại cảm giác sinh động và giàu năng lượng.',
+    recommendedMaleVoice: 'Puck',
+    recommendedFemaleVoice: 'Zephyr',
+  },
+  {
+    id: 'natural',
+    name: 'Tự nhiên chuẩn mực',
+    shortLabel: 'Tự nhiên',
+    iconName: 'Sparkles',
+    description: 'Cân bằng, chuẩn thanh điệu tiếng Việt, rõ lời và tròn vành rõ chữ',
+    style: 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Sulafat',
+  },
 ] as const;
 
 export const READER_TTS_PRESETS = [
@@ -56,13 +222,15 @@ export const READER_TTS_PRESETS = [
     id: 'night-male',
     name: 'Nam trầm ấm — Phong cách kể chuyện đêm khuya',
     voice: 'Charon',
-    style: 'Giọng nam trầm ấm, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, đặc trưng kể chuyện đêm khuya.',
+    gender: 'male' as const,
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
   },
   {
     id: 'night-female',
     name: 'Nữ dịu êm — Phong cách kể chuyện đêm khuya',
     voice: 'Vindemiatrix',
-    style: 'Giọng nữ dịu êm, mềm mại, sâu lắng, nhẹ nhàng, thư giãn, đặc trưng kể chuyện đêm khuya.',
+    gender: 'female' as const,
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
   },
 ] as const;
 

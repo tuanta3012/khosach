@@ -41,6 +41,7 @@ import {
 import {
   READER_TTS_DEFAULT_STYLE,
   READER_TTS_VOICES,
+  READER_TTS_GENRES,
   READER_TTS_PRESETS,
   blobToBase64,
   chunkReaderText,
@@ -1754,27 +1755,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {ttsSettingsOpen && (() => {
         const currentRole = ttsSettings.mode === 'dialogue' ? activeVoiceRole : 'narratorVoice';
         const selectedVoiceId = ttsSettings[currentRole];
-        const recommendedVoiceId = currentRole === 'narratorVoice'
-          ? 'Sulafat'
-          : currentRole === 'character1Voice' ? 'Charon' : 'Kore';
-        const voicesForRole = [
-          ...READER_TTS_VOICES.filter((voice) => voice.id === recommendedVoiceId),
-          ...READER_TTS_VOICES.filter((voice) => voice.id !== recommendedVoiceId),
-        ];
+        const [activeGenderTab, setActiveGenderTab] = useState<'all' | 'male' | 'female'>('all');
         const voiceRoleTabs = [
           { key: 'narratorVoice' as const, label: 'Người dẫn' },
           { key: 'character1Voice' as const, label: 'Nhân vật 1' },
           { key: 'character2Voice' as const, label: 'Nhân vật 2' },
         ];
-        const styleOptions = [
-          { id: 'natural', label: 'Tự nhiên', style: READER_TTS_DEFAULT_STYLE },
-          ...READER_TTS_PRESETS.map((preset) => ({
-            id: preset.id,
-            label: preset.id === 'night-male' ? 'Kể đêm · Nam' : 'Kể đêm · Nữ',
-            style: preset.style,
-            voice: preset.voice,
-          })),
-        ];
+        const filteredVoices = READER_TTS_VOICES.filter(
+          (v) => activeGenderTab === 'all' || v.gender === activeGenderTab,
+        );
         const isPreviewBusy = ttsPlayerStatus === 'loading' || ttsPlayerStatus === 'playing';
 
         return (
@@ -1836,7 +1825,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between gap-3">
-                  <span className="shrink-0 text-[11px] font-bold text-slate-500">Vùng giọng</span>
+                  <span className="shrink-0 text-[11px] font-bold text-slate-500">Vùng giọng (Vùng miền)</span>
                   <div className="flex gap-1 rounded-xl bg-slate-100 p-1">
                     {([
                       { value: 'north', label: 'Miền Bắc' },
@@ -1881,29 +1870,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 )}
 
-                <div className="flex items-center gap-1.5">
-                  <span className="shrink-0 text-[11px] font-bold text-slate-500">Phong cách</span>
-                  <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-                    {styleOptions.map((option) => {
-                      const isSelected = ttsSettings.style === option.style &&
-                        (!('voice' in option) || ttsSettings[currentRole] === option.voice);
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-500">
+                      Thể loại & Chất giọng (Xếp đầu: Đêm khuya)
+                    </span>
+                  </div>
+                  <div className="flex gap-1.5 overflow-x-auto pb-1">
+                    {READER_TTS_GENRES.map((genre) => {
+                      const isSelected = ttsSettings.style === genre.style;
                       return (
                         <button
-                          key={option.id}
+                          key={genre.id}
                           type="button"
                           aria-pressed={isSelected}
-                          title={option.label}
-                          onClick={() => updateTtsSettings({
-                            style: option.style,
-                            ...('voice' in option && option.voice ? { [currentRole]: option.voice } : {}),
-                          })}
-                          className={`min-h-8 shrink-0 rounded-lg border px-2 text-[10px] font-semibold transition ${
+                          onClick={() => {
+                            const isFemaleTarget = ttsSettings[currentRole] === 'Vindemiatrix' ||
+                              READER_TTS_VOICES.find((v) => v.id === ttsSettings[currentRole])?.gender === 'female';
+                            const targetVoice = isFemaleTarget ? genre.recommendedFemaleVoice : genre.recommendedMaleVoice;
+                            updateTtsSettings({
+                              style: genre.style,
+                              [currentRole]: targetVoice,
+                            });
+                          }}
+                          className={`min-h-[58px] min-w-[124px] shrink-0 rounded-xl border p-2 text-left transition ${
                             isSelected
-                              ? 'border-sky-200 bg-sky-50 text-[#0284C7]'
-                              : 'border-slate-200 bg-white text-slate-500'
+                              ? 'border-[#0284C7] bg-sky-50 shadow-xs'
+                              : 'border-slate-200 bg-white hover:border-sky-200'
                           }`}
                         >
-                          {option.label}
+                          <span className={`block text-[11px] font-extrabold ${isSelected ? 'text-[#0284C7]' : 'text-slate-800'}`}>
+                            {genre.name}
+                          </span>
+                          <span className="mt-0.5 line-clamp-1 block text-[9px] text-slate-500">
+                            {genre.description}
+                          </span>
                         </button>
                       );
                     })}
@@ -1911,42 +1912,60 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="text-[11px] font-bold text-slate-500">
-                      {ttsSettings.mode === 'dialogue' ? 'Chọn giọng' : 'Giọng đọc'}
+                      {ttsSettings.mode === 'dialogue' ? `Chọn giọng cho ${activeVoiceRole === 'narratorVoice' ? 'Người dẫn' : activeVoiceRole === 'character1Voice' ? 'Nhân vật 1' : 'Nhân vật 2'}` : 'Danh sách giọng đọc'}
                     </span>
-                    <span className="truncate text-[10px] font-semibold text-[#0284C7]">
-                      {selectedVoiceId} · {ttsSettings.region === 'south' ? 'Nam' : 'Bắc'}
-                    </span>
+                    <div className="flex gap-1 rounded-lg bg-slate-100 p-0.5">
+                      {([
+                        { id: 'all', label: 'Tất cả' },
+                        { id: 'male', label: 'Nam' },
+                        { id: 'female', label: 'Nữ' },
+                      ] as const).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setActiveGenderTab(tab.id)}
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+                            activeGenderTab === tab.id ? 'bg-white text-[#0284C7] shadow-xs' : 'text-slate-500'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {voicesForRole.map((voice) => {
+                    {filteredVoices.map((voice) => {
                       const isSelected = selectedVoiceId === voice.id;
-                      const isRecommended = voice.id === recommendedVoiceId;
+                      const isMale = voice.gender === 'male';
                       return (
                         <button
                           key={voice.id}
                           type="button"
                           aria-pressed={isSelected}
                           onClick={() => updateTtsSettings({ [currentRole]: voice.id })}
-                          className={`relative min-h-[68px] rounded-xl border px-2.5 py-2 text-left transition ${
+                          className={`relative min-h-[72px] rounded-xl border px-2.5 py-2 text-left transition ${
                             isSelected
-                              ? 'border-[#0284C7] bg-sky-50'
+                              ? 'border-[#0284C7] bg-sky-50 shadow-xs'
                               : 'border-slate-200 bg-white hover:border-sky-200'
                           }`}
                         >
-                          <span className="flex items-center gap-1.5 pr-4">
+                          <span className="flex items-center justify-between gap-1 pr-4">
                             <span className={`text-xs font-extrabold ${isSelected ? 'text-[#0284C7]' : 'text-slate-800'}`}>
                               {voice.id}
                             </span>
-                            {isRecommended && (
-                              <span className="rounded bg-emerald-50 px-1 py-0.5 text-[8px] font-bold text-emerald-700">
-                                Mặc định
-                              </span>
-                            )}
+                            <span className={`rounded px-1.5 py-0.5 text-[8px] font-bold ${
+                              isMale ? 'bg-blue-50 text-blue-700' : 'bg-pink-50 text-pink-700'
+                            }`}>
+                              {isMale ? 'Nam' : 'Nữ'}
+                            </span>
                           </span>
-                          <span className="mt-1 line-clamp-2 block text-[10px] leading-tight text-slate-500">
-                            {voice.description}
+                          <span className="mt-1 block text-[10px] font-semibold text-sky-800">
+                            {voice.tone}
+                          </span>
+                          <span className="mt-0.5 line-clamp-1 block text-[9px] text-slate-500">
+                            {voice.bestFor}
                           </span>
                           {isSelected && <Check className="absolute right-2 top-2 h-3.5 w-3.5 text-[#0284C7]" />}
                         </button>
@@ -1984,7 +2003,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ) : ttsPlayerStatus === 'playing' ? (
                     <><Pause className="h-3.5 w-3.5 fill-current" /><span>Dừng thử</span></>
                   ) : (
-                    <><Play className="h-3.5 w-3.5 fill-current" /><span>Nghe thử</span></>
+                    <><Play className="h-3.5 w-3.5 fill-current" /><span>Nghe thử giọng</span></>
                   )}
                 </button>
                 <button
