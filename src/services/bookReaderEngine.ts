@@ -247,17 +247,18 @@ class EpubReaderEngine implements BookReaderEngine {
     this.book = book;
     await book.ready;
     if (this.destroyed) return;
-    const [metadata, navigation, spine] = await Promise.all([
+    const [metadata, navigation] = await Promise.all([
       book.loaded.metadata,
       book.loaded.navigation,
-      book.loaded.spine,
     ]);
     if (this.destroyed) return;
-    this.spineCount = spine.length;
+    const spineItems: Array<{ href?: string }> = [];
+    book.spine.each((item: { href?: string }) => spineItems.push(item));
+    this.spineCount = spineItems.length;
     this.contents = flattenEpubToc(
       navigation.toc,
       book.packaging.navPath || book.packaging.ncxPath,
-      spine,
+      spineItems,
     );
     const isFixedLayout = metadata.layout === 'pre-paginated';
 
