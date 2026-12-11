@@ -190,7 +190,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const normalizeAbortControllerRef = useRef<AbortController | null>(null);
 
   // Mặc định tính năng AI tự động luôn là OFF khi cài app mới
-  const [autoNormalize, setAutoNormalize] = useState<boolean>(() => !!settings.autoNormalizeEnabled);
+  const isAutoNormalizeEnabled = maintenanceTarget === 'ebook'
+    ? !!settings.autoNormalizeEbookEnabled
+    : !!settings.autoNormalizePaperEnabled;
+  const [autoNormalize, setAutoNormalize] = useState<boolean>(() => isAutoNormalizeEnabled);
 
   // Danh sách các trường dữ liệu được chọn để hiệu chỉnh AI
   const [selectedNormalizeFields, setSelectedNormalizeFields] = useState<NormalizeFieldKey[]>(() => {
@@ -233,8 +236,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
-    setAutoNormalize(!!settings.autoNormalizeEnabled);
-  }, [settings.autoNormalizeEnabled, isOpen]);
+    setAutoNormalize(isAutoNormalizeEnabled);
+  }, [isAutoNormalizeEnabled, isOpen]);
 
   useEffect(() => {
     if (!isOpen && normalizeAbortControllerRef.current) {
@@ -247,7 +250,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleToggleAutoNormalize = async (val: boolean) => {
     setAutoNormalize(val);
-    await onSaveSettings({ ...settings, autoNormalizeEnabled: val });
+    await onSaveSettings(maintenanceTarget === 'ebook'
+      ? { ...settings, autoNormalizeEbookEnabled: val }
+      : { ...settings, autoNormalizeEnabled: val, autoNormalizePaperEnabled: val });
   };
 
   const handleToggleNormalizeField = async (fieldKey: NormalizeFieldKey) => {
@@ -770,7 +775,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setIsNormalizing(false);
       normalizeAbortControllerRef.current = null;
       // Đồng bộ Drive ngầm không làm đơ giao diện người dùng
-      if (hasLocalUpdates && maintenanceTarget === 'paper' && onSyncDriveNow) {
+      if (hasLocalUpdates && onSyncDriveNow) {
         onSyncDriveNow().catch((syncErr) => {
           console.warn('[Normalize] Lỗi đồng bộ Drive sau hiệu chỉnh:', syncErr);
         });
@@ -955,7 +960,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDedupProgress({ percent: 0, current: 0, total: books.length });
     setDedupScannedCount(0);
     try {
-      const ignoredPairs = getLocalIgnoredDuplicatePairs();
+      const ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
       const groups = await groupDuplicateBooksAsync(
         books,
         (percent, current, total) => {
@@ -1143,8 +1148,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       // Ebook duplicate signatures stay local; paper signatures may be shared with the family library.
       if (newIgnoredSignatures.length > 0) {
+        const scopedNewSignatures = newIgnoredSignatures.map((signature) => `${maintenanceTarget}::${signature}`);
         const existingLocal = getLocalIgnoredDuplicatePairs();
-        const merged = Array.from(new Set([...existingLocal, ...newIgnoredSignatures]));
+        const merged = Array.from(new Set([...existingLocal, ...scopedNewSignatures]));
         saveLocalIgnoredDuplicatePairs(merged);
 
         if (maintenanceTarget === 'paper') {
@@ -1154,7 +1160,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               const sheetInfo = JSON.parse(savedSheetRaw);
               const token = await getAccessToken();
               if (token && sheetInfo?.id) {
-                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, newIgnoredSignatures);
+                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, scopedNewSignatures);
               }
             }
           } catch (syncErr) {

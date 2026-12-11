@@ -86,6 +86,8 @@ export interface Settings {
   lastBackupTime?: string;
   categoriesList?: string[];
   autoNormalizeEnabled?: boolean;
+  autoNormalizePaperEnabled?: boolean;
+  autoNormalizeEbookEnabled?: boolean;
   normalizeFields?: NormalizeFieldKey[];
   geminiApiKeys: string[];
   shareGeminiKeys?: boolean;
@@ -101,6 +103,8 @@ export interface LibrarySettings {
   lastBackupTime?: string;
   categoriesList: string[];
   autoNormalizeEnabled?: boolean;
+  autoNormalizePaperEnabled?: boolean;
+  autoNormalizeEbookEnabled?: boolean;
   normalizeFields?: NormalizeFieldKey[];
   geminiApiKeys?: string[];
   shareGeminiKeys?: boolean;

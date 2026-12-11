@@ -78,6 +78,16 @@ function getFileTitleVariants(fileName: string): TitleVariant[] {
   });
 }
 
+export function getEbookFilenameTitleCandidates(fileName: string): string[] {
+  const candidates = getFileTitleVariants(fileName).flatMap((variant) => {
+    if (variant.volume) {
+      return extractBookMetadata(variant.text).volume ? [variant.text] : [];
+    }
+    return [variant.text, variant.baseTitle];
+  });
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
 function includesTitlePhrase(candidate: string, title: string): boolean {
   if (title.length < 6 && title.split(' ').length < 2) return false;
   return ` ${candidate} `.includes(` ${title} `);

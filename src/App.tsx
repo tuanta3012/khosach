@@ -144,7 +144,7 @@ import {
   clearStoredSharedGeminiApiKeys,
 } from './utils/geminiService';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
-import { isMeaningfulChange } from './utils/fuzzyMatcher';
+import { deduplicateExactBooks, isMeaningfulChange } from './utils/fuzzyMatcher';
 import {
   loadPendingTitleAuthorProposals,
   PENDING_REVIEWS_CHANGED_EVENT,
@@ -176,8 +176,10 @@ import {
   loadEbookLibrary,
   mergeScannedEbookFiles,
   pairEbookWithPaper,
+  reconcileEbookPairs,
   saveEbookLibrary,
   copySharedMetadata,
+  sharedMetadataMatches,
 } from './services/ebookLibraryService';
 
 export default function App() {
@@ -192,6 +194,10 @@ export default function App() {
   const ebookRefreshPromiseRef = useRef<Promise<EbookRecord[]> | null>(null);
   const ebookScanStartedThisLaunchRef = useRef(false);
   const ebookWasInactiveRef = useRef(false);
+  const ebookBooksRef = useRef(ebookBooks);
+  useEffect(() => {
+    ebookBooksRef.current = ebookBooks;
+  }, [ebookBooks]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
@@ -253,8 +259,38 @@ export default function App() {
         ? await loadEbookLibrary(selection.folderUri)
         : await loadEbookLibrary('');
       if (!canScanFolder) {
-        setEbookBooks(currentLibrary.books);
-        return currentLibrary.books;
+        const currentPapers = loadLocalBooks();
+        const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
+        const savedLibrary = await saveEbookLibrary('', reconciled.ebooks);
+        const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
+        if (changedPapers.length > 0) {
+          const savedPapers = batchUpsertLocalBooks(changedPapers);
+          setBooks(savedPapers);
+          const isOnlineMode = (() => {
+            try {
+              return localStorage.getItem('app_mode_v2') === 'online';
+            } catch {
+              return false;
+            }
+          })();
+          if (isOnlineMode && syncWithGoogleDriveRef.current) {
+            await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
+          }
+        }
+        setEbookBooks(savedLibrary.books);
+        if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
+          showToast(
+            `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
+            'success',
+          );
+        }
+        if (reconciled.conflictCount > 0) {
+          showToast(
+            `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
+            'warning',
+          );
+        }
+        return savedLibrary.books;
       }
 
       let fileNames = selection.fileNames;
@@ -288,17 +324,85 @@ export default function App() {
         }
       }
 
-      const nextBooks = mergeScannedEbookFiles(
+      const scannedBooks = mergeScannedEbookFiles(
         currentLibrary.books,
         fileNames,
         folderName,
         currentLibrary.blockedFiles,
       );
+      const exactDuplicates = deduplicateExactBooks(scannedBooks, (left, right) => {
+        if (Boolean(left.pairedBookId) !== Boolean(right.pairedBookId)) {
+          return left.pairedBookId ? -1 : 1;
+        }
+        if (Boolean(left.is_ai_normalized) !== Boolean(right.is_ai_normalized)) {
+          return left.is_ai_normalized ? -1 : 1;
+        }
+        if (left.format !== right.format) return left.format === 'epub' ? -1 : 1;
+        return 0;
+      });
+      let nextBooks = exactDuplicates.books;
+      const duplicatesUnableToDelete: EbookRecord[] = [];
+      if (exactDuplicates.removedBooks.length > 0) {
+        if (Capacitor.getPlatform() === 'android' && selection.folderUri) {
+          for (const duplicate of exactDuplicates.removedBooks) {
+            try {
+              await EbookFolderPicker.deleteEbook({
+                uri: selection.folderUri,
+                relativePath: duplicate.filePath,
+              });
+            } catch (error) {
+              console.error(`[EbookLibrary] Không xóa được tệp trùng ${duplicate.filePath}:`, error);
+              duplicatesUnableToDelete.push(duplicate);
+            }
+          }
+          nextBooks = [...nextBooks, ...duplicatesUnableToDelete];
+        } else {
+          duplicatesUnableToDelete.push(...exactDuplicates.removedBooks);
+          nextBooks = scannedBooks;
+        }
+        if (duplicatesUnableToDelete.length > 0) {
+          showToast(
+            `Phát hiện ${exactDuplicates.removedBooks.length} ebook trùng metadata; không thể xóa ${duplicatesUnableToDelete.length} tệp nguồn nên vẫn giữ các bản ghi đó.`,
+            'warning',
+          );
+        }
+      }
+
+      const currentPapers = loadLocalBooks();
+      const reconciled = reconcileEbookPairs(currentPapers, nextBooks);
+      nextBooks = reconciled.ebooks;
       const savedLibrary = await saveEbookLibrary(
         selection.folderUri || '',
         nextBooks,
         currentLibrary.blockedFiles,
       );
+      const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
+      if (changedPapers.length > 0) {
+        const savedPapers = batchUpsertLocalBooks(changedPapers);
+        setBooks(savedPapers);
+        const isOnlineMode = (() => {
+          try {
+            return localStorage.getItem('app_mode_v2') === 'online';
+          } catch {
+            return false;
+          }
+        })();
+        if (isOnlineMode && syncWithGoogleDriveRef.current) {
+          await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
+        }
+      }
+      if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
+        showToast(
+          `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
+          'success',
+        );
+      }
+      if (reconciled.conflictCount > 0) {
+        showToast(
+          `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
+          'warning',
+        );
+      }
       const nextSelection = { ...selection, folderName, fileNames };
       saveLocalEbookSelection(nextSelection);
       saveLocalEbookLastScanAt();
@@ -458,6 +562,7 @@ export default function App() {
   const [addBookTarget, setAddBookTarget] = useState<'paper' | 'ebook'>('paper');
   const [pairingEbookId, setPairingEbookId] = useState<string | null>(null);
   const [pairingPaperId, setPairingPaperId] = useState('');
+  const [pairingMetadataSource, setPairingMetadataSource] = useState<'ebook' | 'paper'>('paper');
   const [deleteEbookId, setDeleteEbookId] = useState<string | null>(null);
   const [isDeletingEbook, setIsDeletingEbook] = useState(false);
   const [readerFile, setReaderFile] = useState<{
@@ -492,6 +597,10 @@ export default function App() {
   const autoNormalizeRunningRef = useRef(false);
   const autoNormalizeStopRef = useRef(false);
   const autoNormalizeAbortControllerRef = useRef<AbortController | null>(null);
+  const ebookAutoNormalizeRunningRef = useRef(false);
+  const ebookAutoNormalizeStopRef = useRef(false);
+  const ebookAutoNormalizeAbortControllerRef = useRef<AbortController | null>(null);
+  const ebookAutoNormalizeAttemptsRef = useRef(new Set<string>());
   const syncWithGoogleDriveRef = useRef<
     ((currentBooks: BookRecord[], options?: { skipAutoCoverCheck?: boolean }) => Promise<BookRecord[]>) | null
   >(null);
@@ -1553,7 +1662,7 @@ export default function App() {
 
   // 5. Tự động hiệu chỉnh toàn bộ kho sách ngầm (6 trường + ghi cột G Đã AI = Có, hoãn sync Drive tới khi xong hoặc tắt)
   useEffect(() => {
-    if (!settings.autoNormalizeEnabled) {
+    if (!settings.autoNormalizePaperEnabled) {
       autoNormalizeStopRef.current = true;
       if (autoNormalizeAbortControllerRef.current) {
         autoNormalizeAbortControllerRef.current.abort();
@@ -1810,7 +1919,252 @@ export default function App() {
       void runAutoNormalize();
     }, 1800);
     return () => clearTimeout(timer);
-  }, [books, settings.autoNormalizeEnabled, settings.normalizeFields, isAutoNormalizing, isLoading, settings.categoriesList, showToast]);
+  }, [books, settings.autoNormalizePaperEnabled, settings.normalizeFields, isAutoNormalizing, isLoading, settings.categoriesList, showToast]);
+
+  useEffect(() => {
+    if (!settings.autoNormalizeEbookEnabled) {
+      ebookAutoNormalizeStopRef.current = true;
+      ebookAutoNormalizeAbortControllerRef.current?.abort();
+      ebookAutoNormalizeAbortControllerRef.current = null;
+      return;
+    }
+    if (
+      ebookAutoNormalizeRunningRef.current ||
+      autoNormalizeRunningRef.current ||
+      isAutoNormalizing ||
+      isBatchTaskActiveRef.current ||
+      isLoading ||
+      currentUserRef.current?.userRole === 'VIEWER'
+    ) return;
+
+    const activeFields = resolveNormalizeFields(settings.normalizeFields);
+    const pending = ebookBooks.filter((ebook) => {
+      if (ebook.is_ai_normalized) {
+        const missingSelectedField =
+          (activeFields.includes('summary') && !ebook.summary?.trim()) ||
+          (activeFields.includes('cover_url') && (!ebook.cover_url?.trim() || ebook.cover_url === 'NONE')) ||
+          (activeFields.includes('category') && (!ebook.category?.trim() || ebook.category.trim() === 'Chung')) ||
+          (activeFields.includes('author') && !ebook.author?.trim()) ||
+          (activeFields.includes('publisher') && !ebook.publisher?.trim());
+        if (!missingSelectedField) return false;
+      }
+      const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}`;
+      return !ebookAutoNormalizeAttemptsRef.current.has(attemptKey);
+    });
+    if (pending.length === 0) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      void (async () => {
+        if (ebookAutoNormalizeRunningRef.current || isBatchTaskActiveRef.current) return;
+        const abortController = new AbortController();
+        ebookAutoNormalizeAbortControllerRef.current = abortController;
+        ebookAutoNormalizeRunningRef.current = true;
+        ebookAutoNormalizeStopRef.current = false;
+        isBatchTaskActiveRef.current = true;
+        setIsAutoNormalizing(true);
+        const autoStartedAt = Date.now();
+        let hasUpdatedBooks = false;
+        let hasUpdatedPapers = false;
+        const activeFields = resolveNormalizeFields(settings.normalizeFields);
+        const coverHintsMap = new Map<string, PrecomputedCoverHint>();
+        const booksNeedingCover = new Map<string, EbookRecord>();
+        const pendingProposalBookIds = new Set<string>();
+
+        const persistEbookUpdates = async (updates: BookRecord[]) => {
+          if (updates.length === 0) return;
+          const currentEbooks = ebookBooksRef.current;
+          const updatesById = new Map(updates.map((book) => [book.id, book]));
+          const nextEbooks = currentEbooks.map((ebook) => {
+            const update = updatesById.get(ebook.id);
+            return update
+              ? { ...ebook, ...update, filePath: ebook.filePath, format: ebook.format, fileAvailable: ebook.fileAvailable }
+              : ebook;
+          });
+          await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+          ebookBooksRef.current = nextEbooks;
+          setEbookBooks(nextEbooks);
+          hasUpdatedBooks = true;
+
+          const currentPapers = loadLocalBooks();
+          const paperUpdates = new Map<string, BookRecord>();
+          for (const ebook of nextEbooks) {
+            const update = updatesById.get(ebook.id);
+            if (!update || !ebook.pairedBookId) continue;
+            const paper = currentPapers.find((book) => book.id === ebook.pairedBookId);
+            if (paper) {
+              paperUpdates.set(paper.id, {
+                ...paper,
+                ...copySharedMetadata(ebook),
+                updated_at: Date.now(),
+              });
+            }
+          }
+          if (paperUpdates.size > 0) {
+            const savedPapers = batchUpsertLocalBooks(Array.from(paperUpdates.values()));
+            setBooks(savedPapers);
+            hasUpdatedPapers = true;
+          }
+        };
+
+        try {
+          pending.forEach((ebook) => {
+            ebookAutoNormalizeAttemptsRef.current.add(`${ebook.id}::${ebook.title}::${ebook.author}`);
+          });
+          const result = await batchNormalize(pending, {
+            categories: settings.categoriesList,
+            normalizeFields: activeFields,
+            stopSignal: ebookAutoNormalizeStopRef,
+            abortSignal: abortController.signal,
+            onChunkComplete: async (normalizedChunk) => {
+              if (!normalizedChunk?.length) return;
+              const currentById = new Map(ebookBooksRef.current.map((ebook) => [ebook.id, ebook]));
+              const updates: EbookRecord[] = [];
+              const proposals: TitleAuthorProposal[] = [];
+              for (const found of normalizedChunk) {
+                const original = currentById.get(found.id);
+                if (!original) continue;
+                const proposedTitle = (found.title || original.title).trim();
+                const proposedAuthor = (found.author || original.author || '').trim();
+                const titleChanged = activeFields.includes('title') &&
+                  isMeaningfulChange(original.title, proposedTitle, false);
+                const authorChanged = activeFields.includes('author') &&
+                  isMeaningfulChange(original.author, proposedAuthor, true);
+                const updated: EbookRecord = {
+                  ...original,
+                  title: titleChanged ? original.title : proposedTitle || original.title,
+                  author: authorChanged ? original.author : proposedAuthor || original.author,
+                  category: activeFields.includes('category')
+                    ? (found.category || original.category || 'Chung').trim()
+                    : original.category,
+                  publisher: activeFields.includes('publisher')
+                    ? (found.publisher || original.publisher || '').trim()
+                    : original.publisher,
+                  summary: activeFields.includes('summary')
+                    ? (found.summary || original.summary || '').trim()
+                    : original.summary,
+                  is_ai_normalized: true,
+                  updated_at: Date.now(),
+                };
+                const cover = (original.cover_url || '').trim();
+                if (cover && cover.toUpperCase() !== 'NONE') updated.cover_url = cover;
+                coverHintsMap.set(original.id, {
+                  alreadyAnalyzedByAi: true,
+                  ...(found.originalTitle ? { originalTitle: String(found.originalTitle).trim() } : {}),
+                  ...(found.isbn ? { isbn: String(found.isbn).trim() } : {}),
+                });
+                if (titleChanged || authorChanged) {
+                  pendingProposalBookIds.add(original.id);
+                  proposals.push({
+                    bookId: original.id,
+                    originalTitle: original.title,
+                    proposedTitle,
+                    titleChanged,
+                    originalAuthor: original.author,
+                    proposedAuthor,
+                    authorChanged,
+                    category: updated.category || 'Chung',
+                    publisher: updated.publisher || '',
+                    summary: updated.summary || '',
+                    cover_url: updated.cover_url || '',
+                    sources: found.sources || [],
+                    selected: true,
+                  });
+                }
+                if (
+                  activeFields.includes('cover_url') &&
+                  (!cover || cover.toUpperCase() === 'NONE')
+                ) {
+                  booksNeedingCover.set(original.id, updated);
+                }
+                updates.push(updated);
+              }
+              if (proposals.length > 0) upsertPendingTitleAuthorProposals(proposals);
+              await persistEbookUpdates(updates);
+            },
+          });
+
+          if (
+            activeFields.includes('cover_url') &&
+            booksNeedingCover.size > 0 &&
+            !ebookAutoNormalizeStopRef.current &&
+            !abortController.signal.aborted
+          ) {
+            await batchFindBookCovers(Array.from(booksNeedingCover.values()), {
+              overwriteExisting: false,
+              enrichSummary: false,
+              useAiFallback: false,
+              skipGrounding: true,
+              precomputedHints: coverHintsMap,
+              catalogWorkers: 12,
+              stopSignal: ebookAutoNormalizeStopRef,
+              onChunkSave: async (coverUpdates) => {
+                const updates = coverUpdates.map((cover) => ({
+                  ...cover,
+                  ...(pendingProposalBookIds.has(cover.id)
+                    ? (() => {
+                        const latest = ebookBooksRef.current.find((ebook) => ebook.id === cover.id);
+                        return latest ? { title: latest.title, author: latest.author } : {};
+                      })()
+                    : {}),
+                  is_ai_normalized: true,
+                }));
+                await persistEbookUpdates(updates);
+              },
+            });
+          }
+
+          if (result.failedChunks.length > 0 && !ebookAutoNormalizeStopRef.current) {
+            const failedCount = result.failedChunks.reduce((count, chunk) => count + chunk.bookIds.length, 0);
+            showToast(`Tự động hiệu chỉnh ebook chưa xử lý được ${failedCount} cuốn.`, 'warning');
+          }
+        } catch (error) {
+          if (!ebookAutoNormalizeStopRef.current && !abortController.signal.aborted) {
+            console.error('[EbookAutoNormalize] Lỗi hiệu chỉnh ebook tự động:', error);
+            showToast(
+              `Tự động hiệu chỉnh ebook thất bại: ${error instanceof Error ? error.message : String(error)}`,
+              'warning',
+            );
+          }
+        } finally {
+          ebookAutoNormalizeRunningRef.current = false;
+          isBatchTaskActiveRef.current = false;
+          setIsAutoNormalizing(false);
+          ebookAutoNormalizeAbortControllerRef.current = null;
+          const isOnlineMode = (() => {
+            try {
+              return localStorage.getItem('app_mode_v2') === 'online';
+            } catch {
+              return false;
+            }
+          })();
+          if (hasUpdatedPapers && isOnlineMode && syncWithGoogleDriveRef.current) {
+            await syncWithGoogleDriveRef.current(loadLocalBooks(), { skipAutoCoverCheck: true }).catch((error) => {
+              console.error('[EbookAutoNormalize] Không thể đồng bộ metadata sách giấy lên Drive:', error);
+              showToast('Metadata ebook đã lưu cục bộ nhưng chưa đồng bộ sách giấy lên Drive.', 'warning');
+            });
+          }
+          if (hasUpdatedBooks) {
+            console.info(
+              `[EbookAutoNormalize] Hoàn tất ${pending.length} ebook sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)} giây.`,
+            );
+          }
+        }
+      })();
+    }, 1800);
+
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [
+    ebookBooks,
+    settings.autoNormalizeEbookEnabled,
+    settings.normalizeFields,
+    settings.categoriesList,
+    isAutoNormalizing,
+    isLoading,
+    showToast,
+  ]);
 
   // Kiểm tra cập nhật thủ công khi người dùng bấm nút (Chỉ khả dụng ở bản APK)
   const handleManualCheckUpdates = async () => {
@@ -1842,6 +2196,7 @@ export default function App() {
     const ebook = ebookBooks.find((item) => item.id === ebookId);
     if (!ebook) return;
     setPairingEbookId(ebookId);
+    setPairingMetadataSource('paper');
     const availablePapers = books.filter((paper) =>
       !ebookBooks.some((other) => other.id !== ebookId && other.pairedBookId === paper.id),
     );
@@ -1867,7 +2222,16 @@ export default function App() {
     }
 
     try {
-      const pairedEbook = pairEbookWithPaper(ebook, paper);
+      const hasAiConflict = Boolean(
+        ebook.is_ai_normalized &&
+        paper.is_ai_normalized &&
+        !sharedMetadataMatches(ebook, paper),
+      );
+      const pairedEbook = pairEbookWithPaper(
+        ebook,
+        paper,
+        hasAiConflict ? pairingMetadataSource : undefined,
+      );
       const nextEbooks = ebookBooks.map((item) => item.id === ebook.id ? pairedEbook : item);
       await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
       setEbookBooks(nextEbooks);
@@ -2544,6 +2908,14 @@ export default function App() {
 
       {pairingEbookId && (() => {
         const ebook = ebookBooks.find((item) => item.id === pairingEbookId);
+        const selectedPaper = books.find((paper) => paper.id === pairingPaperId);
+        const hasAiConflict = Boolean(
+          ebook &&
+          selectedPaper &&
+          ebook.is_ai_normalized &&
+          selectedPaper.is_ai_normalized &&
+          !sharedMetadataMatches(ebook, selectedPaper),
+        );
         const candidates = books
           .filter((paper) =>
             !ebookBooks.some((other) => other.id !== pairingEbookId && other.pairedBookId === paper.id),
@@ -2600,6 +2972,23 @@ export default function App() {
               <p className="rounded-lg bg-sky-50 px-3 py-2 text-[11px] leading-relaxed text-sky-900">
                 Sau khi ghép, metadata được dùng chung. Nếu một bản đã Đã AI, thông tin của bản đó sẽ được áp dụng cho cả hai kho.
               </p>
+              {hasAiConflict && (
+                <label className="block space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3">
+                  <span className="text-xs font-bold text-amber-900">
+                    Cả hai bản đã Đã AI nhưng metadata khác nhau. Chọn bản cần giữ:
+                  </span>
+                  <select
+                    value={pairingMetadataSource}
+                    onChange={(event) =>
+                      setPairingMetadataSource(event.target.value === 'ebook' ? 'ebook' : 'paper')
+                    }
+                    className="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="paper">Giữ metadata sách giấy</option>
+                    <option value="ebook">Giữ metadata ebook</option>
+                  </select>
+                </label>
+              )}
               <div className="flex gap-2">
                 {ebook?.pairedBookId && (
                   <button type="button" onClick={() => void handleUnpairEbook()} className="min-h-10 rounded-xl border border-rose-200 px-3 text-xs font-bold text-rose-700">

@@ -1,6 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import type { BookRecord, EbookLibraryFile, EbookRecord } from '../types';
+import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
+import { getEbookFilenameTitleCandidates } from '../utils/ebookMatcher';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
 const EBOOK_LIBRARY_SCHEMA_VERSION = 2;
@@ -179,13 +181,18 @@ export function mergeScannedEbookFiles(
 export function pairEbookWithPaper(
   ebook: EbookRecord,
   paperBook: BookRecord,
+  metadataSource?: 'ebook' | 'paper',
 ): EbookRecord {
-  const metadataSource = paperBook.is_ai_normalized
-    ? paperBook
-    : ebook.is_ai_normalized ? ebook : paperBook;
+  const source = metadataSource === 'ebook'
+    ? ebook
+    : metadataSource === 'paper'
+      ? paperBook
+      : paperBook.is_ai_normalized
+        ? paperBook
+        : ebook.is_ai_normalized ? ebook : paperBook;
   return {
     ...ebook,
-    ...copySharedMetadata(metadataSource),
+    ...copySharedMetadata(source),
     pairedBookId: paperBook.id,
     updated_at: Date.now(),
   };
@@ -200,6 +207,119 @@ export function copySharedMetadata(source: BookRecord): Partial<BookRecord> {
     summary: source.summary,
     cover_url: source.cover_url,
     is_ai_normalized: source.is_ai_normalized,
+  };
+}
+
+export interface EbookPairReconciliation {
+  books: BookRecord[];
+  ebooks: EbookRecord[];
+  pairedCount: number;
+  reusedAiMetadataCount: number;
+  conflictCount: number;
+}
+
+export function sharedMetadataMatches(left: BookRecord, right: BookRecord): boolean {
+  const normalizedFields: Array<keyof BookRecord> = ['title', 'author', 'category', 'publisher'];
+  if (normalizedFields.some((field) =>
+    normalizeForComparison(String(left[field] || '')) !== normalizeForComparison(String(right[field] || '')),
+  )) return false;
+  return ['summary', 'cover_url'].every((field) =>
+    String(left[field as keyof BookRecord] || '').replace(/\s+/g, ' ').trim() ===
+    String(right[field as keyof BookRecord] || '').replace(/\s+/g, ' ').trim(),
+  );
+}
+
+export function reconcileEbookPairs(
+  books: BookRecord[],
+  ebooks: EbookRecord[],
+): EbookPairReconciliation {
+  const nextBooks = new Map(books.map((book) => [book.id, book]));
+  const nextEbooks = new Map(ebooks.map((ebook) => [ebook.id, ebook]));
+  const reservedPaperIds = new Set(
+    ebooks.map((ebook) => ebook.pairedBookId).filter((id): id is string => Boolean(id)),
+  );
+  let pairedCount = 0;
+  let reusedAiMetadataCount = 0;
+  let conflictCount = 0;
+
+  const linkPair = (ebook: EbookRecord, paper: BookRecord): void => {
+    const bothAi = Boolean(ebook.is_ai_normalized && paper.is_ai_normalized);
+    if (bothAi && !sharedMetadataMatches(ebook, paper)) {
+      conflictCount++;
+      return;
+    }
+
+    const aiSource = ebook.is_ai_normalized
+      ? ebook
+      : paper.is_ai_normalized
+        ? paper
+        : null;
+    const updatedEbook: EbookRecord = {
+      ...ebook,
+      ...(aiSource ? copySharedMetadata(aiSource) : {}),
+      pairedBookId: paper.id,
+      ...(aiSource && !bothAi ? { updated_at: Date.now() } : {}),
+    };
+    const updatedPaper: BookRecord = aiSource && !bothAi
+      ? { ...paper, ...copySharedMetadata(aiSource), updated_at: Date.now() }
+      : paper;
+
+    if (ebook.pairedBookId !== paper.id) pairedCount++;
+    if (aiSource && !bothAi) reusedAiMetadataCount++;
+    nextEbooks.set(ebook.id, updatedEbook);
+    nextBooks.set(paper.id, updatedPaper);
+    reservedPaperIds.add(paper.id);
+  };
+
+  for (const ebook of ebooks) {
+    if (!ebook.pairedBookId) continue;
+    const paper = nextBooks.get(ebook.pairedBookId);
+    if (paper) linkPair(ebook, paper);
+  }
+
+  const candidatesByPaperId = new Map<string, EbookRecord[]>();
+  const paperTitleIndex = new Map<string, BookRecord[]>();
+  for (const paper of books) {
+    const title = normalizeForComparison(paper.title);
+    if (!title) continue;
+    const candidates = paperTitleIndex.get(title) || [];
+    candidates.push(paper);
+    paperTitleIndex.set(title, candidates);
+  }
+
+  for (const ebook of ebooks) {
+    if (ebook.pairedBookId && nextBooks.has(ebook.pairedBookId)) continue;
+    const titleCandidates = new Set([
+      normalizeForComparison(ebook.title),
+      ...getEbookFilenameTitleCandidates(ebook.filePath),
+    ].filter(Boolean));
+    const matches = new Map<string, BookRecord>();
+    for (const title of titleCandidates) {
+      for (const paper of paperTitleIndex.get(title) || []) {
+        if (reservedPaperIds.has(paper.id)) continue;
+        if (!areAuthorsCompatible(ebook.author, paper.author).compatible) continue;
+        matches.set(paper.id, paper);
+      }
+    }
+    if (matches.size !== 1) continue;
+    const paper = Array.from(matches.values())[0];
+    const paperCandidates = candidatesByPaperId.get(paper.id) || [];
+    paperCandidates.push(ebook);
+    candidatesByPaperId.set(paper.id, paperCandidates);
+  }
+
+  for (const [paperId, candidates] of candidatesByPaperId) {
+    if (candidates.length !== 1 || reservedPaperIds.has(paperId)) continue;
+    const paper = nextBooks.get(paperId);
+    if (paper) linkPair(candidates[0], paper);
+  }
+
+  return {
+    books: books.map((book) => nextBooks.get(book.id) || book),
+    ebooks: ebooks.map((ebook) => nextEbooks.get(ebook.id) || ebook),
+    pairedCount,
+    reusedAiMetadataCount,
+    conflictCount,
   };
 }
 

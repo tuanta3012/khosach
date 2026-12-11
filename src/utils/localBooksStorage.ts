@@ -104,6 +104,8 @@ export const DEFAULT_SETTINGS: LibrarySettings = {
   autoEnrichEnabled: false,
   categoriesList: DEFAULT_CATEGORIES,
   autoNormalizeEnabled: false,
+  autoNormalizePaperEnabled: false,
+  autoNormalizeEbookEnabled: false,
   normalizeFields: [...DEFAULT_NORMALIZE_FIELDS],
 };
 
@@ -646,6 +648,10 @@ export function loadLocalSettings(): LibrarySettings {
         ...parsed,
         geminiApiKeys: keys,
         autoNormalizeEnabled: parsed.autoNormalizeEnabled === true,
+        autoNormalizePaperEnabled: typeof parsed.autoNormalizePaperEnabled === 'boolean'
+          ? parsed.autoNormalizePaperEnabled
+          : parsed.autoNormalizeEnabled === true,
+        autoNormalizeEbookEnabled: parsed.autoNormalizeEbookEnabled === true,
         normalizeFields: resolveNormalizeFields(parsed.normalizeFields),
         categoriesList: resolveExpandedCategories(parsed.categoriesList),
       };

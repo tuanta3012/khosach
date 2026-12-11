@@ -767,6 +767,111 @@ export function calculateBookRichness(book: BookRecord): number {
   return score;
 }
 
+export interface ExactDuplicateMergeResult<T extends BookRecord> {
+  books: T[];
+  removedBooks: T[];
+}
+
+export function exactBookIdentityKey(book: Pick<BookRecord, 'title' | 'author'>): string | null {
+  const title = normalizeForComparison(book.title || '');
+  if (!title) return null;
+  const normalizedAuthor = normalizeForComparison(book.author || '');
+  const author = ['chua ro', 'khuyet danh', 'unknown', 'nhieu tac gia', 'dang cap nhat'].includes(normalizedAuthor)
+    ? ''
+    : normalizedAuthor;
+  return `${title}:::${author}`;
+}
+
+export function deduplicateExactBooks<T extends BookRecord>(
+  books: T[],
+  comparePreference?: (left: T, right: T) => number,
+): ExactDuplicateMergeResult<T> {
+  const groups = new Map<string, T[]>();
+  const ungrouped: T[] = [];
+
+  for (const book of books) {
+    const key = exactBookIdentityKey(book);
+    if (!key) {
+      ungrouped.push(book);
+      continue;
+    }
+    const group = groups.get(key) || [];
+    group.push(book);
+    groups.set(key, group);
+  }
+
+  const compare = (left: T, right: T) => {
+    const preferred = comparePreference?.(left, right) || 0;
+    if (preferred) return preferred;
+    if (Boolean(left.is_ai_normalized) !== Boolean(right.is_ai_normalized)) {
+      return left.is_ai_normalized ? -1 : 1;
+    }
+    const richnessDifference = calculateBookRichness(right) - calculateBookRichness(left);
+    if (richnessDifference) return richnessDifference;
+    return (right.updated_at || 0) - (left.updated_at || 0);
+  };
+  const mergedByKey = new Map<string, T>();
+  const removedBooks: T[] = [];
+
+  for (const [key, group] of groups) {
+    const ordered = [...group].sort(compare);
+    const primary = ordered[0];
+    if (ordered.length === 1) {
+      mergedByKey.set(key, primary);
+      continue;
+    }
+
+    const aiSource = ordered.find((book) => book.is_ai_normalized);
+    const merged = { ...primary } as T;
+    if (aiSource) {
+      Object.assign(merged, {
+        title: aiSource.title,
+        author: aiSource.author,
+        category: aiSource.category,
+        publisher: aiSource.publisher,
+        summary: aiSource.summary,
+        cover_url: aiSource.cover_url,
+        is_ai_normalized: true,
+      });
+    } else {
+      for (const field of ['category', 'publisher', 'summary', 'cover_url'] as const) {
+        if (!merged[field]?.trim()) {
+          const value = ordered.find((book) => book[field]?.trim())?.[field];
+          if (value) Object.assign(merged, { [field]: value });
+        }
+      }
+      merged.is_ai_normalized = false;
+    }
+
+    const createdAtValues = ordered
+      .map((book) => book.created_at)
+      .filter((value): value is number => typeof value === 'number' && value > 0);
+    const updatedAtValues = ordered
+      .map((book) => book.updated_at)
+      .filter((value): value is number => typeof value === 'number' && value > 0);
+    if (createdAtValues.length) merged.created_at = Math.min(...createdAtValues);
+    if (updatedAtValues.length) merged.updated_at = Math.max(...updatedAtValues);
+
+    mergedByKey.set(key, merged);
+    removedBooks.push(...ordered.slice(1));
+  }
+
+  const resultBooks: T[] = [];
+  const emitted = new Set<string>();
+  for (const book of books) {
+    const key = exactBookIdentityKey(book);
+    if (!key) {
+      resultBooks.push(book);
+    } else if (!emitted.has(key)) {
+      const merged = mergedByKey.get(key);
+      if (merged) resultBooks.push(merged);
+      emitted.add(key);
+    }
+  }
+
+  return { books: [...resultBooks, ...ungrouped], removedBooks };
+}
+
 export interface DuplicateGroup {
   id: string;
   books: BookRecord[];

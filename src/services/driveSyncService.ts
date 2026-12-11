@@ -1,6 +1,6 @@
 import { BookRecord, UserRole } from '../types';
 import { sanitizeDocId, sanitizeSingleCategory, smartDriveFetch } from '../utils/driveSyncClient';
-import { checkDuplicateBook } from '../utils/fuzzyMatcher';
+import { checkDuplicateBook, deduplicateExactBooks } from '../utils/fuzzyMatcher';
 import { getAccessToken } from './googleAuthService';
 
 // Toàn bộ lệnh gọi Google API trong module này được định tuyến tự động qua smartDriveFetch:
@@ -2897,6 +2897,16 @@ export async function syncBooksTwoWay(
     }
   }
 
+  const deduplicated = deduplicateExactBooks(Array.from(mergedMap.values()));
+  if (deduplicated.removedBooks.length > 0) {
+    mergedMap.clear();
+    deduplicated.books.forEach((book) => mergedMap.set(book.id, book));
+    localChangesMade = true;
+    log.info(
+      `[DriveSync] Đã gộp ${deduplicated.removedBooks.length} bản ghi trùng tên/tác giả chính xác trong dữ liệu nhập.`,
+    );
+  }
+
   const finalMergedList = Array.from(mergedMap.values()).map(stripInternalSyncFlags);
 
   const hasActualContentDifference = (listA: BookRecord[], listB: BookRecord[]): boolean => {
@@ -3308,12 +3318,21 @@ const IGNORED_DUPLICATES_LOCAL_KEY = 'library_ignored_duplicates_v2';
 /**
  * Đọc danh sách các cặp sách đã xác nhận không trùng từ bộ nhớ thiết bị
  */
-export function getLocalIgnoredDuplicatePairs(): string[] {
+export function getLocalIgnoredDuplicatePairs(scope?: 'paper' | 'ebook'): string[] {
   try {
     const raw = localStorage.getItem(IGNORED_DUPLICATES_LOCAL_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        const pairs = parsed.filter((pair): pair is string => typeof pair === 'string');
+        if (!scope) return pairs;
+        const prefix = `${scope}::`;
+        return pairs.flatMap((pair) => {
+          if (pair.startsWith(prefix)) return [pair.slice(prefix.length)];
+          const isLegacyPair = !pair.startsWith('paper::') && !pair.startsWith('ebook::');
+          return scope === 'paper' && isLegacyPair ? [pair] : [];
+        });
+      }
     }
   } catch {}
   return [];
@@ -3338,16 +3357,31 @@ export async function syncIgnoredDuplicatePairsWithDrive(
 ): Promise<string[]> {
   try {
     const local = getLocalIgnoredDuplicatePairs();
+    const localPaper = getLocalIgnoredDuplicatePairs('paper')
+      .map((pair) => `paper::${pair}`);
     const syncState = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId);
     const existingMeta = syncState?.metadata;
     const remote = existingMeta?.ignoredDuplicatePairs || [];
+    const remotePaper = remote.flatMap((pair) => {
+      if (pair.startsWith('ebook::')) return [];
+      if (pair.startsWith('paper::')) return [pair];
+      return [`paper::${pair}`];
+    });
+    const incoming = (newPairsToAdd || []).map((pair) =>
+      pair.startsWith('paper::') ? pair : `paper::${pair}`,
+    );
+    const mergedList = Array.from(new Set([...localPaper, ...remotePaper, ...incoming]));
+    const mergedLocal = Array.from(new Set([
+      ...local,
+      ...mergedList,
+    ]));
+    saveLocalIgnoredDuplicatePairs(mergedLocal);
 
-    const mergedSet = new Set<string>([...local, ...remote, ...(newPairsToAdd || [])]);
-    const mergedList = Array.from(mergedSet);
-
-    saveLocalIgnoredDuplicatePairs(mergedList);
-
-    if (mergedList.length !== remote.length || (newPairsToAdd && newPairsToAdd.length > 0)) {
+    if (
+      mergedList.some((pair) => !remote.includes(pair)) ||
+      remote.some((pair) => pair.startsWith('ebook::')) ||
+      (newPairsToAdd && newPairsToAdd.length > 0)
+    ) {
       if (existingMeta) {
         await saveMasterSyncStateToGoogleSheet(accessToken, spreadsheetId, {
           ...existingMeta,
@@ -3362,7 +3396,7 @@ export async function syncIgnoredDuplicatePairsWithDrive(
     return mergedList;
   } catch (err) {
     console.warn('[DriveSync] syncIgnoredDuplicatePairsWithDrive error:', err);
-    return getLocalIgnoredDuplicatePairs();
+    return getLocalIgnoredDuplicatePairs('paper').map((pair) => `paper::${pair}`);
   }
 }
 
