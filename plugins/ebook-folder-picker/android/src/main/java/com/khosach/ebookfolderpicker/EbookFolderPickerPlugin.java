@@ -135,7 +135,11 @@ public class EbookFolderPickerPlugin extends Plugin {
                 }
                 call.resolve(response);
             } catch (Exception error) {
-                call.reject("Không thể đọc metadata ebook trong Backup.", error);
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể đọc metadata ebook trong Backup: " + reason, error);
             }
         });
     }
@@ -191,7 +195,11 @@ public class EbookFolderPickerPlugin extends Plugin {
                 }
                 call.resolve();
             } catch (Exception error) {
-                call.reject("Không thể lưu metadata ebook trong Backup.", error);
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể lưu metadata ebook trong Backup: " + reason, error);
             }
         });
     }
@@ -645,7 +653,11 @@ public class EbookFolderPickerPlugin extends Plugin {
                 }
                 call.resolve();
             } catch (Exception error) {
-                call.reject("Không thể xóa tệp ebook. Hãy kiểm tra quyền ghi của thư mục.", error);
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể xóa EPUB '" + relativePath + "': " + reason, error);
             }
         });
     }

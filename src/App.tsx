@@ -7,6 +7,7 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   BookRecord,
   EbookRecord,
+  BookDeleteFailure,
   EbookRefreshProgress,
   LibrarySettings,
   AuthUser,
@@ -2784,22 +2785,49 @@ export default function App() {
   // Xóa hàng loạt (Dọn trùng lặp / Dọn nhiều cuốn)
   const handleBatchDeleteBooks = async (
     idsToDelete: string[],
-  ): Promise<{ deletedIds: string[]; failedIds: string[] }> => {
+    onProgress?: (progress: {
+      phase: 'deleting' | 'saving' | 'syncing';
+      completed: number;
+      total: number;
+    }) => void,
+  ): Promise<{ deletedIds: string[]; failures: BookDeleteFailure[] }> => {
     if (currentUser?.userRole === 'VIEWER') {
       throw new Error('Bạn đang ở chế độ CHỈ XEM, không có quyền xóa sách hàng loạt.');
     }
     const ebookIds = new Set(ebookBooks.map((ebook) => ebook.id));
     const paperIds = new Set(books.map((book) => book.id));
-    const ebooksToDelete = ebookBooks.filter((ebook) => idsToDelete.includes(ebook.id));
+    const requestedIds = new Set(idsToDelete);
+    const ebooksToDelete = ebookBooks.filter((ebook) => requestedIds.has(ebook.id));
     const paperDeleteIds = idsToDelete.filter((id) => !ebookIds.has(id) && paperIds.has(id));
-    const failedIds = idsToDelete.filter((id) => !ebookIds.has(id) && !paperIds.has(id));
+    const failures: BookDeleteFailure[] = idsToDelete
+      .filter((id) => !ebookIds.has(id) && !paperIds.has(id))
+      .map((id) => ({
+        id,
+        title: id,
+        reason: 'Không tìm thấy bản ghi trong kho sách hiện tại.',
+      }));
     const deletedEbookIds = new Set<string>();
     const selection = loadLocalEbookSelection();
+    const totalToDelete = ebooksToDelete.length + paperDeleteIds.length;
 
-    for (const ebook of ebooksToDelete) {
+    onProgress?.({ phase: 'deleting', completed: 0, total: totalToDelete });
+    for (let index = 0; index < ebooksToDelete.length; index++) {
+      const ebook = ebooksToDelete[index];
       if (Capacitor.getPlatform() !== 'android' || !selection.folderUri) {
-        console.error(`[EbookDeduplicate] Không thể xóa file EPUB nguồn ${ebook.filePath}: không có quyền SAF Android.`);
-        failedIds.push(ebook.id);
+        const reason = Capacitor.getPlatform() !== 'android'
+          ? 'Xóa file EPUB nguồn chỉ được hỗ trợ trong ứng dụng Android.'
+          : 'Chưa có quyền truy cập SAF vào thư mục EPUB; hãy chọn lại thư mục.';
+        console.error(`[EbookDeduplicate] ${reason}`, {
+          title: ebook.title,
+          filePath: ebook.filePath,
+        });
+        failures.push({
+          id: ebook.id,
+          title: ebook.title,
+          filePath: ebook.filePath,
+          reason,
+        });
+        onProgress?.({ phase: 'deleting', completed: index + 1, total: totalToDelete });
         continue;
       }
       try {
@@ -2810,8 +2838,14 @@ export default function App() {
         deletedEbookIds.add(ebook.id);
       } catch (error) {
         console.error(`[EbookDeduplicate] Không xóa được file EPUB ${ebook.filePath}:`, error);
-        failedIds.push(ebook.id);
+        failures.push({
+          id: ebook.id,
+          title: ebook.title,
+          filePath: ebook.filePath,
+          reason: error instanceof Error ? error.message : String(error),
+        });
       }
+      onProgress?.({ phase: 'deleting', completed: index + 1, total: totalToDelete });
     }
 
     const deletedPaperIds = new Set(paperDeleteIds);
@@ -2823,6 +2857,11 @@ export default function App() {
     const ebookChanged = deletedEbookIds.size > 0 ||
       nextEbooks.some((ebook, index) => ebook !== ebookBooks[index]);
     if (ebookChanged) {
+      onProgress?.({
+        phase: 'saving',
+        completed: deletedEbookIds.size,
+        total: ebooksToDelete.length,
+      });
       try {
         await saveEbookLibrary(selection.folderUri || '', nextEbooks);
       } catch (error) {
@@ -2837,8 +2876,14 @@ export default function App() {
       setEbookBooks(nextEbooks);
     }
     if (paperDeleteIds.length > 0) {
+      onProgress?.({
+        phase: 'deleting',
+        completed: ebooksToDelete.length,
+        total: totalToDelete,
+      });
       const saved = batchDeleteLocalBooks(paperDeleteIds);
       setBooks(saved);
+      onProgress?.({ phase: 'deleting', completed: totalToDelete, total: totalToDelete });
       if (appMode === 'online') {
         syncWithGoogleDrive(saved)
           .then(() => {
@@ -2851,7 +2896,7 @@ export default function App() {
     }
     return {
       deletedIds: [...deletedEbookIds, ...paperDeleteIds],
-      failedIds,
+      failures,
     };
   };
 

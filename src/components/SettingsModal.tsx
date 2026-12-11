@@ -33,6 +33,7 @@ import {
   LibrarySettings,
   BookRecord,
   EbookRecord,
+  BookDeleteFailure,
   AuthUser,
   BookSource,
   EbookRefreshProgress,
@@ -116,7 +117,12 @@ interface SettingsModalProps {
   onBatchStateChange?: (active: boolean) => void;
   onBatchDeleteBooks?: (
     idsToDelete: string[],
-  ) => Promise<{ deletedIds: string[]; failedIds: string[] }>;
+    onProgress?: (progress: {
+      phase: 'deleting' | 'saving' | 'syncing';
+      completed: number;
+      total: number;
+    }) => void,
+  ) => Promise<{ deletedIds: string[]; failures: BookDeleteFailure[] }>;
   isAutoNormalizing?: boolean;
   appMode?: 'offline' | 'online';
   onSwitchMode?: () => void;
@@ -154,6 +160,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { showToast } = useToast();
   const [isSaving, setIsSaving] = useState(false);
+  const [batchDeleteProgress, setBatchDeleteProgress] = useState<{
+    phase: 'deleting' | 'saving' | 'syncing';
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [batchDeleteFailures, setBatchDeleteFailures] = useState<BookDeleteFailure[]>([]);
+  const [duplicateCleanupError, setDuplicateCleanupError] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [isDeduplicating, setIsDeduplicating] = useState(false);
   const [dedupProgress, setDedupProgress] = useState<{ percent: number; current: number; total: number } | null>(null);
@@ -204,7 +217,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isNormalizing, setIsNormalizing] = useState(false);
   useKeepScreenAwake(
     isOpen &&
-      (isSelectingEbookFolder || isScanningEbooks || isNormalizing || isDeduplicating),
+      (isSelectingEbookFolder || isScanningEbooks || isNormalizing || isDeduplicating || isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
   const [, setProcessedCount] = useState(0);
@@ -1170,6 +1183,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
+    setBatchDeleteFailures([]);
+    setDuplicateCleanupError('');
     setIsSaving(true);
     try {
       const idsToDelete = new Set<string>();
@@ -1216,6 +1231,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         saveLocalIgnoredDuplicatePairs(merged);
 
         if (maintenanceTarget === 'paper') {
+          setBatchDeleteProgress({ phase: 'syncing', completed: 0, total: 1 });
           try {
             const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
             if (savedSheetRaw) {
@@ -1225,6 +1241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, scopedNewSignatures);
               }
             }
+            setBatchDeleteProgress({ phase: 'syncing', completed: 1, total: 1 });
           } catch (syncErr) {
             console.warn('[SettingsModal] syncIgnoredDuplicatePairsWithDrive silent error:', syncErr);
           }
@@ -1242,12 +1259,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       const deleteIdsList = Array.from(idsToDelete);
-      let deletionResult = { deletedIds: deleteIdsList, failedIds: [] as string[] };
+      let deletionResult = { deletedIds: deleteIdsList, failures: [] as BookDeleteFailure[] };
       if (maintenanceTarget === 'ebook' && !onBatchDeleteBooks) {
         throw new Error('Không thể xóa EPUB vì thao tác xóa file và bản ghi chưa được kết nối.');
       }
       if (onBatchDeleteBooks) {
-        deletionResult = await onBatchDeleteBooks(deleteIdsList);
+        setBatchDeleteProgress({ phase: 'deleting', completed: 0, total: deleteIdsList.length });
+        deletionResult = await onBatchDeleteBooks(deleteIdsList, setBatchDeleteProgress);
       } else {
         const remainingBooks = books.filter((b) => !idsToDelete.has(b.id));
         saveAllLocalBooks(remainingBooks);
@@ -1256,13 +1274,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
-      if (deletionResult.failedIds.length > 0) {
+      if (deletionResult.failures.length > 0) {
+        setBatchDeleteFailures(deletionResult.failures);
+        console.error('[DuplicateCleanup] Một số sách không được xóa:', deletionResult.failures);
         showToast(
-          `Đã xóa ${deletionResult.deletedIds.length}; ${deletionResult.failedIds.length} cuốn chưa được xóa. Các EPUB lỗi vẫn được giữ trong JSON và danh sách để thử lại.`,
+          `Đã xóa ${deletionResult.deletedIds.length}; ${deletionResult.failures.length} cuốn chưa xóa được. Lỗi đầu tiên: ${deletionResult.failures[0].reason}`,
           'warning',
-          6000,
+          10000,
         );
-        const failedIds = new Set(deletionResult.failedIds);
+        const failedIds = new Set(deletionResult.failures.map((failure) => failure.id));
         const retryGroups = duplicateGroups
           .map((group) => ({
             ...group,
@@ -1284,6 +1304,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           return next;
         });
       } else {
+        setBatchDeleteFailures([]);
         showToast(
           newIgnoredSignatures.length > 0
             ? `Đã xóa ${deletionResult.deletedIds.length} cuốn trùng & ghi nhớ các cuốn giữ lại!`
@@ -1293,9 +1314,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setDuplicateGroups(null);
       }
     } catch (err: any) {
-      showToast(`Lỗi: ${err.message}`, 'error');
+      const message = err instanceof Error ? err.message : String(err);
+      setDuplicateCleanupError(message);
+      console.error('[DuplicateCleanup] Không thể hoàn tất dọn sách trùng:', err);
+      showToast(`Lỗi dọn sách trùng: ${message}`, 'error', 10000);
     } finally {
       setIsSaving(false);
+      setBatchDeleteProgress(null);
     }
   };
 
@@ -1514,6 +1539,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ) : duplicateGroups ? (
           <div className="flex flex-col flex-1 overflow-hidden">
             <div className="p-3 space-y-2.5 overflow-y-auto flex-1 bg-slate-50/70">
+              {duplicateCleanupError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900"
+                >
+                  <div className="font-bold">Không thể hoàn tất dọn sách trùng</div>
+                  <p className="mt-1 whitespace-pre-wrap break-words">{duplicateCleanupError}</p>
+                </div>
+              )}
+              {batchDeleteFailures.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+                >
+                  <div className="font-bold">
+                    Không xóa được {batchDeleteFailures.length} mục; bản ghi vẫn được giữ lại:
+                  </div>
+                  <ul className="mt-2 space-y-2">
+                    {batchDeleteFailures.map((failure) => (
+                      <li key={failure.id} className="border-t border-amber-200 pt-2 first:border-0 first:pt-0">
+                        <div className="font-semibold">{failure.title}</div>
+                        {failure.filePath && (
+                          <div className="mt-0.5 break-all text-[10px]">{failure.filePath}</div>
+                        )}
+                        <div className="mt-0.5 whitespace-pre-wrap break-words">
+                          Nguyên nhân: {failure.reason}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {duplicateGroups.map((group, groupIdx) => {
                 const groupKeepIds = selectedKeepIds[group.id] || [];
                 return (
@@ -1607,7 +1664,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {isSaving ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Đang xử lý...</span>
+                      <span>
+                        {batchDeleteProgress?.phase === 'saving'
+                          ? 'Đang lưu danh sách...'
+                          : batchDeleteProgress?.phase === 'syncing'
+                            ? 'Đang đồng bộ trạng thái...'
+                          : batchDeleteProgress
+                            ? `Đang xóa ${batchDeleteProgress.completed}/${batchDeleteProgress.total}...`
+                            : 'Đang xử lý...'}
+                      </span>
                     </>
                   ) : (
                     <>

@@ -27,6 +27,13 @@ export interface EbookRecord extends BookRecord {
   metadataWritebackSignature?: string;
 }
 
+export interface BookDeleteFailure {
+  id: string;
+  title: string;
+  filePath?: string;
+  reason: string;
+}
+
 export interface EbookRefreshProgress {
   stage: 'scanning' | 'reading-metadata' | 'matching';
   scannedItems?: number;
