@@ -223,7 +223,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [maintenanceTarget, books],
   );
   const ebookFolderInputRef = useRef<HTMLInputElement>(null);
-  const localEbookBookCount = ebookBooks.length;
 
   // States cho xử lý trùng lặp chọn lọc thủ công
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[] | null>(null);
@@ -2171,9 +2170,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ? `Đang đọc metadata EPUB ${ebookMetadataProgress.processed.toLocaleString('vi-VN')}/${ebookMetadataProgress.total.toLocaleString('vi-VN')}`
                   : isSelectingEbookFolder && ebookFolderScanProgress
                     ? `Đang quét ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} EPUB`
-                  : Capacitor.getPlatform() === 'android'
-                    ? `${localEbookBookCount} ebook · quét ngầm khi mở app và đồng bộ Drive`
-                    : `${localEbookBookCount} sách có ebook · chọn lại để cập nhật`}
+                    : ''}
               </span>
             </div>
             )}
@@ -2216,11 +2213,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Chọn các trường thông tin được hiệu chỉnh */}
-              {maintenanceTarget === 'ebook' ? (
-                <p className="rounded-xl border border-purple-100/70 bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-600">
-                  EPUB luôn hiệu chỉnh đủ 6 trường. Trường không tìm thấy được lưu là NONE trong JSON nhưng không ghi chữ này vào metadata EPUB; sách chờ duyệt tên/tác giả vẫn được tính hoàn tất.
-                </p>
-              ) : (
+              {maintenanceTarget !== 'ebook' && (
               <div className="p-2.5 bg-slate-50 border border-purple-100/70 rounded-xl space-y-1.5 shadow-3xs">
                 <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
                   <span>Trường hiệu chỉnh ({selectedNormalizeFields.length}/6):</span>
