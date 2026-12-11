@@ -458,6 +458,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     });
   }, [selectedCategory]);
 
+  useEffect(() => {
+    if (selectedCategory === 'Ebook' && ebooks.length === 0) {
+      setSelectedCategory('ALL');
+    }
+  }, [selectedCategory, ebooks.length]);
+
   // 5. Nếu đang nhập ô tìm kiếm -> Back để xóa ô tìm kiếm
   useEffect(() => {
     if (!globalFilter) return;
@@ -592,17 +598,19 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 >
                   Kho sách ({books.length})
                 </button>
-                <button
-                  onClick={() => handleCategorySelect('Ebook')}
-                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
-                    selectedCategory === 'Ebook'
-                      ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                      : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                  }`}
-                >
-                  <BookOpenCheck className="h-3 w-3" />
-                  Ebook ({ebookCount})
-                </button>
+                {ebookCount > 0 && (
+                  <button
+                    onClick={() => handleCategorySelect('Ebook')}
+                    className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
+                      selectedCategory === 'Ebook'
+                        ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <BookOpenCheck className="h-3 w-3" />
+                    Ebook ({ebookCount})
+                  </button>
+                )}
                 {filterCategories.map((cat) => {
                   const count = categoryCounts[cat] || 0;
                   if (count === 0) return null;

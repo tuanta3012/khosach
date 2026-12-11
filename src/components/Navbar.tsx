@@ -24,7 +24,6 @@ export type NavTabType = 'table' | 'scanner' | 'translator';
 export interface NavbarProps {
   currentTab: NavTabType;
   onTabChange: (tab: NavTabType) => void;
-  totalBooksCount: number;
   currentUser: AuthUser | null;
   onOpenSyncModal: () => void;
   onOpenAddModal: () => void;
@@ -46,7 +45,6 @@ export interface NavbarProps {
 export const Navbar: React.FC<NavbarProps> = ({
   currentTab,
   onTabChange,
-  totalBooksCount,
   currentUser,
   onOpenSyncModal,
   onOpenAddModal,
@@ -139,9 +137,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <h1 className="text-xs sm:text-sm font-extrabold tracking-tight text-white leading-tight">
                     Kho Sách
                   </h1>
-                  <span className="px-1.5 py-0.2 text-[9.5px] font-bold bg-[#0369a1] text-sky-100 rounded border border-sky-300/40">
-                    {totalBooksCount}
-                  </span>
                   {isScanningEbooks && (
                     <span
                       className="inline-flex items-center gap-1 rounded-full bg-sky-700/70 px-1.5 py-0.5 text-[9px] font-semibold text-sky-50"

@@ -2947,7 +2947,6 @@ export default function App() {
       <Navbar
         currentTab={currentTab}
         onTabChange={setCurrentTab}
-        totalBooksCount={books.length}
         currentUser={currentUser}
         onOpenSyncModal={() => setIsSyncModalOpen(true)}
         onOpenAddModal={(target = 'paper') => {
