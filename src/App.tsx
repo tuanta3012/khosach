@@ -191,6 +191,7 @@ import type { LocalEbookFilePaths } from './utils/localEbookStorage';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import type { EbookFolderContents, EpubMetadata } from '@khosach/ebook-folder-picker';
 import {
+  areEbookBookListsEqual,
   getEpubMetadataSignature,
   isEpubMetadataComplete,
   loadEbookLibrary,
@@ -423,7 +424,9 @@ export default function App() {
         const currentPapers = loadLocalBooks();
         onProgress?.({ stage: 'matching', ebookCount: currentLibrary.books.length });
         const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
-        const savedLibrary = await saveEbookLibrary('', reconciled.ebooks);
+        const savedLibrary = areEbookBookListsEqual(currentLibrary.books, reconciled.ebooks)
+          ? currentLibrary
+          : await saveEbookLibrary('', reconciled.ebooks);
         if (savedLibrary.books.some((book) => book.metadataWritebackStatus === 'pending')) {
           void writeBackCompletedEbooks(savedLibrary.books, true).catch((error) => {
             console.error('[EpubMetadata] Không thể thử ghi metadata EPUB đang chờ:', error);
@@ -587,12 +590,14 @@ export default function App() {
       });
       const reconciled = reconcileEbookPairs(currentPapers, nextBooks);
       nextBooks = reconciled.ebooks;
-      const savedLibrary = await saveEbookLibrary(
-        selection.folderUri || '',
-        nextBooks,
-        currentLibrary.blockedFiles,
-        currentLibrary.ignoredDuplicatePairs,
-      );
+      const savedLibrary = areEbookBookListsEqual(currentLibrary.books, nextBooks)
+        ? currentLibrary
+        : await saveEbookLibrary(
+            selection.folderUri || '',
+            nextBooks,
+            currentLibrary.blockedFiles,
+            currentLibrary.ignoredDuplicatePairs,
+          );
       const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
       if (changedPapers.length > 0) {
         const savedPapers = batchUpsertLocalBooks(changedPapers);

@@ -172,6 +172,13 @@ export function emptyEbookLibrary(): EbookLibraryFile {
   };
 }
 
+export function areEbookBookListsEqual(
+  left: EbookRecord[],
+  right: EbookRecord[],
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 export function mergeScannedEbookFiles(
   existingBooks: EbookRecord[],
   scannedPaths: string[],

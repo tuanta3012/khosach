@@ -5,6 +5,7 @@ import { deduplicateExactBooks, getBookPairSignatures } from '../utils/fuzzyMatc
 import { groupDuplicateBooksAsync } from '../utils/fuzzyMatcher';
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
+  areEbookBookListsEqual,
   getEpubMetadataSignature,
   isEpubMetadataComplete,
   loadEbookLibrary,
@@ -160,6 +161,31 @@ test('EPUB scanning imports embedded metadata and ignores other formats', () => 
   assert.equal(books[0].fileModifiedAt, 12345);
   assert.equal(isEpubMetadataComplete(books[0]), true);
   assert.ok(getEpubMetadataSignature(books[0]).includes('https://example.test/cover.png'));
+});
+
+test('unchanged EPUB scans preserve JSON records while additions and removals are detected', () => {
+  const existing = ebook({ is_ai_normalized: true, fileModifiedAt: 123 });
+  const rescanned = mergeScannedEbookFiles(
+    [existing],
+    [existing.filePath],
+    'Library',
+    [],
+    {},
+    { [existing.filePath]: 123 },
+  );
+  const withAddedFile = mergeScannedEbookFiles(
+    [existing],
+    [existing.filePath, 'New book.epub'],
+    'Library',
+    [],
+    {},
+    { [existing.filePath]: 123 },
+  );
+  const withMissingFile = mergeScannedEbookFiles([existing], [], 'Library');
+
+  assert.equal(areEbookBookListsEqual([existing], rescanned), true);
+  assert.equal(areEbookBookListsEqual([existing], withAddedFile), false);
+  assert.equal(areEbookBookListsEqual([existing], withMissingFile), false);
 });
 
 test('EPUB scan uses filename title and author as fallback and keeps OPF metadata authoritative', () => {
