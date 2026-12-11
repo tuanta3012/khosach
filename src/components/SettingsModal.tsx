@@ -112,7 +112,10 @@ interface SettingsModalProps {
     scannedContents?: EbookFolderContents,
     onProgress?: (progress: EbookRefreshProgress) => void,
   ) => Promise<EbookRecord[]>;
-  onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
+  onBatchUpdateBooks?: (
+    updatedBooksList: BookRecord[],
+    options?: { skipSync?: boolean; approvedProposalIds?: string[] },
+  ) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
   onBatchDeleteBooks?: (
@@ -937,7 +940,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         } as BookRecord;
       });
 
-      await onBatchUpdateBooks(updatedList);
+      await onBatchUpdateBooks(updatedList, {
+        approvedProposalIds: selectedOnes.map((proposal) => proposal.bookId),
+      });
       showToast(`Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`, 'success');
 
       // Tự động đúc kết quy tắc, lưu kép LocalStorage + Sheet Config để nạp nóng cho lượt AI tiếp theo
@@ -1532,7 +1537,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#653f96] hover:bg-[#52327c] rounded-xl shadow-xs transition disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
-                <span>Áp dụng ({reviewProposals.filter((p) => p.selected).length})</span>
+                <span>
+                  {isSaving
+                    ? 'Đang áp dụng...'
+                    : `Áp dụng (${reviewProposals.filter((p) => p.selected).length})`}
+                </span>
               </button>
             </div>
           </div>
