@@ -961,8 +961,13 @@ export function groupDuplicateBooks(books: BookRecord[]): DuplicateGroup[] {
 
     if (dupBooks.length > 1) {
       visited.add(book.id);
-      // Sắp xếp cuốn có thông tin đầy đủ nhất lên đầu
-      dupBooks.sort((a, b) => calculateBookRichness(b) - calculateBookRichness(a));
+      // Prefer an AI-normalized record for the default keep selection, then rank by richness.
+      dupBooks.sort((a, b) => {
+        if (Boolean(a.is_ai_normalized) !== Boolean(b.is_ai_normalized)) {
+          return a.is_ai_normalized ? -1 : 1;
+        }
+        return calculateBookRichness(b) - calculateBookRichness(a);
+      });
 
       groups.push({
         id: `group_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 5)}`,
@@ -1086,8 +1091,13 @@ export async function groupDuplicateBooksAsync(
 
     if (dupBooks.length > 1) {
       visited.add(book.id);
-      // Sắp xếp cuốn có thông tin đầy đủ nhất lên đầu
-      dupBooks.sort((a, b) => calculateBookRichness(b) - calculateBookRichness(a));
+      // Prefer an AI-normalized record for the default keep selection, then rank by richness.
+      dupBooks.sort((a, b) => {
+        if (Boolean(a.is_ai_normalized) !== Boolean(b.is_ai_normalized)) {
+          return a.is_ai_normalized ? -1 : 1;
+        }
+        return calculateBookRichness(b) - calculateBookRichness(a);
+      });
 
       groups.push({
         id: `group_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 5)}`,

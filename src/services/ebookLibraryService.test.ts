@@ -177,6 +177,28 @@ test('duplicate scan does not group different volumes after EPUB filename normal
   );
 });
 
+test('duplicate groups put an AI-normalized record first for the default keep selection', async () => {
+  const filenameBased = ebook({
+    id: 'ebook-filename',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    category: 'Văn học',
+    publisher: 'NXB Kim Đồng',
+    cover_url: 'https://example.test/cover.jpg',
+  });
+  const normalized = ebook({
+    id: 'ebook-normalized',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    is_ai_normalized: true,
+  });
+
+  const groups = await groupDuplicateBooksAsync([filenameBased, normalized]);
+
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].books[0].id, normalized.id);
+});
+
 test('metadata writeback requires all six fields, including a cover result', () => {
   assert.equal(isEpubMetadataComplete(ebook()), false);
   assert.equal(isEpubMetadataComplete(ebook({
