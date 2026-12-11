@@ -30,6 +30,9 @@ export type ReaderTtsGender = 'male' | 'female';
 export interface ReaderTtsSettings {
   mode: 'single' | 'dialogue';
   region: ReaderTtsRegion;
+  singleVoice: string;
+  characterVoice: string;
+  stylePreset: string;
   narratorVoice: string;
   character1Voice: string;
   character2Voice: string;
@@ -68,89 +71,89 @@ export const READER_TTS_VOICES: readonly ReaderTtsVoice[] = [
     name: 'Charon',
     gender: 'male',
     tone: 'Trầm ấm, điềm đạm',
-    bestFor: 'Đêm khuya, trinh thám, hồi ký',
-    description: 'Nam trầm ấm, điềm đạm, lắng đọng; hợp kể chuyện đêm khuya và trinh thám.',
+    bestFor: 'Đêm khuya, hồi ký',
+    description: 'Trầm ấm, điềm đạm · Đêm khuya, hồi ký',
+  },
+  {
+    id: 'Gacrux',
+    name: 'Gacrux',
+    gender: 'male',
+    tone: 'Chững chạc, trưởng thành',
+    bestFor: 'Tiểu thuyết, lịch sử',
+    description: 'Chững chạc, trưởng thành · Tiểu thuyết, lịch sử',
   },
   {
     id: 'Algenib',
     name: 'Algenib',
     gender: 'male',
     tone: 'Trầm sâu, nội lực',
-    bestFor: 'Lịch sử, kiếm hiệp, sử thi',
-    description: 'Nam trầm sâu, dày dặn, giàu nội lực; hợp truyện lịch sử và kịch tính.',
+    bestFor: 'Tự sự, cổ tích/kiếm hiệp',
+    description: 'Trầm sâu, nội lực · Tự sự, cổ tích/kiếm hiệp',
   },
   {
     id: 'Puck',
     name: 'Puck',
     gender: 'male',
     tone: 'Tươi tắn, linh hoạt',
-    bestFor: 'Phiêu lưu, đời thường, truyện trẻ',
-    description: 'Nam trẻ trung, tươi tắn, linh hoạt; hợp truyện phiêu lưu và tản văn.',
+    bestFor: 'Phiêu lưu, đời thường',
+    description: 'Tươi tắn, linh hoạt · Phiêu lưu, đời thường',
   },
   {
     id: 'Orus',
     name: 'Orus',
     gender: 'male',
-    tone: 'Đĩnh đạc, trang trọng',
-    bestFor: 'Kiến thức, khảo cứu, kinh doanh',
-    description: 'Nam đĩnh đạc, phát âm chuẩn mực; hợp sách kiến thức và học thuật.',
+    tone: 'Đĩnh đạc, rõ ràng',
+    bestFor: 'Kiến thức, khảo cứu',
+    description: 'Đĩnh đạc, rõ ràng · Kiến thức, khảo cứu',
   },
   {
     id: 'Fenrir',
     name: 'Fenrir',
     gender: 'male',
     tone: 'Mạnh mẽ, kịch tính',
-    bestFor: 'Hành động, huyền huyễn',
-    description: 'Nam mạnh mẽ, dứt khoát, cảm xúc; hợp truyện hành động và huyền ảo.',
+    bestFor: 'Cao trào, hành động',
+    description: 'Mạnh mẽ, kịch tính · Cao trào, hành động',
   },
   // --- Giọng Nữ ---
-  {
-    id: 'Vindemiatrix',
-    name: 'Vindemiatrix',
-    gender: 'female',
-    tone: 'Dịu êm, mềm mại',
-    bestFor: 'Đêm khuya, tản văn, thư giãn',
-    description: 'Nữ dịu êm, mềm mại, sâu lắng; đặc trưng kể chuyện đêm khuya và thư giãn.',
-  },
   {
     id: 'Sulafat',
     name: 'Sulafat',
     gender: 'female',
-    tone: 'Ấm áp, truyền cảm',
-    bestFor: 'Tiểu thuyết, tình cảm, tâm lý',
-    description: 'Nữ ấm áp, giàu cảm xúc, uyển chuyển; hợp tiểu thuyết và truyện tình cảm.',
+    tone: 'Ấm áp, giàu cảm xúc',
+    bestFor: 'Đêm khuya, tình cảm',
+    description: 'Ấm áp, giàu cảm xúc · Đêm khuya, tình cảm',
+  },
+  {
+    id: 'Vindemiatrix',
+    name: 'Vindemiatrix',
+    gender: 'female',
+    tone: 'Dịu êm, nhẹ nhàng',
+    bestFor: 'Thư giãn, tản văn',
+    description: 'Dịu êm, nhẹ nhàng · Thư giãn, tản văn',
   },
   {
     id: 'Kore',
     name: 'Kore',
     gender: 'female',
-    tone: 'Rõ ràng, đĩnh đạc',
-    bestFor: 'Kiến thức, khoa học, kỹ năng',
-    description: 'Nữ rõ ràng, mạch lạc, tự tin; hợp sách khoa học, kỹ năng và kinh doanh.',
+    tone: 'Rõ ràng, mạch lạc',
+    bestFor: 'Kiến thức, truyện ngắn',
+    description: 'Rõ ràng, mạch lạc · Kiến thức, truyện ngắn',
   },
   {
     id: 'Aoede',
     name: 'Aoede',
     gender: 'female',
-    tone: 'Nhẹ nhàng, phóng khoáng',
-    bestFor: 'Du ký, truyện ngắn, hồi ức',
-    description: 'Nữ tự nhiên, thanh thoát, phóng khoáng; hợp du ký và truyện ngắn.',
+    tone: 'Nhẹ nhàng, tự nhiên',
+    bestFor: 'Du ký, hồi ức',
+    description: 'Nhẹ nhàng, tự nhiên · Du ký, hồi ức',
   },
   {
     id: 'Zephyr',
     name: 'Zephyr',
     gender: 'female',
     tone: 'Trong trẻo, tươi sáng',
-    bestFor: 'Thiếu nhi, truyện hài, giải trí',
-    description: 'Nữ trong trẻo, tươi vui, thanh mảnh; hợp văn học thiếu nhi và truyện hài.',
-  },
-  {
-    id: 'Gacrux',
-    name: 'Gacrux',
-    gender: 'female',
-    tone: 'Trưởng thành, điềm tĩnh',
-    bestFor: 'Tiểu thuyết cổ điển, lịch sử',
-    description: 'Nữ trưởng thành, chín chắn, điềm đạm; hợp văn học cổ điển và tài liệu.',
+    bestFor: 'Thiếu nhi, vui tươi',
+    description: 'Trong trẻo, tươi sáng · Thiếu nhi, vui tươi',
   },
 ] as const;
 
@@ -234,14 +237,44 @@ export const READER_TTS_PRESETS = [
   },
 ] as const;
 
-export const READER_TTS_DEFAULT_STYLE = 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.';
+export const READER_TTS_STYLE_PRESETS = [
+  {
+    id: 'night-vov',
+    label: 'Đêm khuya VOV',
+    detail: 'Miền Bắc truyền cảm',
+    style: 'warm, expressive Northern Vietnamese late-night radio storytelling voice, unhurried pace, gentle emotional depth, intimate and soothing tone, natural pauses between sentences',
+  },
+  {
+    id: 'gentle',
+    label: 'Dịu êm',
+    detail: 'Nhẹ nhàng, thư thái',
+    style: 'gentle, soft Vietnamese narration, calm and soothing delivery, smooth pacing, warm tone, natural pauses',
+  },
+  {
+    id: 'reflective',
+    label: 'Tự sự',
+    detail: 'Thân mật, sâu lắng',
+    style: 'intimate Vietnamese storytelling, reflective and sincere tone, measured pace, subtle emotional expression, natural pauses',
+  },
+  {
+    id: 'dramatic',
+    label: 'Kịch tính',
+    detail: 'Nhấn nhá cao trào',
+    style: 'dramatic Vietnamese storytelling, expressive emotional shifts, clear character intent, dynamic pacing, natural pauses',
+  },
+] as const;
+
+export const READER_TTS_DEFAULT_STYLE = READER_TTS_STYLE_PRESETS[0].style;
 
 const DEFAULT_SETTINGS: ReaderTtsSettings = {
   mode: 'single',
   region: 'north',
-  narratorVoice: 'Sulafat',
+  singleVoice: 'Charon',
+  characterVoice: 'Sulafat',
+  stylePreset: 'night-vov',
+  narratorVoice: 'Charon',
   character1Voice: 'Charon',
-  character2Voice: 'Kore',
+  character2Voice: 'Sulafat',
   style: READER_TTS_DEFAULT_STYLE,
 };
 
@@ -273,15 +306,33 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       typeof voice === 'string' && READER_TTS_VOICES.some((option) => option.id === voice)
         ? voice
         : fallback;
+    const singleVoice = readVoice(stored.singleVoice || stored.narratorVoice, DEFAULT_SETTINGS.singleVoice);
+    const narratorVoice = readVoice(stored.narratorVoice || stored.singleVoice, DEFAULT_SETTINGS.narratorVoice);
+    const characterVoice = readVoice(stored.characterVoice || stored.character1Voice, DEFAULT_SETTINGS.characterVoice);
+    const selectedPreset = READER_TTS_STYLE_PRESETS.find((preset) => preset.id === stored.stylePreset) ||
+      READER_TTS_STYLE_PRESETS.find((preset) => preset.style === stored.style) ||
+      READER_TTS_STYLE_PRESETS.find((preset) => {
+        const legacyStyle = (stored.style || '').toLocaleLowerCase();
+        return (preset.id === 'night-vov' && legacyStyle.includes('đêm khuya')) ||
+          (preset.id === 'dramatic' && legacyStyle.includes('trinh thám')) ||
+          (preset.id === 'reflective' &&
+            (legacyStyle.includes('tiểu thuyết') || legacyStyle.includes('phiêu lưu'))) ||
+          (preset.id === 'gentle' &&
+            (legacyStyle.includes('tự nhiên') || legacyStyle.includes('kiến thức')));
+      }) ||
+      READER_TTS_STYLE_PRESETS[0];
     return {
       ...DEFAULT_SETTINGS,
       ...stored,
       mode: stored.mode === 'dialogue' ? 'dialogue' : 'single',
       region: stored.region === 'south' ? 'south' : 'north',
-      narratorVoice: readVoice(stored.narratorVoice, DEFAULT_SETTINGS.narratorVoice),
-      character1Voice: readVoice(stored.character1Voice, DEFAULT_SETTINGS.character1Voice),
-      character2Voice: readVoice(stored.character2Voice, DEFAULT_SETTINGS.character2Voice),
-      style: typeof stored.style === 'string' && stored.style.trim() ? stored.style : DEFAULT_SETTINGS.style,
+      singleVoice,
+      narratorVoice,
+      characterVoice,
+      character1Voice: characterVoice,
+      character2Voice: characterVoice,
+      stylePreset: selectedPreset.id,
+      style: selectedPreset.style,
     };
   } catch (error) {
     console.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -291,7 +342,18 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
 
 export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
   try {
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const savedSettings = {
+      mode: settings.mode,
+      singleVoice: settings.singleVoice,
+      narratorVoice: settings.narratorVoice,
+      characterVoice: settings.characterVoice,
+      stylePreset: settings.stylePreset,
+      region: settings.region,
+      character1Voice: settings.characterVoice,
+      character2Voice: settings.characterVoice,
+      style: settings.style,
+    };
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
   } catch (error) {
     console.error('[Reader TTS] Không thể lưu cấu hình giọng đọc:', error);
     throw new Error('Không thể lưu cấu hình AI đọc sách trên thiết bị.');
@@ -392,7 +454,7 @@ export async function generateReaderTtsAudio(
     requestId,
     textCharacters: text.length,
     mode: settings.mode,
-    narratorVoice: settings.narratorVoice,
+    narratorVoice: settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice,
     characterVoices: settings.mode === 'dialogue'
       ? [settings.character1Voice, settings.character2Voice]
       : undefined,
@@ -582,15 +644,11 @@ async function generateAudioForSegments(
 }
 
 export function buildEffectiveTtsStyle(settings: ReaderTtsSettings): string {
-  const regionInstruction = settings.region === 'south'
-    ? 'Đọc tiếng Việt chuẩn giọng miền Nam (Sài Gòn), phát âm tự nhiên, mềm mại, truyền cảm, rõ lời và đúng nhịp câu.'
-    : 'Đọc tiếng Việt chuẩn giọng miền Bắc (Hà Nội), phát âm rõ ràng, chuẩn thanh điệu, tự nhiên, truyền cảm và đúng nhịp câu.';
   const customStyle = settings.style?.trim();
-  if (!customStyle || customStyle === READER_TTS_DEFAULT_STYLE) {
-    return regionInstruction;
-  }
-  const merged = `${regionInstruction} ${customStyle}`;
-  return merged.length <= 235 ? merged : regionInstruction;
+  if (customStyle) return customStyle;
+  return settings.region === 'south'
+    ? 'natural Southern Vietnamese narration, clear pronunciation, expressive delivery, and natural sentence rhythm'
+    : 'natural Northern Vietnamese narration, clear pronunciation, expressive delivery, and natural sentence rhythm';
 }
 
 export async function blobToBase64(blob: Blob): Promise<string> {
@@ -634,7 +692,7 @@ function buildTtsPayload(
           voice: voiceFor(speaker),
         })),
       }
-    : [{ voice: settings.narratorVoice }];
+    : [{ voice: settings.singleVoice }];
   return { content, speechConfig };
 }
 
@@ -785,6 +843,7 @@ async function createAudioCacheKey(
     text: text.replace(/\s+/g, ' ').trim(),
     mode: settings.mode,
     region: settings.region,
+    singleVoice: settings.singleVoice,
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
     character2Voice: settings.character2Voice,

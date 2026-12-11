@@ -16,6 +16,20 @@ export interface BookRecord {
   cover_url?: string; // URL hoặc ảnh thu gọn trang bìa sách ('NONE' nếu không tìm thấy)
 }
 
+export interface EbookRecord extends BookRecord {
+  filePath: string;
+  format: 'epub' | 'pdf';
+  pairedBookId?: string;
+  fileAvailable: boolean;
+}
+
+export interface EbookLibraryFile {
+  schemaVersion: number;
+  updatedAt: number;
+  books: EbookRecord[];
+  blockedFiles: string[];
+}
+
 export interface DraftBookItem {
   tempId: string;
   title: string;

@@ -15,8 +15,10 @@ import {
   ArrowUpDown,
   PlusCircle,
   BookOpenCheck,
+  Link2,
+  FolderOpen,
 } from "lucide-react";
-import { BookRecord, UserRole } from "../types";
+import { BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
 import { useToast } from "../context/ToastContext";
 import { CategoryBubbleChart } from "./CategoryBubbleChart";
@@ -31,13 +33,15 @@ import {
 interface BookTableViewProps {
   books: BookRecord[];
   categories: string[];
+  ebooks: EbookRecord[];
   ebookBookIds: string[];
   onSaveBook?: (book: BookRecord) => Promise<void>;
   onDeleteBook: (id: string) => Promise<void>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
-  onOpenAddModal: () => void;
+  onOpenAddModal: (target?: 'paper' | 'ebook') => void;
   onOpenEditModal?: (book: BookRecord) => void;
+  onPairEbook?: (ebookId: string) => void;
   onOpenImportModal: () => void;
   onSwitchToScanner?: () => void;
   onOpenSettingsKey?: () => void;
@@ -72,12 +76,14 @@ function getCategoryBadgeStyle(categoryName: string): { bg: string; text: string
 export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   books,
   categories,
+  ebooks,
   ebookBookIds,
   onDeleteBook,
   onBatchUpdateBooks,
   onSyncDriveNow,
   onOpenAddModal,
   onOpenEditModal,
+  onPairEbook,
   onOpenImportModal,
   onSwitchToScanner,
   onOpenSettingsKey,
@@ -107,6 +113,30 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
+  const ebooksByPaperId = useMemo(
+    () => new Map(ebooks.filter((ebook) => ebook.pairedBookId).map((ebook) => [ebook.pairedBookId!, ebook])),
+    [ebooks],
+  );
+  const paperById = useMemo(() => new Map(books.map((book) => [book.id, book])), [books]);
+  const pairedPaperIds = useMemo(
+    () => new Set(ebooks.filter((ebook) => ebook.pairedBookId && paperById.has(ebook.pairedBookId)).map((ebook) => ebook.pairedBookId!)),
+    [ebooks, paperById],
+  );
+  const combinedBooks = useMemo(() => [
+    ...books,
+    ...ebooks.filter((ebook) => !ebook.pairedBookId || !paperById.has(ebook.pairedBookId)),
+  ], [books, ebooks, paperById]);
+  const isEbookView = selectedCategory === 'Ebook';
+  const viewBooks = isEbookView
+    ? ebooks
+    : selectedCategory === 'ALL'
+      ? books
+      : combinedBooks;
+
+  const hasEbook = (book: BookRecord) =>
+    ebookBookIdSet.has(book.id) || ebooksByPaperId.has(book.id);
+  const hasPaper = (book: BookRecord) =>
+    Boolean((book as EbookRecord).pairedBookId && paperById.has((book as EbookRecord).pairedBookId!));
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -129,12 +159,22 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   // Tối ưu hóa đếm số lượng sách theo danh mục trong O(N) duy nhất
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (let i = 0; i < books.length; i++) {
-      const cat = (books[i].category || "Chung").trim() || "Chung";
+    for (let i = 0; i < combinedBooks.length; i++) {
+      const cat = (combinedBooks[i].category || "Chung").trim() || "Chung";
       counts[cat] = (counts[cat] || 0) + 1;
     }
+    for (const ebook of ebooks) {
+      const category = (ebook.category || 'Chung').trim() || 'Chung';
+      if (ebook.pairedBookId && paperById.has(ebook.pairedBookId)) {
+        const paper = paperById.get(ebook.pairedBookId);
+        const paperCategory = (paper?.category || 'Chung').trim() || 'Chung';
+        if (category !== paperCategory) counts[category] = (counts[category] || 0) + 1;
+      } else if (!combinedBooks.some((book) => book.id === ebook.id)) {
+        counts[category] = (counts[category] || 0) + 1;
+      }
+    }
     return counts;
-  }, [books]);
+  }, [combinedBooks, ebooks, paperById]);
 
   // Kết hợp danh sách thể loại của kho với bất kỳ thể loại nào đang có sách thực tế
   const filterCategories = useMemo(() => {
@@ -144,18 +184,21 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   }, [categories, categoryCounts]);
 
   const ebookCount = useMemo(
-    () => books.reduce((count, book) => count + (ebookBookIdSet.has(book.id) ? 1 : 0), 0),
-    [books, ebookBookIdSet]
+    () => ebooks.length,
+    [ebooks]
   );
 
   // Bộ lọc thông minh + Fuzzy Match + Tự sắp xếp (chạy non-blocking với deferredFilter)
   const filteredData = useMemo(() => {
-    let result = [...books];
+    let result = [...viewBooks];
 
     if (selectedCategory !== "ALL") {
       result = selectedCategory === 'Ebook'
-        ? result.filter((book) => ebookBookIdSet.has(book.id))
-        : result.filter((b) => (b.category || "Chung") === selectedCategory);
+        ? result
+        : result.filter((book) =>
+            (book.category || "Chung") === selectedCategory ||
+            (ebooksByPaperId.get(book.id)?.category || '') === selectedCategory,
+          );
     }
 
     const getBookTime = (b: BookRecord) => {
@@ -295,7 +338,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return sortFn(a.book, b.book);
     });
     return scored.map((s) => s.book);
-  }, [books, deferredFilter, selectedCategory, sortBy, ebookBookIdSet]);
+  }, [viewBooks, deferredFilter, selectedCategory, sortBy, ebooksByPaperId]);
 
   const handleFilterChange = (val: string) => {
     setGlobalFilter(val);
@@ -547,7 +590,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  Tất cả ({books.length})
+                  Kho sách ({books.length})
                 </button>
                 <button
                   onClick={() => handleCategorySelect('Ebook')}
@@ -612,16 +655,22 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         title={book.title}
                         author={book.author}
                         category={book.category}
-                        hasEbook={ebookBookIdSet.has(book.id)}
+                        hasEbook={hasEbook(book)}
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
                         <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2">
                           {book.title}
-                          {ebookBookIdSet.has(book.id) && (
+                          {hasEbook(book) && (
                             <BookOpenCheck
                               className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
-                              aria-label="Có bản ebook trên thiết bị này"
+                              aria-label="Có phiên bản ebook"
+                            />
+                          )}
+                          {hasPaper(book) && (
+                            <BookOpenCheck
+                              className="inline-block h-3 w-3 ml-1 text-sky-600 align-[-2px] rotate-180"
+                              aria-label="Ghép với sách giấy"
                             />
                           )}
                         </h2>
@@ -629,6 +678,19 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           <p className="text-[10px] text-slate-500 font-medium truncate">
                             {book.author}
                           </p>
+                        )}
+                        {isEbookView && (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onPairEbook?.(book.id);
+                            }}
+                            className="mt-1 flex items-center gap-1 self-start text-[9px] font-bold text-sky-700"
+                          >
+                            <Link2 className="h-3 w-3" />
+                            {hasPaper(book) ? 'Đã ghép sách giấy' : 'Ghép sách giấy'}
+                          </button>
                         )}
                       </div>
                     </div>
@@ -646,10 +708,16 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
                         <span className="text-slate-400 font-mono font-bold mr-1">{displayIndex}.</span>
                         {book.title}
-                        {ebookBookIdSet.has(book.id) && (
+                        {hasEbook(book) && (
                           <BookOpenCheck
                             className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
-                            aria-label="Có bản ebook trên thiết bị này"
+                            aria-label="Có phiên bản ebook"
+                          />
+                        )}
+                        {hasPaper(book) && (
+                          <BookOpenCheck
+                            className="inline-block h-3 w-3 ml-1 text-sky-600 align-[-2px] rotate-180"
+                            aria-label="Ghép với sách giấy"
                           />
                         )}
                       </h2>
@@ -658,6 +726,17 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         className="flex items-center gap-0.5 shrink-0 pt-0.5"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {isEbookView && (
+                          <button
+                            type="button"
+                            onClick={() => onPairEbook?.(book.id)}
+                            className="rounded-md p-1 text-sky-700 hover:bg-sky-50"
+                            title={hasPaper(book) ? 'Quản lý ghép sách giấy' : 'Ghép với sách giấy'}
+                            aria-label="Ghép với sách giấy"
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {confirmDeleteId === book.id ? (
                           <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-lg animate-in fade-in duration-150">
                             <span className="text-[9.5px] font-bold text-rose-700 shrink-0">Xóa?</span>
@@ -728,23 +807,36 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                   </div>
                 );
               })
-            ) : books.length === 0 ? (
+            ) : viewBooks.length === 0 ? (
               /* Kho Sách Đang Trống (0 cuốn) - Hiển thị Khối Đồng Bộ & Nhập Sách Nổi Bật */
               <div className="bg-white rounded-3xl p-6 sm:p-8 text-center border border-slate-200/90 shadow-2xs space-y-4 my-2">
                 <div className="w-16 h-16 rounded-2xl bg-sky-50 border border-sky-200 text-[#0284C7] flex items-center justify-center mx-auto shadow-2xs">
-                  <Upload className="w-8 h-8" />
+                  {isEbookView ? <BookOpenCheck className="w-8 h-8" /> : <Upload className="w-8 h-8" />}
                 </div>
 
                 <div className="space-y-1">
                   <h3 className="text-base sm:text-lg font-black text-slate-900">
-                    Kho sách của bạn đang trống!
+                    {isEbookView ? 'Kho ebook đang trống' : 'Kho sách của bạn đang trống!'}
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto leading-relaxed">
-                    Hãy bắt đầu thêm sách vào kho của bạn bằng nhiều cách đa dạng và chính xác.
+                    {isEbookView
+                      ? 'Chọn folder ebook trong Cài đặt để quét tệp và tạo metadata cục bộ.'
+                      : 'Hãy bắt đầu thêm sách vào kho của bạn bằng nhiều cách đa dạng và chính xác.'}
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 max-w-xl mx-auto pt-2">
+                <div className={`grid grid-cols-1 ${isEbookView ? '' : 'sm:grid-cols-3'} gap-2.5 max-w-xl mx-auto pt-2`}>
+                  {isEbookView ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenAddModal('ebook')}
+                      className="px-4 py-3 bg-[#0284C7] hover:bg-[#0369a1] text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2"
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      Chọn hoặc quét folder ebook
+                    </button>
+                  ) : (
+                    <>
                   {/* Nút 1: Nhập file / Đồng bộ (Xanh Dương Hiện Đại) */}
                   <button
                     type="button"
@@ -775,12 +867,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                   {/* Nút 3: Thêm sách mới (Cam San Hồ / Terracotta) */}
                   <button
                     type="button"
-                    onClick={onOpenAddModal}
+                    onClick={() => onOpenAddModal(isEbookView ? 'ebook' : 'paper')}
                     className="px-4 py-3 bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-orange-400/30"
                   >
                     <PlusCircle className="w-4 h-4 shrink-0" />
                     <span>Thêm sách mới</span>
                   </button>
+                    </>
+                  )}
                 </div>
               </div>
             ) : (
@@ -807,7 +901,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         </div>
       ) : (
         <CategoryBubbleChart
-          books={books}
+          books={combinedBooks}
           onSelectCategory={handleSelectCategoryFromChart}
           onReclassifyCategories={onBatchUpdateBooks ? handleStartReclassifyCategories : undefined}
           onStopReclassify={handleStopReclassifyCategories}

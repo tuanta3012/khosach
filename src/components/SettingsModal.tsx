@@ -31,6 +31,7 @@ import {
 import {
   LibrarySettings,
   BookRecord,
+  EbookRecord,
   AuthUser,
   BookSource,
   NormalizeFieldKey,
@@ -81,9 +82,7 @@ import {
 } from '../utils/localEbookStorage';
 import {
   isSupportedEbookFileName,
-  matchEbookFilesToBookPathsWithProgress,
 } from '../utils/ebookMatcher';
-import type { LocalEbookFilePaths } from '../utils/localEbookStorage';
 import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposals,
@@ -102,6 +101,8 @@ interface SettingsModalProps {
   onSaveSettings: (newSettings: LibrarySettings) => Promise<void>;
   onCheckUpdates?: () => void;
   books?: BookRecord[];
+  ebookBooks: EbookRecord[];
+  onRefreshEbookLibrary: (forceScan?: boolean, selection?: LocalEbookSelection) => Promise<EbookRecord[]>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
@@ -116,9 +117,6 @@ interface SettingsModalProps {
   initialExpandKeySection?: boolean;
   onClearLocalBooksOnly?: () => Promise<void>;
   spreadsheetInfo?: SpreadsheetInfo | null;
-  ebookBookIds: string[];
-  onEbookBookIdsChange: (bookIds: string[]) => void;
-  onEbookFilePathsByBookIdChange: (filePaths: LocalEbookFilePaths) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -127,7 +125,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onSaveSettings,
   onCheckUpdates,
-  books = [],
+  books: paperBooks = [],
+  ebookBooks = [],
+  onRefreshEbookLibrary,
   onBatchUpdateBooks,
   onSyncDriveNow,
   onBatchStateChange,
@@ -141,9 +141,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onGoogleLogout,
   initialExpandKeySection = false,
   spreadsheetInfo,
-  ebookBookIds,
-  onEbookBookIdsChange,
-  onEbookFilePathsByBookIdChange,
 }) => {
   const { showToast } = useToast();
   const [isSaving, setIsSaving] = useState(false);
@@ -162,12 +159,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
   const [ebookScanResult, setEbookScanResult] = useState<{ fileCount: number; matchedBooks: BookRecord[] } | null>(null);
   const [ebookScanError, setEbookScanError] = useState('');
+  const [maintenanceTarget, setMaintenanceTarget] = useState<'paper' | 'ebook'>('paper');
+  const books: BookRecord[] = maintenanceTarget === 'ebook' ? ebookBooks : paperBooks;
   const ebookFolderInputRef = useRef<HTMLInputElement>(null);
-  const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
-  const localEbookBookCount = useMemo(
-    () => books.reduce((count, book) => count + (ebookBookIdSet.has(book.id) ? 1 : 0), 0),
-    [books, ebookBookIdSet]
-  );
+  const localEbookBookCount = ebookBooks.length;
 
   // States cho xử lý trùng lặp chọn lọc thủ công
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[] | null>(null);
@@ -775,7 +770,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setIsNormalizing(false);
       normalizeAbortControllerRef.current = null;
       // Đồng bộ Drive ngầm không làm đơ giao diện người dùng
-      if (hasLocalUpdates && onSyncDriveNow) {
+      if (hasLocalUpdates && maintenanceTarget === 'paper' && onSyncDriveNow) {
         onSyncDriveNow().catch((syncErr) => {
           console.warn('[Normalize] Lỗi đồng bộ Drive sau hiệu chỉnh:', syncErr);
         });
@@ -800,7 +795,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const proposals = pendingReviewAccumulatorRef.current;
     if (proposals.length > 0) {
       setReviewProposals([...proposals]);
-    } else {
+    } else if (maintenanceTarget === 'paper') {
       flushSessionContributionsToCloud().catch(() => {});
     }
   };
@@ -902,17 +897,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       showToast(`Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`, 'success');
 
       // Tự động đúc kết quy tắc, lưu kép LocalStorage + Sheet Config để nạp nóng cho lượt AI tiếp theo
-      getAccessToken().then((token) => {
-        recordApprovedProposalsAndHotReload(selectedOnes, {
-          accessToken: token || undefined,
-          spreadsheetId: spreadsheetInfo?.id || undefined,
+      if (maintenanceTarget === 'paper') {
+        getAccessToken().then((token) => {
+          recordApprovedProposalsAndHotReload(selectedOnes, {
+            accessToken: token || undefined,
+            spreadsheetId: spreadsheetInfo?.id || undefined,
+          });
+          flushSessionContributionsToCloud().catch(() => {});
+        }).catch(() => {
+          recordApprovedProposalsAndHotReload(selectedOnes);
+          flushSessionContributionsToCloud().catch(() => {});
         });
-        // Gửi đóng góp Cloud Firestore khi hoàn thành phiên duyệt
-        flushSessionContributionsToCloud().catch(() => {});
-      }).catch(() => {
-        recordApprovedProposalsAndHotReload(selectedOnes);
-        flushSessionContributionsToCloud().catch(() => {});
-      });
+      }
 
       setReviewProposals(null);
       setPendingReviewCount(0);
@@ -931,7 +927,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     pendingReviewAccumulatorRef.current = [];
     clearPendingTitleAuthorProposals();
     showToast('Đã giữ nguyên tên sách & tác giả gốc.', 'info');
-    flushSessionContributionsToCloud().catch(() => {});
+    if (maintenanceTarget === 'paper') {
+      flushSessionContributionsToCloud().catch(() => {});
+    }
   };
 
   const handleResetAiStatus = async () => {
@@ -1007,6 +1005,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       saveLocalEbookSelection(selection);
       saveLocalEbookLastScanAt(0);
+      void onRefreshEbookLibrary(true, selection).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        setEbookScanError(message);
+      });
     } catch {
       showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
     }
@@ -1048,6 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } catch {
         showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
       }
+      await onRefreshEbookLibrary(true, selection);
       showToast(`Đã nhận ${contents.files.length} tệp ebook.`, 'success');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1077,22 +1080,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     try {
-      const matches = await matchEbookFilesToBookPathsWithProgress(
-        books,
-        ebookSelection.fileNames,
-        (completed, total) => setEbookScanProgress({ completed, total })
-      );
-      const matchedIds = matches.map((match) => match.bookId);
-      const matchedIdSet = new Set(matchedIds);
-      const filePathsByBookId: LocalEbookFilePaths = Object.fromEntries(
-        matches.map((match) => [match.bookId, match.filePaths])
-      );
-      saveLocalEbookLastScanAt();
-      onEbookBookIdsChange(matchedIds);
-      onEbookFilePathsByBookIdChange(filePathsByBookId);
+      const matchedBooks = await onRefreshEbookLibrary(true, ebookSelection);
       setEbookScanResult({
         fileCount: ebookSelection.fileNames.length,
-        matchedBooks: books.filter((book) => matchedIdSet.has(book.id)),
+        matchedBooks,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1124,14 +1115,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         // Nếu người dùng chọn giữ từ 2 cuốn trở lên trong nhóm này:
         // Đánh dấu các cặp trong nhóm này là KHÔNG TRÙNG LẶP để không bao giờ bị lọc lại
         if (keptBooks.length > 1) {
-          getAccessToken().then((token) => {
-            recordKeptDuplicatesAndHotReload(keptBooks, {
-              accessToken: token || undefined,
-              spreadsheetId: spreadsheetInfo?.id || undefined,
+          if (maintenanceTarget === 'paper') {
+            getAccessToken().then((token) => {
+              recordKeptDuplicatesAndHotReload(keptBooks, {
+                accessToken: token || undefined,
+                spreadsheetId: spreadsheetInfo?.id || undefined,
+              });
+            }).catch(() => {
+              recordKeptDuplicatesAndHotReload(keptBooks);
             });
-          }).catch(() => {
-            recordKeptDuplicatesAndHotReload(keptBooks);
-          });
+          }
 
           for (let i = 0; i < keptBooks.length; i++) {
             for (let j = i + 1; j < keptBooks.length; j++) {
@@ -1148,28 +1141,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
       });
 
-      // Lưu các cặp đánh dấu bỏ qua vào bộ nhớ máy và đồng bộ lên Google Drive
+      // Ebook duplicate signatures stay local; paper signatures may be shared with the family library.
       if (newIgnoredSignatures.length > 0) {
         const existingLocal = getLocalIgnoredDuplicatePairs();
         const merged = Array.from(new Set([...existingLocal, ...newIgnoredSignatures]));
         saveLocalIgnoredDuplicatePairs(merged);
 
-        try {
-          const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
-          if (savedSheetRaw) {
-            const sheetInfo = JSON.parse(savedSheetRaw);
-            const token = await getAccessToken();
-            if (token && sheetInfo?.id) {
-              await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, newIgnoredSignatures);
+        if (maintenanceTarget === 'paper') {
+          try {
+            const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
+            if (savedSheetRaw) {
+              const sheetInfo = JSON.parse(savedSheetRaw);
+              const token = await getAccessToken();
+              if (token && sheetInfo?.id) {
+                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, newIgnoredSignatures);
+              }
             }
+          } catch (syncErr) {
+            console.warn('[SettingsModal] syncIgnoredDuplicatePairsWithDrive silent error:', syncErr);
           }
-        } catch (syncErr) {
-          console.warn('[SettingsModal] syncIgnoredDuplicatePairsWithDrive silent error:', syncErr);
         }
       }
 
-      // Đóng góp quy tắc lên Cloud Firestore khi hoàn tất xử lý danh sách trùng
-      flushSessionContributionsToCloud().catch(() => {});
+      if (maintenanceTarget === 'paper') {
+        flushSessionContributionsToCloud().catch(() => {});
+      }
 
       if (idsToDelete.size === 0) {
         showToast('Đã giữ lại tất cả sách và đánh dấu không phải trùng lặp!', 'success');
@@ -1662,6 +1658,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
 
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
+              {([
+                { id: 'paper' as const, label: 'Kho sách', count: paperBooks.length },
+                { id: 'ebook' as const, label: 'Ebook', count: ebookBooks.length },
+              ]).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  disabled={isDeduplicating || isNormalizing || Boolean(duplicateGroups)}
+                  onClick={() => setMaintenanceTarget(tab.id)}
+                  aria-pressed={maintenanceTarget === tab.id}
+                  className={`min-h-10 rounded-lg px-3 text-xs font-bold transition disabled:opacity-50 ${
+                    maintenanceTarget === tab.id
+                      ? 'bg-white text-[#0284C7] shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {tab.label} ({tab.count})
+                </button>
+              ))}
+            </div>
+
             {/* 2. DỌN SÁCH TRÙNG LẶP */}
             <div className="bg-emerald-50/40 rounded-2xl border border-emerald-100/60 p-3.5 shadow-3xs flex items-center justify-between gap-3">
               <div className="space-y-0.5 min-w-0 flex-1">
@@ -1754,7 +1772,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {isSelectingEbookFolder && ebookFolderScanProgress
                   ? `Đang đọc ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} ebook`
                   : Capacitor.getPlatform() === 'android'
-                    ? `${localEbookBookCount} sách có ebook · tự cập nhật khi mở app (12 giờ/lần)`
+                    ? `${localEbookBookCount} ebook · quét ngầm khi mở app và đồng bộ Drive`
                     : `${localEbookBookCount} sách có ebook · chọn lại để cập nhật`}
               </span>
             </div>

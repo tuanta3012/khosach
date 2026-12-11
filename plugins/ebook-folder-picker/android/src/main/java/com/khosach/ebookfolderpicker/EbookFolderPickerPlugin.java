@@ -39,7 +39,11 @@ public class EbookFolderPickerPlugin extends Plugin {
     public void pickFolder(PluginCall call) {
         try {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION |
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            );
             startActivityForResult(call, intent, "pickFolderResult");
         } catch (Exception error) {
             call.reject("Không thể mở bộ chọn thư mục ebook.", error);
@@ -67,14 +71,14 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
 
         try {
-            int permissionFlags = result.getData().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            int permissionFlags = result.getData().getFlags() &
+                (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             getContext().getContentResolver().takePersistableUriPermission(treeUri, permissionFlags);
             DocumentFile folder = DocumentFile.fromTreeUri(getContext(), treeUri);
             if (folder == null || !folder.isDirectory()) {
                 call.reject("Không thể truy cập thư mục đã chọn.");
                 return;
             }
-
             JSObject response = new JSObject();
             response.put("uri", treeUri.toString());
             response.put("folderName", folder.getName() == null ? "Ebooks" : folder.getName());
@@ -82,6 +86,163 @@ public class EbookFolderPickerPlugin extends Plugin {
         } catch (Exception error) {
             call.reject("Không thể lưu quyền truy cập thư mục ebook.", error);
         }
+    }
+
+    @PluginMethod
+    public void readLibraryMetadata(PluginCall call) {
+        String uriValue = call.getString("uri");
+        if (uriValue == null || uriValue.isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục ebook.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                DocumentFile metadata = backup == null ? null : backup.findFile("ebook-library.json");
+                JSObject response = new JSObject();
+                response.put("exists", metadata != null && metadata.isFile());
+                if (metadata != null && metadata.isFile()) {
+                    try (InputStream input = getContext().getContentResolver().openInputStream(metadata.getUri())) {
+                        if (input == null) throw new IllegalStateException("Không thể đọc file metadata ebook.");
+                        response.put("content", new String(readAllBytes(input), java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+                call.resolve(response);
+            } catch (Exception error) {
+                call.reject("Không thể đọc metadata ebook trong Backup.", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void writeLibraryMetadata(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String content = call.getString("content");
+        if (uriValue == null || uriValue.isEmpty() || content == null) {
+            call.reject("Thiếu thư mục hoặc nội dung metadata ebook.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                DocumentFile backup = getOrCreateDirectory(root, "Backup", true);
+                DocumentFile existing = backup.findFile("ebook-library.json");
+                DocumentFile temporary = backup.findFile("ebook-library.json.tmp");
+                if (temporary != null && !temporary.delete()) {
+                    throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
+                }
+                temporary = backup.createFile("application/json", "ebook-library.json.tmp");
+                if (temporary == null) throw new IllegalStateException("Không thể tạo file metadata tạm.");
+
+                try (java.io.OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
+                    if (output == null) throw new IllegalStateException("Không thể ghi file metadata tạm.");
+                    output.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    output.flush();
+                }
+
+                DocumentFile previous = backup.findFile("ebook-library.json.bak");
+                if (previous != null && !previous.delete()) {
+                    temporary.delete();
+                    throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
+                }
+                if (existing != null && !existing.renameTo("ebook-library.json.bak")) {
+                    temporary.delete();
+                    throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
+                }
+                if (!temporary.renameTo("ebook-library.json")) {
+                    DocumentFile backupFile = backup.findFile("ebook-library.json.bak");
+                    boolean restored = backupFile == null || backupFile.renameTo("ebook-library.json");
+                    temporary.delete();
+                    if (!restored) {
+                        throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở ebook-library.json.bak.");
+                    }
+                    throw new IllegalStateException("Không thể thay thế file metadata ebook.");
+                }
+                DocumentFile backupFile = backup.findFile("ebook-library.json.bak");
+                if (backupFile != null && !backupFile.delete()) {
+                    android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
+                }
+                call.resolve();
+            } catch (Exception error) {
+                call.reject("Không thể lưu metadata ebook trong Backup.", error);
+            }
+        });
+    }
+
+    private DocumentFile getOrCreateDirectory(DocumentFile parent, String name, boolean create) {
+        if (parent == null || !parent.isDirectory()) {
+            throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+        }
+        DocumentFile directory = parent.findFile(name);
+        if (directory != null && directory.isDirectory()) return directory;
+        if (directory != null) throw new IllegalStateException("Backup tồn tại nhưng không phải là thư mục.");
+        if (!create) return null;
+        directory = parent.createDirectory(name);
+        if (directory == null) throw new IllegalStateException("Không thể tạo thư mục Backup.");
+        return directory;
+    }
+
+    private static byte[] readAllBytes(InputStream input) throws java.io.IOException {
+        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int count;
+        while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        return output.toByteArray();
+    }
+
+    @PluginMethod
+    public void deleteEbook(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String relativePath = call.getString("relativePath");
+        if (uriValue == null || uriValue.isEmpty() || relativePath == null || relativePath.isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục hoặc tệp ebook.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                if (root == null || !root.isDirectory()) {
+                    throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+                }
+                DocumentFile target = findDocumentByRelativePath(root, relativePath);
+                if (target == null || !target.isFile() || !isSupportedEbook(target.getName())) {
+                    throw new IllegalStateException("Không tìm thấy tệp ebook trong thư mục đã chọn.");
+                }
+                if (!target.delete()) {
+                    throw new IllegalStateException("Thiết bị lưu trữ không cho phép xóa tệp ebook.");
+                }
+                call.resolve();
+            } catch (Exception error) {
+                call.reject("Không thể xóa tệp ebook. Hãy kiểm tra quyền ghi của thư mục.", error);
+            }
+        });
+    }
+
+    private DocumentFile findDocumentByRelativePath(DocumentFile root, String relativePath) {
+        String[] segments = relativePath.replace('\\', '/').split("/");
+        String rootName = root.getName() == null ? "Ebooks" : root.getName();
+        int firstSegment = segments.length > 0 && segments[0].equals(rootName) ? 1 : 0;
+        if (firstSegment >= segments.length) {
+            throw new IllegalArgumentException("Đường dẫn ebook không hợp lệ.");
+        }
+
+        DocumentFile current = root;
+        for (int index = firstSegment; index < segments.length; index++) {
+            String segment = segments[index];
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                throw new IllegalArgumentException("Đường dẫn ebook không hợp lệ.");
+            }
+            current = current.findFile(segment);
+            if (current == null) return null;
+            if (index < segments.length - 1 && !current.isDirectory()) {
+                throw new IllegalArgumentException("Đường dẫn ebook không hợp lệ.");
+            }
+        }
+        return current;
     }
 
     @PluginMethod

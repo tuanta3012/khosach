@@ -15,6 +15,7 @@ import {
   UploadCloud,
   Smartphone,
   Languages,
+  Loader2,
 } from 'lucide-react';
 import { AuthUser } from '../types';
 
@@ -32,6 +33,8 @@ export interface NavbarProps {
   onOpenFamilyShare?: () => void;
   appMode?: 'offline' | 'online';
   isSyncingDrive?: boolean;
+  isScanningEbooks?: boolean;
+  ebookScanProgress?: { scannedItems: number; ebookCount: number } | null;
   hasLinkedSpreadsheet?: boolean;
   spreadsheetInfo?: { id?: string; name?: string } | null;
   pendingAiCount?: number;
@@ -52,6 +55,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenFamilyShare,
   appMode = 'offline',
   isSyncingDrive = false,
+  isScanningEbooks = false,
+  ebookScanProgress = null,
   hasLinkedSpreadsheet = true,
   spreadsheetInfo,
   pendingAiCount = 0,
@@ -137,6 +142,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <span className="px-1.5 py-0.2 text-[9.5px] font-bold bg-[#0369a1] text-sky-100 rounded border border-sky-300/40">
                     {totalBooksCount}
                   </span>
+                  {isScanningEbooks && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full bg-sky-700/70 px-1.5 py-0.5 text-[9px] font-semibold text-sky-50"
+                      role="status"
+                      aria-live="polite"
+                      title={`Đang quét folder ebook${ebookScanProgress ? ` · đã đọc ${ebookScanProgress.scannedItems} mục, tìm thấy ${ebookScanProgress.ebookCount} ebook` : ''}`}
+                    >
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      <span className="hidden sm:inline">
+                        Đang quét ebook{ebookScanProgress ? ` · ${ebookScanProgress.ebookCount}` : ''}
+                      </span>
+                    </span>
+                  )}
 
                   {/* Badge chỉ số thay đổi lớn !X chờ duyệt */}
                   {pendingAiCount > 0 && (
