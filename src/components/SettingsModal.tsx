@@ -1537,8 +1537,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
         ) : duplicateGroups ? (
-          <div className="flex flex-col flex-1 overflow-hidden">
-            <div className="p-3 space-y-2.5 overflow-y-auto flex-1 bg-slate-50/70">
+          <div className="min-h-0 flex flex-col flex-1 overflow-hidden">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-rose-100 bg-rose-50 px-4 py-2">
+              <span className="text-xs font-bold text-rose-900">
+                {duplicateGroups.length} nhóm trùng cần duyệt
+              </span>
+              <span className="text-[10px] text-rose-700">Vuốt lên/xuống để xem toàn bộ</span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y p-3 space-y-2.5 bg-slate-50/70">
               {duplicateCleanupError && (
                 <div
                   role="alert"
