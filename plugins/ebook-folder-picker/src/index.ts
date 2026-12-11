@@ -121,5 +121,10 @@ export interface BackgroundReaderAudioPlugin {
   ): Promise<PluginListenerHandle>;
 }
 
+export interface ScreenAwakePlugin {
+  setEnabled(options: { enabled: boolean }): Promise<void>;
+}
+
 export const EbookFolderPicker = registerPlugin<EbookFolderPickerPlugin>('EbookFolderPicker');
 export const BackgroundReaderAudio = registerPlugin<BackgroundReaderAudioPlugin>('BackgroundReaderAudio');
+export const ScreenAwake = registerPlugin<ScreenAwakePlugin>('ScreenAwake');

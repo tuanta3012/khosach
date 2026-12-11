@@ -3,7 +3,10 @@ import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import type { BookRecord, EbookLibraryFile, EbookRecord } from '../types';
 import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
-import { getEbookFilenameTitleCandidates } from '../utils/ebookMatcher';
+import {
+  getEbookFilenameTitleCandidates,
+  parseEbookFilenameMetadata,
+} from '../utils/ebookMatcher';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
 const EBOOK_LIBRARY_SCHEMA_VERSION = 3;
@@ -185,9 +188,22 @@ export function mergeScannedEbookFiles(
         modifiedAt.get(pathKey) !== book.fileModifiedAt,
       );
       const extracted = sourceMetadata.get(pathKey);
+      const sourceMetadataFields = book.is_ai_normalized && !sourceChanged
+        ? {}
+        : {
+            ...metadataToBookFields({
+              title: book.title,
+              author: book.author,
+              category: book.category,
+              publisher: book.publisher,
+              summary: book.summary,
+              coverUrl: book.cover_url,
+            }, scannedPath),
+            ...(extracted ? metadataToBookFields(extracted, scannedPath) : {}),
+          };
       next.set(book.id, {
         ...book,
-        ...(extracted ? metadataToBookFields(extracted) : {}),
+        ...sourceMetadataFields,
         filePath: scannedPath,
         fileAvailable: true,
         ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
@@ -207,14 +223,14 @@ export function mergeScannedEbookFiles(
     if (existingByPath.has(normalizePath(filePath))) continue;
     const now = Date.now();
     const fileName = filePath.split('/').pop() || filePath;
-    const title = fileName.replace(/\.epub$/i, '').replace(/[._-]+/g, ' ').trim() || fileName;
     const pathKey = normalizePath(filePath);
     const extracted = sourceMetadata.get(pathKey);
+    const sourceFields = metadataToBookFields(extracted || {}, filePath);
     const id = createEbookId();
     next.set(id, {
       id,
-      title,
-      author: 'Chưa rõ',
+      title: sourceFields.title || fileName.replace(/\.epub$/i, '').replace(/[._-]+/g, ' ').trim() || fileName,
+      author: sourceFields.author || 'Chưa rõ',
       category: 'Chung',
       publisher: '',
       created_at: now,
@@ -222,22 +238,46 @@ export function mergeScannedEbookFiles(
       filePath,
       format: 'epub',
       fileAvailable: true,
-      ...metadataToBookFields(extracted || {}),
+      ...sourceFields,
       ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
     });
   }
   return Array.from(next.values());
 }
 
-function metadataToBookFields(metadata: EpubMetadata): Partial<EbookRecord> {
+function metadataToBookFields(metadata: EpubMetadata, filePath?: string): Partial<EbookRecord> {
+  const filenameMetadata = filePath ? parseEbookFilenameMetadata(filePath) : null;
+  const metadataAuthor = metadata.author?.trim() || '';
+  const author = metadataAuthor && !isUnknownAuthor(metadataAuthor)
+    ? metadataAuthor
+    : filenameMetadata?.author || metadataAuthor;
+  let title = metadata.title?.trim() || filenameMetadata?.title || '';
+  title = removeMatchingAuthorSuffix(title, author || filenameMetadata?.author || '');
+  if (!title) title = filenameMetadata?.title || '';
+
   return {
-    ...(metadata.title?.trim() ? { title: metadata.title.trim() } : {}),
-    ...(metadata.author?.trim() ? { author: metadata.author.trim() } : {}),
+    ...(title ? { title } : {}),
+    ...(author ? { author } : {}),
     ...(metadata.publisher?.trim() ? { publisher: metadata.publisher.trim() } : {}),
     ...(metadata.category?.trim() ? { category: metadata.category.trim() } : {}),
     ...(metadata.summary?.trim() ? { summary: metadata.summary.trim() } : {}),
     ...(metadata.coverUrl?.trim() ? { cover_url: metadata.coverUrl.trim() } : {}),
   };
+}
+
+function isUnknownAuthor(author: string): boolean {
+  return ['chua ro', 'khuyet danh', 'unknown', 'anonymous'].includes(normalizeForComparison(author));
+}
+
+function removeMatchingAuthorSuffix(title: string, author: string): string {
+  if (!title || !author) return title;
+  const titleWords = title.trim().split(/\s+/).filter(Boolean);
+  const authorWords = author.trim().split(/\s+/).filter(Boolean);
+  if (authorWords.length === 0 || titleWords.length <= authorWords.length) return title;
+  const titleSuffix = titleWords.slice(-authorWords.length).join(' ');
+  return normalizeForComparison(titleSuffix) === normalizeForComparison(author)
+    ? titleWords.slice(0, -authorWords.length).join(' ').replace(/[\s\-–—:]+$/, '').trim()
+    : title;
 }
 
 export function isEpubMetadataComplete(book: EbookRecord): boolean {

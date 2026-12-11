@@ -40,6 +40,52 @@ function cleanEbookFileName(fileName: string): string {
   return cleaned;
 }
 
+export interface ParsedEbookFilename {
+  title: string;
+  author?: string;
+}
+
+function looksLikeAuthorName(value: string): boolean {
+  const words = value.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 5 || /\d/.test(value)) return false;
+  const normalizedWords = words.map(normalizeForComparison);
+  const excludedWords = new Set([
+    'ban', 'bia', 'bo', 'cuon', 'dich', 'edition', 'nxb', 'phan', 'quyen', 'sach',
+    'tap', 'tai', 'thuyet', 'truyen', 'vol', 'volume', 'year',
+  ]);
+  if (normalizedWords.some((word) => excludedWords.has(word))) return false;
+  const capitalizedWords = words.filter((word) => /^\p{Lu}/u.test(word)).length;
+  return capitalizedWords >= Math.ceil(words.length / 2);
+}
+
+export function parseEbookFilenameMetadata(fileName: string): ParsedEbookFilename {
+  const cleaned = cleanEbookFileName(fileName);
+  if (!cleaned) return { title: '' };
+
+  const parts = cleaned.split(/\s+[-–—|]\s+/).map((part) => part.trim()).filter(Boolean);
+  if (parts.length > 1) {
+    const author = parts[parts.length - 1];
+    const title = parts.slice(0, -1).join(' - ');
+    if (title.split(/\s+/).length >= 2 && looksLikeAuthorName(author)) {
+      return { title, author };
+    }
+  }
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  for (let suffixLength = Math.min(4, words.length - 2); suffixLength >= 2; suffixLength--) {
+    const author = words.slice(-suffixLength).join(' ');
+    const title = words.slice(0, -suffixLength).join(' ');
+    if (
+      looksLikeAuthorName(author) &&
+      extractBookMetadata(title).volume
+    ) {
+      return { title, author };
+    }
+  }
+
+  return { title: cleaned };
+}
+
 function getFileTitleVariants(fileName: string): TitleVariant[] {
   const cleaned = cleanEbookFileName(fileName);
   const variants = [cleaned];

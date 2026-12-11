@@ -1020,6 +1020,22 @@ export async function groupDuplicateBooksAsync(
   const groups: DuplicateGroup[] = [];
   const visited = new Set<string>();
   const total = books.length;
+  const candidatesByToken = new Map<string, number[]>();
+  const titleTokens = books.map((book) => {
+    const cleanTitle = normalizeForComparison(extractBookMetadata(book.title || '').cleanTitle);
+    const tokens = new Set(
+      cleanTitle.split(/\s+/).filter((token) => token.length >= 3),
+    );
+    if (cleanTitle) tokens.add(`title:${cleanTitle}`);
+    return tokens;
+  });
+  titleTokens.forEach((tokens, index) => {
+    for (const token of tokens) {
+      const candidates = candidatesByToken.get(token) || [];
+      candidates.push(index);
+      candidatesByToken.set(token, candidates);
+    }
+  });
   const ignoredSet = ignoredPairSignatures
     ? ignoredPairSignatures instanceof Set
       ? ignoredPairSignatures
@@ -1042,7 +1058,14 @@ export async function groupDuplicateBooksAsync(
     const dupBooks: BookRecord[] = [book];
     let groupReason = '';
 
-    for (let j = i + 1; j < total; j++) {
+    const candidateIndexes = new Set<number>();
+    for (const token of titleTokens[i]) {
+      for (const index of candidatesByToken.get(token) || []) {
+        if (index > i) candidateIndexes.add(index);
+      }
+    }
+
+    for (const j of candidateIndexes) {
       const other = books[j];
       if (visited.has(other.id)) continue;
 

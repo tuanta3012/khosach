@@ -25,6 +25,7 @@ import {
   getKnownSpreadsheets
 } from '../services/driveSyncService';
 import { getLocalStorageHealth } from '../utils/localBooksStorage';
+import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 
 interface DataSyncModalProps {
   isOpen: boolean;
@@ -68,6 +69,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  useKeepScreenAwake(isOpen && (isProcessing || isSyncingDrive));
   const [isLoggingInGoogle, setIsLoggingInGoogle] = useState(false);
   const [showSheetSelector, setShowSheetSelector] = useState(false);
   const [showCreateInput, setShowCreateInput] = useState(false);

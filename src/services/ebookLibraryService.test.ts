@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
 import { deduplicateExactBooks } from '../utils/fuzzyMatcher';
+import { groupDuplicateBooksAsync } from '../utils/fuzzyMatcher';
+import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
   getEpubMetadataSignature,
   isEpubMetadataComplete,
@@ -125,6 +127,54 @@ test('EPUB scanning imports embedded metadata and ignores other formats', () => 
   assert.equal(books[0].fileModifiedAt, 12345);
   assert.equal(isEpubMetadataComplete(books[0]), true);
   assert.ok(getEpubMetadataSignature(books[0]).includes('https://example.test/cover.png'));
+});
+
+test('EPUB scan uses filename title and author as fallback and keeps OPF metadata authoritative', () => {
+  const books = mergeScannedEbookFiles(
+    [],
+    ['Library/Kinh van hoa 10 Nguyen Nhat Anh.epub', 'Library/Novel Name - File Author.epub'],
+    'Library',
+    [],
+    {
+      'Novel Name - File Author.epub': {
+        title: 'Official Book Title - Official Author',
+        author: 'Official Author',
+      },
+    },
+  );
+
+  assert.equal(books[0].title, 'Kinh van hoa 10');
+  assert.equal(books[0].author, 'Nguyen Nhat Anh');
+  assert.equal(books[1].title, 'Official Book Title');
+  assert.equal(books[1].author, 'Official Author');
+});
+
+test('duplicate scan does not group different volumes after EPUB filename normalization', async () => {
+  const books = mergeScannedEbookFiles(
+    [],
+    [
+      'Library/Kinh van hoa 10 Nguyen Nhat Anh.epub',
+      'Library/Kinh van hoa 19 Nguyen Nhat Anh.epub',
+    ],
+    'Library',
+  );
+
+  assert.equal(books[0].title, 'Kinh van hoa 10');
+  assert.equal(books[1].title, 'Kinh van hoa 19');
+  assert.deepEqual(await groupDuplicateBooksAsync(books), []);
+  const trueDuplicates = mergeScannedEbookFiles(
+    [],
+    [
+      'Library/FolderA/De men phieu luu ky - To Hoai.epub',
+      'Library/FolderB/De men phieu luu ky - To Hoai.epub',
+    ],
+    'Library',
+  );
+  assert.equal((await groupDuplicateBooksAsync(trueDuplicates)).length, 1);
+  assert.deepEqual(
+    parseEbookFilenameMetadata('Library/Vang bong mot thoi - Nguyen Tuan.epub'),
+    { title: 'Vang bong mot thoi', author: 'Nguyen Tuan' },
+  );
 });
 
 test('metadata writeback requires all six fields, including a cover result', () => {

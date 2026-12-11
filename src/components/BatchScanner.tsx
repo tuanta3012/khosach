@@ -26,6 +26,7 @@ import {
 import { useToast } from '../context/ToastContext';
 import { ImageCropModal } from './ImageCropModal';
 import { registerBackButtonHandler } from '../services/backButtonService';
+import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 
 interface BatchScannerProps {
   existingBooks: BookRecord[];
@@ -93,6 +94,7 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
   const stopScanRef = useRef(false);
 
   const [isScanning, setIsScanning] = useState(false);
+  useKeepScreenAwake(isScanning);
   const [scanProgress, setScanProgress] = useState({
     currentChunk: 0,
     totalChunks: 0,

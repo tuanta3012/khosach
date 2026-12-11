@@ -1,9 +1,18 @@
 import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
+import { useKeepScreenAwake } from './hooks/useKeepScreenAwake';
 import { App as CapacitorApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
-import { BookRecord, EbookRecord, LibrarySettings, AuthUser, UserRole, DEFAULT_NORMALIZE_FIELDS } from './types';
+import {
+  BookRecord,
+  EbookRecord,
+  EbookRefreshProgress,
+  LibrarySettings,
+  AuthUser,
+  UserRole,
+  DEFAULT_NORMALIZE_FIELDS,
+} from './types';
 import {
   initLocalBooksStorage,
   loadLocalBooks,
@@ -144,7 +153,7 @@ import {
   clearStoredSharedGeminiApiKeys,
 } from './utils/geminiService';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
-import { deduplicateExactBooks, isMeaningfulChange } from './utils/fuzzyMatcher';
+import { isMeaningfulChange } from './utils/fuzzyMatcher';
 import {
   loadPendingTitleAuthorProposals,
   PENDING_REVIEWS_CHANGED_EVENT,
@@ -322,6 +331,7 @@ export default function App() {
     forceScan = false,
     explicitSelection?: ReturnType<typeof loadLocalEbookSelection>,
     scannedContents?: EbookFolderContents,
+    onProgress?: (progress: EbookRefreshProgress) => void,
   ): Promise<EbookRecord[]> => {
     const selection = explicitSelection || loadLocalEbookSelection();
     if (!selection.folderUri && Capacitor.isNativePlatform()) {
@@ -349,6 +359,7 @@ export default function App() {
         : await loadEbookLibrary('');
       if (!canScanFolder) {
         const currentPapers = loadLocalBooks();
+        onProgress?.({ stage: 'matching', ebookCount: currentLibrary.books.length });
         const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
         const savedLibrary = await saveEbookLibrary('', reconciled.ebooks);
         if (savedLibrary.books.some((book) =>
@@ -399,9 +410,15 @@ export default function App() {
         setEbookScanProgress({ scannedItems: 0, ebookCount: 0 });
         let progressListener: PluginListenerHandle | null = null;
         if (!scannedContents) {
+          onProgress?.({ stage: 'scanning', scannedItems: 0, ebookCount: 0 });
           try {
             progressListener = await EbookFolderPicker.addListener('scanProgress', (progress) => {
               setEbookScanProgress(progress);
+              onProgress?.({
+                stage: 'scanning',
+                scannedItems: progress.scannedItems,
+                ebookCount: progress.ebookCount,
+              });
             });
           } catch (error) {
             console.warn('[EbookLibrary] Không thể theo dõi tiến trình quét:', error);
@@ -441,13 +458,24 @@ export default function App() {
             const existing = existingByPath.get(relativePath.replace(/\\/g, '/').toLocaleLowerCase());
             if (!existing) return true;
             const scannedTimestamp = fileModifiedAt[`${folderName}/${relativePath}`] || fileModifiedAt[relativePath];
-            return Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
+            return !existing.fileModifiedAt ||
+              Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
+            onProgress?.({
+              stage: 'reading-metadata',
+              completed: 0,
+              total: pathsToRead.length,
+            });
           let metadataProgressListener: PluginListenerHandle | null = null;
           try {
             metadataProgressListener = await EbookFolderPicker.addListener('metadataReadProgress', (progress) => {
               setEbookScanProgress({ scannedItems: progress.processed, ebookCount: progress.total });
+                onProgress?.({
+                  stage: 'reading-metadata',
+                  completed: progress.processed,
+                  total: progress.total,
+                });
             });
           } catch (error) {
             console.warn('[EbookLibrary] Không thể theo dõi tiến trình đọc metadata EPUB:', error);
@@ -494,45 +522,12 @@ export default function App() {
         sourceMetadataByPath,
         fileModifiedAt,
       );
-      const exactDuplicates = deduplicateExactBooks(scannedBooks, (left, right) => {
-        if (Boolean(left.pairedBookId) !== Boolean(right.pairedBookId)) {
-          return left.pairedBookId ? -1 : 1;
-        }
-        if (Boolean(left.is_ai_normalized) !== Boolean(right.is_ai_normalized)) {
-          return left.is_ai_normalized ? -1 : 1;
-        }
-        if (left.format !== right.format) return left.format === 'epub' ? -1 : 1;
-        return 0;
-      });
-      let nextBooks = exactDuplicates.books;
-      const duplicatesUnableToDelete: EbookRecord[] = [];
-      if (exactDuplicates.removedBooks.length > 0) {
-        if (Capacitor.getPlatform() === 'android' && selection.folderUri) {
-          for (const duplicate of exactDuplicates.removedBooks) {
-            try {
-              await EbookFolderPicker.deleteEbook({
-                uri: selection.folderUri,
-                relativePath: duplicate.filePath,
-              });
-            } catch (error) {
-              console.error(`[EbookLibrary] Không xóa được tệp trùng ${duplicate.filePath}:`, error);
-              duplicatesUnableToDelete.push(duplicate);
-            }
-          }
-          nextBooks = [...nextBooks, ...duplicatesUnableToDelete];
-        } else {
-          duplicatesUnableToDelete.push(...exactDuplicates.removedBooks);
-          nextBooks = scannedBooks;
-        }
-        if (duplicatesUnableToDelete.length > 0) {
-          showToast(
-            `Phát hiện ${exactDuplicates.removedBooks.length} ebook trùng metadata; không thể xóa ${duplicatesUnableToDelete.length} tệp nguồn nên vẫn giữ các bản ghi đó.`,
-            'warning',
-          );
-        }
-      }
-
+      let nextBooks = scannedBooks;
       const currentPapers = loadLocalBooks();
+      onProgress?.({
+        stage: 'matching',
+        ebookCount: fileNames.filter((path) => /\.epub$/i.test(path)).length,
+      });
       const reconciled = reconcileEbookPairs(currentPapers, nextBooks);
       nextBooks = reconciled.ebooks;
       const savedLibrary = await saveEbookLibrary(
@@ -747,6 +742,14 @@ export default function App() {
   const [isFamilyShareModalOpen, setIsFamilyShareModalOpen] = useState(false);
   const [settingsInitialExpandKey, setSettingsInitialExpandKey] = useState(false);
   const [isAutoNormalizing, setIsAutoNormalizing] = useState(false);
+  const [isAutoFetchingCovers, setIsAutoFetchingCovers] = useState(false);
+  useKeepScreenAwake(
+    isSyncingDrive ||
+      isScanningEbooks ||
+      isAutoNormalizing ||
+      isAutoFetchingCovers ||
+      Boolean(readerFile),
+  );
   const [pendingReviewCount, setPendingReviewCount] = useState<number>(() => {
     try {
       return loadPendingTitleAuthorProposals().length;
@@ -910,6 +913,7 @@ export default function App() {
 
       missingCoverBooks.forEach((b) => autoCoverCheckedIdsRef.current.add(b.id));
       isAutoFetchingCoversRef.current = true;
+      setIsAutoFetchingCovers(true);
       isBatchTaskActiveRef.current = true;
       let hasLocalUpdates = false;
       const effectiveRole = roleOverride || currentUserRef.current?.userRole || 'VIEWER';
@@ -937,6 +941,7 @@ export default function App() {
         log.warn('[AutoCover] Lỗi tự động tải ảnh bìa sau đồng bộ:', err);
       } finally {
         isAutoFetchingCoversRef.current = false;
+        setIsAutoFetchingCovers(false);
         isBatchTaskActiveRef.current = false;
       }
 
@@ -2777,38 +2782,77 @@ export default function App() {
   };
 
   // Xóa hàng loạt (Dọn trùng lặp / Dọn nhiều cuốn)
-  const handleBatchDeleteBooks = async (idsToDelete: string[]) => {
+  const handleBatchDeleteBooks = async (
+    idsToDelete: string[],
+  ): Promise<{ deletedIds: string[]; failedIds: string[] }> => {
     if (currentUser?.userRole === 'VIEWER') {
-      showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền xóa sách hàng loạt!', 'warning');
-      return;
+      throw new Error('Bạn đang ở chế độ CHỈ XEM, không có quyền xóa sách hàng loạt.');
     }
     const ebookIds = new Set(ebookBooks.map((ebook) => ebook.id));
-    const ebookDeleteIds = new Set(idsToDelete.filter((id) => ebookIds.has(id)));
-    const paperDeleteIds = idsToDelete.filter((id) => !ebookIds.has(id));
+    const paperIds = new Set(books.map((book) => book.id));
+    const ebooksToDelete = ebookBooks.filter((ebook) => idsToDelete.includes(ebook.id));
+    const paperDeleteIds = idsToDelete.filter((id) => !ebookIds.has(id) && paperIds.has(id));
+    const failedIds = idsToDelete.filter((id) => !ebookIds.has(id) && !paperIds.has(id));
+    const deletedEbookIds = new Set<string>();
+    const selection = loadLocalEbookSelection();
+
+    for (const ebook of ebooksToDelete) {
+      if (Capacitor.getPlatform() !== 'android' || !selection.folderUri) {
+        console.error(`[EbookDeduplicate] Không thể xóa file EPUB nguồn ${ebook.filePath}: không có quyền SAF Android.`);
+        failedIds.push(ebook.id);
+        continue;
+      }
+      try {
+        await EbookFolderPicker.deleteEbook({
+          uri: selection.folderUri,
+          relativePath: ebook.filePath,
+        });
+        deletedEbookIds.add(ebook.id);
+      } catch (error) {
+        console.error(`[EbookDeduplicate] Không xóa được file EPUB ${ebook.filePath}:`, error);
+        failedIds.push(ebook.id);
+      }
+    }
+
     const deletedPaperIds = new Set(paperDeleteIds);
     const nextEbooks = ebookBooks
-      .filter((ebook) => !ebookDeleteIds.has(ebook.id))
+      .filter((ebook) => !deletedEbookIds.has(ebook.id))
       .map((ebook) => deletedPaperIds.has(ebook.pairedBookId || '')
         ? { ...ebook, pairedBookId: undefined, updated_at: Date.now() }
         : ebook);
-    const ebookChanged = ebookDeleteIds.size > 0 ||
+    const ebookChanged = deletedEbookIds.size > 0 ||
       nextEbooks.some((ebook, index) => ebook !== ebookBooks[index]);
     if (ebookChanged) {
-      await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+      try {
+        await saveEbookLibrary(selection.folderUri || '', nextEbooks);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (deletedEbookIds.size > 0) {
+          throw new Error(
+            `Đã xóa ${deletedEbookIds.size} file EPUB nhưng chưa lưu được JSON; hãy quét lại thư mục. ${detail}`,
+          );
+        }
+        throw error;
+      }
       setEbookBooks(nextEbooks);
     }
-    if (!paperDeleteIds.length) return;
-    const saved = batchDeleteLocalBooks(paperDeleteIds);
-    setBooks(saved);
-    if (appMode === 'online') {
-      syncWithGoogleDrive(saved)
-        .then(() => {
-          console.info('[BatchDelete] Sách đã được dọn dẹp và đồng bộ 2 chiều với Google Drive.');
-        })
-        .catch((err) => {
-          console.warn('[BatchDelete] Lỗi đồng bộ 2 chiều lên Google Drive:', err);
-        });
+    if (paperDeleteIds.length > 0) {
+      const saved = batchDeleteLocalBooks(paperDeleteIds);
+      setBooks(saved);
+      if (appMode === 'online') {
+        syncWithGoogleDrive(saved)
+          .then(() => {
+            console.info('[BatchDelete] Sách đã được dọn dẹp và đồng bộ 2 chiều với Google Drive.');
+          })
+          .catch((err) => {
+            console.warn('[BatchDelete] Lỗi đồng bộ 2 chiều lên Google Drive:', err);
+          });
+      }
     }
+    return {
+      deletedIds: [...deletedEbookIds, ...paperDeleteIds],
+      failedIds,
+    };
   };
 
   // Xóa sạch bộ nhớ máy LƯU Ý: CHỈ xóa trên ứng dụng & LocalStorage máy, TUYỆT ĐỐI KHÔNG đồng bộ ngược lên Google Drive

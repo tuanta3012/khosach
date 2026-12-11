@@ -49,6 +49,7 @@ import {
 } from '../services/readerTtsService';
 import type { ReaderTextChunk } from '../services/readerTextChunker';
 import { log } from '../utils/logger';
+import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 
 interface ReaderViewProps {
   title: string;
@@ -171,6 +172,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
+  useKeepScreenAwake(true);
 
   const updateTtsPlayerState = (nextStatus: TtsPlayerStatus, message: string) => {
     const previousStatus = ttsPlayerStatusRef.current;

@@ -35,6 +35,7 @@ import {
   EbookRecord,
   AuthUser,
   BookSource,
+  EbookRefreshProgress,
   NormalizeFieldKey,
   NORMALIZE_FIELD_OPTIONS,
   DEFAULT_NORMALIZE_FIELDS,
@@ -75,6 +76,7 @@ import {
   flushSessionContributionsToCloud,
 } from '../services/curationLearningService';
 import { downloadLogs } from '../utils/logger';
+import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
   loadLocalEbookSelection,
   saveLocalEbookSelection,
@@ -107,11 +109,14 @@ interface SettingsModalProps {
     forceScan?: boolean,
     selection?: LocalEbookSelection,
     scannedContents?: EbookFolderContents,
+    onProgress?: (progress: EbookRefreshProgress) => void,
   ) => Promise<EbookRecord[]>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
-  onBatchDeleteBooks?: (idsToDelete: string[]) => Promise<void>;
+  onBatchDeleteBooks?: (
+    idsToDelete: string[],
+  ) => Promise<{ deletedIds: string[]; failedIds: string[] }>;
   isAutoNormalizing?: boolean;
   appMode?: 'offline' | 'online';
   onSwitchMode?: () => void;
@@ -162,8 +167,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ebookMetadataProgress, setEbookMetadataProgress] = useState<{ processed: number; total: number } | null>(null);
   const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
-  const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
-  const [ebookScanResult, setEbookScanResult] = useState<{ fileCount: number; matchedBooks: BookRecord[] } | null>(null);
+  const [ebookScanProgress, setEbookScanProgress] = useState<EbookRefreshProgress>({
+    stage: 'scanning',
+    scannedItems: 0,
+    ebookCount: 0,
+  });
+  const [ebookScanResult, setEbookScanResult] = useState<{
+    scannedCount: number;
+    matchedBooks: EbookRecord[];
+  } | null>(null);
   const [ebookScanError, setEbookScanError] = useState('');
   const [maintenanceTarget, setMaintenanceTarget] = useState<'paper' | 'ebook'>('paper');
   const books: BookRecord[] = maintenanceTarget === 'ebook' ? ebookBooks : paperBooks;
@@ -190,6 +202,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // States cho chuẩn hóa bằng AI
   const [isNormalizing, setIsNormalizing] = useState(false);
+  useKeepScreenAwake(
+    isOpen &&
+      (isSelectingEbookFolder || isScanningEbooks || isNormalizing || isDeduplicating),
+  );
   const [currentBatchText, setCurrentBatchText] = useState('');
   const [, setProcessedCount] = useState(0);
   const stopNormalizingRef = useRef(false);
@@ -1106,15 +1122,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     setEbookScanResult(null);
     setEbookScanError('');
-    setEbookScanProgress({ completed: 0, total: ebookSelection.fileNames.length });
+    setEbookScanProgress({
+      stage: 'scanning',
+      scannedItems: 0,
+      ebookCount: 0,
+    });
     setIsEbookScanDialogOpen(true);
     setIsScanningEbooks(true);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     try {
-      const matchedBooks = await onRefreshEbookLibrary(true, ebookSelection);
+      let scannedCount = ebookSelection.fileNames.length;
+      const refreshedBooks = await onRefreshEbookLibrary(
+        true,
+        ebookSelection,
+        undefined,
+        (progress) => {
+          setEbookScanProgress(progress);
+          if (progress.stage === 'matching' && progress.ebookCount !== undefined) {
+            scannedCount = progress.ebookCount;
+          }
+        },
+      );
+      const paperBookIds = new Set(paperBooks.map((book) => book.id));
+      const matchedBooks = refreshedBooks.filter(
+        (ebook) => Boolean(ebook.pairedBookId && paperBookIds.has(ebook.pairedBookId)),
+      );
       setEbookScanResult({
-        fileCount: ebookSelection.fileNames.length,
+        scannedCount,
         matchedBooks,
       });
     } catch (error) {
@@ -1207,8 +1242,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       const deleteIdsList = Array.from(idsToDelete);
+      let deletionResult = { deletedIds: deleteIdsList, failedIds: [] as string[] };
+      if (maintenanceTarget === 'ebook' && !onBatchDeleteBooks) {
+        throw new Error('Không thể xóa EPUB vì thao tác xóa file và bản ghi chưa được kết nối.');
+      }
       if (onBatchDeleteBooks) {
-        await onBatchDeleteBooks(deleteIdsList);
+        deletionResult = await onBatchDeleteBooks(deleteIdsList);
       } else {
         const remainingBooks = books.filter((b) => !idsToDelete.has(b.id));
         saveAllLocalBooks(remainingBooks);
@@ -1217,13 +1256,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
-      showToast(
-        newIgnoredSignatures.length > 0
-          ? `Đã xóa ${idsToDelete.size} cuốn trùng & ghi nhớ các cuốn giữ lại!`
-          : `Đã xóa ${idsToDelete.size} cuốn trùng!`,
-        'success'
-      );
-      setDuplicateGroups(null);
+      if (deletionResult.failedIds.length > 0) {
+        showToast(
+          `Đã xóa ${deletionResult.deletedIds.length}; ${deletionResult.failedIds.length} cuốn chưa được xóa. Các EPUB lỗi vẫn được giữ trong JSON và danh sách để thử lại.`,
+          'warning',
+          6000,
+        );
+        const failedIds = new Set(deletionResult.failedIds);
+        const retryGroups = duplicateGroups
+          .map((group) => ({
+            ...group,
+            books: group.books.filter((book) =>
+              failedIds.has(book.id) || (selectedKeepIds[group.id] || []).includes(book.id),
+            ),
+          }))
+          .filter((group) =>
+            group.books.length > 1 && group.books.some((book) => failedIds.has(book.id)),
+          );
+        setDuplicateGroups(retryGroups.length > 0 ? retryGroups : null);
+        setSelectedKeepIds((previous) => {
+          const next: Record<string, string[]> = {};
+          retryGroups.forEach((group) => {
+            next[group.id] = group.books
+              .filter((book) => (previous[group.id] || []).includes(book.id))
+              .map((book) => book.id);
+          });
+          return next;
+        });
+      } else {
+        showToast(
+          newIgnoredSignatures.length > 0
+            ? `Đã xóa ${deletionResult.deletedIds.length} cuốn trùng & ghi nhớ các cuốn giữ lại!`
+            : `Đã xóa ${deletionResult.deletedIds.length} cuốn trùng!`,
+          'success',
+        );
+        setDuplicateGroups(null);
+      }
     } catch (err: any) {
       showToast(`Lỗi: ${err.message}`, 'error');
     } finally {
@@ -1495,9 +1563,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </div>
                             </div>
                             <div className="min-w-0 flex-1">
-                              <span className="font-bold text-slate-800 text-xs sm:text-[13px] whitespace-normal break-words leading-relaxed">
+                              <span className="block font-bold text-slate-800 text-xs sm:text-[13px] whitespace-normal break-words leading-relaxed">
                                 {book.title}
                               </span>
+                              {maintenanceTarget === 'ebook' &&
+                                'filePath' in book &&
+                                typeof book.filePath === 'string' && (
+                                <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500 break-all">
+                                  {book.author || 'Chưa rõ'} · {book.filePath}
+                                </span>
+                              )}
                             </div>
                           </div>
                         );
@@ -1509,32 +1584,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Footer Buttons */}
-            <div className="px-4 py-3 bg-white border-t border-slate-100 flex gap-2.5 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-              <button
-                type="button"
-                onClick={() => setDuplicateGroups(null)}
-                className="flex-1 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition active:scale-95 cursor-pointer text-center"
-              >
-                Hủy bỏ
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmKeepDuplicates}
-                disabled={isSaving}
-                className="flex-[2] py-2.5 text-xs font-bold text-white bg-[#88284c] hover:bg-[#6e1e3b] rounded-xl shadow-xs transition active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer text-center"
-              >
-                {isSaving ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Đang xử lý...</span>
-                  </>
-                ) : (
-                  <>
-                    <Check className="w-4 h-4" />
-                    <span>Xác nhận</span>
-                  </>
-                )}
-              </button>
+            <div className="px-4 py-3 bg-white border-t border-slate-100 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              {maintenanceTarget === 'ebook' && (
+                <p className="mb-2 text-[10px] leading-relaxed text-amber-700">
+                  Xác nhận sẽ xóa bản ghi JSON và file EPUB của các cuốn bỏ; nếu không xóa được file, bản ghi sẽ được giữ lại.
+                </p>
+              )}
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setDuplicateGroups(null)}
+                  className="flex-1 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition active:scale-95 cursor-pointer text-center"
+                >
+                  Hủy bỏ
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmKeepDuplicates}
+                  disabled={isSaving}
+                  className="flex-[2] py-2.5 text-xs font-bold text-white bg-[#88284c] hover:bg-[#6e1e3b] rounded-xl shadow-xs transition active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer text-center"
+                >
+                  {isSaving ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang xử lý...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>{maintenanceTarget === 'ebook' ? 'Xác nhận & xóa EPUB' : 'Xác nhận'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -2092,48 +2174,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={(event) => event.stopPropagation()}
           >
             <h3 id="ebook-scan-title" className="text-sm font-black text-slate-900">
-              {isScanningEbooks ? 'Đang đối chiếu' : ebookScanError ? 'Đối chiếu thất bại' : 'Kết quả đối chiếu'}
+              {isScanningEbooks
+                ? ebookScanProgress.stage === 'scanning'
+                  ? 'Đang quét ebook'
+                  : ebookScanProgress.stage === 'reading-metadata'
+                    ? 'Đang đọc metadata'
+                    : 'Đang ghép với sách giấy'
+                : ebookScanError
+                  ? 'Đối chiếu thất bại'
+                  : 'Kết quả đối chiếu'}
             </h3>
 
             {isScanningEbooks ? (
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-xs text-slate-600">
                   <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                  <span>{ebookScanProgress.completed}/{ebookScanProgress.total} tệp</span>
+                  <span>
+                    {ebookScanProgress.stage === 'scanning'
+                      ? `Đã quét ${ebookScanProgress.scannedItems?.toLocaleString('vi-VN') || 0} mục · tìm thấy ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB`
+                      : ebookScanProgress.stage === 'reading-metadata'
+                        ? `Đã đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
+                        : `Đã quét ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB · đang ghép với sách giấy…`}
+                  </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                  <div
-                    className="h-full rounded-full bg-emerald-500 transition-all"
-                    style={{
-                      width: `${ebookScanProgress.total
-                        ? Math.round((ebookScanProgress.completed / ebookScanProgress.total) * 100)
-                        : 0}%`,
-                    }}
-                  />
+                  {ebookScanProgress.stage === 'reading-metadata' && (ebookScanProgress.total || 0) > 0 ? (
+                    <div
+                      className="h-full rounded-full bg-emerald-500 transition-all"
+                      style={{
+                        width: `${Math.round(
+                          ((ebookScanProgress.completed || 0) / (ebookScanProgress.total || 1)) * 100,
+                        )}%`,
+                      }}
+                    />
+                  ) : (
+                    <div className="h-full w-1/3 animate-pulse rounded-full bg-emerald-500" />
+                  )}
                 </div>
               </div>
             ) : ebookScanError ? (
               <p className="text-xs text-rose-600">{ebookScanError}</p>
             ) : ebookScanResult ? (
               <div className="space-y-2">
-                <p className="text-xs text-slate-600">
-                  {ebookScanResult.matchedBooks.length} sách khớp trong {ebookScanResult.fileCount} tệp
-                </p>
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="rounded-xl bg-slate-50 p-2">
+                    <strong className="block text-base text-slate-900">
+                      {ebookScanResult.scannedCount.toLocaleString('vi-VN')}
+                    </strong>
+                    <span className="text-[10px] text-slate-500">EPUB quét được</span>
+                  </div>
+                  <div className="rounded-xl bg-emerald-50 p-2">
+                    <strong className="block text-base text-emerald-700">
+                      {ebookScanResult.matchedBooks.length.toLocaleString('vi-VN')}
+                    </strong>
+                    <span className="text-[10px] text-slate-600">ghép với sách giấy</span>
+                  </div>
+                </div>
                 {ebookScanResult.matchedBooks.length > 0 ? (
-                  <div className="max-h-32 space-y-1 overflow-y-auto">
-                    {ebookScanResult.matchedBooks.slice(0, 5).map((book) => (
-                      <p key={book.id} className="truncate text-[11px] font-medium text-slate-700">
-                        {book.title}
-                      </p>
-                    ))}
-                    {ebookScanResult.matchedBooks.length > 5 && (
-                      <p className="text-[10px] text-slate-500">
-                        +{ebookScanResult.matchedBooks.length - 5} sách
-                      </p>
-                    )}
+                  <div>
+                    <p className="mb-1 text-[10px] font-bold text-slate-600">Sách ebook đã ghép</p>
+                    <div className="max-h-32 space-y-1 overflow-y-auto">
+                      {ebookScanResult.matchedBooks.slice(0, 5).map((book) => (
+                        <p key={book.id} className="truncate text-[11px] font-medium text-slate-700">
+                          {book.title}
+                        </p>
+                      ))}
+                      {ebookScanResult.matchedBooks.length > 5 && (
+                        <p className="text-[10px] text-slate-500">
+                          +{ebookScanResult.matchedBooks.length - 5} sách
+                        </p>
+                      )}
+                    </div>
                   </div>
                 ) : (
-                  <p className="text-[11px] text-slate-500">Không tìm thấy sách khớp.</p>
+                  <p className="text-[11px] text-slate-500">
+                    Chưa ghép được ebook nào với sách giấy.
+                  </p>
                 )}
               </div>
             ) : null}

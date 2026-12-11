@@ -27,6 +27,14 @@ export interface EbookRecord extends BookRecord {
   metadataWritebackSignature?: string;
 }
 
+export interface EbookRefreshProgress {
+  stage: 'scanning' | 'reading-metadata' | 'matching';
+  scannedItems?: number;
+  ebookCount?: number;
+  completed?: number;
+  total?: number;
+}
+
 export interface EbookLibraryFile {
   schemaVersion: number;
   updatedAt: number;
