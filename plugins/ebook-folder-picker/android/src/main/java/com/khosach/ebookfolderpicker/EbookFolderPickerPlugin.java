@@ -23,9 +23,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,6 +56,8 @@ public class EbookFolderPickerPlugin extends Plugin {
     ));
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private String lastScannedTreeUri;
+    private Map<String, Uri> scannedEbookUrisByPath = Collections.emptyMap();
 
     @PluginMethod
     public void pickFolder(PluginCall call) {
@@ -298,6 +302,24 @@ public class EbookFolderPickerPlugin extends Plugin {
             }
         }
         throw new IllegalStateException("Không tìm thấy OPF trong EPUB.");
+    }
+
+    private JSObject readEpubMetadata(Uri fileUri) throws Exception {
+        String opfPath = null;
+        InputStream input = getContext().getContentResolver().openInputStream(fileUri);
+        if (input == null) throw new IllegalStateException("Không thể đọc EPUB.");
+        try (ZipInputStream zip = new ZipInputStream(input)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if ("META-INF/container.xml".equals(entry.getName())) {
+                    opfPath = parseOpfPath(readAllBytes(zip));
+                } else if (opfPath != null && opfPath.equals(entry.getName())) {
+                    return epubMetadataToJson(parseXml(readAllBytes(zip)));
+                }
+            }
+        }
+        if (opfPath == null) throw new IllegalStateException("Không tìm thấy đường dẫn OPF trong EPUB.");
+        return epubMetadataToJson(parseXml(readZipEntry(fileUri, opfPath)));
     }
 
     private static Document parseXml(byte[] bytes) throws Exception {
@@ -671,6 +693,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                 String folderName = root.getName() == null ? "Ebooks" : root.getName();
                 List<String> filePaths = new ArrayList<>();
                 JSObject modifiedAt = new JSObject();
+                Map<String, Uri> scannedUris = new HashMap<>();
                 ArrayDeque<DirectoryEntry> pendingDirectories = new ArrayDeque<>();
                 pendingDirectories.add(new DirectoryEntry(
                     DocumentsContract.getTreeDocumentId(treeUri),
@@ -729,6 +752,10 @@ public class EbookFolderPickerPlugin extends Plugin {
                                 pendingDirectories.add(new DirectoryEntry(documentId, relativePath));
                             } else if (isSupportedEbook(name)) {
                                 filePaths.add(folderName + "/" + relativePath);
+                                scannedUris.put(
+                                    relativePath.replace('\\', '/').toLowerCase(Locale.ROOT),
+                                    DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+                                );
                                 if (modifiedAtIndex >= 0) {
                                     modifiedAt.put(
                                         folderName + "/" + relativePath,
@@ -754,6 +781,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                 response.put("folderName", folderName);
                 response.put("files", JSArray.from(filePaths.toArray(new String[0])));
                 response.put("modifiedAt", modifiedAt);
+                lastScannedTreeUri = treeUri.toString();
+                scannedEbookUrisByPath = scannedUris;
                 call.resolve(response);
             } catch (Exception error) {
                 call.reject("Không thể đọc danh sách ebook trong thư mục.", error);
@@ -778,27 +807,43 @@ public class EbookFolderPickerPlugin extends Plugin {
                 }
 
                 List<JSObject> results = new ArrayList<>();
+                int total = paths.length();
+                long lastProgressUpdate = 0;
                 for (int index = 0; index < paths.length(); index++) {
                     String relativePath = paths.optString(index, "");
                     JSObject result = new JSObject();
                     result.put("relativePath", relativePath);
                     try {
-                        DocumentFile file = findDocumentByRelativePath(root, relativePath);
-                        if (file == null || !file.isFile() || !isSupportedEbook(file.getName())) {
-                            throw new IllegalStateException("Không tìm thấy EPUB trong thư mục đã chọn.");
+                        String cachePath = relativePath.replace('\\', '/');
+                        String rootPrefix = (root.getName() == null ? "Ebooks" : root.getName()) + "/";
+                        if (cachePath.toLowerCase(Locale.ROOT).startsWith(rootPrefix.toLowerCase(Locale.ROOT))) {
+                            cachePath = cachePath.substring(rootPrefix.length());
                         }
-                        Uri fileUri = file.getUri();
-                        String opfPath = findOpfPath(fileUri);
-                        byte[] opfBytes = readZipEntry(fileUri, opfPath);
-                        Document packageDocument = parseXml(opfBytes);
-                        result.put("metadata", epubMetadataToJson(packageDocument));
-                        result.put("modifiedAt", file.lastModified());
+                        Uri fileUri = lastScannedTreeUri != null && lastScannedTreeUri.equals(uriValue)
+                            ? scannedEbookUrisByPath.get(cachePath.toLowerCase(Locale.ROOT))
+                            : null;
+                        if (fileUri == null) {
+                            DocumentFile file = findDocumentByRelativePath(root, relativePath);
+                            if (file == null || !file.isFile() || !isSupportedEbook(file.getName())) {
+                                throw new IllegalStateException("Không tìm thấy EPUB trong thư mục đã chọn.");
+                            }
+                            fileUri = file.getUri();
+                        }
+                        result.put("metadata", readEpubMetadata(fileUri));
                     } catch (Exception error) {
                         result.put("error", error.getMessage() == null
                             ? "Không thể đọc metadata EPUB."
                             : error.getMessage());
                     }
                     results.add(result);
+                    long now = System.currentTimeMillis();
+                    if ((index + 1) % 10 == 0 || index + 1 == total || now - lastProgressUpdate >= 300) {
+                        JSObject progress = new JSObject();
+                        progress.put("processed", index + 1);
+                        progress.put("total", total);
+                        notifyListeners("metadataReadProgress", progress);
+                        lastProgressUpdate = now;
+                    }
                 }
 
                 JSObject response = new JSObject();

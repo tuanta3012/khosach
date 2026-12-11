@@ -172,7 +172,7 @@ import {
 } from './utils/localEbookStorage';
 import type { LocalEbookFilePaths } from './utils/localEbookStorage';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
-import type { EpubMetadata } from '@khosach/ebook-folder-picker';
+import type { EbookFolderContents, EpubMetadata } from '@khosach/ebook-folder-picker';
 import {
   getEpubMetadataSignature,
   isEpubMetadataComplete,
@@ -321,6 +321,7 @@ export default function App() {
   const refreshEbookLibrary = useCallback(async (
     forceScan = false,
     explicitSelection?: ReturnType<typeof loadLocalEbookSelection>,
+    scannedContents?: EbookFolderContents,
   ): Promise<EbookRecord[]> => {
     const selection = explicitSelection || loadLocalEbookSelection();
     if (!selection.folderUri && Capacitor.isNativePlatform()) {
@@ -334,7 +335,7 @@ export default function App() {
       } catch (error) {
         if (!forceScan) throw error;
       }
-      if (forceScan) return refreshEbookLibrary(true, explicitSelection);
+      if (forceScan) return refreshEbookLibrary(true, explicitSelection, scannedContents);
       return activeBooks;
     }
 
@@ -397,15 +398,17 @@ export default function App() {
         setIsScanningEbooks(true);
         setEbookScanProgress({ scannedItems: 0, ebookCount: 0 });
         let progressListener: PluginListenerHandle | null = null;
-        try {
-          progressListener = await EbookFolderPicker.addListener('scanProgress', (progress) => {
-            setEbookScanProgress(progress);
-          });
-        } catch (error) {
-          console.warn('[EbookLibrary] Không thể theo dõi tiến trình quét:', error);
+        if (!scannedContents) {
+          try {
+            progressListener = await EbookFolderPicker.addListener('scanProgress', (progress) => {
+              setEbookScanProgress(progress);
+            });
+          } catch (error) {
+            console.warn('[EbookLibrary] Không thể theo dõi tiến trình quét:', error);
+          }
         }
         try {
-          const contents = await EbookFolderPicker.listEbooks({ uri: selection.folderUri });
+          const contents = scannedContents || await EbookFolderPicker.listEbooks({ uri: selection.folderUri });
           if (!Array.isArray(contents.files)) {
             throw new Error('Bộ chọn thư mục không trả về danh sách tệp hợp lệ.');
           }
@@ -441,26 +444,44 @@ export default function App() {
             return Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
-          const extracted = await EbookFolderPicker.readEpubMetadata({
-            uri: selection.folderUri,
-            relativePaths: pathsToRead,
-          });
-          let metadataFailures = 0;
-          for (const item of extracted.items) {
-            if (item.metadata) sourceMetadataByPath[item.relativePath] = item.metadata;
-            if (item.modifiedAt) {
-              fileModifiedAt[`${folderName}/${item.relativePath}`] = item.modifiedAt;
-            }
-            if (item.error) {
-              metadataFailures++;
-              console.warn(`[EpubMetadata] Không đọc được metadata ${item.relativePath}: ${item.error}`);
-            }
+          let metadataProgressListener: PluginListenerHandle | null = null;
+          try {
+            metadataProgressListener = await EbookFolderPicker.addListener('metadataReadProgress', (progress) => {
+              setEbookScanProgress({ scannedItems: progress.processed, ebookCount: progress.total });
+            });
+          } catch (error) {
+            console.warn('[EbookLibrary] Không thể theo dõi tiến trình đọc metadata EPUB:', error);
           }
-          if (metadataFailures > 0) {
-            showToast(
-              `Không đọc được metadata nhúng của ${metadataFailures} EPUB; các tệp này vẫn được nạp để hiệu chỉnh sau.`,
-              'warning',
-            );
+          try {
+            const extracted = await EbookFolderPicker.readEpubMetadata({
+              uri: selection.folderUri,
+              relativePaths: pathsToRead,
+            });
+            let metadataFailures = 0;
+            for (const item of extracted.items) {
+              if (item.metadata) sourceMetadataByPath[item.relativePath] = item.metadata;
+              if (item.modifiedAt) {
+                fileModifiedAt[`${folderName}/${item.relativePath}`] = item.modifiedAt;
+              }
+              if (item.error) {
+                metadataFailures++;
+                console.warn(`[EpubMetadata] Không đọc được metadata ${item.relativePath}: ${item.error}`);
+              }
+            }
+            if (metadataFailures > 0) {
+              showToast(
+                `Không đọc được metadata nhúng của ${metadataFailures} EPUB; các tệp này vẫn được nạp để hiệu chỉnh sau.`,
+                'warning',
+              );
+            }
+          } finally {
+            if (metadataProgressListener) {
+              try {
+                await metadataProgressListener.remove();
+              } catch (error) {
+                console.warn('[EbookLibrary] Không thể đóng listener đọc metadata EPUB:', error);
+              }
+            }
           }
         }
       }

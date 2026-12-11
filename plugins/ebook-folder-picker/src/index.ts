@@ -34,6 +34,11 @@ export interface EbookFolderScanProgress {
   ebookCount: number;
 }
 
+export interface EbookMetadataReadProgress {
+  processed: number;
+  total: number;
+}
+
 export interface CachedEbookFile {
   fileName: string;
 }
@@ -60,6 +65,10 @@ export interface EbookFolderPickerPlugin {
   addListener(
     eventName: 'scanProgress',
     listenerFunc: (progress: EbookFolderScanProgress) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'metadataReadProgress',
+    listenerFunc: (progress: EbookMetadataReadProgress) => void
   ): Promise<PluginListenerHandle>;
 }
 

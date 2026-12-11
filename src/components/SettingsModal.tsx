@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import type { EbookFolderContents } from '@khosach/ebook-folder-picker';
 import {
   X,
   Settings as SettingsIcon,
@@ -102,7 +103,11 @@ interface SettingsModalProps {
   onCheckUpdates?: () => void;
   books?: BookRecord[];
   ebookBooks: EbookRecord[];
-  onRefreshEbookLibrary: (forceScan?: boolean, selection?: LocalEbookSelection) => Promise<EbookRecord[]>;
+  onRefreshEbookLibrary: (
+    forceScan?: boolean,
+    selection?: LocalEbookSelection,
+    scannedContents?: EbookFolderContents,
+  ) => Promise<EbookRecord[]>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
@@ -154,6 +159,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     scannedItems: number;
     ebookCount: number;
   } | null>(null);
+  const [ebookMetadataProgress, setEbookMetadataProgress] = useState<{ processed: number; total: number } | null>(null);
   const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [ebookScanProgress, setEbookScanProgress] = useState({ completed: 0, total: 0 });
@@ -1033,6 +1039,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsSelectingEbookFolder(true);
     setEbookFolderScanProgress({ scannedItems: 0, ebookCount: 0 });
     let progressListener: PluginListenerHandle | null = null;
+    let metadataProgressListener: PluginListenerHandle | null = null;
     try {
       const pickedFolder = await EbookFolderPicker.pickFolder();
       if (pickedFolder.cancelled) return;
@@ -1059,7 +1066,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } catch {
         showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
       }
-      await onRefreshEbookLibrary(true, selection);
+      setEbookMetadataProgress(null);
+      try {
+        metadataProgressListener = await EbookFolderPicker.addListener('metadataReadProgress', (progress) => {
+          setEbookMetadataProgress(progress);
+        });
+      } catch (error) {
+        console.warn('[Ebook] Không thể theo dõi tiến trình đọc metadata EPUB:', error);
+      }
+      await onRefreshEbookLibrary(true, selection, contents);
       showToast(`Đã nhận ${contents.files.length} tệp ebook.`, 'success');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1073,7 +1088,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           console.warn('[Ebook] Không thể đóng listener tiến trình quét:', error);
         }
       }
+      if (metadataProgressListener) {
+        try {
+          await metadataProgressListener.remove();
+        } catch (error) {
+          console.warn('[Ebook] Không thể đóng listener đọc metadata EPUB:', error);
+        }
+      }
       setEbookFolderScanProgress(null);
+      setEbookMetadataProgress(null);
       setIsSelectingEbookFolder(false);
     }
   };
@@ -1227,7 +1250,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         className={`bg-white shadow-2xl border border-slate-100 overflow-hidden flex flex-col ${
           isExpandedView
             ? 'w-full h-full sm:h-auto sm:max-h-[92vh] sm:max-w-2xl sm:rounded-3xl rounded-none'
-            : 'rounded-3xl max-w-md w-full max-h-[88vh]'
+            : 'min-h-0 max-w-md w-full rounded-2xl sm:rounded-3xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[88vh]'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1515,8 +1538,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex flex-col flex-1 overflow-hidden">
-            <div className="p-4 space-y-3 overflow-y-auto flex-1 bg-slate-50/50">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 p-3 sm:p-4 space-y-2.5">
 
             {/* 1. GEMINI API KEY CÁ NHÂN (TỰ ĐỘNG THU GỌN / MỞ RỘNG KHI CẦN) */}
             <div className="bg-white rounded-2xl border border-slate-100 p-3 shadow-3xs transition-all duration-200">
@@ -1690,6 +1713,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </div>
 
+            <section
+              aria-label={`Thiết lập ${maintenanceTarget === 'ebook' ? 'kho ebook' : 'kho sách giấy'}`}
+              className={`space-y-3 rounded-2xl border-2 p-3 ${
+                maintenanceTarget === 'ebook'
+                  ? 'border-emerald-200 bg-emerald-50/20'
+                  : 'border-sky-200 bg-sky-50/20'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 px-1">
+                <div className="min-w-0">
+                  <span className="block text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                    Thiết lập riêng cho
+                  </span>
+                  <span className="block truncate text-sm font-black text-slate-800">
+                    {maintenanceTarget === 'ebook' ? 'Kho ebook' : 'Kho sách giấy'}
+                  </span>
+                </div>
+                <span className="shrink-0 rounded-lg bg-white/80 px-2.5 py-1 text-[11px] font-bold text-slate-600">
+                  {books.length.toLocaleString('vi-VN')} cuốn
+                </span>
+              </div>
+
             {/* 2. DỌN SÁCH TRÙNG LẶP */}
             <div className="bg-emerald-50/40 rounded-2xl border border-emerald-100/60 p-3.5 shadow-3xs flex items-center justify-between gap-3">
               <div className="space-y-0.5 min-w-0 flex-1">
@@ -1724,6 +1769,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* 3. ĐỐI CHIẾU EBOOK */}
+            {maintenanceTarget === 'ebook' && (
             <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-2 shadow-3xs">
               <span className="text-xs font-black text-slate-800 block leading-tight">
                 Kho sách ebook
@@ -1779,13 +1825,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
               <span className="text-[10px] text-slate-500">
-                {isSelectingEbookFolder && ebookFolderScanProgress
-                  ? `Đang đọc ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} ebook`
+                {isSelectingEbookFolder && ebookMetadataProgress
+                  ? `Đang đọc metadata EPUB ${ebookMetadataProgress.processed.toLocaleString('vi-VN')}/${ebookMetadataProgress.total.toLocaleString('vi-VN')}`
+                  : isSelectingEbookFolder && ebookFolderScanProgress
+                    ? `Đang quét ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} EPUB`
                   : Capacitor.getPlatform() === 'android'
                     ? `${localEbookBookCount} ebook · quét ngầm khi mở app và đồng bộ Drive`
                     : `${localEbookBookCount} sách có ebook · chọn lại để cập nhật`}
               </span>
             </div>
+            )}
 
             {/* 4. HIỆU CHỈNH KHO SÁCH */}
             <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-3 shadow-3xs">
@@ -1959,7 +2008,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            {/* 4. XÓA DỮ LIỆU SÁCH TRÊN MÁY */}
+            {/* XÓA DỮ LIỆU SÁCH GIẤY TRÊN MÁY */}
+            {maintenanceTarget === 'paper' && (
             <div className="bg-rose-50/50 rounded-2xl border border-rose-100/80 p-3.5 shadow-3xs flex items-center justify-between gap-3">
               <div className="space-y-0.5 min-w-0 flex-1">
                 <span className="text-xs font-black text-rose-900 block leading-tight">
@@ -1977,26 +2027,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>Xóa tất cả</span>
               </button>
             </div>
+            )}
+            </section>
 
-            {/* 5. PHIÊN BẢN */}
-            <div className="bg-white rounded-2xl border border-slate-100 p-3.5 shadow-3xs flex items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0 flex-1">
-                <span className="text-xs font-black text-slate-800 block leading-tight">
-                  Phiên bản
-                </span>
-                <span className="text-[11px] text-slate-500 block leading-tight font-medium">
-                  v{CURRENT_APP_VERSION}
-                </span>
-              </div>
+            {/* Phiên bản và công cụ hỗ trợ dùng chung */}
+            <div className="flex items-center justify-between gap-2 px-1 py-1">
+              <span className="min-w-0 text-[11px] font-semibold text-slate-500">
+                Phiên bản v{CURRENT_APP_VERSION}
+              </span>
 
-              <div className="flex gap-2">
+              <div className="flex shrink-0 gap-1.5">
                 <button
                   type="button"
                   onClick={async () => {
                     const res = await downloadLogs(CURRENT_APP_VERSION);
                     showToast(res.message, res.success ? 'success' : 'error');
                   }}
-                  className="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs active:scale-95"
+                  className="rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition hover:bg-slate-100"
                 >
                   <span>Tải log</span>
                 </button>
@@ -2004,34 +2051,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     onClick={onCheckUpdates}
-                    className="px-3.5 py-2 text-xs font-bold text-white bg-[#0284C7] hover:bg-[#0369a1] rounded-xl transition flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs active:scale-95"
+                    className="flex items-center gap-1 rounded-lg bg-[#0284C7] px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-[#0369a1]"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="h-3 w-3" />
                     <span>Cập nhật</span>
                   </button>
                 )}
               </div>
-
             </div>
 
             </div>
 
             {/* Footer Actions */}
-            <div className="px-4 py-3 bg-white border-t border-slate-100 flex items-center justify-end gap-2.5 shrink-0">
+            <div className="shrink-0 border-t border-slate-100 bg-white px-4 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
               <button
                 type="button"
                 onClick={onClose}
-                className="flex-1 py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer text-center"
-              >
-                Đóng
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 py-2.5 px-4 bg-[#EA580C] hover:bg-[#c2410c] text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer text-center shadow-xs flex items-center justify-center gap-1.5"
+                className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-[#0369a1] active:scale-[0.99]"
               >
                 <Check className="w-4 h-4" />
-                <span>Lưu</span>
+                <span>Xong</span>
               </button>
             </div>
           </div>
