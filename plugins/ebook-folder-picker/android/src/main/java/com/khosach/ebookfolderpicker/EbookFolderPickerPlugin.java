@@ -256,6 +256,17 @@ public class EbookFolderPickerPlugin extends Plugin {
         return current;
     }
 
+    private Uri getScannedEbookUri(String treeUri, DocumentFile root, String relativePath) {
+        String cachePath = relativePath.replace('\\', '/');
+        String rootPrefix = (root.getName() == null ? "Ebooks" : root.getName()) + "/";
+        if (cachePath.toLowerCase(Locale.ROOT).startsWith(rootPrefix.toLowerCase(Locale.ROOT))) {
+            cachePath = cachePath.substring(rootPrefix.length());
+        }
+        return lastScannedTreeUri != null && lastScannedTreeUri.equals(treeUri)
+            ? scannedEbookUrisByPath.get(cachePath.toLowerCase(Locale.ROOT))
+            : null;
+    }
+
     private String findOpfPath(Uri fileUri) throws Exception {
         byte[] containerBytes = null;
         InputStream input = getContext().getContentResolver().openInputStream(fileUri);
@@ -644,7 +655,29 @@ public class EbookFolderPickerPlugin extends Plugin {
                 if (root == null || !root.isDirectory()) {
                     throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
                 }
-                DocumentFile target = findDocumentByRelativePath(root, relativePath);
+                Uri scannedUri = getScannedEbookUri(uriValue, root, relativePath);
+                DocumentFile target = null;
+                if (scannedUri != null) {
+                    try {
+                        DocumentFile cachedTarget = DocumentFile.fromSingleUri(getContext(), scannedUri);
+                        if (cachedTarget != null && cachedTarget.exists() && cachedTarget.isFile()) {
+                            target = cachedTarget;
+                        }
+                    } catch (Exception cacheError) {
+                        android.util.Log.w(
+                            "EbookFolderPicker",
+                            "Không dùng được URI EPUB đã quét; sẽ tìm lại theo đường dẫn.",
+                            cacheError
+                        );
+                    }
+                }
+                if (target == null) {
+                    android.util.Log.w(
+                        "EbookFolderPicker",
+                        "Không có URI EPUB hợp lệ trong cache; tìm theo đường dẫn: " + relativePath
+                    );
+                    target = findDocumentByRelativePath(root, relativePath);
+                }
                 if (target == null || !target.isFile() || !isSupportedEbook(target.getName())) {
                     throw new IllegalStateException("Không tìm thấy tệp ebook trong thư mục đã chọn.");
                 }
@@ -826,14 +859,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                     JSObject result = new JSObject();
                     result.put("relativePath", relativePath);
                     try {
-                        String cachePath = relativePath.replace('\\', '/');
-                        String rootPrefix = (root.getName() == null ? "Ebooks" : root.getName()) + "/";
-                        if (cachePath.toLowerCase(Locale.ROOT).startsWith(rootPrefix.toLowerCase(Locale.ROOT))) {
-                            cachePath = cachePath.substring(rootPrefix.length());
-                        }
-                        Uri fileUri = lastScannedTreeUri != null && lastScannedTreeUri.equals(uriValue)
-                            ? scannedEbookUrisByPath.get(cachePath.toLowerCase(Locale.ROOT))
-                            : null;
+                        Uri fileUri = getScannedEbookUri(uriValue, root, relativePath);
                         if (fileUri == null) {
                             DocumentFile file = findDocumentByRelativePath(root, relativePath);
                             if (file == null || !file.isFile() || !isSupportedEbook(file.getName())) {

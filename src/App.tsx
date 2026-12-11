@@ -2813,6 +2813,7 @@ export default function App() {
     onProgress?.({ phase: 'deleting', completed: 0, total: totalToDelete });
     for (let index = 0; index < ebooksToDelete.length; index++) {
       const ebook = ebooksToDelete[index];
+      console.info(`[EbookDeduplicate] Xóa EPUB ${index + 1}/${ebooksToDelete.length}: ${ebook.filePath}`);
       if (Capacitor.getPlatform() !== 'android' || !selection.folderUri) {
         const reason = Capacitor.getPlatform() !== 'android'
           ? 'Xóa file EPUB nguồn chỉ được hỗ trợ trong ứng dụng Android.'
@@ -2836,6 +2837,7 @@ export default function App() {
           relativePath: ebook.filePath,
         });
         deletedEbookIds.add(ebook.id);
+        console.info(`[EbookDeduplicate] Đã xóa EPUB: ${ebook.filePath}`);
       } catch (error) {
         console.error(`[EbookDeduplicate] Không xóa được file EPUB ${ebook.filePath}:`, error);
         failures.push({
@@ -2862,6 +2864,7 @@ export default function App() {
         completed: deletedEbookIds.size,
         total: ebooksToDelete.length,
       });
+      console.info(`[EbookDeduplicate] Lưu JSON sau khi xóa ${deletedEbookIds.size} EPUB.`);
       try {
         await saveEbookLibrary(selection.folderUri || '', nextEbooks);
       } catch (error) {
