@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { BookRecord } from '../types';
 import { BookOpen, Layers, ArrowUpRight, Sparkles, Loader2, Square } from 'lucide-react';
+import { getCategoryDisplayValue } from '../utils/metadataSentinel';
 
 interface CategoryBubbleChartProps {
   books: BookRecord[];
@@ -45,7 +46,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
     const total = books.length;
 
     books.forEach((b) => {
-      const cat = (b.category || 'Chung').trim() || 'Chung';
+      const cat = getCategoryDisplayValue(b.category);
       counts[cat] = (counts[cat] || 0) + 1;
     });
 

@@ -7,6 +7,7 @@ import {
   getEbookFilenameTitleCandidates,
   parseEbookFilenameMetadata,
 } from '../utils/ebookMatcher';
+import { isMetadataNotFound } from '../utils/metadataSentinel';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
 const EBOOK_LIBRARY_SCHEMA_VERSION = 4;
@@ -340,10 +341,10 @@ export async function writeEpubMetadataToSource(
     relativePath: book.filePath,
     title: book.title,
     author: book.author,
-    publisher: book.publisher || '',
-    category: book.category || '',
-    summary: book.summary || '',
-    coverUrl: book.cover_url || '',
+    publisher: isMetadataNotFound(book.publisher) ? '' : book.publisher || '',
+    category: isMetadataNotFound(book.category) ? '' : book.category || '',
+    summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
+    coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
   });
   return result.modifiedAt;
 }

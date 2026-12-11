@@ -1,4 +1,9 @@
 import { BookRecord, DraftBookItem } from '../types';
+import {
+  getMetadataDisplayValue,
+  mergeMetadataCategory,
+  mergeMetadataText,
+} from './metadataSentinel';
 
 /**
  * Loại bỏ dấu tiếng Việt để tìm kiếm không dấu siêu tốc và chính xác
@@ -739,8 +744,8 @@ export function calculateBookRichness(book: BookRecord): number {
   let score = 0;
   const title = (book.title || '').trim();
   const author = (book.author || '').trim();
-  const category = (book.category || '').trim();
-  const publisher = (book.publisher || '').trim();
+  const category = getMetadataDisplayValue(book.category);
+  const publisher = getMetadataDisplayValue(book.publisher);
 
   // Độ dài tựa đề (ưu tiên tựa đề đầy đủ không bị cắt cụt)
   score += Math.min(title.length, 40);
@@ -763,7 +768,7 @@ export function calculateBookRichness(book: BookRecord): number {
 
   if (publisher && publisher.trim().length > 0) score += 5;
   if (book.is_ai_normalized) score += 5;
-  if (book.cover_url && book.cover_url.trim().length > 0) score += 4;
+  if (getMetadataDisplayValue(book.cover_url)) score += 4;
   return score;
 }
 
@@ -827,16 +832,19 @@ export function deduplicateExactBooks<T extends BookRecord>(
       Object.assign(merged, {
         title: aiSource.title,
         author: aiSource.author,
-        category: aiSource.category,
-        publisher: aiSource.publisher,
-        summary: aiSource.summary,
-        cover_url: aiSource.cover_url,
+        category: mergeMetadataCategory(aiSource.category, ...ordered.map((book) => book.category)),
+        publisher: mergeMetadataText(aiSource.publisher, ...ordered.map((book) => book.publisher)),
+        summary: mergeMetadataText(aiSource.summary, ...ordered.map((book) => book.summary)),
+        cover_url: mergeMetadataText(aiSource.cover_url, ...ordered.map((book) => book.cover_url)),
         is_ai_normalized: true,
       });
     } else {
       for (const field of ['category', 'publisher', 'summary', 'cover_url'] as const) {
-        if (!merged[field]?.trim()) {
-          const value = ordered.find((book) => book[field]?.trim())?.[field];
+        if (!getMetadataDisplayValue(merged[field])) {
+          const values = ordered.map((book) => book[field]);
+          const value = field === 'category'
+            ? mergeMetadataCategory(...values)
+            : mergeMetadataText(...values);
           if (value) Object.assign(merged, { [field]: value });
         }
       }
@@ -915,10 +923,12 @@ export function deduplicateBookList(books: BookRecord[]): { cleanBooks: BookReco
         ...existing,
         title: prefersNew ? book.title : existing.title,
         author: (book.author && book.author !== 'Khuyết danh' && book.author !== 'Chưa rõ') ? book.author : existing.author,
-        publisher: book.publisher || existing.publisher,
-        category: (book.category && book.category !== 'Chung') ? book.category : existing.category,
+        publisher: mergeMetadataText(book.publisher, existing.publisher),
+        category: mergeMetadataCategory(book.category, existing.category),
         is_ai_normalized: existing.is_ai_normalized || book.is_ai_normalized,
-        cover_url: prefersNew ? (book.cover_url || existing.cover_url) : (existing.cover_url || book.cover_url),
+        cover_url: prefersNew
+          ? mergeMetadataText(book.cover_url, existing.cover_url)
+          : mergeMetadataText(existing.cover_url, book.cover_url),
         ...(preservedCreatedAt > 0 ? { created_at: preservedCreatedAt } : {}),
         updated_at: Date.now(),
       };

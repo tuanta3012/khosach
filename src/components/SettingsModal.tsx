@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
@@ -45,6 +45,10 @@ import { useToast } from '../context/ToastContext';
 import { CURRENT_APP_VERSION } from '../version';
 import { batchNormalize } from '../utils/geminiService';
 import {
+  resolveMetadataCategory,
+  resolveMetadataText,
+} from '../utils/metadataSentinel';
+import {
   getStoredGeminiApiKeys,
   getStoredSharedGeminiApiKeys,
   getEffectiveGeminiKeys,
@@ -90,12 +94,14 @@ import {
 import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
 import {
   clearPendingTitleAuthorProposals,
-  loadPendingTitleAuthorProposals,
+  loadPendingTitleAuthorProposalsForCollection,
   PENDING_REVIEWS_CHANGED_EVENT,
+  removePendingTitleAuthorProposalsForCollection,
   TitleAuthorProposal,
   updatePendingProposalCovers,
   upsertPendingTitleAuthorProposals,
 } from '../utils/pendingReviewStorage';
+import { isAiNormalizationComplete } from '../utils/normalizationProgress';
 
 export type { TitleAuthorProposal };
 
@@ -209,6 +215,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ebookScanError, setEbookScanError] = useState('');
   const [maintenanceTarget, setMaintenanceTarget] = useState<'paper' | 'ebook'>('paper');
   const books: BookRecord[] = maintenanceTarget === 'ebook' ? ebookBooks : paperBooks;
+  const loadTargetPendingReviews = useCallback(
+    () => loadPendingTitleAuthorProposalsForCollection(
+      maintenanceTarget,
+      new Set(books.map((book) => book.id)),
+    ),
+    [maintenanceTarget, books],
+  );
   const ebookFolderInputRef = useRef<HTMLInputElement>(null);
   const localEbookBookCount = ebookBooks.length;
 
@@ -218,16 +231,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // States cho duyệt đề xuất thay đổi Tên sách & Tác giả sau khi chạy xong hoặc bấm tạm dừng
   const [reviewProposals, setReviewProposals] = useState<TitleAuthorProposal[] | null>(null);
-  const [pendingReviewCount, setPendingReviewCount] = useState<number>(() => {
-    try {
-      return loadPendingTitleAuthorProposals().length;
-    } catch {
-      return 0;
-    }
-  });
-  const pendingReviewAccumulatorRef = useRef<TitleAuthorProposal[]>(
-    loadPendingTitleAuthorProposals()
-  );
+  const [pendingReviewCount, setPendingReviewCount] = useState<number>(() => loadTargetPendingReviews().length);
+  const pendingReviewAccumulatorRef = useRef<TitleAuthorProposal[]>(loadTargetPendingReviews());
   const sourceLookupWarningsRef = useRef(new Set<string>());
 
   // States cho chuẩn hóa bằng AI
@@ -242,7 +247,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
-  const [, setProcessedCount] = useState(0);
+  const [completedBookIds, setCompletedBookIds] = useState<Set<string>>(() => new Set());
+  const [isStopRequested, setIsStopRequested] = useState(false);
   const stopNormalizingRef = useRef(false);
   const normalizeAbortControllerRef = useRef<AbortController | null>(null);
 
@@ -261,29 +267,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSelectedNormalizeFields(resolveNormalizeFields(settings.normalizeFields));
   }, [settings.normalizeFields, isOpen]);
 
-  // Trạng thái hoàn tất theo các trường được chọn:
-  // Một cuốn sách tính là hoàn tất nếu đã qua AI (is_ai_normalized = true)
-  // VÀ không bị thiếu dữ liệu ở các trường người dùng đang chọn hiệu chỉnh
-  const isBookComplete = (b: BookRecord) => {
-    if (!b.is_ai_normalized) return false;
+  // Chỉ tính hoàn tất khi các trường yêu cầu đã có giá trị hoặc trạng thái NONE.
+  // Đề xuất chờ duyệt không chặn hoàn tất vì dữ liệu AI đã được lưu.
+  const isBookComplete = useCallback((b: BookRecord) => {
     const requiredFields = maintenanceTarget === 'ebook' ? DEFAULT_NORMALIZE_FIELDS : selectedNormalizeFields;
-    if (requiredFields.includes('title') && !b.title?.trim()) return false;
-    if (requiredFields.includes('summary') && !b.summary?.trim()) return false;
-    if (requiredFields.includes('cover_url') && !b.cover_url?.trim()) return false;
-    if (requiredFields.includes('category') && (!b.category?.trim() || b.category.trim() === 'Chung')) return false;
-    if (requiredFields.includes('author') && !b.author?.trim()) return false;
-    if (requiredFields.includes('publisher') && !b.publisher?.trim()) return false;
-    return true;
-  };
+    return isAiNormalizationComplete(b, requiredFields);
+  }, [maintenanceTarget, selectedNormalizeFields]);
 
   const totalBooks = books.length;
-  const normalizedCount = books.filter(isBookComplete).length;
+  const normalizedCount = books.filter((book) =>
+    isBookComplete(book) || completedBookIds.has(book.id)
+  ).length;
+  const hasNormalizationInProgress = books.some((book) => book.is_ai_normalized);
   const pendingBooks = books.filter((b) => !isBookComplete(b));
-  const activeReviewCount = reviewProposals ? reviewProposals.length : (pendingReviewCount || pendingReviewAccumulatorRef.current.length);
+  const activeReviewCount = reviewProposals?.length ?? pendingReviewCount;
+
+  useEffect(() => {
+    const availableIds = new Set(books.map((book) => book.id));
+    const completedIds = new Set(books.filter(isBookComplete).map((book) => book.id));
+    setCompletedBookIds((current) => {
+      const remaining = Array.from(current).filter((id) => availableIds.has(id) && !completedIds.has(id));
+      return remaining.length === current.size && remaining.every((id) => current.has(id))
+        ? current
+        : new Set(remaining);
+    });
+  }, [books, isBookComplete]);
+
+  useEffect(() => {
+    setCompletedBookIds(new Set());
+  }, [maintenanceTarget]);
 
   useEffect(() => {
     const syncPendingReviews = () => {
-      const latest = loadPendingTitleAuthorProposals();
+      const latest = loadTargetPendingReviews();
       pendingReviewAccumulatorRef.current = latest;
       setPendingReviewCount(latest.length);
     };
@@ -292,7 +308,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     window.addEventListener(PENDING_REVIEWS_CHANGED_EVENT, syncPendingReviews);
     return () => window.removeEventListener(PENDING_REVIEWS_CHANGED_EVENT, syncPendingReviews);
-  }, [isOpen]);
+  }, [isOpen, loadTargetPendingReviews]);
 
   useEffect(() => {
     setAutoNormalize(isAutoNormalizeEnabled);
@@ -301,9 +317,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen && normalizeAbortControllerRef.current) {
       normalizeAbortControllerRef.current.abort();
-      normalizeAbortControllerRef.current = null;
       stopNormalizingRef.current = true;
-      setIsNormalizing(false);
+      setIsStopRequested(true);
     }
   }, [isOpen]);
 
@@ -575,45 +590,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
-    // Đảm bảo đồng bộ API Keys vào storage trước khi chạy
-    let storedKeys = getStoredGeminiApiKeys();
-    const fallbackCleanKeys = getCleanKeys();
-    if (storedKeys.length === 0 && fallbackCleanKeys.length > 0) {
-      saveStoredGeminiApiKeys(fallbackCleanKeys);
-      storedKeys = getStoredGeminiApiKeys();
-      if (apiKeys.length === 0) {
-        setApiKeys(fallbackCleanKeys);
-      }
-    }
-
-    const effectiveKeys = getEffectiveGeminiKeys();
-    const hasAccess = effectiveKeys.length > 0 || (await ensureGeminiAccessAvailable());
-    const finalKeys = getEffectiveGeminiKeys();
-    if (!hasAccess || finalKeys.length === 0) {
-      setIsKeySectionExpanded(true);
-      setCurrentBatchText('Chưa có Gemini API Key — vui lòng thêm Key ở mục trên.');
-      showToast('Vui lòng thêm và lưu ít nhất 1 Gemini API Key trước khi hiệu chỉnh kho!', 'warning', 4500);
-      return;
-    }
-
-    const abortController = new AbortController();
-    normalizeAbortControllerRef.current = abortController;
-    setIsNormalizing(true);
-    onBatchStateChange?.(true);
-    stopNormalizingRef.current = false;
-    if (!pendingReviewAccumulatorRef.current) {
-      pendingReviewAccumulatorRef.current = [];
-    }
-    setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
-    sourceLookupWarningsRef.current.clear();
-    const localPending = [...pendingBooks];
-    const localPendingById = new Map(localPending.map((b) => [b.id, b]));
-    const normalizeStartedAt = Date.now();
-    let currentProcessed = 0;
-    let hasLocalUpdates = false;
-    const updatedEbookIds = new Set<string>();
-    const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
-
     const activeFields = maintenanceTarget === 'ebook'
       ? DEFAULT_NORMALIZE_FIELDS
       : selectedNormalizeFields.length > 0
@@ -625,15 +601,74 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const applyPublisher = activeFields.includes('publisher');
     const applySummary = activeFields.includes('summary');
     const applyCover = activeFields.includes('cover_url');
+    const metadataFields = activeFields.filter((field) => field !== 'cover_url');
+    const coverOnlyBooks = applyCover
+      ? pendingBooks.filter((book) =>
+          isAiNormalizationComplete(book, metadataFields) && !book.cover_url?.trim(),
+        )
+      : [];
+    const coverOnlyIds = new Set(coverOnlyBooks.map((book) => book.id));
+    const normalizationPending = pendingBooks.filter((book) => !coverOnlyIds.has(book.id));
+    let finalKeys = getEffectiveGeminiKeys();
+
+    if (normalizationPending.length > 0) {
+      // Đảm bảo đồng bộ API Keys vào storage trước khi gọi Gemini.
+      let storedKeys = getStoredGeminiApiKeys();
+      const fallbackCleanKeys = getCleanKeys();
+      if (storedKeys.length === 0 && fallbackCleanKeys.length > 0) {
+        saveStoredGeminiApiKeys(fallbackCleanKeys);
+        storedKeys = getStoredGeminiApiKeys();
+        if (apiKeys.length === 0) {
+          setApiKeys(fallbackCleanKeys);
+        }
+      }
+
+      const effectiveKeys = getEffectiveGeminiKeys();
+      const hasAccess = effectiveKeys.length > 0 || (await ensureGeminiAccessAvailable());
+      finalKeys = getEffectiveGeminiKeys();
+      if (!hasAccess || finalKeys.length === 0) {
+        setIsKeySectionExpanded(true);
+        setCurrentBatchText('Chưa có Gemini API Key — vui lòng thêm Key ở mục trên.');
+        showToast('Vui lòng thêm và lưu ít nhất 1 Gemini API Key trước khi hiệu chỉnh kho!', 'warning', 4500);
+        return;
+      }
+    }
+
+    const abortController = new AbortController();
+    normalizeAbortControllerRef.current = abortController;
+    setIsStopRequested(false);
+    setIsNormalizing(true);
+    onBatchStateChange?.(true);
+    stopNormalizingRef.current = false;
+    pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
+    setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
+    sourceLookupWarningsRef.current.clear();
+    const localPending = [...normalizationPending];
+    const localPendingById = new Map(pendingBooks.map((b) => [b.id, b]));
+    const normalizeStartedAt = Date.now();
+    let currentProcessed = 0;
+    const completedInRun = new Set<string>();
+    let hasLocalUpdates = false;
+    const updatedEbookIds = new Set<string>();
+    const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
 
     console.log(
-      `[Normalize] Khởi chạy hiệu chỉnh thủ công: ${localPending.length} cuốn • ${Math.max(1, finalKeys.length)} Key • ` +
+      `[Normalize] Khởi chạy hiệu chỉnh thủ công: AI=${localPending.length}, chỉ tìm bìa=${coverOnlyBooks.length} cuốn • ` +
+        `${Math.max(1, finalKeys.length)} Key • ` +
         `trường=[${activeFields.join(', ')}] • model=gemini-3.5-flash-lite`
     );
-    setCurrentBatchText(`Đang kết nối Gemini 3.5 Flash Lite (${Math.max(1, finalKeys.length)} Key) hiệu chỉnh song song...`);
+    setCurrentBatchText(
+      localPending.length > 0
+        ? `Đang kết nối Gemini 3.5 Flash Lite (${Math.max(1, finalKeys.length)} Key) hiệu chỉnh song song...`
+        : `Đang tiếp tục tìm ảnh bìa cho ${coverOnlyBooks.length} cuốn...`,
+    );
 
     const coverHintsMap = new Map<string, PrecomputedCoverHint>();
     const booksNeedingCoverMap = new Map<string, BookRecord>();
+    coverOnlyBooks.forEach((book) => {
+      booksNeedingCoverMap.set(book.id, book);
+      coverHintsMap.set(book.id, { alreadyAnalyzedByAi: true });
+    });
 
     const onChunkComplete = async (normalizedChunk: any[], remaining: number) => {
       if (!normalizedChunk || normalizedChunk.length === 0) return;
@@ -653,12 +688,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const titleMeaningfullyChanged = applyTitle && isMeaningfulChange(origTitleTrim, normTitleTrim, false);
         const authorMeaningfullyChanged = applyAuthor && isMeaningfulChange(origAuthorTrim, normAuthorTrim, true);
 
-        const enrichedCategory = applyCategory ? (normItem.category || orig.category || 'Chung') : (orig.category || 'Chung');
-        const enrichedPublisher = applyPublisher ? (normItem.publisher || orig.publisher || '') : (orig.publisher || '');
+        const enrichedCategory = applyCategory
+          ? resolveMetadataCategory(normItem.category, orig.category)
+          : (orig.category || 'Chung');
+        const enrichedPublisher = applyPublisher
+          ? resolveMetadataText(normItem.publisher, orig.publisher)
+          : (orig.publisher || '');
 
         const resolvedTitle = !applyTitle ? orig.title : (titleMeaningfullyChanged ? orig.title : (normTitleTrim || orig.title));
         const resolvedAuthor = !applyAuthor ? orig.author : (authorMeaningfullyChanged ? orig.author : (normAuthorTrim || orig.author));
-        const enrichedSummary = applySummary ? ((normItem.summary && String(normItem.summary).trim()) || orig.summary || '') : (orig.summary || '');
+        const enrichedSummary = applySummary
+          ? resolveMetadataText(normItem.summary, orig.summary)
+          : (orig.summary || '');
 
         coverHintsMap.set(orig.id, {
           alreadyAnalyzedByAi: true,
@@ -694,6 +735,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (titleMeaningfullyChanged || authorMeaningfullyChanged) {
           chunkProposals.push({
             bookId: orig.id,
+            collection: maintenanceTarget,
             originalTitle: orig.title,
             proposedTitle: normTitleTrim,
             titleChanged: titleMeaningfullyChanged,
@@ -711,8 +753,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       if (chunkProposals.length > 0) {
-        const persisted = upsertPendingTitleAuthorProposals(chunkProposals);
-        pendingReviewAccumulatorRef.current = persisted;
+        upsertPendingTitleAuthorProposals(chunkProposals);
+        pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
       }
 
       if (safeUpdatedList.length > 0) {
@@ -727,7 +769,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
-        setProcessedCount(currentProcessed);
+        safeUpdatedList.filter(isBookComplete).forEach((book) => completedInRun.add(book.id));
+        setCompletedBookIds((current) => {
+          const next = new Set(current);
+          safeUpdatedList.filter(isBookComplete).forEach((book) => next.add(book.id));
+          return next;
+        });
       }
 
       setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
@@ -743,19 +790,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     try {
-      const res = await batchNormalize(localPending, {
-        onChunkComplete,
-        onProgress: (status) => {
-          if (!stopNormalizingRef.current && !abortController.signal.aborted) {
-            setCurrentBatchText(status);
-          }
-        },
-        normalizeFields: activeFields,
-        stopSignal: stopNormalizingRef,
-        abortSignal: abortController.signal,
-        categories: settings.categoriesList,
-        withSources: false,
-      });
+      const res = localPending.length > 0
+        ? await batchNormalize(localPending, {
+            onChunkComplete,
+            onProgress: (status) => {
+              if (!stopNormalizingRef.current && !abortController.signal.aborted) {
+                setCurrentBatchText(status);
+              }
+            },
+            normalizeFields: activeFields,
+            stopSignal: stopNormalizingRef,
+            abortSignal: abortController.signal,
+            categories: settings.categoriesList,
+            withSources: false,
+          })
+        : { success: true, normalized: [], failedChunks: [], stopped: false };
 
       const phase1Sec = ((Date.now() - normalizeStartedAt) / 1000).toFixed(1);
       console.log(
@@ -788,11 +837,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             const syncedUpdates = coverUpdates.map((cu) => {
               const existingOrig = localPendingById.get(cu.id);
               const matchingProposal = proposalById.get(cu.id);
-              if (cu.cover_url && cu.cover_url !== 'NONE') {
+              if (cu.cover_url?.trim()) {
                 coverMap.set(cu.id, cu.cover_url);
-                if (matchingProposal) {
-                  matchingProposal.cover_url = cu.cover_url;
-                }
+                if (matchingProposal) matchingProposal.cover_url = cu.cover_url;
               }
               return {
                 ...cu,
@@ -809,7 +856,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               syncedUpdates.forEach((book) => updatedEbookIds.add(book.id));
             }
             if (coverMap.size > 0) {
-              pendingReviewAccumulatorRef.current = updatePendingProposalCovers(coverMap);
+              updatePendingProposalCovers(coverMap);
+              pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
             }
             await onBatchUpdateBooks(syncedUpdates, {
               skipSync: true,
@@ -817,6 +865,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               deferEbookUiUpdate: deferEpubWriteback,
             });
             hasLocalUpdates = true;
+            syncedUpdates.filter(isBookComplete).forEach((book) => completedInRun.add(book.id));
+            setCompletedBookIds((current) => {
+              const next = new Set(current);
+              syncedUpdates.filter(isBookComplete).forEach((book) => next.add(book.id));
+              return next;
+            });
           },
         });
         console.log(
@@ -826,14 +880,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       if (stopNormalizingRef.current || abortController.signal.aborted) {
         // Người dùng đã chủ động bấm Dừng
-        if (currentProcessed > 0) {
-          showToast(`Đã dừng sau khi hiệu chỉnh ${currentProcessed} cuốn sách.`, 'info');
+        if (currentProcessed > 0 || completedInRun.size > 0) {
+          showToast(
+            `Đã dừng: hoàn tất ${completedInRun.size} cuốn, AI đã xử lý ${currentProcessed} cuốn.`,
+            'info',
+          );
         }
       } else if (res.normalized.length > 0 && res.failedChunks.length > 0) {
         const failedBookCount = res.failedChunks.reduce((count, chunk) => count + chunk.bookIds.length, 0);
         showToast(`Đã hiệu chỉnh ${currentProcessed} cuốn; ${failedBookCount} cuốn chưa xử lý và có thể chạy lại thủ công.`, 'warning');
-      } else if (currentProcessed > 0 && res.success) {
-        showToast(`Đã hoàn tất hiệu chỉnh ${currentProcessed} cuốn sách!`, 'success');
+      } else if (completedInRun.size > 0 && res.success) {
+        showToast(`Đã hoàn tất hiệu chỉnh ${completedInRun.size} cuốn sách!`, 'success');
       } else if (!stopNormalizingRef.current) {
         const failure = res.failedChunks[0]?.message;
         showToast(failure
@@ -863,6 +920,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       onBatchStateChange?.(false);
       setIsNormalizing(false);
+      setIsStopRequested(false);
       normalizeAbortControllerRef.current = null;
       // Đồng bộ Drive ngầm không làm đơ giao diện người dùng
       if (hasLocalUpdates && onSyncDriveNow) {
@@ -874,7 +932,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         `[Normalize] Tổng thời gian hiệu chỉnh thủ công: ${((Date.now() - normalizeStartedAt) / 1000).toFixed(1)}s`
       );
       setCurrentBatchText(stopNormalizingRef.current ? 'Đã dừng hiệu chỉnh.' : '');
-      setProcessedCount(0);
     }
 
     if (stopNormalizingRef.current) {
@@ -894,23 +951,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleStopNormalize = () => {
+    if (!isNormalizing || isStopRequested) return;
     stopNormalizingRef.current = true;
-    if (normalizeAbortControllerRef.current) {
-      normalizeAbortControllerRef.current.abort();
-      normalizeAbortControllerRef.current = null;
-    }
-    setIsNormalizing(false);
-    onBatchStateChange?.(false);
-    setCurrentBatchText('Đã dừng hiệu chỉnh.');
+    setIsStopRequested(true);
+    normalizeAbortControllerRef.current?.abort();
+    setCurrentBatchText('Đang dừng tác vụ an toàn...');
 
-    const proposals = pendingReviewAccumulatorRef.current;
-    if (proposals.length > 0) {
-      console.log('[Normalize] Bấm Dừng -> Mở danh sách duyệt:', proposals.length);
-      setReviewProposals([...proposals]);
-      showToast(`Đã dừng. Có ${proposals.length} cuốn sách cần duyệt đổi tên/tác giả.`, 'info');
-    } else {
-      showToast('Đã dừng hiệu chỉnh.', 'info');
-    }
+    showToast('Đang dừng tác vụ an toàn; có thể tiếp tục sau khi tác vụ kết thúc.', 'info');
   };
 
   const toggleProposalSelect = (index: number) => {
@@ -959,10 +1006,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleApplyApprovedProposals = async () => {
     if (!reviewProposals || !onBatchUpdateBooks) return;
+    if (currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền áp dụng đề xuất.', 'warning');
+      return;
+    }
     setIsSaving(true);
     try {
-      const selectedOnes = reviewProposals.filter((p) => p.selected);
+      const currentBookIds = new Set(books.map((book) => book.id));
+      const selectedOnes = reviewProposals.filter((p) => p.selected && currentBookIds.has(p.bookId));
+      const staleSelectedIds = reviewProposals
+        .filter((p) => p.selected && !currentBookIds.has(p.bookId))
+        .map((p) => p.bookId);
       if (selectedOnes.length === 0) {
+        if (staleSelectedIds.length > 0) {
+          removePendingTitleAuthorProposalsForCollection(staleSelectedIds, maintenanceTarget);
+          const remaining = loadTargetPendingReviews();
+          pendingReviewAccumulatorRef.current = remaining;
+          setPendingReviewCount(remaining.length);
+          setReviewProposals(remaining.length > 0 ? remaining : null);
+          showToast('Một số đề xuất không còn sách tương ứng trong kho và đã được loại khỏi hàng chờ.', 'warning');
+          return;
+        }
         showToast('Chưa chọn cuốn nào để áp dụng.', 'info');
         setIsSaving(false);
         return;
@@ -1005,10 +1069,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
       }
 
-      setReviewProposals(null);
-      setPendingReviewCount(0);
-      pendingReviewAccumulatorRef.current = [];
-      clearPendingTitleAuthorProposals();
+      removePendingTitleAuthorProposalsForCollection(
+        [...selectedOnes.map((proposal) => proposal.bookId), ...staleSelectedIds],
+        maintenanceTarget,
+      );
+      const remainingProposals = loadTargetPendingReviews();
+      pendingReviewAccumulatorRef.current = remainingProposals;
+      setPendingReviewCount(remainingProposals.length);
+      setReviewProposals(remainingProposals.length > 0 ? remainingProposals : null);
+      if (staleSelectedIds.length > 0) {
+        showToast(`Đã áp dụng ${selectedOnes.length}; loại ${staleSelectedIds.length} đề xuất của sách không còn trong kho.`, 'warning');
+      }
     } catch (err: any) {
       showToast(`Lỗi: ${err.message}`, 'error');
     } finally {
@@ -1018,9 +1089,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleDismissAllProposals = () => {
     setReviewProposals(null);
-    setPendingReviewCount(0);
-    pendingReviewAccumulatorRef.current = [];
-    clearPendingTitleAuthorProposals();
+    clearPendingTitleAuthorProposals(
+      maintenanceTarget,
+      new Set(books.map((book) => book.id)),
+    );
+    pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
+    setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
     showToast('Đã giữ nguyên tên sách & tác giả gốc.', 'info');
     if (maintenanceTarget === 'paper') {
       flushSessionContributionsToCloud().catch(() => {});
@@ -1047,10 +1121,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         updated_at: now,
       }));
       await onBatchUpdateBooks(resetList, { skipEpubWriteback: true });
+      setCompletedBookIds(new Set());
       pendingReviewAccumulatorRef.current = [];
       setPendingReviewCount(0);
       setCurrentBatchText('');
-      clearPendingTitleAuthorProposals();
+      clearPendingTitleAuthorProposals(
+        maintenanceTarget,
+        new Set(books.map((book) => book.id)),
+      );
+      setReviewProposals(null);
+      pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
+      setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
       console.log(`[Normalize] Đã đặt lại cờ AI (is_ai_normalized=false) cho ${books.length} cuốn sách.`);
       showToast(`Đã đặt lại trạng thái AI cho ${books.length} cuốn.`, 'success', 4000);
     } catch (error) {
@@ -1958,7 +2039,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   key={tab.id}
                   type="button"
                   disabled={isDeduplicating || isNormalizing || Boolean(duplicateGroups)}
-                  onClick={() => setMaintenanceTarget(tab.id)}
+                  onClick={() => {
+                    setReviewProposals(null);
+                    setMaintenanceTarget(tab.id);
+                  }}
                   aria-pressed={maintenanceTarget === tab.id}
                   className={`min-h-10 rounded-lg px-3 text-xs font-bold transition disabled:opacity-50 ${
                     maintenanceTarget === tab.id
@@ -2103,7 +2187,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                 </div>
 
-                <div className="px-3 py-1 bg-purple-50 text-[#653f96] text-xs font-extrabold rounded-xl shrink-0 text-center leading-tight">
+                <div
+                  title="Số sách AI đã hoàn tất đủ trường; đề xuất chờ duyệt vẫn được tính."
+                  className="px-3 py-1 bg-purple-50 text-[#653f96] text-xs font-extrabold rounded-xl shrink-0 text-center leading-tight"
+                >
                   {normalizedCount}/{totalBooks}
                 </div>
               </div>
@@ -2131,7 +2218,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* Chọn các trường thông tin được hiệu chỉnh */}
               {maintenanceTarget === 'ebook' ? (
                 <p className="rounded-xl border border-purple-100/70 bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-600">
-                  EPUB luôn được hiệu chỉnh đủ 6 trường để đồng bộ metadata vào JSON và tệp sách.
+                  EPUB luôn hiệu chỉnh đủ 6 trường. Trường không tìm thấy được lưu là NONE trong JSON nhưng không ghi chữ này vào metadata EPUB; sách chờ duyệt tên/tác giả vẫn được tính hoàn tất.
                 </p>
               ) : (
               <div className="p-2.5 bg-slate-50 border border-purple-100/70 rounded-xl space-y-1.5 shadow-3xs">
@@ -2181,11 +2268,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               )}
 
-              {/* Progress: Tiến độ: 100% !X */}
+              {/* Progress: AI processed percentage and pending reviews */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2 text-xs text-slate-700">
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="font-semibold">Tiến độ: </span>
+                    <span className="font-semibold">AI hoàn tất: </span>
                     <span className="font-bold text-[#653f96]">
                       {Math.round((normalizedCount / (totalBooks || 1)) * 100)}%
                     </span>
@@ -2195,7 +2282,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => {
                           const currentProposals = pendingReviewAccumulatorRef.current.length > 0
                             ? pendingReviewAccumulatorRef.current
-                            : loadPendingTitleAuthorProposals();
+                            : loadTargetPendingReviews();
                           if (currentProposals.length > 0) {
                             setReviewProposals([...currentProposals]);
                           }
@@ -2228,10 +2315,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={handleStopNormalize}
-                      className="flex-1 h-9 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-3xs whitespace-nowrap min-w-0"
+                      disabled={isStopRequested}
+                      className="flex-1 h-9 bg-amber-500 hover:bg-amber-600 disabled:opacity-70 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer disabled:cursor-not-allowed shadow-3xs whitespace-nowrap min-w-0"
                     >
-                      <Pause className="w-3.5 h-3.5 shrink-0" />
-                      <span>Dừng</span>
+                      {isStopRequested
+                        ? <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                        : <Pause className="w-3.5 h-3.5 shrink-0" />}
+                      <span>{isStopRequested ? 'Đang dừng...' : 'Dừng'}</span>
                     </button>
                   ) : !autoNormalize ? (
                     <button
@@ -2248,6 +2338,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ? 'Đang chạy AI tự động...'
                           : isResettingAiStatus
                           ? 'Đang đặt lại...'
+                          : pendingBooks.length === 0
+                          ? 'Đã hiệu chỉnh hết'
+                          : hasNormalizationInProgress
+                          ? `Tiếp tục hiệu chỉnh (${pendingBooks.length})`
                           : pendingBooks.length > 0 && pendingBooks.length < totalBooks
                           ? `Hiệu chỉnh thủ công (${pendingBooks.length})`
                           : 'Hiệu chỉnh thủ công'}

@@ -7,13 +7,13 @@ export interface BookRecord {
   id: string; // Unique Book ID or UUID
   title: string; // Tên sách (Bắt buộc)
   author: string; // Tác giả (Bắt buộc)
-  category?: string; // Thể loại (Văn học, Lịch sử, Kinh tế, Y học...)
-  publisher?: string; // Nhà xuất bản
-  summary?: string; // Tóm tắt nội dung sách ngắn gọn
+  category?: string; // Thể loại; 'NONE' khi AI đã tìm nhưng không thấy
+  publisher?: string; // Nhà xuất bản; 'NONE' khi AI đã tìm nhưng không thấy
+  summary?: string; // Tóm tắt nội dung; 'NONE' khi AI không thể bổ sung
   created_at?: number; // Epoch Timestamp (ms)
   updated_at?: number; // Epoch Timestamp (ms)
   is_ai_normalized?: boolean; // Đã chuẩn hóa bằng AI chưa
-  cover_url?: string; // URL hoặc ảnh thu gọn trang bìa sách ('NONE' nếu không tìm thấy)
+  cover_url?: string; // URL hoặc ảnh bìa; 'NONE' khi đã tìm nhưng không thấy
 }
 
 export interface EbookRecord extends BookRecord {

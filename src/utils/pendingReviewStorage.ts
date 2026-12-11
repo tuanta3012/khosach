@@ -1,7 +1,10 @@
 import { BookSource } from '../types';
 
+export type PendingReviewCollection = 'paper' | 'ebook';
+
 export interface TitleAuthorProposal {
   bookId: string;
+  collection?: PendingReviewCollection;
   originalTitle: string;
   proposedTitle: string;
   titleChanged: boolean;
@@ -43,13 +46,28 @@ export function loadPendingTitleAuthorProposals(): TitleAuthorProposal[] {
   }
 }
 
+export function loadPendingTitleAuthorProposalsForCollection(
+  collection: PendingReviewCollection,
+  bookIds: ReadonlySet<string> = new Set(),
+): TitleAuthorProposal[] {
+  const all = loadPendingTitleAuthorProposals();
+  const scopedIds = new Set(
+    all.filter((proposal) => proposal.collection === collection).map((proposal) => proposal.bookId),
+  );
+  return all.filter(
+    (proposal) =>
+      bookIds.has(proposal.bookId) &&
+      (proposal.collection === collection || (!proposal.collection && !scopedIds.has(proposal.bookId))),
+  );
+}
+
 export function savePendingTitleAuthorProposals(
   proposals: TitleAuthorProposal[]
 ): TitleAuthorProposal[] {
   const deduped = new Map<string, TitleAuthorProposal>();
   for (const item of proposals) {
     if (!item || !item.bookId) continue;
-    deduped.set(item.bookId, item);
+    deduped.set(`${item.collection || 'legacy'}::${item.bookId}`, item);
   }
   const cleanList = Array.from(deduped.values());
   try {
@@ -72,14 +90,20 @@ export function upsertPendingTitleAuthorProposals(
     return loadPendingTitleAuthorProposals();
   }
   const existing = loadPendingTitleAuthorProposals();
-  const byId = new Map(existing.map((item) => [item.bookId, item]));
+  const byId = new Map(
+    existing.map((item) => [`${item.collection || 'legacy'}::${item.bookId}`, item]),
+  );
   for (const item of newItems) {
     if (!item || !item.bookId) continue;
-    if (!byId.has(item.bookId)) {
-      byId.set(item.bookId, item);
+    const key = `${item.collection || 'legacy'}::${item.bookId}`;
+    const legacyKey = `legacy::${item.bookId}`;
+    const previousKey = byId.has(key) ? key : item.collection && byId.has(legacyKey) ? legacyKey : null;
+    if (!previousKey) {
+      byId.set(key, item);
     } else {
-      const prev = byId.get(item.bookId)!;
-      byId.set(item.bookId, {
+      const prev = byId.get(previousKey)!;
+      if (previousKey !== key) byId.delete(previousKey);
+      byId.set(key, {
         ...prev,
         ...item,
         cover_url: item.cover_url || prev.cover_url || '',
@@ -100,7 +124,7 @@ export function updatePendingProposalCovers(
   let changed = false;
   const updated = current.map((item) => {
     const nextCover = coverByBookId.get(item.bookId);
-    if (nextCover && nextCover !== 'NONE' && nextCover !== item.cover_url) {
+    if (nextCover && nextCover !== item.cover_url) {
       changed = true;
       return { ...item, cover_url: nextCover };
     }
@@ -116,6 +140,32 @@ export function removePendingTitleAuthorProposalsByIds(bookIds: string[]): Title
   return savePendingTitleAuthorProposals(remaining);
 }
 
-export function clearPendingTitleAuthorProposals(): void {
-  savePendingTitleAuthorProposals([]);
+export function removePendingTitleAuthorProposalsForCollection(
+  bookIds: string[],
+  collection: PendingReviewCollection,
+): TitleAuthorProposal[] {
+  if (!bookIds || bookIds.length === 0) return loadPendingTitleAuthorProposals();
+  const removeSet = new Set(bookIds);
+  const remaining = loadPendingTitleAuthorProposals().filter(
+    (proposal) =>
+      !removeSet.has(proposal.bookId) ||
+      (proposal.collection !== undefined && proposal.collection !== collection),
+  );
+  return savePendingTitleAuthorProposals(remaining);
+}
+
+export function clearPendingTitleAuthorProposals(
+  collection?: PendingReviewCollection,
+  legacyBookIds: ReadonlySet<string> = new Set(),
+): void {
+  if (!collection) {
+    savePendingTitleAuthorProposals([]);
+    return;
+  }
+  const remaining = loadPendingTitleAuthorProposals().filter(
+    (proposal) =>
+      proposal.collection !== collection &&
+      !(proposal.collection === undefined && legacyBookIds.has(proposal.bookId)),
+  );
+  savePendingTitleAuthorProposals(remaining);
 }

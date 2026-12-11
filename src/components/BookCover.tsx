@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { BookOpen, BookOpenCheck } from 'lucide-react';
+import { getMetadataDisplayValue } from '../utils/metadataSentinel';
 
 interface BookCoverProps {
   coverUrl?: string;
@@ -116,7 +117,8 @@ export const BookCover: React.FC<BookCoverProps> = ({
 
   const isExplicitNone = cleanUrl.toUpperCase() === 'NONE';
   const showImage = Boolean(cleanUrl) && !isExplicitNone && !hasError;
-  const palette = getCoverPalette(category, title);
+  const displayCategory = getMetadataDisplayValue(category);
+  const palette = getCoverPalette(displayCategory, title);
   const initialLetter = (title || 'S').trim().charAt(0).toUpperCase();
 
   return (
@@ -159,9 +161,9 @@ export const BookCover: React.FC<BookCoverProps> = ({
             <>
               <div className="relative z-10 flex items-center justify-between pl-1">
                 <BookOpen className="w-3 h-3 opacity-75" />
-                {category && size === 'grid' && (
+                {displayCategory && size === 'grid' && (
                   <span className="text-[8px] font-bold uppercase tracking-wider opacity-75 truncate max-w-[75%]">
-                    {category}
+                    {displayCategory}
                   </span>
                 )}
               </div>

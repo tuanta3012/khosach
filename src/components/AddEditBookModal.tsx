@@ -13,6 +13,11 @@ import { BookRecord } from '../types';
 import { useToast } from '../context/ToastContext';
 import { checkDuplicateBook, stringSimilarity } from '../utils/fuzzyMatcher';
 import { enrichBook } from '../utils/geminiService';
+import {
+  getMetadataDisplayValue,
+  isMetadataNotFound,
+  METADATA_NOT_FOUND,
+} from '../utils/metadataSentinel';
 import { BookCover } from './BookCover';
 import { findBookCoverCandidatesFull } from '../services/bookCoverService';
 
@@ -75,10 +80,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     if (initialBook) {
       setTitle(initialBook.title || '');
       setAuthor(initialBook.author || '');
-      setCategory(initialBook.category || 'Văn học');
-      setPublisher(initialBook.publisher || '');
-      setSummary(initialBook.summary || '');
-      setCoverUrl(initialBook.cover_url || '');
+      setCategory(isMetadataNotFound(initialBook.category) ? '' : initialBook.category || 'Văn học');
+      setPublisher(getMetadataDisplayValue(initialBook.publisher));
+      setSummary(getMetadataDisplayValue(initialBook.summary));
+      setCoverUrl(getMetadataDisplayValue(initialBook.cover_url));
       setIsAiNormalized(Boolean(initialBook.is_ai_normalized));
       setIsEditMode(false);
     } else {
@@ -98,10 +103,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     return (
       title.trim() !== (initialBook.title || '').trim() ||
       author.trim() !== (initialBook.author || '').trim() ||
-      category.trim() !== (initialBook.category || 'Văn học').trim() ||
-      publisher.trim() !== (initialBook.publisher || '').trim() ||
-      summary.trim() !== (initialBook.summary || '').trim() ||
-      coverUrl.trim() !== (initialBook.cover_url || '').trim() ||
+      category.trim() !== (isMetadataNotFound(initialBook.category) ? '' : initialBook.category || 'Văn học').trim() ||
+      publisher.trim() !== getMetadataDisplayValue(initialBook.publisher) ||
+      summary.trim() !== getMetadataDisplayValue(initialBook.summary) ||
+      coverUrl.trim() !== getMetadataDisplayValue(initialBook.cover_url) ||
       isAiNormalized !== Boolean(initialBook.is_ai_normalized)
     );
   }, [initialBook, title, author, category, publisher, summary, coverUrl, isAiNormalized]);
@@ -207,15 +212,21 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     setIsSaving(true);
     try {
       const now = Date.now();
-      const cleanCover = coverUrl.trim();
+      const cleanCover = coverUrl.trim() || (isMetadataNotFound(initialBook?.cover_url) ? METADATA_NOT_FOUND : '');
       const cleanSummary = summary.trim();
       const bookToSave: BookRecord = {
         id: initialBook?.id || `book_${now}_${Math.random().toString(36).substring(2, 8)}`,
         title: title.trim(),
         author: author.trim() || 'Chưa rõ',
-        category: category.trim() || 'Chung',
-        publisher: publisher.trim(),
-        ...(cleanSummary ? { summary: cleanSummary } : {}),
+        category: category.trim() ||
+          (isMetadataNotFound(initialBook?.category) ? METADATA_NOT_FOUND : 'Chung'),
+        publisher: publisher.trim() ||
+          (isMetadataNotFound(initialBook?.publisher) ? METADATA_NOT_FOUND : ''),
+        ...(cleanSummary
+          ? { summary: cleanSummary }
+          : isMetadataNotFound(initialBook?.summary)
+            ? { summary: METADATA_NOT_FOUND }
+            : {}),
         ...(cleanCover ? { cover_url: cleanCover } : {}),
         is_ai_normalized: isAiNormalized || Boolean(initialBook?.is_ai_normalized),
         created_at:
@@ -246,10 +257,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     if (initialBook) {
       setTitle(initialBook.title || '');
       setAuthor(initialBook.author || '');
-      setCategory(initialBook.category || 'Văn học');
-      setPublisher(initialBook.publisher || '');
-      setSummary(initialBook.summary || '');
-      setCoverUrl(initialBook.cover_url || '');
+      setCategory(isMetadataNotFound(initialBook.category) ? '' : initialBook.category || 'Văn học');
+      setPublisher(getMetadataDisplayValue(initialBook.publisher));
+      setSummary(getMetadataDisplayValue(initialBook.summary));
+      setCoverUrl(getMetadataDisplayValue(initialBook.cover_url));
       setIsAiNormalized(Boolean(initialBook.is_ai_normalized));
       setIsEditMode(false);
     } else {
@@ -259,8 +270,8 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
   const cleanAuthorDisplay =
     author.trim() && author.trim().toLowerCase() !== 'chưa rõ' ? author.trim() : '';
-  const cleanCategoryDisplay = category.trim() || 'Chung';
-  const cleanPublisherDisplay = publisher.trim();
+  const cleanCategoryDisplay = getMetadataDisplayValue(category) || 'Chung';
+  const cleanPublisherDisplay = getMetadataDisplayValue(publisher);
 
   return (
     <div
@@ -376,7 +387,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
                 <input
                   type="text"
-                  value={category}
+                  value={getMetadataDisplayValue(category)}
                   onChange={(e) => setCategory(e.target.value)}
                   placeholder="Thể loại"
                   list="category-suggestions"
@@ -390,7 +401,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
                 <input
                   type="text"
-                  value={publisher}
+                  value={getMetadataDisplayValue(publisher)}
                   onChange={(e) => setPublisher(e.target.value)}
                   placeholder="Nhà xuất bản"
                   className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
@@ -400,7 +411,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
             <input
               type="text"
-              value={coverUrl}
+              value={getMetadataDisplayValue(coverUrl)}
               onChange={(e) => setCoverUrl(e.target.value)}
               placeholder="URL ảnh bìa sách (https://...)"
               className="w-full px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
@@ -418,7 +429,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             <div className="space-y-1">
               <textarea
                 rows={6}
-                value={summary}
+                value={getMetadataDisplayValue(summary)}
                 onChange={(e) => setSummary(e.target.value)}
                 placeholder="Nhập nội dung giới thiệu cuốn sách cho bạn đọc (tối đa 100 từ hoặc bấm nút AI ở trên)..."
                 className="w-full px-3.5 py-2.5 text-xs sm:text-sm font-normal bg-slate-50 border border-slate-200 rounded-2xl focus:bg-white focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition resize-y leading-relaxed"

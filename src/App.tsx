@@ -153,10 +153,17 @@ import {
   saveStoredSharedGeminiApiKeys,
   clearStoredSharedGeminiApiKeys,
 } from './utils/geminiService';
+import {
+  isMetadataNotFound,
+  METADATA_NOT_FOUND,
+  resolveMetadataCategory,
+  resolveMetadataText,
+} from './utils/metadataSentinel';
+import { isAiNormalizationComplete } from './utils/normalizationProgress';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
 import { isMeaningfulChange } from './utils/fuzzyMatcher';
 import {
-  loadPendingTitleAuthorProposals,
+  loadPendingTitleAuthorProposalsForCollection,
   PENDING_REVIEWS_CHANGED_EVENT,
   TitleAuthorProposal,
   updatePendingProposalCovers,
@@ -230,7 +237,10 @@ export default function App() {
     if (!folderUri) return booksToWrite;
 
     const pendingProposalIds = new Set(
-      loadPendingTitleAuthorProposals()
+      loadPendingTitleAuthorProposalsForCollection(
+        'ebook',
+        new Set(booksToWrite.map((book) => book.id)),
+      )
         .filter((proposal) => proposal.titleChanged || proposal.authorChanged)
         .map((proposal) => proposal.bookId),
     );
@@ -800,9 +810,10 @@ export default function App() {
     const syncPending = () => {
       const paperBookIds = new Set(books.map((book) => book.id));
       const ebookBookIds = new Set(ebookBooks.map((book) => book.id));
-      const paperPendingCount = loadPendingTitleAuthorProposals()
-        .filter((proposal) => paperBookIds.has(proposal.bookId) && !ebookBookIds.has(proposal.bookId))
-        .length;
+      const paperPendingCount = loadPendingTitleAuthorProposalsForCollection(
+        'paper',
+        new Set([...paperBookIds].filter((bookId) => !ebookBookIds.has(bookId))),
+      ).length;
       setPendingPaperReviewCount(paperPendingCount);
     };
     syncPending();
@@ -1903,15 +1914,7 @@ export default function App() {
 
     const activeFields = resolveNormalizeFields(settings.normalizeFields);
     const pending = books.filter((book) => {
-      if (book.is_ai_normalized) {
-        let needsField = false;
-        if (activeFields.includes('summary') && !book.summary?.trim()) needsField = true;
-        if (activeFields.includes('cover_url') && !book.cover_url?.trim()) needsField = true;
-        if (activeFields.includes('category') && (!book.category?.trim() || book.category.trim() === 'Chung')) needsField = true;
-        if (activeFields.includes('author') && !book.author?.trim()) needsField = true;
-        if (activeFields.includes('publisher') && !book.publisher?.trim()) needsField = true;
-        if (!needsField) return false;
-      }
+      if (isAiNormalizationComplete(book, activeFields)) return false;
       const attemptKey = `${book.id}::${book.updated_at || 0}::${book.title}::${book.author || ''}`;
       return !autoNormalizeAttemptsRef.current.has(attemptKey);
     });
@@ -1977,9 +1980,15 @@ export default function App() {
 
               const nextTitle = !applyTitle ? orig.title : (titleMeaningfullyChanged ? orig.title : (normTitle || orig.title));
               const nextAuthor = !applyAuthor ? orig.author : (authorMeaningfullyChanged ? orig.author : (normAuthor || orig.author));
-              const nextPublisher = applyPublisher ? (found.publisher || orig.publisher || '').trim() : (orig.publisher || '');
-              const nextCategory = applyCategory ? (found.category || orig.category || 'Chung').trim() : (orig.category || 'Chung');
-              const nextSummary = applySummary ? (found.summary || orig.summary || '').trim() : (orig.summary || '');
+              const nextPublisher = applyPublisher
+                ? resolveMetadataText(found.publisher, orig.publisher)
+                : (orig.publisher || '');
+              const nextCategory = applyCategory
+                ? resolveMetadataCategory(found.category, orig.category)
+                : (orig.category || 'Chung');
+              const nextSummary = applySummary
+                ? resolveMetadataText(found.summary, orig.summary)
+                : (orig.summary || '');
 
               coverHintsMap.set(orig.id, {
                 alreadyAnalyzedByAi: true,
@@ -2006,6 +2015,7 @@ export default function App() {
                 pendingProposalBookIds.add(orig.id);
                 chunkProposals.push({
                   bookId: orig.id,
+                  collection: 'paper',
                   originalTitle: orig.title,
                   proposedTitle: normTitle,
                   titleChanged: titleMeaningfullyChanged,
@@ -2067,7 +2077,7 @@ export default function App() {
               const currentLocalById = new Map(loadLocalBooks().map((b) => [b.id, b]));
               const coverMap = new Map<string, string>();
               const safeCoverRecords = coverUpdates.map((cu) => {
-                if (cu.cover_url && cu.cover_url !== 'NONE') {
+                if (cu.cover_url?.trim()) {
                   coverMap.set(cu.id, cu.cover_url);
                 }
                 const latestLocal = currentLocalById.get(cu.id);
@@ -2095,7 +2105,10 @@ export default function App() {
         }
 
         if (autoProposalsAdded > 0) {
-          const totalPendingReviews = loadPendingTitleAuthorProposals().length;
+          const totalPendingReviews = loadPendingTitleAuthorProposalsForCollection(
+            'paper',
+            new Set(loadLocalBooks().map((book) => book.id)),
+          ).length;
           showToast(
             `✨ AI tự động hiệu chỉnh xong. Có ${totalPendingReviews} cuốn đổi tên/tác giả chờ bạn duyệt trong Cài đặt (!${totalPendingReviews}).`,
             'info'
@@ -2161,15 +2174,7 @@ export default function App() {
 
     const activeFields = DEFAULT_NORMALIZE_FIELDS;
     const pending = ebookBooks.filter((ebook) => {
-      if (ebook.is_ai_normalized) {
-        const missingSelectedField =
-          (activeFields.includes('summary') && !ebook.summary?.trim()) ||
-          (activeFields.includes('cover_url') && (!ebook.cover_url?.trim() || ebook.cover_url === 'NONE')) ||
-          (activeFields.includes('category') && (!ebook.category?.trim() || ebook.category.trim() === 'Chung')) ||
-          (activeFields.includes('author') && !ebook.author?.trim()) ||
-          (activeFields.includes('publisher') && !ebook.publisher?.trim());
-        if (!missingSelectedField) return false;
-      }
+      if (isAiNormalizationComplete(ebook, activeFields)) return false;
       const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}`;
       return !ebookAutoNormalizeAttemptsRef.current.has(attemptKey);
     });
@@ -2261,13 +2266,13 @@ export default function App() {
                   title: titleChanged ? original.title : proposedTitle || original.title,
                   author: authorChanged ? original.author : proposedAuthor || original.author,
                   category: activeFields.includes('category')
-                    ? (found.category || original.category || 'Chung').trim()
+                    ? resolveMetadataCategory(found.category, original.category)
                     : original.category,
                   publisher: activeFields.includes('publisher')
-                    ? (found.publisher || original.publisher || '').trim()
+                    ? resolveMetadataText(found.publisher, original.publisher)
                     : original.publisher,
                   summary: activeFields.includes('summary')
-                    ? (found.summary || original.summary || '').trim()
+                    ? resolveMetadataText(found.summary, original.summary)
                     : original.summary,
                   is_ai_normalized: true,
                   updated_at: Date.now(),
@@ -2283,6 +2288,7 @@ export default function App() {
                   pendingProposalBookIds.add(original.id);
                   proposals.push({
                     bookId: original.id,
+                    collection: 'ebook',
                     originalTitle: original.title,
                     proposedTitle,
                     titleChanged,
@@ -2325,6 +2331,11 @@ export default function App() {
               catalogWorkers: 12,
               stopSignal: ebookAutoNormalizeStopRef,
               onChunkSave: async (coverUpdates) => {
+                const coverMap = new Map<string, string>();
+                coverUpdates.forEach((cover) => {
+                  if (cover.cover_url?.trim()) coverMap.set(cover.id, cover.cover_url);
+                });
+                if (coverMap.size > 0) updatePendingProposalCovers(coverMap);
                 const updates = coverUpdates.map((cover) => ({
                   ...cover,
                   ...(pendingProposalBookIds.has(cover.id)
@@ -2538,12 +2549,19 @@ export default function App() {
     const baseCategories = settings.categoriesList && settings.categoriesList.length > 0
       ? settings.categoriesList
       : DEFAULT_CATEGORIES;
-    const categoryResolution = resolveCategoryForSave(
-      bookInput.category || 'Chung',
-      baseCategories,
-      books,
-      DEFAULT_CATEGORIES
-    );
+    const categoryResolution = isMetadataNotFound(bookInput.category)
+      ? {
+          resolvedCategory: METADATA_NOT_FOUND,
+          isNewCategory: false,
+          wasAutoCorrected: false,
+          updatedCategoriesList: baseCategories,
+        }
+      : resolveCategoryForSave(
+          bookInput.category || 'Chung',
+          baseCategories,
+          books,
+          DEFAULT_CATEGORIES
+        );
 
     const bookToSave: BookRecord = {
       ...bookInput,

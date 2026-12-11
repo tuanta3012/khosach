@@ -26,6 +26,10 @@ import { SortSelectDropdown, BookSortOption } from "./SortSelectDropdown";
 import { BookCover } from "./BookCover";
 import { registerBackButtonHandler } from "../services/backButtonService";
 import {
+  getCategoryDisplayValue,
+  getMetadataDisplayValue,
+} from "../utils/metadataSentinel";
+import {
   reclassifyBookCategories,
   ensureGeminiAccessAvailable,
 } from "../utils/geminiService";
@@ -160,14 +164,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (let i = 0; i < combinedBooks.length; i++) {
-      const cat = (combinedBooks[i].category || "Chung").trim() || "Chung";
+      const cat = getCategoryDisplayValue(combinedBooks[i].category);
       counts[cat] = (counts[cat] || 0) + 1;
     }
     for (const ebook of ebooks) {
-      const category = (ebook.category || 'Chung').trim() || 'Chung';
+      const category = getCategoryDisplayValue(ebook.category);
       if (ebook.pairedBookId && paperById.has(ebook.pairedBookId)) {
         const paper = paperById.get(ebook.pairedBookId);
-        const paperCategory = (paper?.category || 'Chung').trim() || 'Chung';
+        const paperCategory = getCategoryDisplayValue(paper?.category);
         if (category !== paperCategory) counts[category] = (counts[category] || 0) + 1;
       } else if (!combinedBooks.some((book) => book.id === ebook.id)) {
         counts[category] = (counts[category] || 0) + 1;
@@ -195,10 +199,11 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     if (selectedCategory !== "ALL") {
       result = selectedCategory === 'Ebook'
         ? result
-        : result.filter((book) =>
-            (book.category || "Chung") === selectedCategory ||
-            (ebooksByPaperId.get(book.id)?.category || '') === selectedCategory,
-          );
+        : result.filter((book) => {
+            const pairedEbook = ebooksByPaperId.get(book.id);
+            return getCategoryDisplayValue(book.category) === selectedCategory ||
+              Boolean(pairedEbook && getCategoryDisplayValue(pairedEbook.category) === selectedCategory);
+          });
     }
 
     const getBookTime = (b: BookRecord) => {
@@ -251,8 +256,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     for (const book of result) {
       const normTitle = removeVietnameseTones(book.title || '');
       const normAuthor = removeVietnameseTones(book.author || '');
-      const normPublisher = removeVietnameseTones(book.publisher || '');
-      const normCat = removeVietnameseTones(book.category || '');
+      const normPublisher = removeVietnameseTones(getMetadataDisplayValue(book.publisher));
+      const normCat = removeVietnameseTones(getMetadataDisplayValue(book.category));
 
       const titleWords = normTitle.split(/\s+/).filter(Boolean);
       const authorWords = normAuthor.split(/\s+/).filter(Boolean);
@@ -649,7 +654,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             {filteredData.length > 0 ? (
               filteredData.map((book, idx) => {
                 const displayIndex = idx + 1;
-                const badgeStyle = getCategoryBadgeStyle(book.category || '');
+                const categoryDisplay = getCategoryDisplayValue(book.category);
+                const publisherDisplay = getMetadataDisplayValue(book.publisher);
+                const badgeStyle = getCategoryBadgeStyle(categoryDisplay);
 
                 if (viewMode === 'grid') {
                   return (
@@ -796,10 +803,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                             <span className="truncate max-w-[130px] sm:max-w-[220px]">{book.author}</span>
                           </span>
                         )}
-                        {book.publisher && (
+                        {publisherDisplay && (
                           <span className="flex items-center gap-1 text-slate-500">
                             <Building className="w-3 h-3 text-slate-400 shrink-0" />
-                            <span className="truncate max-w-[110px] sm:max-w-[180px]">{book.publisher}</span>
+                            <span className="truncate max-w-[110px] sm:max-w-[180px]">{publisherDisplay}</span>
                           </span>
                         )}
                       </div>
@@ -808,7 +815,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         <span
                           className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${badgeStyle.bg} ${badgeStyle.text} ${badgeStyle.border}`}
                         >
-                          {book.category || 'Chung'}
+                          {categoryDisplay}
                         </span>
                       </div>
                     </div>

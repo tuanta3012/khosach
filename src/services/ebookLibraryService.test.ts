@@ -56,6 +56,37 @@ test('exact duplicate merging keeps the AI-completed metadata and does not colla
   assert.deepEqual(result.removedBooks.map((book) => book.id), ['paper-raw']);
 });
 
+test('not-found metadata does not overwrite real values when merging duplicate books', () => {
+  const result = deduplicateExactBooks([
+    paper({
+      id: 'existing-metadata',
+      title: 'Same title',
+      author: 'Same author',
+      category: 'Văn học',
+      publisher: 'NXB Trẻ',
+      summary: 'Tóm tắt có sẵn',
+      cover_url: 'https://example.test/cover.jpg',
+      is_ai_normalized: false,
+    }),
+    paper({
+      id: 'ai-metadata',
+      title: 'Same title',
+      author: 'Same author',
+      category: 'NONE',
+      publisher: 'NONE',
+      summary: 'NONE',
+      cover_url: 'NONE',
+      is_ai_normalized: true,
+    }),
+  ]);
+
+  assert.equal(result.books.length, 1);
+  assert.equal(result.books[0].category, 'Văn học');
+  assert.equal(result.books[0].publisher, 'NXB Trẻ');
+  assert.equal(result.books[0].summary, 'Tóm tắt có sẵn');
+  assert.equal(result.books[0].cover_url, 'https://example.test/cover.jpg');
+});
+
 test('a unique ebook-paper match reuses AI metadata on both records', () => {
   const paperBook = paper();
   const ebookBook = ebook();
@@ -211,7 +242,16 @@ test('metadata writeback requires all six fields, including a cover result', () 
   })), true);
 });
 
-test('ebook duplicate exclusions persist in the library JSON and migrate old files', async () => {
+test('explicit NONE metadata is complete and will not be retried as empty data', () => {
+  assert.equal(isEpubMetadataComplete(ebook({
+    publisher: 'NONE',
+    category: 'NONE',
+    summary: 'NONE',
+    cover_url: 'NONE',
+  })), true);
+});
+
+test('ebook metadata and duplicate exclusions persist in the library JSON and migrate old files', async () => {
   const storageValues = new Map<string, string>();
   const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', {
@@ -230,6 +270,18 @@ test('ebook duplicate exclusions persist in the library JSON and migrate old fil
       blockedFiles: [],
     }));
     assert.deepEqual((await loadEbookLibrary('')).ignoredDuplicatePairs, []);
+
+    await saveEbookLibrary('', [ebook({
+      category: 'NONE',
+      publisher: 'NONE',
+      summary: 'NONE',
+      cover_url: 'NONE',
+    })], [], []);
+    const sentinelLibrary = await loadEbookLibrary('');
+    assert.equal(sentinelLibrary.books[0].category, 'NONE');
+    assert.equal(sentinelLibrary.books[0].publisher, 'NONE');
+    assert.equal(sentinelLibrary.books[0].summary, 'NONE');
+    assert.equal(sentinelLibrary.books[0].cover_url, 'NONE');
 
     const firstDuplicate = ebook({ title: 'Repeated title', author: 'Same author' });
     const secondDuplicate = ebook({

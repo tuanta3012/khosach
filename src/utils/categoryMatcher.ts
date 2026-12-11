@@ -5,6 +5,10 @@ import {
   stringSimilarity,
   levenshteinDistance,
 } from './fuzzyMatcher';
+import {
+  getCategoryDisplayValue,
+  getMetadataDisplayValue,
+} from './metadataSentinel';
 
 /**
  * Chuẩn hóa tên thể loại mới do người dùng nhập:
@@ -151,7 +155,7 @@ export function resolveCategoryForSave(
     new Set(currentCategories.map((c) => String(c || '').trim()).filter(Boolean))
   );
   const categoriesFromBooks = Array.from(
-    new Set(books.map((b) => String(b.category || '').trim()).filter(Boolean))
+    new Set(books.map((b) => getMetadataDisplayValue(b.category)).filter(Boolean))
   );
   const allKnownCandidates = Array.from(new Set([...cleanCurrent, ...categoriesFromBooks]));
 
@@ -210,7 +214,7 @@ export function insertCategoryIntoList(
   // Đếm số sách hiện tại theo thể loại để biết thể loại nào đang trống (0 cuốn)
   const counts = new Map<string, number>();
   for (const b of books) {
-    const cat = String(b.category || 'Chung').trim() || 'Chung';
+    const cat = getCategoryDisplayValue(b.category);
     counts.set(cat, (counts.get(cat) || 0) + 1);
   }
 
@@ -266,7 +270,7 @@ export function syncCategoriesWithBooks(
   let hasChanges = false;
 
   for (const book of books) {
-    const rawCat = String(book.category || '').trim();
+    const rawCat = getMetadataDisplayValue(book.category);
     if (!rawCat || rawCat === 'Chung') continue;
     if (list.includes(rawCat)) continue;
 

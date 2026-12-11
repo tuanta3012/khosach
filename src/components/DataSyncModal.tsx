@@ -25,6 +25,12 @@ import {
   getKnownSpreadsheets
 } from '../services/driveSyncService';
 import { getLocalStorageHealth } from '../utils/localBooksStorage';
+import {
+  getCategoryDisplayValue,
+  getMetadataDisplayValue,
+  isMetadataNotFound,
+  METADATA_NOT_FOUND,
+} from '../utils/metadataSentinel';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 
 interface DataSyncModalProps {
@@ -357,8 +363,8 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
     setEditForm({
       title: item.title,
       author: item.author,
-      category: item.category,
-      publisher: item.publisher || '',
+      category: getMetadataDisplayValue(item.category),
+      publisher: getMetadataDisplayValue(item.publisher),
     });
   };
 
@@ -370,8 +376,10 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
               ...item,
               title: editForm.title.trim() || item.title,
               author: editForm.author.trim() || item.author,
-              category: editForm.category.trim() || item.category,
-              publisher: editForm.publisher.trim(),
+              category: editForm.category.trim() ||
+                (isMetadataNotFound(item.category) ? METADATA_NOT_FOUND : item.category),
+              publisher: editForm.publisher.trim() ||
+                (isMetadataNotFound(item.publisher) ? METADATA_NOT_FOUND : ''),
             }
           : item
       )
@@ -673,8 +681,10 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                             )}
                           </div>
                           <div className="text-[10px] text-slate-400 truncate">
-                            {item.author || 'Chưa rõ'} • {item.category || 'Chung'}
-                            {item.publisher ? ` • ${item.publisher}` : ''}
+                            {item.author || 'Chưa rõ'} • {getCategoryDisplayValue(item.category)}
+                            {getMetadataDisplayValue(item.publisher)
+                              ? ` • ${getMetadataDisplayValue(item.publisher)}`
+                              : ''}
                             {item.bookId ? ` • #${item.bookId}` : ''}
                           </div>
                         </div>
