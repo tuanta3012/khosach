@@ -159,7 +159,7 @@ import {
   resolveMetadataCategory,
   resolveMetadataText,
 } from './utils/metadataSentinel';
-import { isAiNormalizationComplete } from './utils/normalizationProgress';
+import { isAiNormalizationCompleteForPair } from './utils/normalizationProgress';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
 import { isMeaningfulChange } from './utils/fuzzyMatcher';
 import {
@@ -1918,8 +1918,11 @@ export default function App() {
     }
 
     const activeFields = resolveNormalizeFields(settings.normalizeFields);
+    const pairedEbooksByPaperId = new Map(
+      ebookBooks.filter((ebook) => ebook.pairedBookId).map((ebook) => [ebook.pairedBookId!, ebook]),
+    );
     const pending = books.filter((book) => {
-      if (isAiNormalizationComplete(book, activeFields)) return false;
+      if (isAiNormalizationCompleteForPair(book, pairedEbooksByPaperId.get(book.id), activeFields)) return false;
       const attemptKey = `${book.id}::${book.updated_at || 0}::${book.title}::${book.author || ''}`;
       return !autoNormalizeAttemptsRef.current.has(attemptKey);
     });
@@ -2159,7 +2162,7 @@ export default function App() {
       void runAutoNormalize();
     }, 1800);
     return () => clearTimeout(timer);
-  }, [books, settings.autoNormalizePaperEnabled, settings.normalizeFields, isAutoNormalizing, isLoading, settings.categoriesList, showToast]);
+  }, [books, ebookBooks, settings.autoNormalizePaperEnabled, settings.normalizeFields, isAutoNormalizing, isLoading, settings.categoriesList, showToast]);
 
   useEffect(() => {
     if (!settings.autoNormalizeEbookEnabled) {
@@ -2178,8 +2181,10 @@ export default function App() {
     ) return;
 
     const activeFields = DEFAULT_NORMALIZE_FIELDS;
+    const papersById = new Map(books.map((book) => [book.id, book]));
     const pending = ebookBooks.filter((ebook) => {
-      if (isAiNormalizationComplete(ebook, activeFields)) return false;
+      const pairedPaper = ebook.pairedBookId ? papersById.get(ebook.pairedBookId) : undefined;
+      if (isAiNormalizationCompleteForPair(ebook, pairedPaper, activeFields)) return false;
       const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}`;
       return !ebookAutoNormalizeAttemptsRef.current.has(attemptKey);
     });
@@ -2408,6 +2413,7 @@ export default function App() {
     };
   }, [
     ebookBooks,
+    books,
     settings.autoNormalizeEbookEnabled,
     settings.normalizeFields,
     settings.categoriesList,

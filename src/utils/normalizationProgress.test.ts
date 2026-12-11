@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord } from '../types';
 import { DEFAULT_NORMALIZE_FIELDS } from '../types';
-import { isAiNormalizationComplete } from './normalizationProgress';
+import { isAiNormalizationComplete, isAiNormalizationCompleteForPair } from './normalizationProgress';
 
 const completeBook: BookRecord = {
   id: 'book-1',
@@ -26,6 +26,25 @@ test('a normalized book remains incomplete while a required field is unresolved'
   );
   assert.equal(
     isAiNormalizationComplete({ ...completeBook, category: 'Chung' }, DEFAULT_NORMALIZE_FIELDS),
+    false,
+  );
+});
+
+test('paired records sharing AI metadata are complete even if the source normalized a smaller field set', () => {
+  const partialAiBook: BookRecord = {
+    id: 'partial-ai-book',
+    title: 'Title',
+    author: 'Author',
+    is_ai_normalized: true,
+  };
+  const pairedAiBook = { is_ai_normalized: true };
+
+  assert.equal(
+    isAiNormalizationCompleteForPair(partialAiBook, pairedAiBook, DEFAULT_NORMALIZE_FIELDS),
+    true,
+  );
+  assert.equal(
+    isAiNormalizationCompleteForPair(partialAiBook, { is_ai_normalized: false }, DEFAULT_NORMALIZE_FIELDS),
     false,
   );
 });

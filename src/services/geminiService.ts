@@ -352,10 +352,49 @@ export function getEffectiveGeminiKeys(): string[] {
   return getServerVirtualKeys();
 }
 
-export async function ensureGeminiAccessAvailable(): Promise<boolean> {
+async function waitForAbortableDelay(ms: number, abortSignal?: AbortSignal): Promise<boolean> {
+  if (abortSignal?.aborted) return false;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      abortSignal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function awaitWithAbortSignal<T>(promise: Promise<T>, abortSignal?: AbortSignal): Promise<T> {
+  if (!abortSignal) return promise;
+  if (abortSignal.aborted) throw new Error('CLIENT_ABORTED');
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(new Error('CLIENT_ABORTED'));
+    };
+    const cleanup = () => abortSignal.removeEventListener('abort', onAbort);
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function ensureGeminiAccessAvailable(abortSignal?: AbortSignal): Promise<boolean> {
+  if (abortSignal?.aborted) throw new Error('CLIENT_ABORTED');
   if (getStoredGeminiApiKeys().length > 0 || getStoredSharedGeminiApiKeys().length > 0) return true;
   if (!serverStatusCache.checked) {
-    await refreshServerGeminiStatus();
+    await awaitWithAbortSignal(refreshServerGeminiStatus(), abortSignal);
   }
   return serverStatusCache.serverConfigured;
 }
@@ -665,7 +704,9 @@ async function callNativeApkGeminiHttp(params: {
   contents: unknown;
   config?: unknown;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<{ text: string; groundingUrls?: Array<{ uri: string; title?: string }> }> {
+  if (params.abortSignal?.aborted) throw new Error('CLIENT_ABORTED');
   const cleanKey = params.key.trim();
   const model = params.model.trim() || 'gemini-3.5-flash-lite';
   const endpoint = ['https://', 'generativelanguage.googleapis.com/v1beta/models/', encodeURIComponent(model), ':generateContent'].join('');
@@ -673,7 +714,7 @@ async function callNativeApkGeminiHttp(params: {
   const readTimeout = Math.max(12_000, Math.min(90_000, params.timeoutMs ?? 48_000));
   const connectTimeout = Math.min(18_000, readTimeout);
 
-  const nativeResp = await CapacitorHttp.post({
+  const nativeResp = await awaitWithAbortSignal(CapacitorHttp.post({
     url: endpoint,
     headers: {
       'Content-Type': 'application/json',
@@ -683,7 +724,7 @@ async function callNativeApkGeminiHttp(params: {
     data: bodyObj,
     connectTimeout,
     readTimeout,
-  });
+  }), params.abortSignal);
 
   const status = nativeResp.status;
   let data: any = nativeResp.data;
@@ -792,7 +833,7 @@ async function callServerGeminiGenerate(params: {
   const { key, model, contents, config, timeoutMs, abortSignal } = params;
 
   if (!isServerKeyToken(key) && Boolean(key.trim()) && isNativeApkWithoutCustomApiBase()) {
-    return callNativeApkGeminiHttp({ key, model, contents, config, timeoutMs });
+    return callNativeApkGeminiHttp({ key, model, contents, config, timeoutMs, abortSignal });
   }
 
   const headers: Record<string, string> = {
@@ -1031,7 +1072,9 @@ export async function executeWithFailover(
       if (availableAt !== Infinity && availableAt > Date.now()) {
         const waitMs = Math.min(availableAt - Date.now(), 3_000);
         if (waitMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          if (!(await waitForAbortableDelay(waitMs, options.abortSignal))) {
+            throw new Error('CLIENT_ABORTED');
+          }
           continue;
         }
       }
@@ -1101,7 +1144,9 @@ export async function executeWithFailover(
           if (failure === 'TRANSIENT' && transientAttempts === 0) {
             transientAttempts += 1;
             const backoff = 700 + Math.random() * 300;
-            await new Promise((resolve) => setTimeout(resolve, backoff));
+            if (!(await waitForAbortableDelay(backoff, options.abortSignal))) {
+              throw new Error('CLIENT_ABORTED');
+            }
             continue;
           }
           if (failure === 'RPM') {
@@ -1577,6 +1622,49 @@ export function cleanDuplicateParenthesis(title: string): string {
   return trimmed;
 }
 
+function normalizeTitleForIdentity(title: string): string {
+  return title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function hasVietnameseTitleSignals(title: string): boolean {
+  const lower = title.toLowerCase();
+  const distinctiveVietnameseLetters = /[ăằắẳẵặđơờớởỡợưừứửữự]/u.test(lower);
+  const vietnameseMarkedLetters = lower.match(/[áàảãạâầấẩẫậăằắẳẵặéèẻẽẹêềếểễệíìỉĩịóòỏõọôồốổỗộơờớởỡợúùủũụưừứửữựýỳỷỹỵ]/gu) || [];
+  return distinctiveVietnameseLetters || vietnameseMarkedLetters.length >= 2;
+}
+
+function getEnglishParentheticalBase(title: string): string | undefined {
+  const match = title.match(/^(.+?)\s*\(([^()]*)\)$/u);
+  if (!match) return undefined;
+  const parenthetical = match[2].trim();
+  if (
+    !/^[A-Za-z0-9 .,'’&:!?-]+$/.test(parenthetical) ||
+    !/[A-Za-z]/.test(parenthetical) ||
+    /^(?:tập|quyển|phần|cuốn|vol(?:ume)?|part|book|chapter)\s*(?:\d+|[ivxlcdm]+)$/i.test(parenthetical)
+  ) {
+    return undefined;
+  }
+  return match[1].trim();
+}
+
+export function removeEnglishOriginalTitleForVietnameseInput(title: string, inputTitle: string): string {
+  const cleanedTitle = cleanDuplicateParenthesis(title);
+  if (!cleanedTitle) return '';
+  const cleanedInputTitle = cleanDuplicateParenthesis(inputTitle);
+  const canonicalInputTitle = getEnglishParentheticalBase(cleanedInputTitle) || cleanedInputTitle;
+  const englishOutputBase = getEnglishParentheticalBase(cleanedTitle);
+  if (!hasVietnameseTitleSignals(canonicalInputTitle) || !englishOutputBase) return cleanedTitle;
+
+  return normalizeTitleForIdentity(englishOutputBase) === normalizeTitleForIdentity(canonicalInputTitle)
+    ? canonicalInputTitle
+    : cleanedTitle;
+}
+
 /**
  * CHUẨN HÓA MỘT LÔ SÁCH (100% Client-Side)
  */
@@ -1657,10 +1745,10 @@ async function processChunk(
    a. NGUYÊN TẮC BẢO TỒN TỰA SÁCH TIẾNG VIỆT HỢP LỆ:
       - Nếu tựa sách người dùng nhập ĐÃ LÀ TIẾNG VIỆT HỢP LỆ (kể cả tác phẩm dịch nước ngoài như "Rừng Na Uy", "Ba người lính ngự lâm", "21 bài học cho thế kỷ 21", "80 ngày vòng quanh thế giới", "Đắc nhân tâm", "Nhà giả kim", "Đời con", "Chiến tranh và hòa bình") -> BẮT BUỘC GIỮ NGUYÊN TỰA TIẾNG VIỆT ĐÓ.
       - TUYỆT ĐỐI CẤM đổi sang từ đồng nghĩa hoặc bản dịch khác nếu tên hiện tại đã đúng (ví dụ: "80 ngày vòng quanh thế giới" thì GIỮ NGUYÊN "80 ngày vòng quanh thế giới", CẤM tự ý đổi thành "Vòng quanh thế giới trong 80 ngày").
-      - TUYỆT ĐỐI CẤM dịch ngược sang tiếng Anh/Pháp/Nga hay chèn tên gốc nước ngoài vào đầu tựa đề.
+      - Nếu tên đầu vào đã là tiếng Việt, trường "title" CHỈ chứa tên tiếng Việt; TUYỆT ĐỐI KHÔNG chèn tên gốc tiếng Anh hoặc ngôn ngữ khác vào đầu hay trong ngoặc đơn, kể cả khi nguồn tra cứu hiển thị tên gốc. Tên gốc chỉ được trả ở trường "originalTitle" nếu trường này được yêu cầu.
       - Xóa bỏ các phụ chú tiếng Anh sai lệch hoặc thừa trong ngoặc đơn nếu có (ví dụ: "Đời con (The Good Earth)" -> sửa thành "Đời con").
    b. NGUYÊN TẮC CHO SÁCH NGOẠI VĂN GỐC & CHỐNG LẶP LẠI TÊN:
-      - Với sách ngoại văn gốc (tiêu đề đầu vào là tiếng Anh/Pháp): Giữ tên tiếng nước ngoài và bổ sung tên tiếng Việt trong ngoặc đơn: "Tên Tiếng Nước Ngoài (Tên Tiếng Việt)".
+     - Với sách ngoại văn gốc (tiêu đề đầu vào là tiếng Anh/Pháp): Giữ tên tiếng nước ngoài và bổ sung tên tiếng Việt trong ngoặc đơn: "Tên Tiếng Nước Ngoài (Tên Tiếng Việt)". Chỉ áp dụng nếu tiêu đề đầu vào là tiếng nước ngoài; không áp dụng khi đầu vào đã là tiếng Việt.
       - TUYỆT ĐỐI CẤM LẶP LẠI TÊN DẠNG "Lolita (Lolita)" hay "Heidi (Heidi)": Nếu tên gốc tiếng nước ngoài và tên bản dịch tiếng Việt giống hệt nhau hoặc là tên nhân vật (ví dụ: "Lolita", "Heidi", "Sherlock Holmes", "Oliver Twist", "Don Quixote", "Frankenstein", "Dracula", "Hamlet", "Steve Jobs"), BẮT BUỘC CHỈ GIỮ 1 TÊN DUY NHẤT.
       - CHỈ bổ sung tên tiếng Việt nếu cuốn sách đó ĐÃ CÓ BẢN DỊCH XUẤT BẢN CHÍNH THỨC, PHỔ BIẾN.
       - TUYỆT ĐỐI CẤM DỊCH THÔ TỪNG TỪ (WORD-BY-WORD).
@@ -1779,7 +1867,9 @@ Trả về mảng JSON đúng cấu trúc và BẮT BUỘC đúng trường "id"
     const sourceEntry = sourceEntries.find((entry) => entry.id === origBook.id);
     const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
 
-    const resolvedTitle = applyTitle && rawTitle ? (cleanDuplicateParenthesis(rawTitle) || origBook.title) : origBook.title;
+    const resolvedTitle = applyTitle && rawTitle
+      ? (removeEnglishOriginalTitleForVietnameseInput(rawTitle, origBook.title) || origBook.title)
+      : origBook.title;
     const resolvedAuthor = applyAuthor && typeof item.author === 'string' && item.author.trim() ? item.author.trim() : origBook.author;
     const resolvedPublisher = applyPublisher && typeof item.publisher === 'string' ? item.publisher.trim() : (origBook.publisher || '');
     const resolvedCategory = applyCategory && typeof item.category === 'string' ? sanitizeSingleCategory(item.category || origBook.category || 'Chung') : (origBook.category || 'Chung');
@@ -1867,7 +1957,7 @@ export async function batchNormalize(
     chunks.push(books.slice(i, i + CHUNK_SIZE));
   }
 
-  await ensureGeminiAccessAvailable();
+  await ensureGeminiAccessAvailable(options.abortSignal);
   const keys = getEffectiveGeminiKeys();
   const concurrency = getSafeAiConcurrency(keys.length, 12);
   const categories = options.categories?.length ? options.categories : [...GEMINI_BOOK_CATEGORIES];
@@ -1899,7 +1989,7 @@ export async function batchNormalize(
     // Khởi động lệch pha cực nhẹ để mỗi luồng bám sát 1 Key riêng biệt
     const staggerDelayMs = keys.length >= 4 ? 120 : keys.length > 1 ? 250 : 600;
     if (workerIndex > 0) {
-      await new Promise((resolve) => setTimeout(resolve, workerIndex * staggerDelayMs));
+      if (!(await waitForAbortableDelay(workerIndex * staggerDelayMs, options.abortSignal))) return;
     }
 
     while (activeIndex < chunks.length) {
@@ -1944,7 +2034,7 @@ export async function batchNormalize(
           failureKind !== 'AUTH' &&
           failureKind !== 'NON_RETRYABLE'
         ) {
-          await new Promise((resolve) => setTimeout(resolve, 800));
+          await waitForAbortableDelay(800, options.abortSignal);
           if (!options.stopSignal?.current && !options.abortSignal?.aborted) {
             try {
               if (chunk.length > 4) {
@@ -2039,7 +2129,7 @@ export async function batchNormalize(
         });
       }
 
-      await new Promise((r) => setTimeout(r, 60));
+      if (!(await waitForAbortableDelay(60, options.abortSignal))) break;
     }
   };
 

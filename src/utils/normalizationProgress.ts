@@ -16,3 +16,12 @@ export function isAiNormalizationComplete(
   ) return false;
   return true;
 }
+
+export function isAiNormalizationCompleteForPair(
+  book: Pick<BookRecord, 'is_ai_normalized' | NormalizeFieldKey>,
+  pairedBook: Pick<BookRecord, 'is_ai_normalized'> | undefined,
+  requiredFields: readonly NormalizeFieldKey[],
+): boolean {
+  if (book.is_ai_normalized && pairedBook?.is_ai_normalized) return true;
+  return isAiNormalizationComplete(book, requiredFields);
+}

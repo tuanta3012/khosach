@@ -20,6 +20,27 @@ export interface TitleAuthorProposal {
   isEditing?: boolean;
 }
 
+export function mergePendingReviewDrafts(
+  latest: TitleAuthorProposal[],
+  drafts: readonly TitleAuthorProposal[],
+): TitleAuthorProposal[] {
+  const draftsById = new Map(drafts.map((proposal) => [proposal.bookId, proposal]));
+  return latest.map((proposal) => {
+    const draft = draftsById.get(proposal.bookId);
+    return draft
+      ? {
+          ...proposal,
+          proposedTitle: draft.proposedTitle,
+          titleChanged: draft.titleChanged,
+          proposedAuthor: draft.proposedAuthor,
+          authorChanged: draft.authorChanged,
+          selected: draft.selected,
+          isEditing: draft.isEditing,
+        }
+      : proposal;
+  });
+}
+
 const PENDING_REVIEW_STORAGE_KEY = 'pending_ai_title_author_reviews_v1';
 export const PENDING_REVIEWS_CHANGED_EVENT = 'pending-ai-reviews-changed';
 

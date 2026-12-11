@@ -95,13 +95,14 @@ import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryServ
 import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposalsForCollection,
+  mergePendingReviewDrafts,
   PENDING_REVIEWS_CHANGED_EVENT,
   removePendingTitleAuthorProposalsForCollection,
   TitleAuthorProposal,
   updatePendingProposalCovers,
   upsertPendingTitleAuthorProposals,
 } from '../utils/pendingReviewStorage';
-import { isAiNormalizationComplete } from '../utils/normalizationProgress';
+import { isAiNormalizationComplete, isAiNormalizationCompleteForPair } from '../utils/normalizationProgress';
 
 export type { TitleAuthorProposal };
 
@@ -270,8 +271,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Đề xuất chờ duyệt không chặn hoàn tất vì dữ liệu AI đã được lưu.
   const isBookComplete = useCallback((b: BookRecord) => {
     const requiredFields = maintenanceTarget === 'ebook' ? DEFAULT_NORMALIZE_FIELDS : selectedNormalizeFields;
-    return isAiNormalizationComplete(b, requiredFields);
-  }, [maintenanceTarget, selectedNormalizeFields]);
+    const pairedBook = maintenanceTarget === 'ebook'
+      ? ('pairedBookId' in b && b.pairedBookId
+          ? paperBooks.find((paper) => paper.id === b.pairedBookId)
+          : undefined)
+      : ebookBooks.find((ebook) => ebook.pairedBookId === b.id);
+    return isAiNormalizationCompleteForPair(b, pairedBook, requiredFields);
+  }, [maintenanceTarget, selectedNormalizeFields, paperBooks, ebookBooks]);
 
   const totalBooks = books.length;
   const normalizedCount = books.filter((book) =>
@@ -301,6 +307,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const latest = loadTargetPendingReviews();
       pendingReviewAccumulatorRef.current = latest;
       setPendingReviewCount(latest.length);
+      setReviewProposals((current) => current
+        ? mergePendingReviewDrafts(latest, current)
+        : current);
     };
     if (isOpen) {
       syncPendingReviews();
@@ -936,14 +945,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (stopNormalizingRef.current) {
       const proposals = pendingReviewAccumulatorRef.current;
       if (proposals.length > 0) {
-        setReviewProposals([...proposals]);
+        setReviewProposals((current) => mergePendingReviewDrafts(proposals, current || []));
       }
       return;
     }
 
     const proposals = pendingReviewAccumulatorRef.current;
     if (proposals.length > 0) {
-      setReviewProposals([...proposals]);
+      setReviewProposals((current) => mergePendingReviewDrafts(proposals, current || []));
     } else if (maintenanceTarget === 'paper') {
       flushSessionContributionsToCloud().catch(() => {});
     }
@@ -1075,7 +1084,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const remainingProposals = loadTargetPendingReviews();
       pendingReviewAccumulatorRef.current = remainingProposals;
       setPendingReviewCount(remainingProposals.length);
-      setReviewProposals(remainingProposals.length > 0 ? remainingProposals : null);
+      setReviewProposals(remainingProposals.length > 0
+        ? mergePendingReviewDrafts(remainingProposals, reviewProposals)
+        : null);
       if (staleSelectedIds.length > 0) {
         showToast(`Đã áp dụng ${selectedOnes.length}; loại ${staleSelectedIds.length} đề xuất của sách không còn trong kho.`, 'warning');
       }

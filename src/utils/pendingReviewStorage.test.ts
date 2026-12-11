@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   loadPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposalsForCollection,
+  mergePendingReviewDrafts,
   removePendingTitleAuthorProposalsForCollection,
   savePendingTitleAuthorProposals,
   upsertPendingTitleAuthorProposals,
@@ -119,5 +120,26 @@ test('upserting a proposal in one collection keeps the other collection item', (
       .map((item) => item.collection)
       .sort(),
     ['ebook', 'paper'],
+  );
+});
+
+test('refreshing proposals keeps unsaved edits and selections while adding new proposals', () => {
+  const edited = {
+    ...proposal('book-1', false),
+    proposedTitle: 'My edited title',
+    proposedAuthor: 'My edited author',
+    isEditing: true,
+  };
+  const latest = [
+    proposal('book-1', true),
+    proposal('book-2', true),
+  ];
+
+  assert.deepEqual(
+    mergePendingReviewDrafts(latest, [edited]),
+    [
+      { ...latest[0], proposedTitle: 'My edited title', proposedAuthor: 'My edited author', selected: false, isEditing: true },
+      latest[1],
+    ],
   );
 });
