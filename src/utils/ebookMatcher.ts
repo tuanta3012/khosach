@@ -1,7 +1,7 @@
 import { BookRecord } from '../types';
 import { extractBookMetadata, normalizeForComparison, stringSimilarity } from './fuzzyMatcher';
 
-const EBOOK_EXTENSIONS = new Set(['epub', 'pdf']);
+const EBOOK_EXTENSIONS = new Set(['epub']);
 const SOURCE_TAG_PATTERN = /[\[(][^)\]]*(?:z[\s._-]*library|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)[^)\]]*[\])]/gi;
 const BARE_SOURCE_TAG_PATTERN = /[_\s-](?:z[\s._-]*library(?:\.sk)?|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)\b/gi;
 
@@ -304,7 +304,7 @@ async function collectEbookFilePathsWithProgress(
     filePaths: Array.from(filePaths).sort((a, b) => {
       const priority = (path: string) => {
         const ext = path.split('.').pop()?.toLowerCase();
-        return ext === 'epub' ? 0 : ext === 'pdf' ? 1 : 2;
+        return ext === 'epub' ? 0 : 1;
       };
       return priority(a) - priority(b);
     }),

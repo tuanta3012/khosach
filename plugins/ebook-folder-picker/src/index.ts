@@ -10,6 +10,23 @@ export interface PickedEbookFolder {
 export interface EbookFolderContents {
   folderName: string;
   files: string[];
+  modifiedAt: Record<string, number>;
+}
+
+export interface EpubMetadata {
+  title?: string;
+  author?: string;
+  publisher?: string;
+  category?: string;
+  summary?: string;
+  coverUrl?: string;
+}
+
+export interface EpubMetadataReadResult {
+  relativePath: string;
+  metadata?: EpubMetadata;
+  modifiedAt?: number;
+  error?: string;
 }
 
 export interface EbookFolderScanProgress {
@@ -24,6 +41,17 @@ export interface CachedEbookFile {
 export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
+  readEpubMetadata(options: { uri: string; relativePaths: string[] }): Promise<{ items: EpubMetadataReadResult[] }>;
+  writeEpubMetadata(options: {
+    uri: string;
+    relativePath: string;
+    title: string;
+    author: string;
+    publisher: string;
+    category: string;
+    summary: string;
+    coverUrl: string;
+  }): Promise<{ modifiedAt: number }>;
   readLibraryMetadata(options: { uri: string }): Promise<{ exists: boolean; content?: string }>;
   writeLibraryMetadata(options: { uri: string; content: string }): Promise<void>;
   deleteEbook(options: { uri: string; relativePath: string }): Promise<void>;

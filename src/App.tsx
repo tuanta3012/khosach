@@ -3,7 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
-import { BookRecord, EbookRecord, LibrarySettings, AuthUser, UserRole } from './types';
+import { BookRecord, EbookRecord, LibrarySettings, AuthUser, UserRole, DEFAULT_NORMALIZE_FIELDS } from './types';
 import {
   initLocalBooksStorage,
   loadLocalBooks,
@@ -172,7 +172,10 @@ import {
 } from './utils/localEbookStorage';
 import type { LocalEbookFilePaths } from './utils/localEbookStorage';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import {
+  getEpubMetadataSignature,
+  isEpubMetadataComplete,
   loadEbookLibrary,
   mergeScannedEbookFiles,
   pairEbookWithPaper,
@@ -180,6 +183,7 @@ import {
   saveEbookLibrary,
   copySharedMetadata,
   sharedMetadataMatches,
+  writeEpubMetadataToSource,
 } from './services/ebookLibraryService';
 
 export default function App() {
@@ -203,6 +207,90 @@ export default function App() {
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [ebookScanProgress, setEbookScanProgress] = useState<{ scannedItems: number; ebookCount: number } | null>(null);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
+
+  const writeBackCompletedEbooks = useCallback(async (
+    booksToWrite: EbookRecord[],
+    retryOnly = false,
+  ): Promise<EbookRecord[]> => {
+    if (Capacitor.getPlatform() !== 'android') return booksToWrite;
+    const folderUri = loadLocalEbookSelection().folderUri;
+    if (!folderUri) return booksToWrite;
+
+    const pendingProposalIds = new Set(
+      loadPendingTitleAuthorProposals()
+        .filter((proposal) => proposal.titleChanged || proposal.authorChanged)
+        .map((proposal) => proposal.bookId),
+    );
+    const candidates = booksToWrite.filter((book) => {
+      if (!isEpubMetadataComplete(book) || pendingProposalIds.has(book.id)) return false;
+      if (
+        retryOnly &&
+        book.metadataWritebackStatus !== 'pending' &&
+        book.metadataWritebackStatus !== 'error'
+      ) return false;
+      const signature = getEpubMetadataSignature(book);
+      return book.metadataWritebackStatus !== 'synced' || book.metadataWritebackSignature !== signature;
+    });
+    if (candidates.length === 0) return booksToWrite;
+
+    const currentLibrary = await loadEbookLibrary(folderUri);
+    let updatedBooks = booksToWrite.map((book) =>
+      candidates.some((candidate) => candidate.id === book.id)
+        ? {
+            ...book,
+            metadataWritebackStatus: 'pending' as const,
+            metadataWritebackError: undefined,
+          }
+        : book,
+    );
+    await saveEbookLibrary(folderUri, updatedBooks, currentLibrary.blockedFiles);
+    ebookBooksRef.current = updatedBooks;
+    setEbookBooks(updatedBooks);
+
+    let succeeded = 0;
+    let failed = 0;
+    for (const candidate of candidates) {
+      try {
+        const modifiedAt = await writeEpubMetadataToSource(folderUri, candidate);
+        const signature = getEpubMetadataSignature(candidate);
+        updatedBooks = updatedBooks.map((book) => book.id === candidate.id
+          ? {
+              ...book,
+              fileModifiedAt: modifiedAt || book.fileModifiedAt,
+              metadataWritebackStatus: 'synced',
+              metadataWritebackSignature: signature,
+              metadataWritebackError: undefined,
+            }
+          : book);
+        succeeded++;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        updatedBooks = updatedBooks.map((book) => book.id === candidate.id
+          ? {
+              ...book,
+              metadataWritebackStatus: 'error',
+              metadataWritebackError: message,
+            }
+          : book);
+        failed++;
+        console.error(`[EpubMetadata] Không ghi được metadata vào ${candidate.filePath}:`, error);
+      }
+
+      await saveEbookLibrary(folderUri, updatedBooks, currentLibrary.blockedFiles);
+      ebookBooksRef.current = updatedBooks;
+      setEbookBooks(updatedBooks);
+    }
+
+    if (failed > 0) {
+      showToast(
+        `Đã ghi metadata vào ${succeeded} EPUB; ${failed} tệp chưa ghi được và đã lưu lỗi trong JSON để thử lại.`,
+        'warning',
+      );
+    } else if (succeeded > 0) {
+      showToast(`Đã đồng bộ 6 trường metadata vào ${succeeded} tệp EPUB và file JSON.`, 'success');
+    }
+    return updatedBooks;
+  }, [showToast]);
 
   useEffect(() => {
     const paired = ebookBooks.filter((ebook) => ebook.pairedBookId);
@@ -262,6 +350,14 @@ export default function App() {
         const currentPapers = loadLocalBooks();
         const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
         const savedLibrary = await saveEbookLibrary('', reconciled.ebooks);
+        if (savedLibrary.books.some((book) =>
+          book.metadataWritebackStatus === 'pending' || book.metadataWritebackStatus === 'error',
+        )) {
+          void writeBackCompletedEbooks(savedLibrary.books, true).catch((error) => {
+            console.error('[EpubMetadata] Không thể thử ghi metadata EPUB đang chờ:', error);
+            showToast('Không thể thử lại việc ghi metadata EPUB đang chờ.', 'error');
+          });
+        }
         const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
         if (changedPapers.length > 0) {
           const savedPapers = batchUpsertLocalBooks(changedPapers);
@@ -295,6 +391,8 @@ export default function App() {
 
       let fileNames = selection.fileNames;
       let folderName = selection.folderName;
+      let fileModifiedAt: Record<string, number> = {};
+      const sourceMetadataByPath: Record<string, EpubMetadata> = {};
       if (selection.folderUri && Capacitor.isNativePlatform()) {
         setIsScanningEbooks(true);
         setEbookScanProgress({ scannedItems: 0, ebookCount: 0 });
@@ -313,6 +411,7 @@ export default function App() {
           }
           fileNames = contents.files;
           folderName = contents.folderName || folderName;
+          fileModifiedAt = contents.modifiedAt || {};
         } finally {
           if (progressListener) {
             try {
@@ -322,13 +421,57 @@ export default function App() {
             }
           }
         }
+
+        const existingByPath = new Map(
+          currentLibrary.books.map((book) => [book.filePath.replace(/\\/g, '/').toLocaleLowerCase(), book]),
+        );
+        const pathsToRead = fileNames
+          .filter((path) => /\.epub$/i.test(path))
+          .map((path) => {
+            const normalizedPath = path.replace(/\\/g, '/');
+            const rootPrefix = `${folderName}/`;
+            return normalizedPath.toLocaleLowerCase().startsWith(rootPrefix.toLocaleLowerCase())
+              ? normalizedPath.slice(rootPrefix.length)
+              : normalizedPath;
+          })
+          .filter((relativePath) => {
+            const existing = existingByPath.get(relativePath.replace(/\\/g, '/').toLocaleLowerCase());
+            if (!existing) return true;
+            const scannedTimestamp = fileModifiedAt[`${folderName}/${relativePath}`] || fileModifiedAt[relativePath];
+            return Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
+          });
+        if (pathsToRead.length > 0) {
+          const extracted = await EbookFolderPicker.readEpubMetadata({
+            uri: selection.folderUri,
+            relativePaths: pathsToRead,
+          });
+          let metadataFailures = 0;
+          for (const item of extracted.items) {
+            if (item.metadata) sourceMetadataByPath[item.relativePath] = item.metadata;
+            if (item.modifiedAt) {
+              fileModifiedAt[`${folderName}/${item.relativePath}`] = item.modifiedAt;
+            }
+            if (item.error) {
+              metadataFailures++;
+              console.warn(`[EpubMetadata] Không đọc được metadata ${item.relativePath}: ${item.error}`);
+            }
+          }
+          if (metadataFailures > 0) {
+            showToast(
+              `Không đọc được metadata nhúng của ${metadataFailures} EPUB; các tệp này vẫn được nạp để hiệu chỉnh sau.`,
+              'warning',
+            );
+          }
+        }
       }
 
       const scannedBooks = mergeScannedEbookFiles(
         currentLibrary.books,
-        fileNames,
+        fileNames.filter((path) => /\.epub$/i.test(path)),
         folderName,
         currentLibrary.blockedFiles,
+        sourceMetadataByPath,
+        fileModifiedAt,
       );
       const exactDuplicates = deduplicateExactBooks(scannedBooks, (left, right) => {
         if (Boolean(left.pairedBookId) !== Boolean(right.pairedBookId)) {
@@ -407,6 +550,14 @@ export default function App() {
       saveLocalEbookSelection(nextSelection);
       saveLocalEbookLastScanAt();
       setEbookBooks(savedLibrary.books);
+      if (savedLibrary.books.some((book) =>
+        book.metadataWritebackStatus === 'pending' || book.metadataWritebackStatus === 'error',
+      )) {
+        void writeBackCompletedEbooks(savedLibrary.books, true).catch((error) => {
+          console.error('[EpubMetadata] Không thể thử ghi metadata EPUB đang chờ:', error);
+          showToast('Không thể thử lại việc ghi metadata EPUB đang chờ.', 'error');
+        });
+      }
       ebookScanStartedThisLaunchRef.current = true;
       return savedLibrary.books;
     })();
@@ -428,7 +579,7 @@ export default function App() {
         ebookRefreshPromiseRef.current = null;
       }
     }
-  }, [showToast]);
+  }, [showToast, writeBackCompletedEbooks]);
 
   useEffect(() => {
     if (isLoading || Capacitor.getPlatform() !== 'android') return;
@@ -1937,7 +2088,7 @@ export default function App() {
       currentUserRef.current?.userRole === 'VIEWER'
     ) return;
 
-    const activeFields = resolveNormalizeFields(settings.normalizeFields);
+    const activeFields = DEFAULT_NORMALIZE_FIELDS;
     const pending = ebookBooks.filter((ebook) => {
       if (ebook.is_ai_normalized) {
         const missingSelectedField =
@@ -1966,7 +2117,7 @@ export default function App() {
         const autoStartedAt = Date.now();
         let hasUpdatedBooks = false;
         let hasUpdatedPapers = false;
-        const activeFields = resolveNormalizeFields(settings.normalizeFields);
+        const activeFields = DEFAULT_NORMALIZE_FIELDS;
         const coverHintsMap = new Map<string, PrecomputedCoverHint>();
         const booksNeedingCover = new Map<string, EbookRecord>();
         const pendingProposalBookIds = new Set<string>();
@@ -1975,13 +2126,14 @@ export default function App() {
           if (updates.length === 0) return;
           const currentEbooks = ebookBooksRef.current;
           const updatesById = new Map(updates.map((book) => [book.id, book]));
-          const nextEbooks = currentEbooks.map((ebook) => {
+          let nextEbooks = currentEbooks.map((ebook) => {
             const update = updatesById.get(ebook.id);
             return update
               ? { ...ebook, ...update, filePath: ebook.filePath, format: ebook.format, fileAvailable: ebook.fileAvailable }
               : ebook;
           });
           await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+          nextEbooks = await writeBackCompletedEbooks(nextEbooks);
           ebookBooksRef.current = nextEbooks;
           setEbookBooks(nextEbooks);
           hasUpdatedBooks = true;
@@ -2164,6 +2316,7 @@ export default function App() {
     isAutoNormalizing,
     isLoading,
     showToast,
+    writeBackCompletedEbooks,
   ]);
 
   // Kiểm tra cập nhật thủ công khi người dùng bấm nút (Chỉ khả dụng ở bản APK)
@@ -2232,8 +2385,9 @@ export default function App() {
         paper,
         hasAiConflict ? pairingMetadataSource : undefined,
       );
-      const nextEbooks = ebookBooks.map((item) => item.id === ebook.id ? pairedEbook : item);
+      let nextEbooks = ebookBooks.map((item) => item.id === ebook.id ? pairedEbook : item);
       await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+      nextEbooks = await writeBackCompletedEbooks(nextEbooks);
       setEbookBooks(nextEbooks);
       const updatedPaper = { ...paper, ...copySharedMetadata(pairedEbook), updated_at: Date.now() };
       const updatedPapers = upsertLocalBook(updatedPaper);
@@ -2318,7 +2472,7 @@ export default function App() {
       ebook.pairedBookId === bookToSave.id || ebook.id === ebookToPair?.id,
     );
     if (pairedEbooks.length) {
-      const nextEbooks = ebookBooks.map((ebook) =>
+      let nextEbooks = ebookBooks.map((ebook) =>
         ebook.pairedBookId === bookToSave.id || ebook.id === ebookToPair?.id
           ? {
               ...ebook,
@@ -2329,6 +2483,7 @@ export default function App() {
           : ebook,
       );
       await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+      nextEbooks = await writeBackCompletedEbooks(nextEbooks);
       setEbookBooks(nextEbooks);
     }
 
@@ -2405,13 +2560,14 @@ export default function App() {
     const pairedPaper = nextEbook.pairedBookId
       ? books.find((paper) => paper.id === nextEbook.pairedBookId)
       : undefined;
-    const nextEbooks = ebookBooks.map((ebook) => ebook.id === nextEbook.id
+    let nextEbooks = ebookBooks.map((ebook) => ebook.id === nextEbook.id
       ? {
           ...nextEbook,
           ...(pairedPaper ? copySharedMetadata(book) : {}),
         }
       : ebook);
     await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+    nextEbooks = await writeBackCompletedEbooks(nextEbooks);
     setEbookBooks(nextEbooks);
 
     if (pairedPaper) {
@@ -2582,6 +2738,7 @@ export default function App() {
       nextEbooks.some((ebook, index) => ebook !== ebookBooks[index]);
     if (ebookNeedsSave) {
       await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+      nextEbooks = await writeBackCompletedEbooks(nextEbooks);
       setEbookBooks(nextEbooks);
     }
     if (!paperUpdateMap.size) return;

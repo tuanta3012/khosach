@@ -209,11 +209,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // VÀ không bị thiếu dữ liệu ở các trường người dùng đang chọn hiệu chỉnh
   const isBookComplete = (b: BookRecord) => {
     if (!b.is_ai_normalized) return false;
-    if (selectedNormalizeFields.includes('summary') && !b.summary?.trim()) return false;
-    if (selectedNormalizeFields.includes('cover_url') && !b.cover_url?.trim()) return false;
-    if (selectedNormalizeFields.includes('category') && (!b.category?.trim() || b.category.trim() === 'Chung')) return false;
-    if (selectedNormalizeFields.includes('author') && !b.author?.trim()) return false;
-    if (selectedNormalizeFields.includes('publisher') && !b.publisher?.trim()) return false;
+    const requiredFields = maintenanceTarget === 'ebook' ? DEFAULT_NORMALIZE_FIELDS : selectedNormalizeFields;
+    if (requiredFields.includes('title') && !b.title?.trim()) return false;
+    if (requiredFields.includes('summary') && !b.summary?.trim()) return false;
+    if (requiredFields.includes('cover_url') && !b.cover_url?.trim()) return false;
+    if (requiredFields.includes('category') && (!b.category?.trim() || b.category.trim() === 'Chung')) return false;
+    if (requiredFields.includes('author') && !b.author?.trim()) return false;
+    if (requiredFields.includes('publisher') && !b.publisher?.trim()) return false;
     return true;
   };
 
@@ -553,9 +555,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     let currentProcessed = 0;
     let hasLocalUpdates = false;
 
-    const activeFields = selectedNormalizeFields.length > 0
-      ? selectedNormalizeFields
-      : resolveNormalizeFields(settings.normalizeFields);
+    const activeFields = maintenanceTarget === 'ebook'
+      ? DEFAULT_NORMALIZE_FIELDS
+      : selectedNormalizeFields.length > 0
+        ? selectedNormalizeFields
+        : resolveNormalizeFields(settings.normalizeFields);
     const applyTitle = activeFields.includes('title');
     const applyAuthor = activeFields.includes('author');
     const applyCategory = activeFields.includes('category');
@@ -1764,7 +1768,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                   type="file"
                   multiple
-                  accept=".epub,.pdf"
+                  accept=".epub"
                   className="hidden"
                   aria-label="Chọn thư mục ebook"
                   onChange={(event) => {
@@ -1818,6 +1822,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Chọn các trường thông tin được hiệu chỉnh */}
+              {maintenanceTarget === 'ebook' ? (
+                <p className="rounded-xl border border-purple-100/70 bg-slate-50 p-2.5 text-[11px] leading-relaxed text-slate-600">
+                  EPUB luôn được hiệu chỉnh đủ 6 trường để đồng bộ metadata vào JSON và tệp sách.
+                </p>
+              ) : (
               <div className="p-2.5 bg-slate-50 border border-purple-100/70 rounded-xl space-y-1.5 shadow-3xs">
                 <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
                   <span>Trường hiệu chỉnh ({selectedNormalizeFields.length}/6):</span>
@@ -1863,6 +1872,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   })}
                 </div>
               </div>
+              )}
 
               {/* Progress: Tiến độ: 100% !X */}
               <div className="space-y-1.5">

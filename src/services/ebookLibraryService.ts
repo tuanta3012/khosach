@@ -1,11 +1,12 @@
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import type { BookRecord, EbookLibraryFile, EbookRecord } from '../types';
+import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
 import { getEbookFilenameTitleCandidates } from '../utils/ebookMatcher';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
-const EBOOK_LIBRARY_SCHEMA_VERSION = 2;
+const EBOOK_LIBRARY_SCHEMA_VERSION = 3;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -19,7 +20,7 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     typeof value.id !== 'string' ||
     !value.id ||
     !filePath ||
-    (extension !== 'epub' && extension !== 'pdf') ||
+    extension !== 'epub' ||
     typeof value.title !== 'string'
   ) return null;
 
@@ -35,11 +36,21 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.updated_at === 'number' ? { updated_at: value.updated_at } : {}),
     ...(typeof value.is_ai_normalized === 'boolean' ? { is_ai_normalized: value.is_ai_normalized } : {}),
     filePath,
-    format: extension,
+    format: 'epub',
     ...(typeof value.pairedBookId === 'string' && value.pairedBookId
       ? { pairedBookId: value.pairedBookId }
       : {}),
     fileAvailable: value.fileAvailable !== false,
+    ...(typeof value.fileModifiedAt === 'number' ? { fileModifiedAt: value.fileModifiedAt } : {}),
+    ...(['pending', 'synced', 'error'].includes(String(value.metadataWritebackStatus))
+      ? { metadataWritebackStatus: value.metadataWritebackStatus as EbookRecord['metadataWritebackStatus'] }
+      : {}),
+    ...(typeof value.metadataWritebackError === 'string'
+      ? { metadataWritebackError: value.metadataWritebackError }
+      : {}),
+    ...(typeof value.metadataWritebackSignature === 'string'
+      ? { metadataWritebackSignature: value.metadataWritebackSignature }
+      : {}),
   };
 }
 
@@ -48,18 +59,27 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   if (!isRecord(parsed) || !Array.isArray(parsed.books)) {
     throw new Error('File ebook-library.json sai cấu trúc hoặc không có danh sách sách.');
   }
-  const books = parsed.books.flatMap((entry) => {
+  const books: EbookRecord[] = [];
+  for (const entry of parsed.books) {
+    if (
+      isRecord(entry) &&
+      typeof entry.filePath === 'string' &&
+      !/\.epub$/i.test(entry.filePath.trim())
+    ) continue;
     const book = normalizeEbookRecord(entry);
-    return book ? [book] : [];
-  });
-  if (books.length !== parsed.books.length) {
-    throw new Error('File ebook-library.json chứa metadata ebook không hợp lệ.');
+    if (!book) throw new Error('File ebook-library.json chứa metadata EPUB không hợp lệ.');
+    books.push(book);
   }
   const blockedFiles = parsed.blockedFiles === undefined
     ? []
     : Array.isArray(parsed.blockedFiles) &&
       parsed.blockedFiles.every((path): path is string => typeof path === 'string')
-      ? Array.from(new Set(parsed.blockedFiles.map(normalizePath).filter(Boolean)))
+      ? Array.from(new Set(
+          parsed.blockedFiles
+            .filter((path) => /\.epub$/i.test(path))
+            .map(normalizePath)
+            .filter(Boolean),
+        ))
       : null;
   if (!blockedFiles) {
     throw new Error('File ebook-library.json chứa danh sách file ebook bị chặn không hợp lệ.');
@@ -103,7 +123,7 @@ export async function saveEbookLibrary(
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
-    books,
+    books: books.filter((book) => book.format === 'epub' && /\.epub$/i.test(book.filePath)),
     blockedFiles: Array.from(new Set(
       (blockedFiles ?? existingLibrary?.blockedFiles ?? []).map(normalizePath).filter(Boolean),
     )),
@@ -131,12 +151,23 @@ export function mergeScannedEbookFiles(
   scannedPaths: string[],
   folderName: string,
   blockedFiles: string[] = [],
+  sourceMetadataByPath: Record<string, EpubMetadata> = {},
+  modifiedAtByPath: Record<string, number> = {},
 ): EbookRecord[] {
   const blockedPathSet = new Set(blockedFiles.map(normalizePath));
   const relativePaths = new Set(
     scannedPaths
       .map((path) => path.replace(/\\/g, '/').replace(new RegExp(`^${escapeRegExp(folderName)}/`), ''))
-      .filter((path) => /\.(epub|pdf)$/i.test(path) && !blockedPathSet.has(normalizePath(path))),
+      .filter((path) => /\.epub$/i.test(path) && !blockedPathSet.has(normalizePath(path))),
+  );
+  const sourceMetadata = new Map(
+    Object.entries(sourceMetadataByPath).map(([path, metadata]) => [normalizePath(path), metadata]),
+  );
+  const modifiedAt = new Map(
+    Object.entries(modifiedAtByPath).map(([path, value]) => [
+      normalizePath(path.replace(new RegExp(`^${escapeRegExp(folderName)}/`), '')),
+      value,
+    ]),
   );
   const existingByPath = new Map(existingBooks.map((book) => [normalizePath(book.filePath), book]));
   const scannedByNormalizedPath = new Map(
@@ -147,10 +178,27 @@ export function mergeScannedEbookFiles(
   for (const book of existingBooks) {
     const scannedPath = scannedByNormalizedPath.get(normalizePath(book.filePath));
     if (scannedPath) {
+      const pathKey = normalizePath(scannedPath);
+      const sourceChanged = Boolean(
+        modifiedAt.get(pathKey) &&
+        book.fileModifiedAt &&
+        modifiedAt.get(pathKey) !== book.fileModifiedAt,
+      );
+      const extracted = sourceMetadata.get(pathKey);
       next.set(book.id, {
         ...book,
+        ...(extracted ? metadataToBookFields(extracted) : {}),
         filePath: scannedPath,
         fileAvailable: true,
+        ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
+        ...(sourceChanged
+          ? {
+              is_ai_normalized: false,
+              metadataWritebackStatus: undefined,
+              metadataWritebackError: undefined,
+              metadataWritebackSignature: undefined,
+            }
+          : {}),
       });
     }
   }
@@ -159,8 +207,9 @@ export function mergeScannedEbookFiles(
     if (existingByPath.has(normalizePath(filePath))) continue;
     const now = Date.now();
     const fileName = filePath.split('/').pop() || filePath;
-    const extension = fileName.split('.').pop()?.toLowerCase();
-    const title = fileName.replace(/\.(epub|pdf)$/i, '').replace(/[._-]+/g, ' ').trim() || fileName;
+    const title = fileName.replace(/\.epub$/i, '').replace(/[._-]+/g, ' ').trim() || fileName;
+    const pathKey = normalizePath(filePath);
+    const extracted = sourceMetadata.get(pathKey);
     const id = createEbookId();
     next.set(id, {
       id,
@@ -171,11 +220,70 @@ export function mergeScannedEbookFiles(
       created_at: now,
       updated_at: now,
       filePath,
-      format: extension === 'pdf' ? 'pdf' : 'epub',
+      format: 'epub',
       fileAvailable: true,
+      ...metadataToBookFields(extracted || {}),
+      ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
     });
   }
   return Array.from(next.values());
+}
+
+function metadataToBookFields(metadata: EpubMetadata): Partial<EbookRecord> {
+  return {
+    ...(metadata.title?.trim() ? { title: metadata.title.trim() } : {}),
+    ...(metadata.author?.trim() ? { author: metadata.author.trim() } : {}),
+    ...(metadata.publisher?.trim() ? { publisher: metadata.publisher.trim() } : {}),
+    ...(metadata.category?.trim() ? { category: metadata.category.trim() } : {}),
+    ...(metadata.summary?.trim() ? { summary: metadata.summary.trim() } : {}),
+    ...(metadata.coverUrl?.trim() ? { cover_url: metadata.coverUrl.trim() } : {}),
+  };
+}
+
+export function isEpubMetadataComplete(book: EbookRecord): boolean {
+  return Boolean(
+    book.title.trim() &&
+    book.author.trim() &&
+    book.publisher?.trim() &&
+    book.category?.trim() &&
+    book.category.trim() !== 'Chung' &&
+    book.summary?.trim() &&
+    book.cover_url?.trim(),
+  );
+}
+
+export function getEpubMetadataSignature(book: EbookRecord): string {
+  return JSON.stringify([
+    book.title.trim(),
+    book.author.trim(),
+    book.publisher?.trim() || '',
+    book.category?.trim() || '',
+    book.cover_url?.trim() || '',
+    book.summary?.trim() || '',
+  ]);
+}
+
+export async function writeEpubMetadataToSource(
+  folderUri: string,
+  book: EbookRecord,
+): Promise<number> {
+  if (Capacitor.getPlatform() !== 'android' || !folderUri) {
+    throw new Error('Ghi metadata ngược vào EPUB chỉ hỗ trợ trên APK Android sau khi cấp quyền folder.');
+  }
+  if (!isEpubMetadataComplete(book)) {
+    throw new Error('Chưa đủ 6 trường metadata để ghi vào EPUB.');
+  }
+  const result = await EbookFolderPicker.writeEpubMetadata({
+    uri: folderUri,
+    relativePath: book.filePath,
+    title: book.title,
+    author: book.author,
+    publisher: book.publisher || '',
+    category: book.category || '',
+    summary: book.summary || '',
+    coverUrl: book.cover_url || '',
+  });
+  return result.modifiedAt;
 }
 
 export function pairEbookWithPaper(
@@ -194,6 +302,9 @@ export function pairEbookWithPaper(
     ...ebook,
     ...copySharedMetadata(source),
     pairedBookId: paperBook.id,
+    ...(source.is_ai_normalized
+      ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
+      : {}),
     updated_at: Date.now(),
   };
 }
@@ -259,6 +370,9 @@ export function reconcileEbookPairs(
       ...(aiSource ? copySharedMetadata(aiSource) : {}),
       pairedBookId: paper.id,
       ...(aiSource && !bothAi ? { updated_at: Date.now() } : {}),
+      ...(aiSource || ebook.pairedBookId !== paper.id
+        ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
+        : {}),
     };
     const updatedPaper: BookRecord = aiSource && !bothAi
       ? { ...paper, ...copySharedMetadata(aiSource), updated_at: Date.now() }

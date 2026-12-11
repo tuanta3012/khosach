@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
 import { deduplicateExactBooks } from '../utils/fuzzyMatcher';
-import { reconcileEbookPairs } from './ebookLibraryService';
+import {
+  getEpubMetadataSignature,
+  isEpubMetadataComplete,
+  mergeScannedEbookFiles,
+  reconcileEbookPairs,
+} from './ebookLibraryService';
 
 function paper(overrides: Partial<BookRecord> = {}): BookRecord {
   return {
@@ -92,4 +97,42 @@ test('a volume-marked filename does not pair with a different unnumbered volume'
 
   assert.equal(result.pairedCount, 0);
   assert.equal(result.ebooks[0].pairedBookId, undefined);
+});
+
+test('EPUB scanning imports embedded metadata and ignores other formats', () => {
+  const books = mergeScannedEbookFiles(
+    [],
+    ['Library/embedded.epub', 'Library/ignored.pdf'],
+    'Library',
+    [],
+    {
+      'embedded.epub': {
+        title: 'Tựa sách từ OPF',
+        author: 'Tác giả OPF',
+        publisher: 'Nhà xuất bản',
+        category: 'Văn học',
+        summary: 'Tóm tắt OPF',
+        coverUrl: 'https://example.test/cover.png',
+      },
+    },
+    { 'Library/embedded.epub': 12345 },
+  );
+
+  assert.equal(books.length, 1);
+  assert.equal(books[0].format, 'epub');
+  assert.equal(books[0].title, 'Tựa sách từ OPF');
+  assert.equal(books[0].author, 'Tác giả OPF');
+  assert.equal(books[0].fileModifiedAt, 12345);
+  assert.equal(isEpubMetadataComplete(books[0]), true);
+  assert.ok(getEpubMetadataSignature(books[0]).includes('https://example.test/cover.png'));
+});
+
+test('metadata writeback requires all six fields, including a cover result', () => {
+  assert.equal(isEpubMetadataComplete(ebook()), false);
+  assert.equal(isEpubMetadataComplete(ebook({
+    publisher: 'NXB',
+    category: 'Văn học',
+    summary: 'Đã tóm tắt',
+    cover_url: 'NONE',
+  })), true);
 });

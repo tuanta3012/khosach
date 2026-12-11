@@ -18,9 +18,13 @@ export interface BookRecord {
 
 export interface EbookRecord extends BookRecord {
   filePath: string;
-  format: 'epub' | 'pdf';
+  format: 'epub';
   pairedBookId?: string;
   fileAvailable: boolean;
+  fileModifiedAt?: number;
+  metadataWritebackStatus?: 'pending' | 'synced' | 'error';
+  metadataWritebackError?: string;
+  metadataWritebackSignature?: string;
 }
 
 export interface EbookLibraryFile {
