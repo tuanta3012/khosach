@@ -9,7 +9,7 @@ import {
 } from '../utils/ebookMatcher';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
-const EBOOK_LIBRARY_SCHEMA_VERSION = 3;
+const EBOOK_LIBRARY_SCHEMA_VERSION = 4;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -87,11 +87,21 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   if (!blockedFiles) {
     throw new Error('File ebook-library.json chứa danh sách file ebook bị chặn không hợp lệ.');
   }
+  const ignoredDuplicatePairs = parsed.ignoredDuplicatePairs === undefined
+    ? []
+    : Array.isArray(parsed.ignoredDuplicatePairs) &&
+      parsed.ignoredDuplicatePairs.every((pair): pair is string => typeof pair === 'string')
+      ? Array.from(new Set(parsed.ignoredDuplicatePairs.map((pair) => pair.trim()).filter(Boolean)))
+      : null;
+  if (!ignoredDuplicatePairs) {
+    throw new Error('File ebook-library.json chứa danh sách cặp ebook loại trừ không hợp lệ.');
+  }
   return {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     books,
     blockedFiles,
+    ignoredDuplicatePairs,
   };
 }
 
@@ -119,8 +129,9 @@ export async function saveEbookLibrary(
   folderUri: string,
   books: EbookRecord[],
   blockedFiles?: string[],
+  ignoredDuplicatePairs?: string[],
 ): Promise<EbookLibraryFile> {
-  const existingLibrary = blockedFiles === undefined
+  const existingLibrary = blockedFiles === undefined || ignoredDuplicatePairs === undefined
     ? await loadEbookLibrary(folderUri)
     : null;
   const library: EbookLibraryFile = {
@@ -129,6 +140,11 @@ export async function saveEbookLibrary(
     books: books.filter((book) => book.format === 'epub' && /\.epub$/i.test(book.filePath)),
     blockedFiles: Array.from(new Set(
       (blockedFiles ?? existingLibrary?.blockedFiles ?? []).map(normalizePath).filter(Boolean),
+    )),
+    ignoredDuplicatePairs: Array.from(new Set(
+      (ignoredDuplicatePairs ?? existingLibrary?.ignoredDuplicatePairs ?? [])
+        .map((pair) => pair.trim())
+        .filter(Boolean),
     )),
   };
   const content = JSON.stringify(library, null, 2);
@@ -146,7 +162,13 @@ export async function saveEbookLibrary(
 }
 
 export function emptyEbookLibrary(): EbookLibraryFile {
-  return { schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION, updatedAt: Date.now(), books: [], blockedFiles: [] };
+  return {
+    schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
+    updatedAt: Date.now(),
+    books: [],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
 }
 
 export function mergeScannedEbookFiles(

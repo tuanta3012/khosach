@@ -216,7 +216,6 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
-  const [ebookScanProgress, setEbookScanProgress] = useState<{ scannedItems: number; ebookCount: number } | null>(null);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
 
   const writeBackCompletedEbooks = useCallback(async (
@@ -224,6 +223,7 @@ export default function App() {
     retryOnly = false,
     onlyBookIds?: ReadonlySet<string>,
     approvedProposalIds: ReadonlySet<string> = new Set(),
+    onProgress?: (completed: number, total: number) => void,
   ): Promise<EbookRecord[]> => {
     if (Capacitor.getPlatform() !== 'android') return booksToWrite;
     const folderUri = loadLocalEbookSelection().folderUri;
@@ -252,6 +252,7 @@ export default function App() {
     });
     const candidates = retryOnly ? eligibleCandidates.slice(0, 6) : eligibleCandidates;
     if (candidates.length === 0) return booksToWrite;
+    onProgress?.(0, candidates.length);
 
     const currentLibrary = await loadEbookLibrary(folderUri);
     let updatedBooks = booksToWrite.map((book) =>
@@ -263,12 +264,18 @@ export default function App() {
           }
         : book,
     );
-    await saveEbookLibrary(folderUri, updatedBooks, currentLibrary.blockedFiles);
+    await saveEbookLibrary(
+      folderUri,
+      updatedBooks,
+      currentLibrary.blockedFiles,
+      currentLibrary.ignoredDuplicatePairs,
+    );
     ebookBooksRef.current = updatedBooks;
     setEbookBooks(updatedBooks);
 
     let succeeded = 0;
     let failed = 0;
+    let completed = 0;
     for (const candidate of candidates) {
       try {
         const modifiedAt = await writeEpubMetadataToSource(folderUri, candidate);
@@ -297,11 +304,20 @@ export default function App() {
         console.error(`[EpubMetadata] Không ghi được metadata vào ${candidate.filePath}:`, error);
       }
 
-      await saveEbookLibrary(folderUri, updatedBooks, currentLibrary.blockedFiles);
+      await saveEbookLibrary(
+        folderUri,
+        updatedBooks,
+        currentLibrary.blockedFiles,
+        currentLibrary.ignoredDuplicatePairs,
+      );
       ebookBooksRef.current = updatedBooks;
-      setEbookBooks(updatedBooks);
+      completed++;
+      if (completed % 10 === 0 || completed === candidates.length) {
+        onProgress?.(completed, candidates.length);
+      }
     }
 
+    setEbookBooks(updatedBooks);
     if (failed > 0) {
       showToast(
         `Đã ghi metadata vào ${succeeded} EPUB; ${failed} tệp chưa ghi được và đã lưu lỗi trong JSON để thử lại.`,
@@ -312,6 +328,30 @@ export default function App() {
     }
     return updatedBooks;
   }, [showToast]);
+
+  const writeBackCompletedEbookIds = useCallback(async (
+    bookIds: string[],
+    onProgress?: (completed: number, total: number) => void,
+  ) => {
+    if (bookIds.length === 0) return;
+    const updateTask = ebookMutationQueueRef.current.then(async () => {
+      try {
+        const updatedBooks = await writeBackCompletedEbooks(
+          ebookBooksRef.current,
+          false,
+          new Set(bookIds),
+          new Set(),
+          onProgress,
+        );
+        ebookBooksRef.current = updatedBooks;
+      } finally {
+        setEbookBooks(ebookBooksRef.current);
+        setBooks(loadLocalBooks());
+      }
+    });
+    ebookMutationQueueRef.current = updateTask.then(() => undefined, () => undefined);
+    await updateTask;
+  }, [writeBackCompletedEbooks]);
 
   useEffect(() => {
     const paired = ebookBooks.filter((ebook) => ebook.pairedBookId);
@@ -417,13 +457,11 @@ export default function App() {
       const sourceMetadataByPath: Record<string, EpubMetadata> = {};
       if (selection.folderUri && Capacitor.isNativePlatform()) {
         setIsScanningEbooks(true);
-        setEbookScanProgress({ scannedItems: 0, ebookCount: 0 });
         let progressListener: PluginListenerHandle | null = null;
         if (!scannedContents) {
           onProgress?.({ stage: 'scanning', scannedItems: 0, ebookCount: 0 });
           try {
             progressListener = await EbookFolderPicker.addListener('scanProgress', (progress) => {
-              setEbookScanProgress(progress);
               onProgress?.({
                 stage: 'scanning',
                 scannedItems: progress.scannedItems,
@@ -472,20 +510,19 @@ export default function App() {
               Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
-            onProgress?.({
-              stage: 'reading-metadata',
-              completed: 0,
-              total: pathsToRead.length,
-            });
+          onProgress?.({
+            stage: 'reading-metadata',
+            completed: 0,
+            total: pathsToRead.length,
+          });
           let metadataProgressListener: PluginListenerHandle | null = null;
           try {
             metadataProgressListener = await EbookFolderPicker.addListener('metadataReadProgress', (progress) => {
-              setEbookScanProgress({ scannedItems: progress.processed, ebookCount: progress.total });
-                onProgress?.({
-                  stage: 'reading-metadata',
-                  completed: progress.processed,
-                  total: progress.total,
-                });
+              onProgress?.({
+                stage: 'reading-metadata',
+                completed: progress.processed,
+                total: progress.total,
+              });
             });
           } catch (error) {
             console.warn('[EbookLibrary] Không thể theo dõi tiến trình đọc metadata EPUB:', error);
@@ -544,6 +581,7 @@ export default function App() {
         selection.folderUri || '',
         nextBooks,
         currentLibrary.blockedFiles,
+        currentLibrary.ignoredDuplicatePairs,
       );
       const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
       if (changedPapers.length > 0) {
@@ -598,7 +636,6 @@ export default function App() {
       throw error;
     } finally {
       setIsScanningEbooks(false);
-      setEbookScanProgress(null);
       if (ebookRefreshPromiseRef.current === operation) {
         ebookRefreshPromiseRef.current = null;
       }
@@ -758,20 +795,20 @@ export default function App() {
       isAutoFetchingCovers ||
       Boolean(readerFile),
   );
-  const [pendingReviewCount, setPendingReviewCount] = useState<number>(() => {
-    try {
-      return loadPendingTitleAuthorProposals().length;
-    } catch {
-      return 0;
-    }
-  });
+  const [pendingPaperReviewCount, setPendingPaperReviewCount] = useState(0);
   useEffect(() => {
     const syncPending = () => {
-      setPendingReviewCount(loadPendingTitleAuthorProposals().length);
+      const paperBookIds = new Set(books.map((book) => book.id));
+      const ebookBookIds = new Set(ebookBooks.map((book) => book.id));
+      const paperPendingCount = loadPendingTitleAuthorProposals()
+        .filter((proposal) => paperBookIds.has(proposal.bookId) && !ebookBookIds.has(proposal.bookId))
+        .length;
+      setPendingPaperReviewCount(paperPendingCount);
     };
+    syncPending();
     window.addEventListener(PENDING_REVIEWS_CHANGED_EVENT, syncPending);
     return () => window.removeEventListener(PENDING_REVIEWS_CHANGED_EVENT, syncPending);
-  }, []);
+  }, [books, ebookBooks]);
   const autoNormalizeAttemptsRef = useRef(new Set<string>());
   const activeSyncPromiseRef = useRef<Promise<BookRecord[]> | null>(null);
   const isBatchTaskActiveRef = useRef(false);
@@ -2151,6 +2188,7 @@ export default function App() {
         const autoStartedAt = Date.now();
         let hasUpdatedBooks = false;
         let hasUpdatedPapers = false;
+        const updatedEbookIds = new Set<string>();
         const activeFields = DEFAULT_NORMALIZE_FIELDS;
         const coverHintsMap = new Map<string, PrecomputedCoverHint>();
         const booksNeedingCover = new Map<string, EbookRecord>();
@@ -2158,6 +2196,7 @@ export default function App() {
 
         const persistEbookUpdates = async (updates: BookRecord[]) => {
           if (updates.length === 0) return;
+          updates.forEach((book) => updatedEbookIds.add(book.id));
           const updateTask = ebookMutationQueueRef.current.then(async () => {
             const currentEbooks = ebookBooksRef.current;
             const updatesById = new Map(updates.map((book) => [book.id, book]));
@@ -2168,13 +2207,7 @@ export default function App() {
                 : ebook;
             });
             await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
-            nextEbooks = await writeBackCompletedEbooks(
-              nextEbooks,
-              false,
-              new Set(updatesById.keys()),
-            );
             ebookBooksRef.current = nextEbooks;
-            setEbookBooks(nextEbooks);
             hasUpdatedBooks = true;
 
             const currentPapers = loadLocalBooks();
@@ -2192,8 +2225,7 @@ export default function App() {
               }
             }
             if (paperUpdates.size > 0) {
-              const savedPapers = batchUpsertLocalBooks(Array.from(paperUpdates.values()));
-              setBooks(savedPapers);
+              batchUpsertLocalBooks(Array.from(paperUpdates.values()));
               hasUpdatedPapers = true;
             }
           });
@@ -2321,6 +2353,14 @@ export default function App() {
             );
           }
         } finally {
+          if (updatedEbookIds.size > 0) {
+            try {
+              await writeBackCompletedEbookIds(Array.from(updatedEbookIds));
+            } catch (error) {
+              console.error('[EbookAutoNormalize] Không thể ghi metadata EPUB sau hiệu chỉnh:', error);
+              showToast('Metadata đã lưu trong JSON nhưng chưa ghi hết vào các tệp EPUB.', 'warning');
+            }
+          }
           ebookAutoNormalizeRunningRef.current = false;
           isBatchTaskActiveRef.current = false;
           setIsAutoNormalizing(false);
@@ -2358,7 +2398,7 @@ export default function App() {
     isAutoNormalizing,
     isLoading,
     showToast,
-    writeBackCompletedEbooks,
+    writeBackCompletedEbookIds,
   ]);
 
   // Kiểm tra cập nhật thủ công khi người dùng bấm nút (Chỉ khả dụng ở bản APK)
@@ -2706,7 +2746,12 @@ export default function App() {
       } else {
         const library = await loadEbookLibrary(selection.folderUri || '');
         const blockedFiles = Array.from(new Set([...library.blockedFiles, ebook.filePath]));
-        await saveEbookLibrary(selection.folderUri || '', nextEbooks, blockedFiles);
+        await saveEbookLibrary(
+          selection.folderUri || '',
+          nextEbooks,
+          blockedFiles,
+          library.ignoredDuplicatePairs,
+        );
       }
       setEbookBooks(nextEbooks);
       setDeleteEbookId(null);
@@ -2736,7 +2781,12 @@ export default function App() {
   // Cập nhật hàng loạt (chuẩn hóa AI / sửa nhanh - hỗ trợ skipSync để hoãn sync Drive tới khi xong lô)
   const handleBatchUpdateBooks = async (
     updatedBooksList: BookRecord[],
-    options?: { skipSync?: boolean; approvedProposalIds?: string[] }
+    options?: {
+      skipSync?: boolean;
+      approvedProposalIds?: string[];
+      skipEpubWriteback?: boolean;
+      deferEbookUiUpdate?: boolean;
+    }
   ) => {
     if (currentUser?.userRole === 'VIEWER') {
       showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền cập nhật sách!', 'warning');
@@ -2745,6 +2795,7 @@ export default function App() {
     const updateTask = ebookMutationQueueRef.current.then(async () => {
       const currentEbooks = ebookBooksRef.current;
       const currentPapers = loadLocalBooks();
+      const currentPapersById = new Map(currentPapers.map((book) => [book.id, book]));
       const ebookIds = new Set(currentEbooks.map((ebook) => ebook.id));
       const ebookUpdates = updatedBooksList.filter((book) => ebookIds.has(book.id));
       const paperUpdateMap = new Map(
@@ -2756,7 +2807,7 @@ export default function App() {
       for (const ebook of currentEbooks) {
         const update = ebookUpdateMap.get(ebook.id);
         if (update && ebook.pairedBookId) {
-          const pairedPaper = currentPapers.find((book) => book.id === ebook.pairedBookId);
+          const pairedPaper = currentPapersById.get(ebook.pairedBookId);
           if (pairedPaper) {
             paperUpdateMap.set(pairedPaper.id, {
               ...pairedPaper,
@@ -2787,24 +2838,30 @@ export default function App() {
         nextEbooks.some((ebook, index) => ebook !== currentEbooks[index]);
       if (ebookNeedsSave) {
         await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
-        const writebackIds = new Set(ebookUpdateMap.keys());
-        for (const ebook of currentEbooks) {
-          if (ebook.pairedBookId && paperUpdateMap.has(ebook.pairedBookId)) {
-            writebackIds.add(ebook.id);
+        if (!options?.skipEpubWriteback) {
+          const writebackIds = new Set(ebookUpdateMap.keys());
+          for (const ebook of currentEbooks) {
+            if (ebook.pairedBookId && paperUpdateMap.has(ebook.pairedBookId)) {
+              writebackIds.add(ebook.id);
+            }
           }
+          nextEbooks = await writeBackCompletedEbooks(
+            nextEbooks,
+            false,
+            writebackIds,
+            new Set(options?.approvedProposalIds || []),
+          );
         }
-        nextEbooks = await writeBackCompletedEbooks(
-          nextEbooks,
-          false,
-          writebackIds,
-          new Set(options?.approvedProposalIds || []),
-        );
         ebookBooksRef.current = nextEbooks;
-        setEbookBooks(nextEbooks);
+        if (!options?.deferEbookUiUpdate) {
+          setEbookBooks(nextEbooks);
+        }
       }
       if (!paperUpdateMap.size) return;
       const saved = batchUpsertLocalBooks(Array.from(paperUpdateMap.values()));
-      setBooks(saved);
+      if (!options?.deferEbookUiUpdate) {
+        setBooks(saved);
+      }
       if (appMode === 'online' && !options?.skipSync) {
         syncWithGoogleDrive(saved)
           .then(() => {
@@ -3057,10 +3114,9 @@ export default function App() {
         appMode={appMode}
         isSyncingDrive={isSyncingDrive}
         isScanningEbooks={isScanningEbooks}
-        ebookScanProgress={ebookScanProgress}
         hasLinkedSpreadsheet={!!spreadsheetInfo?.id}
         spreadsheetInfo={spreadsheetInfo}
-        pendingAiCount={pendingReviewCount}
+        pendingPaperAiCount={pendingPaperReviewCount}
         onGoogleSignIn={() => handleSelectMode('online')}
         onGoogleLogout={handleGoogleLogout}
       />
@@ -3510,6 +3566,7 @@ export default function App() {
         ebookBooks={ebookBooks}
         onRefreshEbookLibrary={refreshEbookLibrary}
         onBatchUpdateBooks={handleBatchUpdateBooks}
+        onFinalizeEbookWriteback={writeBackCompletedEbookIds}
         onSyncDriveNow={async () => {
           await syncWithGoogleDrive(loadLocalBooks(), { skipAutoCoverCheck: true });
         }}

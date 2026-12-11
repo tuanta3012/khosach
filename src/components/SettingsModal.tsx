@@ -87,6 +87,7 @@ import {
 import {
   isSupportedEbookFileName,
 } from '../utils/ebookMatcher';
+import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
 import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposals,
@@ -114,7 +115,16 @@ interface SettingsModalProps {
   ) => Promise<EbookRecord[]>;
   onBatchUpdateBooks?: (
     updatedBooksList: BookRecord[],
-    options?: { skipSync?: boolean; approvedProposalIds?: string[] },
+    options?: {
+      skipSync?: boolean;
+      approvedProposalIds?: string[];
+      skipEpubWriteback?: boolean;
+      deferEbookUiUpdate?: boolean;
+    },
+  ) => Promise<void>;
+  onFinalizeEbookWriteback?: (
+    bookIds: string[],
+    onProgress?: (completed: number, total: number) => void,
   ) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
@@ -148,10 +158,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   ebookBooks = [],
   onRefreshEbookLibrary,
   onBatchUpdateBooks,
+  onFinalizeEbookWriteback,
   onSyncDriveNow,
   onBatchStateChange,
   onBatchDeleteBooks,
   onClearLocalBooksOnly,
+  isAutoNormalizing = false,
   appMode = 'offline',
   onSwitchMode,
   onOpenFamilyShare,
@@ -163,6 +175,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { showToast } = useToast();
   const [isSaving, setIsSaving] = useState(false);
+  const [isResettingAiStatus, setIsResettingAiStatus] = useState(false);
+  const isResettingAiStatusRef = useRef(false);
   const [batchDeleteProgress, setBatchDeleteProgress] = useState<{
     phase: 'deleting' | 'saving' | 'syncing';
     completed: number;
@@ -220,7 +234,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isNormalizing, setIsNormalizing] = useState(false);
   useKeepScreenAwake(
     isOpen &&
-      (isSelectingEbookFolder || isScanningEbooks || isNormalizing || isDeduplicating || isSaving),
+      (isSelectingEbookFolder ||
+        isScanningEbooks ||
+        isNormalizing ||
+        isResettingAiStatus ||
+        isDeduplicating ||
+        isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
   const [, setProcessedCount] = useState(0);
@@ -529,7 +548,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         `localKeys=${apiKeys.length}, role=${currentUser?.userRole || 'none'}, isNormalizing=${isNormalizing}`
     );
 
-    if (isNormalizing) return;
+    if (isNormalizing || isAutoNormalizing || isResettingAiStatus) return;
 
     if (currentUser?.userRole === 'VIEWER') {
       showToast('Tài khoản Xem (Viewer) không có quyền hiệu chỉnh kho sách.', 'warning');
@@ -592,6 +611,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const normalizeStartedAt = Date.now();
     let currentProcessed = 0;
     let hasLocalUpdates = false;
+    const updatedEbookIds = new Set<string>();
+    const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
 
     const activeFields = maintenanceTarget === 'ebook'
       ? DEFAULT_NORMALIZE_FIELDS
@@ -695,8 +716,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       if (safeUpdatedList.length > 0) {
+        if (deferEpubWriteback) {
+          safeUpdatedList.forEach((book) => updatedEbookIds.add(book.id));
+        }
         // Chỉ lưu cục bộ trong lúc đang chạy lô để tránh đồng bộ Drive chồng chéo & tốn quota
-        await onBatchUpdateBooks(safeUpdatedList, { skipSync: true });
+        await onBatchUpdateBooks(safeUpdatedList, {
+          skipSync: true,
+          skipEpubWriteback: deferEpubWriteback,
+          deferEbookUiUpdate: deferEpubWriteback,
+        });
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
         setProcessedCount(currentProcessed);
@@ -777,10 +805,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 is_ai_normalized: true,
               };
             });
+            if (deferEpubWriteback) {
+              syncedUpdates.forEach((book) => updatedEbookIds.add(book.id));
+            }
             if (coverMap.size > 0) {
               pendingReviewAccumulatorRef.current = updatePendingProposalCovers(coverMap);
             }
-            await onBatchUpdateBooks(syncedUpdates, { skipSync: true });
+            await onBatchUpdateBooks(syncedUpdates, {
+              skipSync: true,
+              skipEpubWriteback: deferEpubWriteback,
+              deferEbookUiUpdate: deferEpubWriteback,
+            });
             hasLocalUpdates = true;
           },
         });
@@ -813,6 +848,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         showToast(`Lỗi chuẩn hóa: ${err?.message || String(err)}`, 'error');
       }
     } finally {
+      if (deferEpubWriteback && updatedEbookIds.size > 0) {
+        setCurrentBatchText(`Đang ghi metadata vào ${updatedEbookIds.size} tệp EPUB...`);
+        try {
+          await onFinalizeEbookWriteback?.(
+            Array.from(updatedEbookIds),
+            (completed, total) => setCurrentBatchText(`Đang ghi metadata EPUB: ${completed}/${total}...`),
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error('[Normalize] Không thể ghi metadata EPUB sau hiệu chỉnh:', error);
+          showToast(`Metadata đã lưu trong JSON nhưng ghi vào EPUB chưa hoàn tất: ${message}`, 'warning');
+        }
+      }
       onBatchStateChange?.(false);
       setIsNormalizing(false);
       normalizeAbortControllerRef.current = null;
@@ -825,9 +873,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       console.log(
         `[Normalize] Tổng thời gian hiệu chỉnh thủ công: ${((Date.now() - normalizeStartedAt) / 1000).toFixed(1)}s`
       );
-      if (!stopNormalizingRef.current) {
-        setCurrentBatchText('');
-      }
+      setCurrentBatchText(stopNormalizingRef.current ? 'Đã dừng hiệu chỉnh.' : '');
       setProcessedCount(0);
     }
 
@@ -982,20 +1028,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleResetAiStatus = async () => {
-    if (isNormalizing || !onBatchUpdateBooks || books.length === 0) return;
-    const now = Date.now();
-    const resetList: BookRecord[] = books.map((b) => ({
-      ...b,
-      is_ai_normalized: false,
-      updated_at: now,
-    }));
-    await onBatchUpdateBooks(resetList);
-    pendingReviewAccumulatorRef.current = [];
-    setPendingReviewCount(0);
-    setCurrentBatchText('');
-    clearPendingTitleAuthorProposals();
-    console.log(`[Normalize] Đã đặt lại cờ AI (is_ai_normalized=false) cho ${books.length} cuốn sách.`);
-    showToast(`Đã đặt lại cờ AI cho ${books.length} cuốn sách! Bấm "Hiệu chỉnh thủ công" để chạy lại.`, 'success', 4000);
+    if (
+      isNormalizing ||
+      isAutoNormalizing ||
+      isResettingAiStatusRef.current ||
+      !onBatchUpdateBooks ||
+      books.length === 0
+    ) return;
+    isResettingAiStatusRef.current = true;
+    setIsResettingAiStatus(true);
+    onBatchStateChange?.(true);
+    setCurrentBatchText(`Đang đặt lại trạng thái cho ${books.length} cuốn...`);
+    try {
+      const now = Date.now();
+      const resetList: BookRecord[] = books.map((book) => ({
+        ...book,
+        is_ai_normalized: false,
+        updated_at: now,
+      }));
+      await onBatchUpdateBooks(resetList, { skipEpubWriteback: true });
+      pendingReviewAccumulatorRef.current = [];
+      setPendingReviewCount(0);
+      setCurrentBatchText('');
+      clearPendingTitleAuthorProposals();
+      console.log(`[Normalize] Đã đặt lại cờ AI (is_ai_normalized=false) cho ${books.length} cuốn sách.`);
+      showToast(`Đã đặt lại trạng thái AI cho ${books.length} cuốn.`, 'success', 4000);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[Normalize] Không thể đặt lại trạng thái AI:', error);
+      setCurrentBatchText('Không thể đặt lại trạng thái AI.');
+      showToast(`Không thể đặt lại trạng thái AI: ${message}`, 'error');
+    } finally {
+      onBatchStateChange?.(false);
+      isResettingAiStatusRef.current = false;
+      setIsResettingAiStatus(false);
+    }
   };
 
   const handleManualDeduplicate = async () => {
@@ -1004,7 +1071,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDedupProgress({ percent: 0, current: 0, total: books.length });
     setDedupScannedCount(0);
     try {
-      const ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
+      let ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
+      if (maintenanceTarget === 'ebook') {
+        const selection = loadLocalEbookSelection();
+        const library = await loadEbookLibrary(selection.folderUri || '');
+        ignoredPairs = Array.from(new Set([
+          ...ignoredPairs,
+          ...library.ignoredDuplicatePairs,
+        ]));
+        if (ignoredPairs.some((pair) => !library.ignoredDuplicatePairs.includes(pair))) {
+          await saveEbookLibrary(
+            selection.folderUri || '',
+            library.books,
+            library.blockedFiles,
+            ignoredPairs,
+          );
+        }
+      }
       const groups = await groupDuplicateBooksAsync(
         books,
         (percent, current, total) => {
@@ -1235,7 +1318,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const merged = Array.from(new Set([...existingLocal, ...scopedNewSignatures]));
         saveLocalIgnoredDuplicatePairs(merged);
 
-        if (maintenanceTarget === 'paper') {
+        if (maintenanceTarget === 'ebook') {
+          const selection = loadLocalEbookSelection();
+          const library = await loadEbookLibrary(selection.folderUri || '');
+          const mergedEbookPairs = Array.from(new Set([
+            ...library.ignoredDuplicatePairs,
+            ...newIgnoredSignatures,
+          ]));
+          await saveEbookLibrary(
+            selection.folderUri || '',
+            library.books,
+            library.blockedFiles,
+            mergedEbookPairs,
+          );
+        } else {
           setBatchDeleteProgress({ phase: 'syncing', completed: 0, total: 1 });
           try {
             const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
@@ -2141,13 +2237,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={handleStartNormalize}
-                      className={`flex-1 h-9 px-3 bg-[#8233ff] hover:bg-[#6f24e6] text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-3xs whitespace-nowrap min-w-0 ${
+                      disabled={isAutoNormalizing || isResettingAiStatus}
+                      className={`flex-1 h-9 px-3 bg-[#8233ff] hover:bg-[#6f24e6] disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-3xs whitespace-nowrap min-w-0 ${
                         pendingBooks.length === 0 ? 'opacity-65' : ''
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 shrink-0" />
                       <span>
-                        {pendingBooks.length > 0 && pendingBooks.length < totalBooks
+                        {isAutoNormalizing
+                          ? 'Đang chạy AI tự động...'
+                          : isResettingAiStatus
+                          ? 'Đang đặt lại...'
+                          : pendingBooks.length > 0 && pendingBooks.length < totalBooks
                           ? `Hiệu chỉnh thủ công (${pendingBooks.length})`
                           : 'Hiệu chỉnh thủ công'}
                       </span>
@@ -2157,14 +2258,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     onClick={handleResetAiStatus}
-                    disabled={isNormalizing || books.length === 0}
+                    disabled={isNormalizing || isAutoNormalizing || isResettingAiStatus || books.length === 0}
                     className={`${
                       !autoNormalize || isNormalizing ? 'px-2.5 shrink-0' : 'w-full'
                     } h-9 bg-purple-50 hover:bg-purple-100 disabled:opacity-40 text-[#653f96] border border-purple-200/60 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap`}
                     title="Đặt lại trạng thái để hiệu chỉnh lại từ đầu"
                   >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Làm lại</span>
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isResettingAiStatus ? 'animate-spin' : ''}`} />
+                    <span>{isResettingAiStatus ? 'Đang đặt lại...' : 'Làm lại'}</span>
                   </button>
                 </div>
               </div>

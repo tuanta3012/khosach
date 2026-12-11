@@ -15,7 +15,6 @@ import {
   UploadCloud,
   Smartphone,
   Languages,
-  Loader2,
 } from 'lucide-react';
 import { AuthUser } from '../types';
 
@@ -33,10 +32,9 @@ export interface NavbarProps {
   appMode?: 'offline' | 'online';
   isSyncingDrive?: boolean;
   isScanningEbooks?: boolean;
-  ebookScanProgress?: { scannedItems: number; ebookCount: number } | null;
   hasLinkedSpreadsheet?: boolean;
   spreadsheetInfo?: { id?: string; name?: string } | null;
-  pendingAiCount?: number;
+  pendingPaperAiCount?: number;
   onSwitchToCloud?: () => Promise<void>;
   onGoogleSignIn?: () => Promise<void>;
   onGoogleLogout?: () => Promise<void>;
@@ -54,10 +52,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   appMode = 'offline',
   isSyncingDrive = false,
   isScanningEbooks = false,
-  ebookScanProgress = null,
   hasLinkedSpreadsheet = true,
   spreadsheetInfo,
-  pendingAiCount = 0,
+  pendingPaperAiCount = 0,
   onSwitchToCloud,
   onGoogleSignIn,
   onGoogleLogout,
@@ -66,29 +63,35 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [isMigratingToCloud, setIsMigratingToCloud] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
 
-  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'success'>('idle');
+  type LibraryOperation = 'paper' | 'ebook' | 'both';
+  const activeOperation: LibraryOperation | null = isSyncingDrive && isScanningEbooks
+    ? 'both'
+    : isSyncingDrive
+      ? 'paper'
+      : isScanningEbooks
+        ? 'ebook'
+        : null;
+  const [completedOperation, setCompletedOperation] = useState<LibraryOperation | null>(null);
+  const previousOperationRef = useRef<LibraryOperation | null>(null);
 
   useEffect(() => {
-    if (isSyncingDrive) {
-      setSyncStatus('syncing');
-    } else {
-      setSyncStatus((prev) => {
-        if (prev === 'syncing') {
-          return 'success';
-        }
-        return prev;
-      });
+    if (activeOperation) {
+      previousOperationRef.current = activeOperation;
+      setCompletedOperation(null);
+    } else if (previousOperationRef.current) {
+      setCompletedOperation(previousOperationRef.current);
+      previousOperationRef.current = null;
     }
-  }, [isSyncingDrive]);
+  }, [activeOperation]);
 
   useEffect(() => {
-    if (syncStatus === 'success') {
+    if (completedOperation) {
       const timer = setTimeout(() => {
-        setSyncStatus('idle');
+        setCompletedOperation(null);
       }, 3000);
       return () => clearTimeout(timer);
     }
-  }, [syncStatus]);
+  }, [completedOperation]);
 
   // Close account menu when clicking outside
   useEffect(() => {
@@ -118,6 +121,35 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   const bookcaseName = spreadsheetInfo?.name || 'Kho Sách Online';
+  const statusLabel = activeOperation === 'both'
+    ? 'Đang cập nhật cả hai kho...'
+    : activeOperation === 'paper'
+      ? 'Đang đồng bộ kho sách giấy...'
+      : activeOperation === 'ebook'
+        ? 'Đang cập nhật kho ebook...'
+        : completedOperation === 'both'
+          ? 'Đã cập nhật cả hai kho'
+          : completedOperation === 'paper'
+            ? 'Đã đồng bộ kho sách giấy'
+            : completedOperation === 'ebook'
+              ? 'Đã cập nhật kho ebook'
+              : appMode === 'online'
+                ? hasLinkedSpreadsheet ? 'Đang trực tuyến' : 'Chưa liên kết dữ liệu'
+                : 'Lưu trên thiết bị';
+  const statusDotClass = activeOperation
+    ? 'bg-[#F59E0B] animate-ping'
+    : completedOperation || (appMode === 'online' && hasLinkedSpreadsheet)
+      ? 'bg-[#10B981] shadow-xs shadow-emerald-400/50'
+      : appMode === 'online'
+        ? 'bg-[#F59E0B] animate-pulse'
+        : 'bg-slate-300';
+  const statusTextClass = activeOperation
+    ? 'text-amber-100'
+    : appMode === 'online' && !hasLinkedSpreadsheet && !completedOperation
+      ? 'text-amber-100'
+      : appMode === 'offline' && !completedOperation
+        ? 'text-sky-200/80'
+        : 'text-sky-100';
 
   return (
     <>
@@ -137,85 +169,30 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <h1 className="text-xs sm:text-sm font-extrabold tracking-tight text-white leading-tight">
                     Kho Sách
                   </h1>
-                  {isScanningEbooks && (
-                    <span
-                      className="inline-flex items-center gap-1 rounded-full bg-sky-700/70 px-1.5 py-0.5 text-[9px] font-semibold text-sky-50"
-                      role="status"
-                      aria-live="polite"
-                      title={`Đang quét folder ebook${ebookScanProgress ? ` · đã đọc ${ebookScanProgress.scannedItems} mục, tìm thấy ${ebookScanProgress.ebookCount} ebook` : ''}`}
-                    >
-                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                      <span className="hidden sm:inline">
-                        Đang quét ebook{ebookScanProgress ? ` · ${ebookScanProgress.ebookCount}` : ''}
-                      </span>
-                    </span>
-                  )}
-
-                  {/* Badge chỉ số thay đổi lớn !X chờ duyệt */}
-                  {pendingAiCount > 0 && (
+                  {pendingPaperAiCount > 0 && (
                     <button
                       type="button"
                       onClick={onOpenSettingsModal}
-                      title={`${pendingAiCount} cuốn sách có thay đổi tên/tác giả đang chờ duyệt (Bấm để mở Cài đặt)`}
-                      className="px-1.5 py-0.2 text-[9.5px] font-black bg-[#F59E0B] hover:bg-amber-400 text-slate-950 rounded-full animate-bounce shadow-xs flex items-center gap-0.5 cursor-pointer"
+                      title={`${pendingPaperAiCount} cuốn sách giấy đang chờ duyệt đề xuất AI`}
+                      className="px-1.5 py-0.2 text-[9.5px] font-black bg-[#F59E0B] hover:bg-amber-400 text-slate-950 rounded-full shadow-xs flex items-center gap-0.5 cursor-pointer"
                     >
                       <Sparkles className="w-2.5 h-2.5" />
-                      !{pendingAiCount}
+                      !{pendingPaperAiCount}
                     </button>
                   )}
                 </div>
 
-                {/* Storage Mode Status Indicator */}
-                {appMode === 'online' ? (
-                  /* Trạng thái Online nhưng chưa liên kết file: Chấm vàng + Chữ "Chưa liên kết" */
-                  !hasLinkedSpreadsheet ? (
-                    <button
-                      type="button"
-                      onClick={onOpenModeModal}
-                      className="text-[9.5px] sm:text-xs text-amber-100 flex items-center gap-1 font-bold hover:text-white transition text-left"
-                      title="Chế độ trực tuyến nhưng chưa liên kết file dữ liệu"
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#F59E0B] shadow-xs shadow-amber-400/50 animate-pulse" />
-                      <span>Chưa liên kết dữ liệu</span>
-                    </button>
-                  ) : (
-                  /* Trạng thái Online: Chấm xanh ngọc + chữ "Online" tinh gọn */
-                  <button
-                    type="button"
-                    onClick={onOpenModeModal}
-                    className="text-[9.5px] sm:text-xs text-sky-100 flex items-center gap-1 font-bold hover:text-white transition text-left"
-                    title="Chế độ trực tuyến (Google Drive)"
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        syncStatus === 'syncing'
-                          ? 'bg-[#F59E0B] animate-ping'
-                          : syncStatus === 'success'
-                          ? 'bg-[#10B981] animate-pulse'
-                          : 'bg-[#10B981] shadow-xs shadow-emerald-400/50'
-                      }`}
-                    />
-                    <span>
-                      {syncStatus === 'syncing'
-                        ? 'Đang đồng bộ...'
-                        : syncStatus === 'success'
-                        ? 'Đồng bộ thành công'
-                        : 'Online'}
-                    </span>
-                  </button>
-                  )
-                ) : (
-                  /* Trạng thái Offline: Chấm xám + chữ "Offline" tinh gọn */
-                  <button
-                    type="button"
-                    onClick={onOpenModeModal}
-                    className="text-[9.5px] sm:text-xs text-sky-200/80 flex items-center gap-1 font-bold hover:text-white transition text-left"
-                    title="Chế độ ngoại tuyến (Bộ nhớ máy)"
-                  >
-                    <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-slate-300" />
-                    <span>Offline</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={onOpenModeModal}
+                  className={`min-w-0 max-w-full text-[9.5px] sm:text-xs flex items-center gap-1 font-bold hover:text-white transition text-left ${statusTextClass}`}
+                  title={statusLabel}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass}`} />
+                  <span className="truncate">{statusLabel}</span>
+                </button>
               </div>
             </div>
 

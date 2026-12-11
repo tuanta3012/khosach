@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
-import { deduplicateExactBooks } from '../utils/fuzzyMatcher';
+import { deduplicateExactBooks, getBookPairSignatures } from '../utils/fuzzyMatcher';
 import { groupDuplicateBooksAsync } from '../utils/fuzzyMatcher';
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
   getEpubMetadataSignature,
   isEpubMetadataComplete,
+  loadEbookLibrary,
   mergeScannedEbookFiles,
   reconcileEbookPairs,
+  saveEbookLibrary,
 } from './ebookLibraryService';
 
 function paper(overrides: Partial<BookRecord> = {}): BookRecord {
@@ -207,4 +209,55 @@ test('metadata writeback requires all six fields, including a cover result', () 
     summary: 'Đã tóm tắt',
     cover_url: 'NONE',
   })), true);
+});
+
+test('ebook duplicate exclusions persist in the library JSON and migrate old files', async () => {
+  const storageValues = new Map<string, string>();
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storageValues.get(key) ?? null,
+      setItem: (key: string, value: string) => storageValues.set(key, value),
+    },
+  });
+
+  try {
+    storageValues.set('ebook_library_web_v1', JSON.stringify({
+      schemaVersion: 3,
+      updatedAt: 1,
+      books: [ebook()],
+      blockedFiles: [],
+    }));
+    assert.deepEqual((await loadEbookLibrary('')).ignoredDuplicatePairs, []);
+
+    const firstDuplicate = ebook({ title: 'Repeated title', author: 'Same author' });
+    const secondDuplicate = ebook({
+      id: 'ebook-2',
+      title: 'Repeated title',
+      author: 'Same author',
+      filePath: 'Repeated title copy.epub',
+    });
+    const duplicateSignatures = getBookPairSignatures(firstDuplicate, secondDuplicate);
+    await saveEbookLibrary('', [firstDuplicate], [], duplicateSignatures);
+    await saveEbookLibrary('', [ebook({ title: 'Updated title' })]);
+
+    const savedLibrary = await loadEbookLibrary('');
+    assert.equal(savedLibrary.books[0].title, 'Updated title');
+    assert.deepEqual(savedLibrary.ignoredDuplicatePairs, duplicateSignatures);
+    assert.deepEqual(
+      await groupDuplicateBooksAsync(
+        [firstDuplicate, secondDuplicate],
+        undefined,
+        new Set(savedLibrary.ignoredDuplicatePairs),
+      ),
+      [],
+    );
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', originalDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
 });

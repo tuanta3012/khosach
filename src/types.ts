@@ -47,6 +47,7 @@ export interface EbookLibraryFile {
   updatedAt: number;
   books: EbookRecord[];
   blockedFiles: string[];
+  ignoredDuplicatePairs: string[];
 }
 
 export interface DraftBookItem {
