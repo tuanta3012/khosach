@@ -50,6 +50,14 @@ export interface ReaderTextUnit {
   positionAtOffset(offset: number): Promise<ReaderLocation>;
 }
 
+export interface ReaderAnchorPosition {
+  spineIndex: number;
+  href: string;
+  locator: string;
+  charOffset: number;
+  textLength: number;
+}
+
 export interface BookReaderEngine {
   open(source: ArrayBuffer, savedLocator: string | null): Promise<void>;
   destroy(): void;
@@ -59,6 +67,9 @@ export interface BookReaderEngine {
   goTo(locator: string): Promise<void>;
   goToProgress(progress: number): Promise<void>;
   syncTtsPosition?(locator: string, unitFraction?: number): Promise<void>;
+  getCurrentAnchorPosition?(): Promise<ReaderAnchorPosition | null>;
+  resolveSectionOffsetLocation?(spineIndex: number, charOffset: number): Promise<ReaderLocation | null>;
+  goToSectionOffset?(spineIndex: number, charOffset: number, smooth?: boolean): Promise<ReaderLocation | null>;
   setFontSize(size: number): void;
   setTheme(theme: ReaderTheme): void;
   getCurrentText(): Promise<string>;
@@ -1189,6 +1200,107 @@ class EpubReaderEngine implements BookReaderEngine {
     return this.contents;
   }
 
+  async getCurrentAnchorPosition(): Promise<ReaderAnchorPosition | null> {
+    const unit = await this.getCurrentTextUnit();
+    if (!unit) return null;
+    const prefix = 'epub:';
+    const spineIndex = unit.id.startsWith(prefix)
+      ? Number(unit.id.slice(prefix.length))
+      : -1;
+    if (!Number.isInteger(spineIndex) || spineIndex < 0) return null;
+    const section = this.book?.spine.get(spineIndex);
+    return {
+      spineIndex,
+      href: section?.href || '',
+      locator: unit.locator,
+      charOffset: unit.startOffset,
+      textLength: unit.text.length,
+    };
+  }
+
+  async resolveSectionOffsetLocation(
+    spineIndex: number,
+    charOffset: number,
+  ): Promise<ReaderLocation | null> {
+    const book = this.book;
+    if (!book || this.destroyed) return null;
+    const section = book.spine.get(spineIndex);
+    if (!section) return null;
+
+    const doc = await this.loadSectionDocument(spineIndex);
+    if (!doc) {
+      const progress = Math.min(1, Math.max(0, spineIndex / Math.max(1, this.spineCount)));
+      return {
+        locator: section.href || '',
+        progress,
+        resumeOffset: Math.max(0, charOffset),
+        locatorProgress: 0,
+      };
+    }
+
+    const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
+    const indexed = indexDocumentText(doc, partLabel);
+    const activeContents = this.contentRanges.get(spineIndex);
+    const cfiFromRange = activeContents?.document === doc
+      ? activeContents.cfiFromRange
+      : (textRange: Range) => section.cfiFromRange(textRange);
+
+    const safeOffset = Math.max(0, Math.min(indexed.text.length, Math.round(charOffset)));
+    const pointIndex = Math.min(Math.max(0, indexed.points.length - 1), safeOffset);
+    let point: TextPoint | null = indexed.points[pointIndex] || null;
+    for (let idx = pointIndex; !point && idx < indexed.points.length; idx += 1) {
+      point = indexed.points[idx] || null;
+    }
+    for (let idx = pointIndex; !point && idx >= 0; idx -= 1) {
+      point = indexed.points[idx] || null;
+    }
+
+    let locator = section.href || '';
+    if (point) {
+      try {
+        const range = doc.createRange();
+        range.setStart(point.node, point.offset);
+        range.collapse(true);
+        locator = cfiFromRange(range);
+      } catch {
+        locator = section.href || '';
+      }
+    }
+
+    let progress = (spineIndex + Math.min(1, safeOffset / Math.max(1, indexed.text.length))) /
+      Math.max(1, this.spineCount);
+    try {
+      if (locator.startsWith('epubcfi(') && this.book?.locations.length()) {
+        const percentage = this.book.locations.percentageFromCfi(locator);
+        if (Number.isFinite(percentage)) progress = percentage;
+      }
+    } catch {
+      // Keep fallback progress
+    }
+
+    return {
+      locator,
+      progress: Math.min(1, Math.max(0, progress)),
+      resumeOffset: safeOffset,
+      locatorProgress: Math.min(1, Math.max(0, safeOffset / Math.max(1, indexed.text.length))),
+    };
+  }
+
+  async goToSectionOffset(
+    spineIndex: number,
+    charOffset: number,
+    smooth = false,
+  ): Promise<ReaderLocation | null> {
+    const resolved = await this.resolveSectionOffsetLocation(spineIndex, charOffset);
+    if (!resolved || !resolved.locator) return null;
+    if (smooth) {
+      await this.syncTtsPosition(resolved.locator);
+    } else {
+      await this.goTo(resolved.locator);
+    }
+    return resolved;
+  }
+
   private resolveArchivePathForSection(href?: string): string {
     if (!href) return '';
     return normalizeEpubArchivePath(href, this.opfPath);
@@ -1989,7 +2101,12 @@ class EpubReaderEngine implements BookReaderEngine {
         } catch (error) {
           console.warn('[Reader] Không thể tính tiến độ CFI cho TTS:', error);
         }
-        return { locator, progress: Math.min(1, Math.max(0, progress)) };
+        return {
+          locator,
+          progress: Math.min(1, Math.max(0, progress)),
+          resumeOffset: offset,
+          locatorProgress: Math.min(1, Math.max(0, offset / Math.max(1, text.length))),
+        };
       },
     };
   }

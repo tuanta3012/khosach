@@ -1,0 +1,273 @@
+import { Capacitor } from '@capacitor/core';
+import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import { base64ToUint8Array, uint8ArrayToBase64 } from './audioPackager';
+
+const IDB_NAME = 'khosach-audiobook-packages';
+const IDB_VERSION = 1;
+const IDB_STORE = 'files';
+
+let idbPromise: Promise<IDBDatabase> | null = null;
+
+function openAudioBookDb(): Promise<IDBDatabase> {
+  if (idbPromise) return idbPromise;
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB không khả dụng trên thiết bị này.'));
+  }
+  idbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        const store = db.createObjectStore(IDB_STORE, { keyPath: 'storageKey' });
+        store.createIndex('byBookDir', 'bookDir', { unique: false });
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        idbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      idbPromise = null;
+      reject(req.error || new Error('Không thể mở kho lưu trữ AudioBook cục bộ.'));
+    };
+  });
+  return idbPromise;
+}
+
+interface StoredIdbRecord {
+  storageKey: string;
+  bookDir: string;
+  fileName: string;
+  encoding: 'utf8' | 'base64';
+  mimeType: string;
+  content: string;
+  updatedAt: number;
+}
+
+function makeIdbKey(folderUri: string | undefined, bookDir: string, fileName: string): string {
+  return `${folderUri || 'local'}::${bookDir}::${fileName}`;
+}
+
+function fnv1aHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/**
+ * Tạo tên thư mục an toàn cho AudioBook/<Tên_Sách_An_Toàn>/ trên hệ thống tệp & SAF Android.
+ */
+export function sanitizeAudioBookFolderName(bookTitle: string, bookIdentity?: string): string {
+  const raw = (bookTitle || '').trim();
+  const stripped = raw
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '');
+
+  const baseName = (stripped || 'AudioBook').slice(0, 56).replace(/[._]+$/g, '') || 'AudioBook';
+  const suffixSource = (bookIdentity || raw || 'book').trim();
+  const shortHash = fnv1aHash(suffixSource).padStart(5, '0').slice(0, 6);
+  return `${baseName}_${shortHash}`;
+}
+
+function shouldUseAndroidSaf(folderUri?: string): folderUri is string {
+  return Boolean(
+    folderUri &&
+    Capacitor.isNativePlatform() &&
+    Capacitor.getPlatform() === 'android',
+  );
+}
+
+export interface AudioBookStorageBackend {
+  readTextFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<string | null>;
+  writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void>;
+  readBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<{ blob: Blob; mimeType: string } | null>;
+  writeBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string, base64: string, mimeType: string): Promise<void>;
+  deletePackage(folderUri: string | undefined, bookDir: string): Promise<void>;
+}
+
+export class HybridAudioBookStorage implements AudioBookStorageBackend {
+  async readTextFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<string | null> {
+    if (shouldUseAndroidSaf(folderUri)) {
+      const res = await EbookFolderPicker.readAudioBookFile({
+        uri: folderUri,
+        bookDir,
+        fileName,
+        encoding: 'utf8',
+      });
+      return res.exists ? (res.content ?? '') : null;
+    }
+
+    const db = await openAudioBookDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(makeIdbKey(folderUri, bookDir, fileName));
+      req.onsuccess = () => {
+        const rec = req.result as StoredIdbRecord | undefined;
+        resolve(rec ? rec.content : null);
+      };
+      req.onerror = () => reject(req.error || new Error('Không đọc được tệp AudioBook.'));
+    });
+  }
+
+  async writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void> {
+    if (shouldUseAndroidSaf(folderUri)) {
+      await EbookFolderPicker.writeAudioBookFile({
+        uri: folderUri,
+        bookDir,
+        fileName,
+        content: text,
+        encoding: 'utf8',
+        mimeType: 'application/json',
+      });
+      return;
+    }
+
+    const db = await openAudioBookDb();
+    const record: StoredIdbRecord = {
+      storageKey: makeIdbKey(folderUri, bookDir, fileName),
+      bookDir: `${folderUri || 'local'}::${bookDir}`,
+      fileName,
+      encoding: 'utf8',
+      mimeType: 'application/json',
+      content: text,
+      updatedAt: Date.now(),
+    };
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Không thể lưu tệp AudioBook.'));
+    });
+  }
+
+  async readBinaryFile(
+    folderUri: string | undefined,
+    bookDir: string,
+    fileName: string,
+  ): Promise<{ blob: Blob; mimeType: string } | null> {
+    const inferredMime = fileName.endsWith('.m4a')
+      ? 'audio/mp4'
+      : fileName.endsWith('.mp3')
+        ? 'audio/mpeg'
+        : 'audio/wav';
+
+    if (shouldUseAndroidSaf(folderUri)) {
+      const res = await EbookFolderPicker.readAudioBookFile({
+        uri: folderUri,
+        bookDir,
+        fileName,
+        encoding: 'base64',
+      });
+      if (!res.exists || !res.content) return null;
+      const mimeType = res.mimeType || inferredMime;
+      const bytes = base64ToUint8Array(res.content);
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      return {
+        blob: new Blob([buffer], { type: mimeType }),
+        mimeType,
+      };
+    }
+
+    const db = await openAudioBookDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(makeIdbKey(folderUri, bookDir, fileName));
+      req.onsuccess = () => {
+        const rec = req.result as StoredIdbRecord | undefined;
+        if (!rec || !rec.content) {
+          resolve(null);
+          return;
+        }
+        const mimeType = rec.mimeType || inferredMime;
+        const bytes = rec.encoding === 'base64'
+          ? base64ToUint8Array(rec.content)
+          : new TextEncoder().encode(rec.content);
+        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        resolve({
+          blob: new Blob([buffer], { type: mimeType }),
+          mimeType,
+        });
+      };
+      req.onerror = () => reject(req.error || new Error('Không đọc được chunk audio cục bộ.'));
+    });
+  }
+
+  async writeBinaryFile(
+    folderUri: string | undefined,
+    bookDir: string,
+    fileName: string,
+    base64: string,
+    mimeType: string,
+  ): Promise<void> {
+    if (shouldUseAndroidSaf(folderUri)) {
+      await EbookFolderPicker.writeAudioBookFile({
+        uri: folderUri,
+        bookDir,
+        fileName,
+        content: base64,
+        encoding: 'base64',
+        mimeType,
+      });
+      return;
+    }
+
+    const db = await openAudioBookDb();
+    const record: StoredIdbRecord = {
+      storageKey: makeIdbKey(folderUri, bookDir, fileName),
+      bookDir: `${folderUri || 'local'}::${bookDir}`,
+      fileName,
+      encoding: 'base64',
+      mimeType,
+      content: base64,
+      updatedAt: Date.now(),
+    };
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Không thể lưu chunk audio cục bộ.'));
+    });
+  }
+
+  async deletePackage(folderUri: string | undefined, bookDir: string): Promise<void> {
+    if (shouldUseAndroidSaf(folderUri)) {
+      await EbookFolderPicker.deleteAudioBookPackage({
+        uri: folderUri,
+        bookDir,
+      });
+      return;
+    }
+
+    const db = await openAudioBookDb();
+    const prefixKey = `${folderUri || 'local'}::${bookDir}`;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      const index = store.index('byBookDir');
+      const req = index.getAllKeys(prefixKey);
+      req.onsuccess = () => {
+        for (const key of req.result) {
+          store.delete(key);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Không thể xóa gói AudioBook cục bộ.'));
+    });
+  }
+}
+
+export async function blobToRawBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  return uint8ArrayToBase64(new Uint8Array(buffer));
+}
+
+export const defaultAudioBookStorage = new HybridAudioBookStorage();

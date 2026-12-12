@@ -103,6 +103,10 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         String mimeType = call.getString("mimeType", "audio/wav");
         String title = call.getString("title", "Kho sách");
         String subtitle = call.getString("subtitle", "Đang phát");
+        Double startTimeSecObj = call.getDouble("startTimeSec", 0.0);
+        int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
+            ? (int) Math.round(startTimeSecObj * 1000.0)
+            : 0;
         if (base64Audio == null || base64Audio.isEmpty()) {
             call.reject("Thiếu dữ liệu âm thanh.");
             return;
@@ -127,7 +131,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 if (service == null) {
                     throw new IllegalStateException("Không thể khởi động trình phát nền.");
                 }
-                service.playFile(playbackId, tempFile.getAbsolutePath(), title, subtitle);
+                service.playFile(playbackId, tempFile.getAbsolutePath(), title, subtitle, startTimeMs);
 
                 JSObject result = new JSObject();
                 result.put("playbackId", playbackId);

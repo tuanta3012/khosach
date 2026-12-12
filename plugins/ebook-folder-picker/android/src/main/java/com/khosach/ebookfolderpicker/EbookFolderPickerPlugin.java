@@ -2,9 +2,14 @@ package com.khosach.ebookfolderpicker;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 import android.net.Uri;
 import android.database.Cursor;
 import android.provider.DocumentsContract;
+import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.documentfile.provider.DocumentFile;
 import com.getcapacitor.JSArray;
@@ -14,11 +19,15 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -58,6 +67,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService metadataWritebackExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService audioBookExecutor = Executors.newSingleThreadExecutor();
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
     private String lastScannedTreeUri;
     private Map<String, Uri> scannedEbookUrisByPath = Collections.emptyMap();
@@ -217,11 +227,465 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
         DocumentFile directory = parent.findFile(name);
         if (directory != null && directory.isDirectory()) return directory;
-        if (directory != null) throw new IllegalStateException("Backup tồn tại nhưng không phải là thư mục.");
+        if (directory != null) throw new IllegalStateException("'" + name + "' tồn tại nhưng không phải là thư mục.");
         if (!create) return null;
         directory = parent.createDirectory(name);
-        if (directory == null) throw new IllegalStateException("Không thể tạo thư mục Backup.");
+        if (directory == null) throw new IllegalStateException("Không thể tạo thư mục '" + name + "'.");
         return directory;
+    }
+
+    private static String validateAudioBookSegment(String raw, String label) {
+        if (raw == null) {
+            throw new IllegalArgumentException("Thiếu " + label + ".");
+        }
+        String trimmed = raw.trim();
+        if (
+            trimmed.isEmpty() ||
+            ".".equals(trimmed) ||
+            "..".equals(trimmed) ||
+            trimmed.contains("/") ||
+            trimmed.contains("\\")
+        ) {
+            throw new IllegalArgumentException(label + " không hợp lệ.");
+        }
+        return trimmed;
+    }
+
+    private void writeDocumentBytesAtomic(
+        DocumentFile directory,
+        String fileName,
+        String mimeType,
+        byte[] payload
+    ) throws Exception {
+        String tmpName = fileName + ".tmp";
+        String bakName = fileName + ".bak";
+        DocumentFile existing = directory.findFile(fileName);
+        DocumentFile oldTmp = directory.findFile(tmpName);
+        if (oldTmp != null && !oldTmp.delete()) {
+            throw new IllegalStateException("Không thể dọn tệp tạm cũ: " + tmpName);
+        }
+        DocumentFile temporary = directory.createFile(mimeType, tmpName);
+        if (temporary == null) {
+            throw new IllegalStateException("Không thể tạo tệp tạm: " + tmpName);
+        }
+        try (OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
+            if (output == null) {
+                throw new IllegalStateException("Không thể mở luồng ghi tệp tạm: " + tmpName);
+            }
+            output.write(payload);
+            output.flush();
+        }
+
+        DocumentFile oldBak = directory.findFile(bakName);
+        if (oldBak != null && !oldBak.delete()) {
+            temporary.delete();
+            throw new IllegalStateException("Không thể dọn bản sao lưu cũ: " + bakName);
+        }
+        if (existing != null && !existing.renameTo(bakName)) {
+            temporary.delete();
+            throw new IllegalStateException("Không thể sao lưu tệp hiện tại: " + fileName);
+        }
+        if (!temporary.renameTo(fileName)) {
+            DocumentFile bakFile = directory.findFile(bakName);
+            boolean restored = bakFile == null || bakFile.renameTo(fileName);
+            temporary.delete();
+            if (!restored) {
+                throw new IllegalStateException("Không thể thay thế tệp AudioBook; bản sao lưu nằm ở " + bakName);
+            }
+            throw new IllegalStateException("Không thể hoàn tất ghi tệp AudioBook: " + fileName);
+        }
+        DocumentFile bakFile = directory.findFile(bakName);
+        if (bakFile != null && !bakFile.delete()) {
+            android.util.Log.w("EbookFolderPicker", "Could not remove temporary AudioBook backup: " + bakName);
+        }
+    }
+
+    private static boolean deleteDocumentTree(DocumentFile node) {
+        if (node == null) return true;
+        if (node.isDirectory()) {
+            DocumentFile[] children = node.listFiles();
+            if (children != null) {
+                for (DocumentFile child : children) {
+                    if (!deleteDocumentTree(child)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return node.delete();
+    }
+
+    @PluginMethod
+    public void readAudioBookFile(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String rawBookDir = call.getString("bookDir");
+        String rawFileName = call.getString("fileName");
+        String encoding = call.getString("encoding", "utf8");
+        if (uriValue == null || uriValue.isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục gốc.");
+            return;
+        }
+
+        audioBookExecutor.execute(() -> {
+            try {
+                String bookDir = validateAudioBookSegment(rawBookDir, "tên thư mục AudioBook");
+                String fileName = validateAudioBookSegment(rawFileName, "tên tệp AudioBook");
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", false);
+                    DocumentFile bookFolder = audioRoot == null ? null : getOrCreateDirectory(audioRoot, bookDir, false);
+                    DocumentFile target = bookFolder == null ? null : bookFolder.findFile(fileName);
+                    JSObject response = new JSObject();
+                    if (target == null || !target.isFile()) {
+                        response.put("exists", false);
+                        call.resolve(response);
+                        return;
+                    }
+                    try (InputStream input = getContext().getContentResolver().openInputStream(target.getUri())) {
+                        if (input == null) {
+                            throw new IllegalStateException("Không thể đọc tệp AudioBook: " + fileName);
+                        }
+                        byte[] bytes = readAllBytes(input);
+                        response.put("exists", true);
+                        response.put("mimeType", target.getType() == null ? "" : target.getType());
+                        if ("base64".equalsIgnoreCase(encoding)) {
+                            response.put("content", Base64.encodeToString(bytes, Base64.NO_WRAP));
+                        } else {
+                            response.put("content", new String(bytes, StandardCharsets.UTF_8));
+                        }
+                        call.resolve(response);
+                    }
+                }
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể đọc dữ liệu AudioBook: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void writeAudioBookFile(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String rawBookDir = call.getString("bookDir");
+        String rawFileName = call.getString("fileName");
+        String content = call.getString("content");
+        String encoding = call.getString("encoding", "utf8");
+        String mimeType = call.getString("mimeType");
+        if (uriValue == null || uriValue.isEmpty() || content == null) {
+            call.reject("Thiếu thông tin thư mục hoặc nội dung AudioBook.");
+            return;
+        }
+
+        audioBookExecutor.execute(() -> {
+            try {
+                String bookDir = validateAudioBookSegment(rawBookDir, "tên thư mục AudioBook");
+                String fileName = validateAudioBookSegment(rawFileName, "tên tệp AudioBook");
+                byte[] payload = "base64".equalsIgnoreCase(encoding)
+                    ? Base64.decode(content, Base64.DEFAULT)
+                    : content.getBytes(StandardCharsets.UTF_8);
+                String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
+                    ? mimeType.trim()
+                    : (fileName.endsWith(".json")
+                        ? "application/json"
+                        : fileName.endsWith(".m4a")
+                            ? "audio/mp4"
+                            : "audio/wav");
+
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", true);
+                    DocumentFile bookFolder = getOrCreateDirectory(audioRoot, bookDir, true);
+                    writeDocumentBytesAtomic(bookFolder, fileName, resolvedMime, payload);
+                }
+
+                JSObject response = new JSObject();
+                response.put("written", true);
+                response.put("sizeBytes", payload.length);
+                call.resolve(response);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể lưu tệp AudioBook: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void deleteAudioBookPackage(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String rawBookDir = call.getString("bookDir");
+        if (uriValue == null || uriValue.isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục gốc.");
+            return;
+        }
+
+        audioBookExecutor.execute(() -> {
+            try {
+                String bookDir = validateAudioBookSegment(rawBookDir, "tên thư mục AudioBook");
+                boolean deleted = false;
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", false);
+                    DocumentFile bookFolder = audioRoot == null ? null : audioRoot.findFile(bookDir);
+                    if (bookFolder != null && bookFolder.exists()) {
+                        deleted = deleteDocumentTree(bookFolder);
+                        if (!deleted) {
+                            throw new IllegalStateException("Thiết bị lưu trữ không cho phép xóa thư mục AudioBook.");
+                        }
+                    }
+                }
+                JSObject response = new JSObject();
+                response.put("deleted", deleted);
+                call.resolve(response);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể xóa gói AudioBook: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void compressAudioToM4a(PluginCall call) {
+        String base64Audio = call.getString("base64");
+        Integer sampleRateObj = call.getInt("sampleRate", 24000);
+        Integer channelsObj = call.getInt("channels", 1);
+        Integer bitrateObj = call.getInt("bitrateKbps", 56);
+        int fallbackSampleRate = sampleRateObj != null ? sampleRateObj : 24000;
+        int fallbackChannels = channelsObj != null ? channelsObj : 1;
+        int bitrateKbps = Math.max(32, Math.min(128, bitrateObj != null ? bitrateObj : 56));
+        if (base64Audio == null || base64Audio.isEmpty()) {
+            JSObject result = new JSObject();
+            result.put("compressed", false);
+            result.put("reason", "empty-audio");
+            call.resolve(result);
+            return;
+        }
+
+        audioBookExecutor.execute(() -> {
+            File tempM4a = null;
+            MediaCodec encoder = null;
+            MediaMuxer muxer = null;
+            boolean muxerStarted = false;
+            try {
+                byte[] inputBytes = Base64.decode(base64Audio, Base64.DEFAULT);
+                int sampleRate = fallbackSampleRate > 0 ? fallbackSampleRate : 24000;
+                int channels = fallbackChannels > 0 ? fallbackChannels : 1;
+                int bitsPerSample = 16;
+                int pcmOffset = 0;
+                int pcmLength = inputBytes.length;
+
+                if (
+                    inputBytes.length >= 44 &&
+                    inputBytes[0] == 'R' && inputBytes[1] == 'I' && inputBytes[2] == 'F' && inputBytes[3] == 'F' &&
+                    inputBytes[8] == 'W' && inputBytes[9] == 'A' && inputBytes[10] == 'V' && inputBytes[11] == 'E'
+                ) {
+                    ByteBuffer headerBuf = ByteBuffer.wrap(inputBytes).order(ByteOrder.LITTLE_ENDIAN);
+                    int pos = 12;
+                    boolean foundData = false;
+                    while (pos + 8 <= inputBytes.length) {
+                        String chunkId = new String(inputBytes, pos, 4, StandardCharsets.US_ASCII);
+                        long chunkSize = headerBuf.getInt(pos + 4) & 0xFFFFFFFFL;
+                        if ("fmt ".equals(chunkId) && chunkSize >= 16 && pos + 8 + 16 <= inputBytes.length) {
+                            int audioFormat = headerBuf.getShort(pos + 8) & 0xFFFF;
+                            if (audioFormat != 1) {
+                                throw new IllegalStateException("unsupported-wav-format-" + audioFormat);
+                            }
+                            channels = Math.max(1, headerBuf.getShort(pos + 10) & 0xFFFF);
+                            sampleRate = Math.max(8000, headerBuf.getInt(pos + 12));
+                            bitsPerSample = Math.max(8, headerBuf.getShort(pos + 22) & 0xFFFF);
+                        } else if ("data".equals(chunkId)) {
+                            pcmOffset = pos + 8;
+                            pcmLength = (int) Math.min(chunkSize, Math.max(0, inputBytes.length - pcmOffset));
+                            foundData = true;
+                            break;
+                        }
+                        int paddedSize = (int) ((chunkSize + 1L) & ~1L);
+                        pos += 8 + Math.max(0, paddedSize);
+                    }
+                    if (!foundData) {
+                        pcmOffset = 44;
+                        pcmLength = Math.max(0, inputBytes.length - 44);
+                    }
+                }
+
+                if (bitsPerSample != 16 || pcmLength < 4) {
+                    throw new IllegalStateException("unsupported-pcm-geometry");
+                }
+
+                byte[] monoPcm;
+                if (channels == 1) {
+                    int alignedLen = pcmLength & ~1;
+                    monoPcm = Arrays.copyOfRange(inputBytes, pcmOffset, pcmOffset + alignedLen);
+                } else {
+                    int bytesPerFrame = channels * 2;
+                    int frameCount = pcmLength / bytesPerFrame;
+                    monoPcm = new byte[frameCount * 2];
+                    ByteBuffer src = ByteBuffer.wrap(inputBytes, pcmOffset, frameCount * bytesPerFrame)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                    ByteBuffer dst = ByteBuffer.wrap(monoPcm).order(ByteOrder.LITTLE_ENDIAN);
+                    for (int f = 0; f < frameCount; f++) {
+                        int sum = 0;
+                        for (int ch = 0; ch < channels; ch++) {
+                            sum += src.getShort();
+                        }
+                        dst.putShort((short) Math.max(-32768, Math.min(32767, sum / channels)));
+                    }
+                }
+
+                int totalSamples = monoPcm.length / 2;
+                int durationMs = (int) Math.round((totalSamples * 1000.0) / sampleRate);
+
+                tempM4a = File.createTempFile("khosach-aac-", ".m4a", getContext().getCacheDir());
+                MediaFormat format = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC,
+                    sampleRate,
+                    1
+                );
+                format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000);
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768);
+
+                encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                encoder.start();
+
+                muxer = new MediaMuxer(tempM4a.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                int trackIndex = -1;
+                MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+                int pcmCursor = 0;
+                long samplesFed = 0L;
+                long lastPtsUs = -1L;
+                boolean inputDone = false;
+                boolean outputDone = false;
+
+                long codecDeadlineMs = System.currentTimeMillis() + 15_000L;
+                while (!outputDone) {
+                    if (System.currentTimeMillis() > codecDeadlineMs) {
+                        throw new IllegalStateException("aac-encoder-timeout");
+                    }
+                    if (!inputDone) {
+                        int inputIndex = encoder.dequeueInputBuffer(10_000);
+                        if (inputIndex >= 0) {
+                            ByteBuffer inputBuffer = encoder.getInputBuffer(inputIndex);
+                            if (inputBuffer != null) {
+                                inputBuffer.clear();
+                                int remaining = monoPcm.length - pcmCursor;
+                                if (remaining <= 0) {
+                                    long ptsUs = (samplesFed * 1_000_000L) / sampleRate;
+                                    encoder.queueInputBuffer(
+                                        inputIndex,
+                                        0,
+                                        0,
+                                        ptsUs,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    );
+                                    inputDone = true;
+                                } else {
+                                    int chunkBytes = Math.min(inputBuffer.capacity(), remaining) & ~1;
+                                    if (chunkBytes <= 0) chunkBytes = Math.min(inputBuffer.capacity(), remaining);
+                                    inputBuffer.put(monoPcm, pcmCursor, chunkBytes);
+                                    long ptsUs = (samplesFed * 1_000_000L) / sampleRate;
+                                    pcmCursor += chunkBytes;
+                                    samplesFed += chunkBytes / 2;
+                                    encoder.queueInputBuffer(inputIndex, 0, chunkBytes, ptsUs, 0);
+                                }
+                            }
+                        }
+                    }
+
+                    int outputIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000);
+                    if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (muxerStarted) {
+                            throw new IllegalStateException("AAC encoder format changed twice");
+                        }
+                        MediaFormat newFormat = encoder.getOutputFormat();
+                        trackIndex = muxer.addTrack(newFormat);
+                        muxer.start();
+                        muxerStarted = true;
+                    } else if (outputIndex >= 0) {
+                        ByteBuffer encodedData = encoder.getOutputBuffer(outputIndex);
+                        if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            bufferInfo.size = 0;
+                        }
+                        if (encodedData != null && bufferInfo.size > 0) {
+                            if (!muxerStarted) {
+                                throw new IllegalStateException("Muxer started without AAC output format");
+                            }
+                            if (bufferInfo.presentationTimeUs <= lastPtsUs) {
+                                bufferInfo.presentationTimeUs = lastPtsUs + 1L;
+                            }
+                            lastPtsUs = bufferInfo.presentationTimeUs;
+                            encodedData.position(bufferInfo.offset);
+                            encodedData.limit(bufferInfo.offset + bufferInfo.size);
+                            muxer.writeSampleData(trackIndex, encodedData, bufferInfo);
+                        }
+                        encoder.releaseOutputBuffer(outputIndex, false);
+                        if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true;
+                        }
+                    }
+                }
+
+                muxer.stop();
+                muxerStarted = false;
+                byte[] m4aBytes;
+                try (FileInputStream fis = new FileInputStream(tempM4a)) {
+                    m4aBytes = readAllBytes(fis);
+                }
+
+                JSObject response = new JSObject();
+                response.put("compressed", true);
+                response.put("base64", Base64.encodeToString(m4aBytes, Base64.NO_WRAP));
+                response.put("mimeType", "audio/mp4");
+                response.put("extension", "m4a");
+                response.put("durationMs", durationMs);
+                response.put("sampleRate", sampleRate);
+                response.put("channels", 1);
+                response.put("bitrateKbps", bitrateKbps);
+                call.resolve(response);
+            } catch (Exception error) {
+                android.util.Log.w("EbookFolderPicker", "AAC compression fallback to WAV", error);
+                JSObject fallback = new JSObject();
+                fallback.put("compressed", false);
+                fallback.put("reason", error.getMessage() == null ? "aac-compress-failed" : error.getMessage());
+                call.resolve(fallback);
+            } finally {
+                if (encoder != null) {
+                    try {
+                        encoder.stop();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        encoder.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (muxer != null) {
+                    if (muxerStarted) {
+                        try {
+                            muxer.stop();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    try {
+                        muxer.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (tempM4a != null && tempM4a.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tempM4a.delete();
+                }
+            }
+        });
     }
 
     private static byte[] readAllBytes(InputStream input) throws java.io.IOException {
@@ -812,6 +1276,12 @@ public class EbookFolderPickerPlugin extends Plugin {
                                     ? name
                                     : current.relativePath + "/" + name;
                                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType)) {
+                                    if (
+                                        current.relativePath.isEmpty() &&
+                                        ("Backup".equalsIgnoreCase(name) || "AudioBook".equalsIgnoreCase(name))
+                                    ) {
+                                        continue;
+                                    }
                                     pendingDirectories.add(new DirectoryEntry(documentId, relativePath));
                                 } else if (isSupportedEbook(name)) {
                                     filePaths.add(folderName + "/" + relativePath);
@@ -1266,6 +1736,7 @@ public class EbookFolderPickerPlugin extends Plugin {
     protected void handleOnDestroy() {
         executor.shutdownNow();
         metadataWritebackExecutor.shutdownNow();
+        audioBookExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 

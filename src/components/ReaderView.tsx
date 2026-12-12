@@ -7,6 +7,9 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Download,
+  HardDriveDownload,
+  Headphones,
   List,
   LoaderCircle,
   Minus,
@@ -16,6 +19,7 @@ import {
   Play,
   RotateCcw,
   Sun,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react';
@@ -39,6 +43,7 @@ import {
 } from '../utils/readerProgressStorage';
 import { registerBackButtonHandler } from '../services/backButtonService';
 import {
+  READER_TTS_STYLE_PRESETS,
   READER_TTS_VOICES,
   blobToBase64,
   chunkReaderText,
@@ -48,6 +53,26 @@ import {
   type ReaderTtsSettings,
 } from '../services/readerTtsService';
 import type { ReaderTextChunk } from '../services/readerTextChunker';
+import { isAbortLikeError } from '../services/readerTtsCoordinator';
+import { sanitizeAudioBookFolderName } from '../services/audioBookStorage';
+import {
+  deleteAudioBookPackageData,
+  estimateRemainingDownloadMs,
+  formatEtaVietnamese,
+  getAudioBookAvailability,
+  inspectAudioBookPackage,
+  loadOrRebuildAudioBookScripts,
+  mapSpineOffsetToManifestChunk,
+  readOfflineAudioChunk,
+  runAudioBookDownload,
+  toAudioBookVoiceConfig,
+  voiceConfigToReaderTtsSettings,
+  type AudioBookAvailabilityStatus,
+  type AudioBookChunkEntry,
+  type AudioBookDownloadProgressSnapshot,
+  type AudioBookManifest,
+  type AudioBookVoiceConfig,
+} from '../services/audioBookService';
 import { log } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 
@@ -55,6 +80,7 @@ interface ReaderViewProps {
   title: string;
   filePath: string;
   folderUri?: string;
+  bookId?: string;
   onClose: () => void;
   onReaderOpened?: (openedAt: number) => Promise<void>;
 }
@@ -114,15 +140,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   title,
   filePath,
   folderUri,
+  bookId,
   onClose,
   onReaderOpened,
 }) => {
   const format = useMemo(() => getReaderFormat(filePath), [filePath]);
+  const safeTitle = title || filePath.split('/').pop() || 'Ebook';
+  const resolvedBookId = bookId || filePath;
+  const audioBookDir = useMemo(
+    () => (format === 'epub' ? sanitizeAudioBookFolderName(safeTitle, resolvedBookId) : ''),
+    [format, resolvedBookId, safeTitle],
+  );
   const fileKey = useMemo(() => JSON.stringify([folderUri || '', filePath]), [folderUri, filePath]);
   const contentRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<BookReaderEngine | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const epubBufferRef = useRef<ArrayBuffer | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const userSyncTimerRef = useRef<number | null>(null);
+  const programmaticNavDepthRef = useRef(0);
+  const programmaticNavUntilRef = useRef(0);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
   const progressRestoreRef = useRef<Promise<void> | null>(null);
@@ -136,10 +173,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const toggleTtsPlaybackRef = useRef<() => Promise<void>>(async () => undefined);
   const moveTtsChunkRef = useRef<(direction: -1 | 1) => Promise<void>>(async () => undefined);
   const cancelTtsSessionRef = useRef<(clearCursor: boolean, status: TtsPlayerStatus, message: string) => void>(() => undefined);
+  const syncAudioToReaderRef = useRef<() => Promise<void>>(async () => undefined);
   const ttsPositionRef = useRef<ReaderProgress['tts'] | null>(null);
   const ttsUnitsRef = useRef<PreparedReaderUnit[]>([]);
   const ttsCursorRef = useRef({ unitIndex: 0, chunkIndex: 0 });
   const ttsNavigationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const offlineManifestRef = useRef<AudioBookManifest | null>(null);
+  const offlineScriptsRef = useRef<string[] | null>(null);
+  const offlineChunkIndexRef = useRef(0);
+  const pendingStartTimeSecRef = useRef(0);
+  const downloadAbortRef = useRef<AbortController | null>(null);
   const prefetchedAudioRef = useRef<{
     key: string;
     promise: ReturnType<typeof generateReaderTtsAudio>;
@@ -174,7 +217,39 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
+  const [audioBookManifest, setAudioBookManifest] = useState<AudioBookManifest | null>(null);
+  const [audioBookAvailability, setAudioBookAvailability] = useState<AudioBookAvailabilityStatus>('none');
+  const [audioBookSheetOpen, setAudioBookSheetOpen] = useState(false);
+  const [audioBookDeleteConfirm, setAudioBookDeleteConfirm] = useState(false);
+  const [audioBookVoiceConfig, setAudioBookVoiceConfig] = useState<AudioBookVoiceConfig>(() =>
+    toAudioBookVoiceConfig(loadReaderTtsSettings()),
+  );
+  const [audioBookDownload, setAudioBookDownload] = useState<AudioBookDownloadProgressSnapshot>({
+    state: 'idle',
+    completedChunks: 0,
+    totalChunks: 0,
+    percent: 0,
+    avgChunkDurationMs: 0,
+    estimatedRemainingMs: null,
+    currentChunkIndex: 0,
+    message: '',
+    manifest: null,
+  });
   useKeepScreenAwake(true);
+
+  const isProgrammaticNavigationActive = () =>
+    programmaticNavDepthRef.current > 0 || Date.now() < programmaticNavUntilRef.current;
+
+  const runProgrammaticNavigation = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    programmaticNavDepthRef.current += 1;
+    programmaticNavUntilRef.current = Date.now() + 900;
+    try {
+      return await fn();
+    } finally {
+      programmaticNavDepthRef.current = Math.max(0, programmaticNavDepthRef.current - 1);
+      programmaticNavUntilRef.current = Date.now() + 550;
+    }
+  };
 
   const updateTtsPlayerState = (nextStatus: TtsPlayerStatus, message: string) => {
     const previousStatus = ttsPlayerStatusRef.current;
@@ -281,6 +356,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       scheduleProgressSave(nextLocation);
+      if (
+        !isProgrammaticNavigationActive() &&
+        !voicePreviewActiveRef.current &&
+        (ttsPlayerStatusRef.current === 'playing' ||
+          ttsPlayerStatusRef.current === 'loading' ||
+          (ttsPlayerStatusRef.current === 'paused' && ttsPositionRef.current !== null))
+      ) {
+        if (userSyncTimerRef.current !== null) window.clearTimeout(userSyncTimerRef.current);
+        userSyncTimerRef.current = window.setTimeout(() => {
+          userSyncTimerRef.current = null;
+          if (!isProgrammaticNavigationActive()) {
+            void syncAudioToReaderRef.current();
+          }
+        }, 420);
+      }
     };
 
     async function traceStage<T>(
@@ -397,6 +487,57 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           controller.abort();
         }
         if (cancelled) return;
+        epubBufferRef.current = format === 'epub' ? source : null;
+
+        if (format === 'epub' && audioBookDir) {
+          void inspectAudioBookPackage(folderUri, audioBookDir).then((inspection) => {
+            if (cancelled) return;
+            offlineManifestRef.current = inspection.manifest;
+            setAudioBookManifest(inspection.manifest);
+            setAudioBookAvailability(inspection.status);
+            if (inspection.manifest) {
+              setAudioBookVoiceConfig(inspection.manifest.voiceConfig);
+              const total = inspection.manifest.totalChunks;
+              const completed = inspection.manifest.completedChunks;
+              const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+              setAudioBookDownload({
+                state: inspection.status === 'complete'
+                  ? 'completed'
+                  : inspection.status === 'partial'
+                    ? 'paused'
+                    : 'idle',
+                completedChunks: completed,
+                totalChunks: total,
+                percent,
+                avgChunkDurationMs: inspection.manifest.avgChunkDurationMs,
+                estimatedRemainingMs: estimateRemainingDownloadMs(inspection.manifest),
+                currentChunkIndex: completed,
+                message: inspection.status === 'complete'
+                  ? `Đã tải sẵn ${total} đoạn AudioBook offline.`
+                  : inspection.status === 'partial'
+                    ? `Đã tải ${completed}/${total} đoạn. Có thể tiếp tục tải hoặc nghe ngay.`
+                    : '',
+                manifest: inspection.manifest,
+              });
+              if (inspection.status === 'complete') {
+                updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
+              }
+            } else {
+              offlineScriptsRef.current = null;
+              setAudioBookDownload({
+                state: 'idle',
+                completedChunks: 0,
+                totalChunks: 0,
+                percent: 0,
+                avgChunkDurationMs: 0,
+                estimatedRemainingMs: null,
+                currentChunkIndex: 0,
+                message: '',
+                manifest: null,
+              });
+            }
+          }).catch(() => undefined);
+        }
 
         updateLoadingStage('Đang khôi phục vị trí đọc…');
         const progressPromise = traceStage(
@@ -429,7 +570,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
             const currentEngine = engineRef.current;
             if (!currentEngine) return;
-            cancelTtsSession(true, 'idle', '');
+            const keepListeningSync =
+              ttsPlayerStatusRef.current === 'playing' ||
+              ttsPlayerStatusRef.current === 'loading';
+            if (!keepListeningSync) {
+              cancelTtsSession(true, 'idle', '');
+            }
             userInteractedRef.current = true;
             const restore = progressRestoreRef.current;
             void Promise.resolve(restore)
@@ -558,6 +704,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     return () => {
       cancelled = true;
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
+      epubBufferRef.current = null;
+      if (userSyncTimerRef.current !== null) {
+        window.clearTimeout(userSyncTimerRef.current);
+        userSyncTimerRef.current = null;
+      }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -583,7 +736,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           });
       }
     };
-  }, [fileKey, filePath, folderUri, format, onReaderOpened, retryIndex]);
+  }, [audioBookDir, fileKey, filePath, folderUri, format, onReaderOpened, retryIndex]);
 
   useEffect(() => {
     if (status !== 'ready') return;
@@ -621,7 +774,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       format,
       fromLocator: latestLocationRef.current?.locator || undefined,
     });
-    cancelTtsSession(true, 'idle', '');
+    const keepListeningSync =
+      ttsPlayerStatusRef.current === 'playing' ||
+      ttsPlayerStatusRef.current === 'loading';
+    if (!keepListeningSync) {
+      cancelTtsSession(true, 'idle', '');
+    }
     userInteractedRef.current = true;
     try {
       await progressRestoreRef.current?.catch(() => undefined);
@@ -808,11 +966,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!isCurrentPosition()) return;
       if (typeof document === 'undefined' || !document.hidden) {
         const engine = engineRef.current;
-        if (engine) await engine.goTo(chunk.locator);
+        if (engine) {
+          await runProgrammaticNavigation(() => engine.goTo(chunk.locator));
+        }
       }
     });
     ttsNavigationQueueRef.current = operation;
     await operation;
+  };
+
+  const syncOfflineChunkToEpub = async (
+    chunk: AudioBookChunkEntry,
+    charOffset: number,
+    smooth = false,
+  ) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    const resolved = !isHidden && engine.goToSectionOffset
+      ? await runProgrammaticNavigation(() => engine.goToSectionOffset!(chunk.spineIndex, charOffset, smooth))
+      : await engine.resolveSectionOffsetLocation?.(chunk.spineIndex, charOffset);
+    if (!resolved) return;
+
+    const tts = { locator: resolved.locator, offset: charOffset };
+    ttsPositionRef.current = tts;
+    latestLocationRef.current = resolved;
+    lastSyncedOffsetRef.current = charOffset;
+    setLocation(resolved);
+
+    const now = Date.now();
+    if (!smooth || now - lastProgressSaveAtRef.current >= 4500) {
+      lastProgressSaveAtRef.current = now;
+      void saveReaderProgress({
+        fileKey,
+        format,
+        locator: resolved.locator,
+        progress: resolved.progress,
+        updatedAt: now,
+        tts,
+      }).catch(() => undefined);
+    }
   };
 
   const syncLivePlaybackPosition = async (
@@ -820,14 +1013,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     duration: number,
     chunk?: PreparedReaderChunk,
     unit?: PreparedReaderUnit,
+    offlineChunk?: AudioBookChunkEntry,
   ) => {
-    if (!chunk || !unit || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
+    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
       return;
     }
     const now = Date.now();
     if (now - playbackProgressSyncAtRef.current < 1800) return;
 
     const fraction = Math.min(1, Math.max(0, currentTime / duration));
+    if (offlineChunk) {
+      const spokenOffset = Math.round(
+        offlineChunk.charStart + (offlineChunk.charEnd - offlineChunk.charStart) * fraction,
+      );
+      if (
+        lastSyncedOffsetRef.current >= 0 &&
+        Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 160 &&
+        fraction < 0.96
+      ) {
+        return;
+      }
+      playbackProgressSyncAtRef.current = now;
+      lastSyncedOffsetRef.current = spokenOffset;
+      await syncOfflineChunkToEpub(offlineChunk, spokenOffset, true);
+      return;
+    }
+
+    if (!chunk || !unit) {
+      return;
+    }
     const spokenOffset = Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
     if (
       lastSyncedOffsetRef.current >= 0 &&
@@ -849,7 +1063,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (typeof document === 'undefined' || !document.hidden) {
         const unitFraction = pos.locatorProgress ?? (spokenOffset / Math.max(1, unit.source.text.length));
-        void engineRef.current?.syncTtsPosition?.(pos.locator, unitFraction);
+        void runProgrammaticNavigation(async () => {
+          await engineRef.current?.syncTtsPosition?.(pos.locator, unitFraction);
+        });
       }
 
       if (now - lastProgressSaveAtRef.current >= 5000) {
@@ -875,6 +1091,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       subtitle?: string;
       chunk?: PreparedReaderChunk;
       unit?: PreparedReaderUnit;
+      offlineChunk?: AudioBookChunkEntry;
+      startTimeSec?: number;
     },
   ): Promise<void> => {
     if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
@@ -933,6 +1151,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   event.duration,
                   context?.chunk,
                   context?.unit,
+                  context?.offlineChunk,
                 );
               }),
               await BackgroundReaderAudio.addListener('playbackEnded', (event) => {
@@ -968,6 +1187,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               mimeType: audioBlob.type || 'audio/wav',
               title: bookTitle,
               subtitle,
+              ...(context?.startTimeSec && context.startTimeSec > 0.05
+                ? { startTimeSec: context.startTimeSec }
+                : {}),
             });
             activePlaybackId = started.playbackId;
             nativePlaybackIdRef.current = started.playbackId;
@@ -991,11 +1213,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         audio.removeEventListener('ended', handleEnded);
         audio.removeEventListener('error', handleError);
         audio.removeEventListener('timeupdate', handleTimeUpdate);
+        audio.removeEventListener('loadedmetadata', handleLoadedMetadata);
         signal.removeEventListener('abort', handleAbort);
         if (speechAudioRef.current === audio) speechAudioRef.current = null;
         if (speechAudioUrlRef.current === audioUrl) {
           URL.revokeObjectURL(audioUrl);
           speechAudioUrlRef.current = null;
+        }
+      };
+      const handleLoadedMetadata = () => {
+        if (context?.startTimeSec && context.startTimeSec > 0.05 && Number.isFinite(audio.duration)) {
+          audio.currentTime = Math.min(context.startTimeSec, Math.max(0, audio.duration - 0.3));
         }
       };
       const handleTimeUpdate = () => {
@@ -1004,6 +1232,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           audio.duration,
           context?.chunk,
           context?.unit,
+          context?.offlineChunk,
         );
       };
       const handleEnded = () => {
@@ -1026,6 +1255,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         cleanup();
         reject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
       };
+      audio.addEventListener('loadedmetadata', handleLoadedMetadata, { once: true });
       audio.addEventListener('timeupdate', handleTimeUpdate);
       audio.addEventListener('ended', handleEnded, { once: true });
       audio.addEventListener('error', handleError, { once: true });
@@ -1044,6 +1274,107 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         reject(error);
       });
     });
+  };
+
+  const runOfflineManifestPlaylist = async (controller: AbortController) => {
+    const bookTitle = safeTitle;
+    try {
+      while (!controller.signal.aborted) {
+        const manifest = offlineManifestRef.current;
+        const index = offlineChunkIndexRef.current;
+        const chunk = manifest?.chunks[index];
+        if (!manifest || !chunk) {
+          if (isNativeBackgroundAudio) {
+            void BackgroundReaderAudio.stopSession().catch(() => undefined);
+          }
+          updateTtsPlayerState('finished', 'Đã nghe hết nội dung AudioBook.');
+          return;
+        }
+
+        const label = `Đoạn ${chunk.index + 1}/${manifest.totalChunks}${chunk.chapterTitle ? ` · ${chunk.chapterTitle}` : ''}`;
+        setTtsChunkLabel(label);
+
+        const startSec = pendingStartTimeSecRef.current;
+        pendingStartTimeSecRef.current = 0;
+        const syncOffset = startSec > 0 && chunk.durationMs > 0
+          ? Math.round(chunk.charStart + (chunk.charEnd - chunk.charStart) * Math.min(0.95, (startSec * 1000) / chunk.durationMs))
+          : chunk.charStart;
+
+        updateTtsPlayerState('loading', chunk.status === 'done' ? 'Đang nạp đoạn offline…' : 'Đang tạo âm thanh đoạn chưa tải…');
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.updateMetadata({
+            title: bookTitle,
+            subtitle: `${label} · ${chunk.status === 'done' ? 'Offline' : 'Đang tải…'}`,
+            state: 'loading',
+          }).catch(() => undefined);
+        }
+
+        await syncOfflineChunkToEpub(chunk, syncOffset, false);
+        if (controller.signal.aborted) return;
+
+        let audioBlob: Blob | null = null;
+        let isOfflineSource = false;
+
+        if (chunk.status === 'done' && chunk.filePath) {
+          const offlineFile = await readOfflineAudioChunk(folderUri, manifest, chunk.index);
+          if (offlineFile) {
+            audioBlob = offlineFile.blob;
+            isOfflineSource = true;
+          }
+        }
+
+        if (!audioBlob) {
+          let scripts = offlineScriptsRef.current;
+          if (!scripts || scripts.length !== manifest.chunks.length) {
+            scripts = await loadOrRebuildAudioBookScripts({
+              folderUri,
+              bookDir: manifest.bookDir,
+              manifest,
+              epubBuffer: epubBufferRef.current,
+            });
+            offlineScriptsRef.current = scripts;
+          }
+          const chunkText = (scripts[chunk.index] || '').trim();
+          if (!chunkText) {
+            offlineChunkIndexRef.current = index + 1;
+            continue;
+          }
+          const synthSettings = voiceConfigToReaderTtsSettings(manifest.voiceConfig, ttsSettings);
+          const synthResult = await generateReaderTtsAudio(chunkText, synthSettings, controller.signal);
+          audioBlob = synthResult.blob;
+        }
+
+        if (controller.signal.aborted) return;
+        updateTtsPlayerState(
+          'playing',
+          isOfflineSource ? 'Đang phát AudioBook offline.' : 'Đang phát (đoạn chưa tải dùng TTS trực tuyến).',
+        );
+
+        await playReaderAudio(audioBlob, controller.signal, {
+          subtitle: label,
+          offlineChunk: chunk,
+          startTimeSec: startSec,
+        });
+        if (controller.signal.aborted) return;
+        offlineChunkIndexRef.current = index + 1;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const message = error instanceof Error ? error.message : 'Không thể phát AudioBook offline.';
+        console.error('[AudioBook] Lỗi phát playlist offline:', error);
+        if (isNativeBackgroundAudio) {
+          void BackgroundReaderAudio.stopSession().catch(() => undefined);
+        }
+        updateTtsPlayerState('error', message);
+      }
+    } finally {
+      if (speechAbortRef.current === controller) {
+        speechAbortRef.current = null;
+        if (controller.signal.aborted) {
+          clearTtsAudio();
+        }
+      }
+    }
   };
 
   const runTtsPlaylist = async (controller: AbortController) => {
@@ -1147,12 +1478,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
-  const startReadingAloud = async () => {
+  const startReadingAloud = async (options?: { forceUseManifestFromCurrentPosition?: boolean }) => {
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
     if (ttsPlayerStatusRef.current === 'finished') {
       ttsUnitsRef.current = [];
       ttsPositionRef.current = null;
       ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+      offlineChunkIndexRef.current = 0;
+      pendingStartTimeSecRef.current = 0;
       setTtsChunkLabel('');
     }
     log.tts('player.play.request', {
@@ -1171,6 +1504,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }).catch(() => undefined);
     }
     try {
+      const manifest = offlineManifestRef.current;
+      if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+        const anchor = await engineRef.current?.getCurrentAnchorPosition?.();
+        if (controller.signal.aborted) return;
+        if (anchor && (options?.forceUseManifestFromCurrentPosition || ttsPlayerStatusRef.current !== 'paused' || !ttsPositionRef.current)) {
+          const mapped = mapSpineOffsetToManifestChunk(manifest, anchor.spineIndex, anchor.charOffset);
+          if (mapped) {
+            offlineChunkIndexRef.current = mapped.chunk.index;
+            pendingStartTimeSecRef.current =
+              mapped.chunk.status === 'done' && mapped.chunk.durationMs > 2500 && mapped.intraChunkFraction > 0.04
+                ? (mapped.chunk.durationMs / 1000) * mapped.intraChunkFraction
+                : 0;
+          }
+        }
+        void runOfflineManifestPlaylist(controller);
+        return;
+      }
+
       if (!ttsUnitsRef.current.length) {
         const engine = engineRef.current;
         const source = await engine?.getCurrentTextUnit();
@@ -1207,6 +1558,68 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     }
   };
+
+  const syncAudioToReaderPosition = async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const statusNow = ttsPlayerStatusRef.current;
+    const wasPlaying = statusNow === 'playing' || statusNow === 'loading';
+    if (!wasPlaying && !(statusNow === 'paused' && ttsPositionRef.current !== null)) return;
+
+    const manifest = offlineManifestRef.current;
+    if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+      const anchor = await engine.getCurrentAnchorPosition?.();
+      if (!anchor) return;
+      const mapped = mapSpineOffsetToManifestChunk(manifest, anchor.spineIndex, anchor.charOffset);
+      if (!mapped) return;
+
+      const currentIdx = offlineChunkIndexRef.current;
+      const nearSameOffset =
+        mapped.chunk.index === currentIdx &&
+        lastSyncedOffsetRef.current >= 0 &&
+        Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 220;
+      if (nearSameOffset) return;
+
+      offlineChunkIndexRef.current = mapped.chunk.index;
+      pendingStartTimeSecRef.current =
+        mapped.chunk.status === 'done' && mapped.chunk.durationMs > 2500 && mapped.intraChunkFraction > 0.04
+          ? (mapped.chunk.durationMs / 1000) * mapped.intraChunkFraction
+          : 0;
+      ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
+      lastSyncedOffsetRef.current = anchor.charOffset;
+      setTtsChunkLabel(
+        `Đoạn ${mapped.chunk.index + 1}/${manifest.totalChunks}${mapped.chunk.chapterTitle ? ` · ${mapped.chunk.chapterTitle}` : ''}`,
+      );
+
+      if (wasPlaying) {
+        speechAbortRef.current?.abort();
+        speechAbortRef.current = null;
+        clearTtsAudio();
+        const controller = new AbortController();
+        speechAbortRef.current = controller;
+        void runOfflineManifestPlaylist(controller);
+      }
+      return;
+    }
+
+    if (!wasPlaying) {
+      ttsUnitsRef.current = [];
+      ttsPositionRef.current = null;
+      return;
+    }
+
+    speechAbortRef.current?.abort();
+    speechAbortRef.current = null;
+    clearTtsAudio();
+    prefetchedAudioRef.current = null;
+    ttsUnitsRef.current = [];
+    ttsPositionRef.current = null;
+    ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+    updateTtsPlayerState('idle', 'Đang đồng bộ vị trí nghe mới…');
+    await startReadingAloud();
+  };
+
+  syncAudioToReaderRef.current = syncAudioToReaderPosition;
 
   const toggleTtsPlayback = async () => {
     if (ttsPlayerStatusRef.current === 'playing') {
@@ -1271,6 +1684,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       void BackgroundReaderAudio.pauseAudio().catch(() => undefined);
     }
     try {
+      const manifest = offlineManifestRef.current;
+      if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+        const nextIndex = offlineChunkIndexRef.current + direction;
+        if (nextIndex < 0 || nextIndex >= manifest.totalChunks) {
+          updateTtsPlayerState('paused', direction < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
+          return;
+        }
+        const targetChunk = manifest.chunks[nextIndex];
+        offlineChunkIndexRef.current = nextIndex;
+        pendingStartTimeSecRef.current = 0;
+        await syncOfflineChunkToEpub(targetChunk, targetChunk.charStart, false);
+        setTtsChunkLabel(
+          `Đoạn ${targetChunk.index + 1}/${manifest.totalChunks}${targetChunk.chapterTitle ? ` · ${targetChunk.chapterTitle}` : ''}`,
+        );
+        updateTtsPlayerState('paused', direction < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
+        if (wasPlaying) {
+          const controller = new AbortController();
+          speechAbortRef.current = controller;
+          void runOfflineManifestPlaylist(controller);
+        }
+        return;
+      }
+
       if (!ttsUnitsRef.current.length) {
         const source = await engineRef.current?.getCurrentTextUnit();
         if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
@@ -1383,6 +1819,113 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     stopVoicePreview('Đã dừng nghe thử.');
     setTtsSettingsOpen(false);
   };
+
+  const startAudioBookDownload = async (voiceOverride?: AudioBookVoiceConfig) => {
+    if (format !== 'epub' || !audioBookDir) return;
+    if (downloadAbortRef.current && !downloadAbortRef.current.signal.aborted) return;
+
+    const chosenVoiceConfig = voiceOverride || audioBookVoiceConfig;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    setAudioBookDeleteConfirm(false);
+
+    try {
+      const finalManifest = await runAudioBookDownload({
+        folderUri,
+        bookId: resolvedBookId,
+        bookTitle: safeTitle,
+        sourceFilePath: filePath,
+        bookDir: audioBookDir,
+        epubBuffer: epubBufferRef.current,
+        voiceConfig: chosenVoiceConfig,
+        existingManifest: offlineManifestRef.current,
+        signal: controller.signal,
+        onProgress: (snapshot) => {
+          setAudioBookDownload(snapshot);
+          if (snapshot.manifest) {
+            offlineManifestRef.current = snapshot.manifest;
+            setAudioBookManifest(snapshot.manifest);
+            setAudioBookAvailability(getAudioBookAvailability(snapshot.manifest));
+          }
+        },
+      });
+      offlineManifestRef.current = finalManifest;
+      setAudioBookManifest(finalManifest);
+      setAudioBookAvailability(getAudioBookAvailability(finalManifest));
+    } catch (error) {
+      if (!controller.signal.aborted && !isAbortLikeError(error)) {
+        const msg = error instanceof Error ? error.message : 'Tải AudioBook offline tạm gián đoạn.';
+        setAudioBookDownload((prev) => ({
+          ...prev,
+          state: 'error',
+          message: `${msg} Các đoạn đã tải vẫn được giữ an toàn để tiếp tục sau.`,
+        }));
+      }
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
+    }
+  };
+
+  const pauseAudioBookDownload = () => {
+    downloadAbortRef.current?.abort();
+  };
+
+  const handleDeleteAudioBook = async () => {
+    if (!audioBookDir) return;
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
+      cancelTtsSession(false, 'paused', 'Đã tạm dừng để xóa gói offline.');
+    }
+    try {
+      await deleteAudioBookPackageData(folderUri, audioBookDir);
+      offlineManifestRef.current = null;
+      offlineScriptsRef.current = null;
+      offlineChunkIndexRef.current = 0;
+      pendingStartTimeSecRef.current = 0;
+      setAudioBookManifest(null);
+      setAudioBookAvailability('none');
+      setAudioBookDeleteConfirm(false);
+      setAudioBookDownload({
+        state: 'idle',
+        completedChunks: 0,
+        totalChunks: 0,
+        percent: 0,
+        avgChunkDurationMs: 0,
+        estimatedRemainingMs: null,
+        currentChunkIndex: 0,
+        message: 'Đã xóa gói AudioBook offline.',
+        manifest: null,
+      });
+      updateTtsPlayerState('idle', 'Đã xóa gói offline; phát lại bằng TTS trực tuyến.');
+    } catch (error) {
+      setAudioBookDownload((prev) => ({
+        ...prev,
+        state: 'error',
+        message: error instanceof Error ? error.message : 'Không thể xóa gói AudioBook.',
+      }));
+    }
+  };
+
+  const openAudioBookSheet = () => {
+    setAudioBookDeleteConfirm(false);
+    if (!offlineManifestRef.current) {
+      setAudioBookVoiceConfig(toAudioBookVoiceConfig(ttsSettings));
+    } else {
+      setAudioBookVoiceConfig(offlineManifestRef.current.voiceConfig);
+    }
+    setAudioBookSheetOpen(true);
+  };
+
+  useEffect(() => {
+    if (!audioBookSheetOpen) return;
+    return registerBackButtonHandler(() => {
+      setAudioBookSheetOpen(false);
+      return true;
+    });
+  }, [audioBookSheetOpen]);
 
   useEffect(() => {
     if (!ttsSettingsOpen) return;
@@ -1531,6 +2074,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isNativeBackgroundAudio]);
 
   const handleCloseReader = () => {
+    downloadAbortRef.current?.abort();
     cancelTtsSession(false, 'idle', '');
     onClose();
   };
@@ -1539,7 +2083,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const progressLabel = format === 'pdf' && location.total
     ? `${location.current || 1} / ${location.total}`
     : `${Math.round(location.progress * 100)}%`;
-  const safeTitle = title || filePath.split('/').pop() || 'Ebook';
+  const isDownloadingAudioBook =
+    audioBookDownload.state === 'downloading' || audioBookDownload.state === 'preparing';
+  const etaLabel = formatEtaVietnamese(audioBookDownload.estimatedRemainingMs);
 
   return (
     <section
@@ -1723,13 +2269,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               className="z-10 shrink-0 border-t border-slate-200 bg-white px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)]"
               style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
             >
-              <div className="mb-2 flex items-center gap-2 rounded-xl bg-slate-50 px-2 py-1.5">
+              {format === 'epub' && isDownloadingAudioBook && !audioBookSheetOpen && (
+                <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50/80 px-2.5 py-2">
+                  <button
+                    type="button"
+                    onClick={openAudioBookSheet}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-sky-900">
+                      <span className="truncate">
+                        Đang tải AudioBook · {audioBookDownload.completedChunks}/{audioBookDownload.totalChunks} ({audioBookDownload.percent}%)
+                      </span>
+                      <span className="shrink-0 font-semibold text-sky-700">
+                        {etaLabel || 'Đang ước lượng…'}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-sky-200">
+                      <div
+                        className="h-full rounded-full bg-sky-600 transition-all duration-300"
+                        style={{ width: `${audioBookDownload.percent}%` }}
+                      />
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={pauseAudioBookDownload}
+                    aria-label="Tạm dừng tải sách nói"
+                    className="flex h-9 shrink-0 items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-bold text-sky-700 hover:bg-sky-50"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    <span>Dừng</span>
+                  </button>
+                </div>
+              )}
+              <div className="mb-2 flex items-center gap-1.5 rounded-xl bg-slate-50 px-2 py-1.5">
                 <button
                   type="button"
                   onClick={() => void moveTtsChunk(-1)}
                   aria-label="Đoạn nghe trước"
                   disabled={status !== 'ready'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
                 >
                   <ChevronLeft className="h-5 w-5" />
                 </button>
@@ -1748,7 +2327,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </button>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-bold text-slate-800">
-                    {ttsChunkLabel || 'Đọc sách thành tiếng'}
+                    {ttsChunkLabel || (audioBookAvailability === 'complete' ? 'Nghe AudioBook Offline' : 'Đọc sách thành tiếng')}
                   </p>
                   <p
                     role="status"
@@ -1756,7 +2335,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       ttsPlayerStatus === 'error' ? 'text-rose-600' : 'text-slate-500'
                     }`}
                   >
-                    {ttsPlayerMessage || 'Bắt đầu từ vị trí sách đang mở'}
+                    {ttsPlayerMessage || (
+                      audioBookAvailability === 'complete'
+                        ? 'Đã tải đủ · phát không cần mạng'
+                        : audioBookAvailability === 'partial'
+                          ? `Đã tải ${audioBookManifest?.completedChunks || 0}/${audioBookManifest?.totalChunks || 0} đoạn · sẵn sàng phát`
+                          : 'Bắt đầu từ vị trí sách đang mở'
+                    )}
                   </p>
                 </div>
                 <button
@@ -1764,10 +2349,55 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={() => void moveTtsChunk(1)}
                   aria-label="Đoạn nghe sau"
                   disabled={status !== 'ready'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
                 >
                   <ChevronRight className="h-5 w-5" />
                 </button>
+                {format === 'epub' && (
+                  <button
+                    type="button"
+                    onClick={openAudioBookSheet}
+                    disabled={status !== 'ready'}
+                    aria-label={
+                      audioBookAvailability === 'complete'
+                        ? 'Đã tải AudioBook Offline'
+                        : audioBookAvailability === 'partial'
+                          ? 'Tiếp tục tải sách nói'
+                          : 'Tải sách nói offline'
+                    }
+                    className={`flex h-10 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition disabled:opacity-40 ${
+                      audioBookAvailability === 'complete'
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                        : isDownloadingAudioBook
+                          ? 'border-sky-300 bg-sky-100 text-sky-800'
+                          : audioBookAvailability === 'partial'
+                            ? 'border-amber-300 bg-amber-50 text-amber-800'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {isDownloadingAudioBook ? (
+                      <>
+                        <LoaderCircle className="h-4 w-4 animate-spin" />
+                        <span>{audioBookDownload.percent}%</span>
+                      </>
+                    ) : audioBookAvailability === 'complete' ? (
+                      <>
+                        <Headphones className="h-4 w-4" />
+                        <span>Offline</span>
+                      </>
+                    ) : audioBookAvailability === 'partial' ? (
+                      <>
+                        <HardDriveDownload className="h-4 w-4" />
+                        <span>Tiếp {audioBookDownload.percent}%</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-4 w-4" />
+                        <span className="hidden xs:inline sm:inline">Tải Audio</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -2108,6 +2738,336 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <Check className="h-4 w-4" />
                     <span>Lưu / Xong</span>
                   </button>
+                </div>
+              </footer>
+            </section>
+          </div>
+        );
+      })()}
+      {audioBookSheetOpen && (() => {
+        const sheetPalette = theme === 'dark'
+          ? {
+              panel: 'bg-slate-900 text-slate-100 border-slate-700',
+              surface: 'bg-slate-900',
+              raised: 'bg-slate-800 border-slate-700',
+              muted: 'text-slate-400',
+              text: 'text-slate-100',
+            }
+          : theme === 'sepia'
+            ? {
+                panel: 'bg-[#f4ecd8] text-[#433422] border-[#d2c2a3]',
+                surface: 'bg-[#f4ecd8]',
+                raised: 'bg-[#fbf6e9] border-[#d2c2a3]',
+                muted: 'text-[#79694f]',
+                text: 'text-[#433422]',
+              }
+            : {
+                panel: 'bg-white text-slate-900 border-slate-200',
+                surface: 'bg-white',
+                raised: 'bg-slate-50 border-slate-200',
+                muted: 'text-slate-500',
+                text: 'text-slate-900',
+              };
+        const activeManifest = audioBookManifest;
+        const canEditVoiceBeforeDownload =
+          audioBookAvailability === 'none' && !isDownloadingAudioBook;
+        const displayVoiceConfig = activeManifest?.voiceConfig || audioBookVoiceConfig;
+        const narratorObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.narratorVoice);
+        const charObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.characterVoice);
+        const singleObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.singleVoice);
+        const styleObj = READER_TTS_STYLE_PRESETS.find((s) => s.id === displayVoiceConfig.stylePreset) || READER_TTS_STYLE_PRESETS[0];
+
+        return (
+          <div
+            className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
+            onClick={() => setAudioBookSheetOpen(false)}
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="audiobook-sheet-title"
+              onClick={(event) => event.stopPropagation()}
+              className={`flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border shadow-2xl sm:rounded-2xl ${sheetPalette.panel}`}
+              style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+            >
+              <header className="flex shrink-0 items-center justify-between gap-3 bg-[#0284C7] px-4 py-3 text-white">
+                <div className="min-w-0">
+                  <h2 id="audiobook-sheet-title" className="truncate text-sm font-extrabold">
+                    Tải AudioBook Offline
+                  </h2>
+                  <p className="truncate text-[11px] text-sky-100">{safeTitle}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAudioBookSheetOpen(false)}
+                  aria-label="Đóng bảng tải AudioBook"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sky-100 hover:bg-sky-600"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </header>
+
+              <div className={`min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5 ${sheetPalette.surface}`}>
+                <div className={`rounded-xl border p-3 ${sheetPalette.raised}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold">Thư mục lưu trữ</span>
+                    <span className={`text-[11px] font-semibold ${sheetPalette.muted}`}>
+                      {activeManifest?.audioFormat?.container === 'm4a' ? 'AAC .m4a · Mono' : 'Audio Mono'}
+                    </span>
+                  </div>
+                  <p className={`mt-1 break-all font-mono text-[11px] ${sheetPalette.muted}`}>
+                    AudioBook/{audioBookDir}/
+                  </p>
+                </div>
+
+                {canEditVoiceBeforeDownload ? (
+                  <div className={`space-y-3 rounded-xl border p-3 ${sheetPalette.raised}`}>
+                    <div>
+                      <p className="text-xs font-bold">Chọn giọng đọc cố định cho toàn bộ sách</p>
+                      <p className={`mt-0.5 text-[11px] ${sheetPalette.muted}`}>
+                        Cấu hình được lưu vào manifest.json để đồng nhất từ đầu đến cuối sách.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {([
+                        { value: 'single' as const, label: 'Độc thoại' },
+                        { value: 'dialogue' as const, label: 'Hội thoại' },
+                      ]).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setAudioBookVoiceConfig((prev) => ({ ...prev, mode: opt.value }))}
+                          className={`min-h-11 rounded-lg border px-2 text-xs font-bold transition ${
+                            audioBookVoiceConfig.mode === opt.value
+                              ? 'border-[#0284C7] bg-[#0284C7] text-white'
+                              : `${sheetPalette.raised} ${sheetPalette.muted}`
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {audioBookVoiceConfig.mode === 'single' ? (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-bold">Giọng đọc miền Bắc</label>
+                        <select
+                          value={audioBookVoiceConfig.singleVoice}
+                          onChange={(event) => setAudioBookVoiceConfig((prev) => ({
+                            ...prev,
+                            singleVoice: event.target.value,
+                            narratorVoice: event.target.value,
+                          }))}
+                          className={`min-h-11 w-full rounded-lg border px-3 text-xs font-semibold ${sheetPalette.panel}`}
+                        >
+                          {READER_TTS_VOICES.map((voice) => (
+                            <option key={voice.id} value={voice.id}>
+                              {voice.name} ({voice.gender === 'male' ? 'Nam' : 'Nữ'}) · {voice.bestFor}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold">Người dẫn chuyện</label>
+                          <select
+                            value={audioBookVoiceConfig.narratorVoice}
+                            onChange={(event) => setAudioBookVoiceConfig((prev) => ({
+                              ...prev,
+                              narratorVoice: event.target.value,
+                            }))}
+                            className={`min-h-11 w-full rounded-lg border px-2.5 text-xs font-semibold ${sheetPalette.panel}`}
+                          >
+                            {READER_TTS_VOICES.map((voice) => (
+                              <option key={voice.id} value={voice.id}>
+                                {voice.name} ({voice.gender === 'male' ? 'Nam' : 'Nữ'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold">Nhân vật</label>
+                          <select
+                            value={audioBookVoiceConfig.characterVoice}
+                            onChange={(event) => setAudioBookVoiceConfig((prev) => ({
+                              ...prev,
+                              characterVoice: event.target.value,
+                            }))}
+                            className={`min-h-11 w-full rounded-lg border px-2.5 text-xs font-semibold ${sheetPalette.panel}`}
+                          >
+                            {READER_TTS_VOICES.map((voice) => (
+                              <option key={voice.id} value={voice.id}>
+                                {voice.name} ({voice.gender === 'male' ? 'Nam' : 'Nữ'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-bold">Phong cách đọc</label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {READER_TTS_STYLE_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => setAudioBookVoiceConfig((prev) => ({ ...prev, stylePreset: preset.id }))}
+                            className={`min-h-11 rounded-lg border px-2.5 py-1.5 text-left transition ${
+                              audioBookVoiceConfig.stylePreset === preset.id
+                                ? 'border-[#0284C7] bg-sky-50 text-sky-900'
+                                : sheetPalette.raised
+                            }`}
+                          >
+                            <div className="text-xs font-bold">{preset.label}</div>
+                            <div className="text-[10px] opacity-75">{preset.detail}</div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className={`space-y-2.5 rounded-xl border p-3 ${sheetPalette.raised}`}>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold">Cấu hình giọng đã khóa</span>
+                      <span className="font-semibold text-[#0284C7]">
+                        {displayVoiceConfig.mode === 'dialogue' ? 'Hội thoại' : 'Độc thoại'} · {styleObj.label}
+                      </span>
+                    </div>
+                    <p className={`text-[11px] ${sheetPalette.muted}`}>
+                      {displayVoiceConfig.mode === 'dialogue'
+                        ? `Dẫn chuyện: ${displayVoiceConfig.narratorVoice} (${narratorObj?.gender === 'male' ? 'Nam' : 'Nữ'}) · Nhân vật: ${displayVoiceConfig.characterVoice} (${charObj?.gender === 'male' ? 'Nam' : 'Nữ'})`
+                        : `Giọng đọc: ${displayVoiceConfig.singleVoice} (${singleObj?.gender === 'male' ? 'Nam' : 'Nữ'})`}
+                    </p>
+
+                    {(audioBookDownload.totalChunks > 0 || activeManifest) && (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex items-center justify-between text-xs font-bold">
+                          <span>
+                            {audioBookDownload.completedChunks}/{audioBookDownload.totalChunks} đoạn ({audioBookDownload.percent}%)
+                          </span>
+                          <span className="text-[#0284C7]">
+                            {audioBookAvailability === 'complete'
+                              ? 'Hoàn tất'
+                              : isDownloadingAudioBook
+                                ? (etaLabel || 'Đang tính ETA…')
+                                : (etaLabel || 'Tạm dừng')}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              audioBookAvailability === 'complete' ? 'bg-emerald-500' : 'bg-[#0284C7]'
+                            }`}
+                            style={{ width: `${audioBookDownload.percent}%` }}
+                          />
+                        </div>
+                        {audioBookDownload.message && (
+                          <p
+                            className={`text-[11px] leading-snug ${
+                              audioBookDownload.state === 'error' ? 'text-rose-600' : sheetPalette.muted
+                            }`}
+                          >
+                            {audioBookDownload.message}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {audioBookDeleteConfirm && (
+                  <div className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-rose-900">
+                    <p className="text-xs font-bold">Xóa gói AudioBook đã tải?</p>
+                    <p className="mt-0.5 text-[11px] text-rose-700">
+                      Tất cả tệp audio trong AudioBook/{audioBookDir}/ sẽ bị xóa (tệp sách EPUB gốc vẫn giữ nguyên).
+                    </p>
+                    <div className="mt-2.5 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteAudioBook()}
+                        className="flex min-h-10 flex-1 items-center justify-center rounded-lg bg-rose-600 px-3 text-xs font-bold text-white hover:bg-rose-700"
+                      >
+                        Xác nhận xóa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAudioBookDeleteConfirm(false)}
+                        className="flex min-h-10 flex-1 items-center justify-center rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-800"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <footer className={`shrink-0 border-t px-4 py-3 ${sheetPalette.panel}`}>
+                <div className="flex flex-wrap gap-2">
+                  {audioBookAvailability === 'complete' && !isDownloadingAudioBook ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAudioBookSheetOpen(false);
+                          if (ttsPlayerStatusRef.current !== 'playing') {
+                            void startReadingAloud({ forceUseManifestFromCurrentPosition: true });
+                          }
+                        }}
+                        className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700"
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        <span>Nghe Offline ngay</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAudioBookDeleteConfirm(true)}
+                        className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-rose-300 px-3 text-xs font-bold text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        <span>Xóa</span>
+                      </button>
+                    </>
+                  ) : isDownloadingAudioBook ? (
+                    <button
+                      type="button"
+                      onClick={pauseAudioBookDownload}
+                      className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-bold text-white hover:bg-amber-600"
+                    >
+                      <Pause className="h-4 w-4 fill-current" />
+                      <span>Tạm dừng tải</span>
+                    </button>
+                  ) : audioBookAvailability === 'partial' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void startAudioBookDownload(activeManifest?.voiceConfig)}
+                        className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white hover:bg-sky-700"
+                      >
+                        <Download className="h-4 w-4" />
+                        <span>Tiếp tục tải ({audioBookDownload.percent}%)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAudioBookDeleteConfirm(true)}
+                        className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-rose-300 px-3 text-xs font-bold text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        <span>Xóa</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void startAudioBookDownload(audioBookVoiceConfig)}
+                      className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white hover:bg-sky-700"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>Bắt đầu tải AudioBook</span>
+                    </button>
+                  )}
                 </div>
               </footer>
             </section>

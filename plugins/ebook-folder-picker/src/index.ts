@@ -43,6 +43,24 @@ export interface CachedEbookFile {
   fileName: string;
 }
 
+export interface AudioBookFileReadResult {
+  exists: boolean;
+  content?: string;
+  mimeType?: string;
+}
+
+export interface AudioBookCompressionResult {
+  compressed: boolean;
+  base64?: string;
+  mimeType?: string;
+  extension?: string;
+  durationMs?: number;
+  sampleRate?: number;
+  channels?: number;
+  bitrateKbps?: number;
+  reason?: string;
+}
+
 export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
@@ -60,6 +78,28 @@ export interface EbookFolderPickerPlugin {
   }): Promise<{ modifiedAt: number; written: boolean }>;
   readLibraryMetadata(options: { uri: string }): Promise<{ exists: boolean; content?: string }>;
   writeLibraryMetadata(options: { uri: string; content: string }): Promise<void>;
+  readAudioBookFile(options: {
+    uri: string;
+    bookDir: string;
+    fileName: string;
+    encoding?: 'utf8' | 'base64';
+  }): Promise<AudioBookFileReadResult>;
+  writeAudioBookFile(options: {
+    uri: string;
+    bookDir: string;
+    fileName: string;
+    content: string;
+    encoding?: 'utf8' | 'base64';
+    mimeType?: string;
+  }): Promise<{ written: boolean; sizeBytes: number }>;
+  deleteAudioBookPackage(options: { uri: string; bookDir: string }): Promise<{ deleted: boolean }>;
+  compressAudioToM4a(options: {
+    base64: string;
+    mimeType?: string;
+    sampleRate?: number;
+    channels?: number;
+    bitrateKbps?: number;
+  }): Promise<AudioBookCompressionResult>;
   deleteEbook(options: { uri: string; relativePath: string }): Promise<void>;
   cacheEbook(options: { uri: string; relativePath: string }): Promise<CachedEbookFile>;
   deleteCachedEbook(options: { fileName: string }): Promise<void>;
@@ -100,6 +140,7 @@ export interface BackgroundReaderAudioPlugin {
     mimeType?: string;
     title: string;
     subtitle: string;
+    startTimeSec?: number;
   }): Promise<BackgroundReaderPlaybackId>;
   pauseAudio(): Promise<void>;
   resumeAudio(): Promise<void>;

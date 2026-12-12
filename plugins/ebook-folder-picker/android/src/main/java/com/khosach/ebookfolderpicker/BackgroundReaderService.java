@@ -211,6 +211,10 @@ public class BackgroundReaderService extends Service {
     }
 
     public void playFile(String playbackId, String filePath, String title, String subtitle) {
+        playFile(playbackId, filePath, title, subtitle, 0);
+    }
+
+    public void playFile(String playbackId, String filePath, String title, String subtitle, int startTimeMs) {
         mainHandler.post(() -> {
             if (title != null && !title.trim().isEmpty()) {
                 currentTitle = title.trim();
@@ -246,7 +250,14 @@ public class BackgroundReaderService extends Service {
                         }
                         return;
                     }
-                    lastDurationMs = Math.max(0, prepared.getDuration());
+                    int durationMs = Math.max(0, prepared.getDuration());
+                    lastDurationMs = durationMs;
+                    if (startTimeMs > 0 && (durationMs <= 0 || startTimeMs < durationMs - 250)) {
+                        try {
+                            prepared.seekTo(startTimeMs);
+                        } catch (Exception ignored) {
+                        }
+                    }
                     currentState = "playing";
                     prepared.start();
                     updateMediaSessionMetadataAndState();

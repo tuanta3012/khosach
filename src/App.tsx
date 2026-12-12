@@ -4016,6 +4016,7 @@ export default function App() {
           title={readerFile.title}
           filePath={readerFile.filePath}
           folderUri={readerFile.folderUri}
+          bookId={readerFile.ebookId}
           onClose={() => setReaderFile(null)}
           onReaderOpened={handleReaderOpened}
         />
