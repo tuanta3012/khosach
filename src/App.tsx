@@ -158,7 +158,12 @@ import {
   resolveMetadataCategory,
   resolveMetadataText,
 } from './utils/metadataSentinel';
-import { isAiNormalizationCompleteForPair } from './utils/normalizationProgress';
+import {
+  getMissingAiFields,
+  groupBooksByMissingAiFields,
+  isAiNormalizationCompleteForPair,
+  markAiFieldsComplete,
+} from './utils/normalizationProgress';
 import { normalizeTitleForInputLanguage } from './utils/titleLanguageNormalization';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
 import { isMeaningfulChange } from './utils/fuzzyMatcher';
@@ -2044,12 +2049,21 @@ export default function App() {
     }
 
     const activeFields = resolveNormalizeFields(settings.normalizeFields);
+    const pendingProposalIds = new Set(loadPendingTitleAuthorProposalsForCollection(
+      'paper',
+      new Set(books.map((book) => book.id)),
+    ).map((proposal) => proposal.bookId));
     const pairedEbooksByPaperId = new Map(
       ebookBooks.filter((ebook) => ebook.pairedBookId).map((ebook) => [ebook.pairedBookId!, ebook]),
     );
     const pending = books.filter((book) => {
-      if (isAiNormalizationCompleteForPair(book, pairedEbooksByPaperId.get(book.id), activeFields)) return false;
-      const attemptKey = `${book.id}::${book.title}::${book.author || ''}`;
+      if (
+        getMissingAiFields(book, activeFields).length === 0 ||
+        pendingProposalIds.has(book.id) ||
+        isAiNormalizationCompleteForPair(book, pairedEbooksByPaperId.get(book.id), activeFields)
+      ) return false;
+      const missingFields = getMissingAiFields(book, activeFields).join(',');
+      const attemptKey = `${book.id}::${book.title}::${book.author || ''}::${missingFields}`;
       return !autoNormalizeAttemptsRef.current.has(attemptKey);
     });
     if (pending.length === 0) return;
@@ -2071,12 +2085,8 @@ export default function App() {
       const pendingProposalBookIds = new Set<string>();
 
       const activeFields = resolveNormalizeFields(settings.normalizeFields);
-      const applyTitle = activeFields.includes('title');
-      const applyAuthor = activeFields.includes('author');
-      const applyCategory = activeFields.includes('category');
-      const applyPublisher = activeFields.includes('publisher');
-      const applySummary = activeFields.includes('summary');
       const applyCover = activeFields.includes('cover_url');
+      let fieldsForCurrentBatch = activeFields;
 
       try {
         console.log(
@@ -2084,13 +2094,22 @@ export default function App() {
             `trường=[${activeFields.join(', ')}] • model=gemini-3.5-flash-lite...`
         );
         pending.forEach((book) => {
-          const attemptKey = `${book.id}::${book.title}::${book.author || ''}`;
+          const missingFields = getMissingAiFields(book, activeFields).join(',');
+          const attemptKey = `${book.id}::${book.title}::${book.author || ''}::${missingFields}`;
           autoNormalizeAttemptsRef.current.add(attemptKey);
         });
 
-        const result = await batchNormalize(pending, {
+        const result: Awaited<ReturnType<typeof batchNormalize>> = {
+          normalized: [],
+          failedChunks: [],
+          stopped: false,
+          success: true,
+        };
+        for (const group of groupBooksByMissingAiFields(pending, activeFields)) {
+          fieldsForCurrentBatch = group.fields;
+          const groupResult = await batchNormalize(group.books, {
           categories: settings.categoriesList,
-          normalizeFields: activeFields,
+          normalizeFields: group.fields,
           stopSignal: autoNormalizeStopRef,
           abortSignal: abortController.signal,
           onChunkComplete: async (normalizedChunk) => {
@@ -2112,20 +2131,24 @@ export default function App() {
               const origTitleTrim = (orig.title || '').trim();
               const origAuthorTrim = (orig.author || '').trim();
 
-              const titleMeaningfullyChanged = applyTitle && isMeaningfulChange(origTitleTrim, normTitle, false);
-              const authorMeaningfullyChanged = applyAuthor && isMeaningfulChange(origAuthorTrim, normAuthor, true);
+              const titleMeaningfullyChanged = fieldsForCurrentBatch.includes('title') &&
+                isMeaningfulChange(origTitleTrim, normTitle, false);
+              const authorMeaningfullyChanged = fieldsForCurrentBatch.includes('author') &&
+                isMeaningfulChange(origAuthorTrim, normAuthor, true);
 
-              const nextTitle = !applyTitle ? orig.title : (titleMeaningfullyChanged ? orig.title : (normTitle || orig.title));
-              const nextAuthor = !applyAuthor
+              const nextTitle = !fieldsForCurrentBatch.includes('title')
+                ? orig.title
+                : (titleMeaningfullyChanged ? orig.title : (normTitle || orig.title));
+              const nextAuthor = !fieldsForCurrentBatch.includes('author')
                 ? orig.author
                 : (authorMeaningfullyChanged ? orig.author : (normAuthor || orig.author?.trim() || 'NONE'));
-              const nextPublisher = applyPublisher
+              const nextPublisher = fieldsForCurrentBatch.includes('publisher')
                 ? resolveMetadataText(found.publisher, orig.publisher)
                 : (orig.publisher || '');
-              const nextCategory = applyCategory
+              const nextCategory = fieldsForCurrentBatch.includes('category')
                 ? resolveMetadataCategory(found.category, orig.category)
                 : (orig.category || 'Chung');
-              const nextSummary = applySummary
+              const nextSummary = fieldsForCurrentBatch.includes('summary')
                 ? resolveMetadataText(found.summary, orig.summary)
                 : (orig.summary || '');
 
@@ -2138,7 +2161,12 @@ export default function App() {
               const existingCover = (orig.cover_url || '').trim();
               const hasValidExistingCover = Boolean(existingCover && existingCover.toUpperCase() !== 'NONE');
 
-              const updatedBook: BookRecord = {
+              const completedFields = fieldsForCurrentBatch.filter((field) =>
+                !(field === 'title' && titleMeaningfullyChanged) &&
+                !(field === 'author' && authorMeaningfullyChanged) &&
+                !(field === 'cover_url' && !hasValidExistingCover),
+              );
+              const updatedBook: BookRecord = markAiFieldsComplete({
                 ...orig,
                 title: nextTitle,
                 author: nextAuthor,
@@ -2148,7 +2176,7 @@ export default function App() {
                 ...(hasValidExistingCover ? { cover_url: existingCover } : {}),
                 is_ai_normalized: true,
                 updated_at: Date.now(),
-              };
+              }, completedFields);
 
               if (titleMeaningfullyChanged || authorMeaningfullyChanged) {
                 pendingProposalBookIds.add(orig.id);
@@ -2170,7 +2198,7 @@ export default function App() {
                 });
               }
 
-              if (applyCover && !hasValidExistingCover) {
+              if (fieldsForCurrentBatch.includes('cover_url') && !hasValidExistingCover) {
                 booksNeedingCoverMap.set(orig.id, {
                   ...updatedBook,
                   title: normTitle || nextTitle,
@@ -2191,7 +2219,13 @@ export default function App() {
               setBooks(saved);
             }
           },
-        });
+          });
+          result.normalized.push(...groupResult.normalized);
+          result.failedChunks.push(...groupResult.failedChunks);
+          result.stopped = result.stopped || groupResult.stopped;
+          result.success = result.success && groupResult.success;
+          if (result.stopped || autoNormalizeStopRef.current || abortController.signal.aborted) break;
+        }
 
         console.log(
           `[AutoNormalize] Xong pha 1 sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)}s: ` +
@@ -2221,7 +2255,7 @@ export default function App() {
                 }
                 const latestLocal = currentLocalById.get(cu.id);
                 return {
-                  ...cu,
+                  ...markAiFieldsComplete(cu, ['cover_url']),
                   title: pendingProposalBookIds.has(cu.id)
                     ? (latestLocal?.title || cu.title)
                     : cu.title,
@@ -2313,10 +2347,19 @@ export default function App() {
 
     const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
     const papersById = new Map(books.map((book) => [book.id, book]));
+    const pendingEbookReviewIds = new Set(loadPendingTitleAuthorProposalsForCollection(
+      'ebook',
+      new Set(ebookBooks.map((ebook) => ebook.id)),
+    ).map((proposal) => proposal.bookId));
     const pending = ebookBooks.filter((ebook) => {
       const pairedPaper = ebook.pairedBookId ? papersById.get(ebook.pairedBookId) : undefined;
-      if (isAiNormalizationCompleteForPair(ebook, pairedPaper, activeFields)) return false;
-      const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}`;
+      if (
+        getMissingAiFields(ebook, activeFields).length === 0 ||
+        pendingEbookReviewIds.has(ebook.id) ||
+        isAiNormalizationCompleteForPair(ebook, pairedPaper, activeFields)
+      ) return false;
+      const missingFields = getMissingAiFields(ebook, activeFields).join(',');
+      const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}::${missingFields}`;
       return !ebookAutoNormalizeAttemptsRef.current.has(attemptKey);
     });
     if (pending.length === 0) return;
@@ -2337,6 +2380,7 @@ export default function App() {
         let hasUpdatedPapers = false;
         const updatedEbookIds = new Set<string>();
         const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
+        let fieldsForCurrentBatch = activeFields;
         const coverHintsMap = new Map<string, PrecomputedCoverHint>();
         const booksNeedingCover = new Map<string, EbookRecord>();
         const pendingProposalBookIds = new Set<string>();
@@ -2384,11 +2428,20 @@ export default function App() {
 
         try {
           pending.forEach((ebook) => {
-            ebookAutoNormalizeAttemptsRef.current.add(`${ebook.id}::${ebook.title}::${ebook.author}`);
+            const missingFields = getMissingAiFields(ebook, activeFields).join(',');
+            ebookAutoNormalizeAttemptsRef.current.add(`${ebook.id}::${ebook.title}::${ebook.author}::${missingFields}`);
           });
-          const result = await batchNormalize(pending, {
+          const result: Awaited<ReturnType<typeof batchNormalize>> = {
+            normalized: [],
+            failedChunks: [],
+            stopped: false,
+            success: true,
+          };
+          for (const group of groupBooksByMissingAiFields(pending, activeFields)) {
+            fieldsForCurrentBatch = group.fields;
+            const groupResult = await batchNormalize(group.books, {
             categories: settings.categoriesList,
-            normalizeFields: activeFields,
+            normalizeFields: group.fields,
             stopSignal: ebookAutoNormalizeStopRef,
             abortSignal: abortController.signal,
             onChunkComplete: async (normalizedChunk) => {
@@ -2404,27 +2457,36 @@ export default function App() {
                   original.title,
                 );
                 const proposedAuthor = (found.author || original.author || '').trim();
-                const titleChanged = activeFields.includes('title') &&
+                const titleChanged = fieldsForCurrentBatch.includes('title') &&
                   isMeaningfulChange(original.title, proposedTitle, false);
-                const authorChanged = activeFields.includes('author') &&
+                const authorChanged = fieldsForCurrentBatch.includes('author') &&
                   isMeaningfulChange(original.author, proposedAuthor, true);
-                const updated: EbookRecord = {
+                const existingCover = (original.cover_url || '').trim();
+                const hasValidExistingCover = Boolean(
+                  existingCover && existingCover.toUpperCase() !== 'NONE',
+                );
+                const completedFields = fieldsForCurrentBatch.filter((field) =>
+                  !(field === 'title' && titleChanged) &&
+                  !(field === 'author' && authorChanged) &&
+                  !(field === 'cover_url' && !hasValidExistingCover),
+                );
+                const updated: EbookRecord = markAiFieldsComplete({
                   ...original,
                   title: titleChanged ? original.title : proposedTitle || original.title,
                   author: authorChanged ? original.author : proposedAuthor || original.author || 'NONE',
-                  category: activeFields.includes('category')
+                  category: fieldsForCurrentBatch.includes('category')
                     ? resolveMetadataCategory(found.category, original.category)
                     : original.category,
-                  publisher: activeFields.includes('publisher')
+                  publisher: fieldsForCurrentBatch.includes('publisher')
                     ? resolveMetadataText(found.publisher, original.publisher)
                     : original.publisher,
-                  summary: activeFields.includes('summary')
+                  summary: fieldsForCurrentBatch.includes('summary')
                     ? resolveMetadataText(found.summary, original.summary)
                     : original.summary,
                   is_ai_normalized: true,
                   updated_at: Date.now(),
-                };
-                const cover = (original.cover_url || '').trim();
+                }, completedFields);
+                const cover = existingCover;
                 if (cover && cover.toUpperCase() !== 'NONE') updated.cover_url = cover;
                 coverHintsMap.set(original.id, {
                   alreadyAnalyzedByAi: true,
@@ -2451,7 +2513,7 @@ export default function App() {
                   });
                 }
                 if (
-                  activeFields.includes('cover_url') &&
+                  fieldsForCurrentBatch.includes('cover_url') &&
                   (!cover || cover.toUpperCase() === 'NONE')
                 ) {
                   booksNeedingCover.set(original.id, updated);
@@ -2461,7 +2523,13 @@ export default function App() {
               if (proposals.length > 0) upsertPendingTitleAuthorProposals(proposals);
               await persistEbookUpdates(updates);
             },
-          });
+            });
+            result.normalized.push(...groupResult.normalized);
+            result.failedChunks.push(...groupResult.failedChunks);
+            result.stopped = result.stopped || groupResult.stopped;
+            result.success = result.success && groupResult.success;
+            if (result.stopped || ebookAutoNormalizeStopRef.current || abortController.signal.aborted) break;
+          }
 
           if (
             activeFields.includes('cover_url') &&
@@ -2483,7 +2551,7 @@ export default function App() {
                   if (cover.cover_url?.trim()) coverMap.set(cover.id, cover.cover_url);
                 });
                 if (coverMap.size > 0) updatePendingProposalCovers(coverMap);
-                const updates = coverUpdates.map((cover) => ({
+                const updates = coverUpdates.map((cover) => markAiFieldsComplete({
                   ...cover,
                   ...(pendingProposalBookIds.has(cover.id)
                     ? (() => {
@@ -2492,7 +2560,7 @@ export default function App() {
                       })()
                     : {}),
                   is_ai_normalized: true,
-                }));
+                }, ['cover_url']));
                 await persistEbookUpdates(updates);
               },
             });

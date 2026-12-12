@@ -1,4 +1,4 @@
-import { BookRecord, DraftBookItem } from '../types';
+import { BookRecord, DraftBookItem, NORMALIZE_FIELD_KEYS } from '../types';
 import {
   getMetadataDisplayValue,
   mergeMetadataCategory,
@@ -787,6 +787,18 @@ export function exactBookIdentityKey(book: Pick<BookRecord, 'title' | 'author'>)
   return `${title}:::${author}`;
 }
 
+function getMatchingAiFields(
+  merged: BookRecord,
+  sources: readonly BookRecord[],
+): BookRecord['ai_normalized_fields'] {
+  return NORMALIZE_FIELD_KEYS.filter((field) =>
+    sources.some((source) =>
+      source.ai_normalized_fields?.includes(field) &&
+      String(source[field] || '').trim() === String(merged[field] || '').trim(),
+    ),
+  );
+}
+
 export function deduplicateExactBooks<T extends BookRecord>(
   books: T[],
   comparePreference?: (left: T, right: T) => number,
@@ -838,6 +850,7 @@ export function deduplicateExactBooks<T extends BookRecord>(
         cover_url: mergeMetadataText(aiSource.cover_url, ...ordered.map((book) => book.cover_url)),
         is_ai_normalized: true,
       });
+      merged.ai_normalized_fields = getMatchingAiFields(merged, ordered);
     } else {
       for (const field of ['category', 'publisher', 'summary', 'cover_url'] as const) {
         if (!getMetadataDisplayValue(merged[field])) {
@@ -849,6 +862,7 @@ export function deduplicateExactBooks<T extends BookRecord>(
         }
       }
       merged.is_ai_normalized = false;
+      merged.ai_normalized_fields = [];
     }
 
     const createdAtValues = ordered
@@ -919,7 +933,7 @@ export function deduplicateBookList(books: BookRecord[]): { cleanBooks: BookReco
           ? Math.min(existingCreated, incomingCreated)
           : existingCreated || incomingCreated;
 
-      result[matchIndex] = {
+      const mergedBook: BookRecord = {
         ...existing,
         title: prefersNew ? book.title : existing.title,
         author: (book.author && book.author !== 'Khuyết danh' && book.author !== 'Chưa rõ') ? book.author : existing.author,
@@ -932,6 +946,8 @@ export function deduplicateBookList(books: BookRecord[]): { cleanBooks: BookReco
         ...(preservedCreatedAt > 0 ? { created_at: preservedCreatedAt } : {}),
         updated_at: Date.now(),
       };
+      mergedBook.ai_normalized_fields = getMatchingAiFields(mergedBook, [existing, book]);
+      result[matchIndex] = mergedBook;
     }
   }
 

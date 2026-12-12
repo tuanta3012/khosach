@@ -45,7 +45,13 @@ function ebook(overrides: Partial<EbookRecord> = {}): EbookRecord {
 test('exact duplicate merging keeps the AI-completed metadata and does not collapse volumes', () => {
   const result = deduplicateExactBooks([
     paper({ id: 'paper-raw', title: 'Vang bong mot thoi', author: 'Nguyen Tuan', is_ai_normalized: false }),
-    paper({ id: 'paper-ai', title: 'Vàng bóng một thời', author: 'Nguyễn Tuân', summary: 'AI summary' }),
+    paper({
+      id: 'paper-ai',
+      title: 'Vàng bóng một thời',
+      author: 'Nguyễn Tuân',
+      summary: 'AI summary',
+      ai_normalized_fields: ['title', 'author'],
+    }),
     paper({ id: 'volume-1', title: 'Doraemon Tập 1', author: 'Fujiko F. Fujio' }),
     paper({ id: 'volume-2', title: 'Doraemon Tập 2', author: 'Fujiko F. Fujio' }),
   ]);
@@ -54,6 +60,7 @@ test('exact duplicate merging keeps the AI-completed metadata and does not colla
   const merged = result.books.find((book) => book.is_ai_normalized && book.summary === 'AI summary');
   assert.ok(merged);
   assert.equal(merged.is_ai_normalized, true);
+  assert.deepEqual(merged.ai_normalized_fields, ['title', 'author']);
   assert.deepEqual(result.removedBooks.map((book) => book.id), ['paper-raw']);
 });
 
@@ -89,7 +96,7 @@ test('not-found metadata does not overwrite real values when merging duplicate b
 });
 
 test('a unique ebook-paper match reuses AI metadata on both records', () => {
-  const paperBook = paper();
+  const paperBook = paper({ ai_normalized_fields: ['title', 'publisher'] });
   const ebookBook = ebook();
 
   const result = reconcileEbookPairs([paperBook], [ebookBook]);
@@ -101,6 +108,29 @@ test('a unique ebook-paper match reuses AI metadata on both records', () => {
   assert.equal(result.ebooks[0].summary, paperBook.summary);
   assert.equal(result.ebooks[0].is_ai_normalized, true);
   assert.equal(result.books[0].is_ai_normalized, true);
+  assert.deepEqual(result.ebooks[0].ai_normalized_fields, ['title', 'publisher']);
+  assert.deepEqual(result.books[0].ai_normalized_fields, ['title', 'publisher']);
+});
+
+test('already-normalized matches persist their pair link and merge only matching field markers', () => {
+  const paperBook = paper({ ai_normalized_fields: ['title', 'publisher'] });
+  const ebookBook = ebook({
+    title: paperBook.title,
+    author: paperBook.author,
+    category: paperBook.category,
+    publisher: paperBook.publisher,
+    summary: paperBook.summary,
+    cover_url: paperBook.cover_url,
+    is_ai_normalized: true,
+    ai_normalized_fields: ['author'],
+  });
+
+  const result = reconcileEbookPairs([paperBook], [ebookBook]);
+
+  assert.equal(result.pairedCount, 1);
+  assert.equal(result.ebooks[0].pairedBookId, paperBook.id);
+  assert.deepEqual(result.ebooks[0].ai_normalized_fields, ['author', 'title', 'publisher']);
+  assert.deepEqual(result.books[0].ai_normalized_fields, ['title', 'publisher', 'author']);
 });
 
 test('removing a paired paper book clears the stale link and can pair the ebook to its replacement', () => {
@@ -197,6 +227,25 @@ test('unchanged EPUB scans preserve JSON records while additions and removals ar
   assert.equal(areEbookBookListsEqual([existing], rescanned), true);
   assert.equal(areEbookBookListsEqual([existing], withAddedFile), false);
   assert.equal(areEbookBookListsEqual([existing], withMissingFile), false);
+});
+
+test('changed EPUB source clears AI field-completion markers', () => {
+  const existing = ebook({
+    is_ai_normalized: true,
+    ai_normalized_fields: ['title', 'author', 'summary'],
+    fileModifiedAt: 123,
+  });
+  const scanned = mergeScannedEbookFiles(
+    [existing],
+    [existing.filePath],
+    'Library',
+    [],
+    {},
+    { [existing.filePath]: 456 },
+  );
+
+  assert.equal(scanned[0].is_ai_normalized, false);
+  assert.deepEqual(scanned[0].ai_normalized_fields, []);
 });
 
 test('EPUB scan uses filename title and author as fallback and keeps OPF metadata authoritative', () => {
@@ -313,12 +362,15 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
       publisher: 'NONE',
       summary: 'NONE',
       cover_url: 'NONE',
+      is_ai_normalized: true,
+      ai_normalized_fields: ['title', 'author', 'summary'],
     })], [], []);
     const sentinelLibrary = await loadEbookLibrary('');
     assert.equal(sentinelLibrary.books[0].category, 'NONE');
     assert.equal(sentinelLibrary.books[0].publisher, 'NONE');
     assert.equal(sentinelLibrary.books[0].summary, 'NONE');
     assert.equal(sentinelLibrary.books[0].cover_url, 'NONE');
+    assert.deepEqual(sentinelLibrary.books[0].ai_normalized_fields, ['title', 'author', 'summary']);
 
     const firstDuplicate = ebook({ title: 'Repeated title', author: 'Same author' });
     const secondDuplicate = ebook({

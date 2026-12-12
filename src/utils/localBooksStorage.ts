@@ -1,4 +1,4 @@
-import { BookRecord, DEFAULT_NORMALIZE_FIELDS, LibrarySettings, NormalizeFieldKey } from '../types';
+import { BookRecord, DEFAULT_NORMALIZE_FIELDS, LibrarySettings, NORMALIZE_FIELD_KEYS, NormalizeFieldKey } from '../types';
 import { getStoredGeminiApiKeys, saveStoredGeminiApiKeys } from '../services/geminiService';
 import {
   clearLibraryDataInIdb,
@@ -448,6 +448,14 @@ export function sanitizeBookRecord(book: BookRecord): BookRecord {
     category: String(book.category || 'Chung').trim(),
     publisher: String(book.publisher || '').trim(),
     is_ai_normalized: !!book.is_ai_normalized,
+    ...(Array.isArray(book.ai_normalized_fields)
+      ? {
+          ai_normalized_fields: Array.from(new Set(book.ai_normalized_fields.filter(
+            (field): field is NormalizeFieldKey =>
+              typeof field === 'string' && NORMALIZE_FIELD_KEYS.includes(field as NormalizeFieldKey),
+          ))),
+        }
+      : {}),
     ...(cleanSummary ? { summary: cleanSummary } : {}),
     ...(cleanCover ? { cover_url: cleanCover } : {}),
     created_at: resolvedCreatedAt,

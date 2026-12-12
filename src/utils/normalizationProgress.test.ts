@@ -4,6 +4,8 @@ import type { BookRecord } from '../types';
 import { DEFAULT_NORMALIZE_FIELDS } from '../types';
 import {
   countAiProcessedBooks,
+  getMissingAiFields,
+  groupBooksByMissingAiFields,
   isAiNormalizationComplete,
   isAiNormalizationCompleteForPair,
 } from './normalizationProgress';
@@ -17,6 +19,7 @@ const completeBook: BookRecord = {
   summary: 'NONE',
   cover_url: 'NONE',
   is_ai_normalized: true,
+  ai_normalized_fields: [...DEFAULT_NORMALIZE_FIELDS],
 };
 
 test('AI processing progress requires complete fields and resolved title-author reviews', () => {
@@ -35,13 +38,13 @@ test('AI processing progress requires complete fields and resolved title-author 
     publisher: 'NONE',
     summary: 'NONE',
     cover_url: 'NONE',
+    ai_normalized_fields: [],
   };
 
   assert.equal(
     countAiProcessedBooks(
       [incompleteNormalizedBook, notYetReflectedBook],
       DEFAULT_NORMALIZE_FIELDS,
-      new Set(['ebook-2']),
       new Set(['ebook-2']),
     ),
     0,
@@ -75,7 +78,7 @@ test('a normalized book is complete when unavailable fields carry NONE sentinels
   assert.equal(isAiNormalizationComplete(completeBook, DEFAULT_NORMALIZE_FIELDS), true);
   assert.equal(
     isAiNormalizationComplete(
-      { ...completeBook, author: 'NONE' },
+      { ...completeBook, is_ai_normalized: false, author: 'NONE' },
       DEFAULT_NORMALIZE_FIELDS,
     ),
     true,
@@ -86,6 +89,43 @@ test('a normalized book is complete when unavailable fields carry NONE sentinels
       DEFAULT_NORMALIZE_FIELDS,
     ),
     false,
+  );
+});
+
+test('only individually marked fields count as complete; legacy global flags are unverified', () => {
+  const partialBook: BookRecord = {
+    ...completeBook,
+    ai_normalized_fields: ['title', 'author'],
+  };
+  assert.equal(isAiNormalizationComplete(partialBook, ['title', 'author']), true);
+  assert.equal(isAiNormalizationComplete(partialBook, ['title', 'publisher']), false);
+  assert.equal(
+    isAiNormalizationComplete({ ...completeBook, ai_normalized_fields: undefined }, ['title']),
+    false,
+  );
+});
+
+test('normalization only queues missing fields and groups books with matching work', () => {
+  const partialBook: BookRecord = {
+    ...completeBook,
+    id: 'partial',
+    ai_normalized_fields: ['title', 'author'],
+  };
+  const unprocessedBook: BookRecord = {
+    ...completeBook,
+    id: 'unprocessed',
+    ai_normalized_fields: [],
+  };
+
+  assert.deepEqual(getMissingAiFields(partialBook, ['title', 'author', 'summary']), ['summary']);
+  assert.deepEqual(
+    groupBooksByMissingAiFields([partialBook, unprocessedBook], ['title', 'author', 'summary']).map(
+      (group) => ({ fields: group.fields, ids: group.books.map((book) => book.id) }),
+    ),
+    [
+      { fields: ['summary'], ids: ['partial'] },
+      { fields: ['title', 'author', 'summary'], ids: ['unprocessed'] },
+    ],
   );
 });
 

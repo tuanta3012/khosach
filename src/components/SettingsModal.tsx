@@ -102,8 +102,10 @@ import {
 } from '../utils/pendingReviewStorage';
 import {
   countAiProcessedBooks,
-  isAiNormalizationComplete,
+  getMissingAiFields,
+  groupBooksByMissingAiFields,
   isAiNormalizationCompleteForPair,
+  markAiFieldsComplete,
 } from '../utils/normalizationProgress';
 import { normalizeTitleForInputLanguage } from '../utils/titleLanguageNormalization';
 
@@ -248,7 +250,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
-  const [processedBookIds, setProcessedBookIds] = useState<Set<string>>(() => new Set());
   const [isStopRequested, setIsStopRequested] = useState(false);
   const stopNormalizingRef = useRef(false);
   const normalizeAbortControllerRef = useRef<AbortController | null>(null);
@@ -296,30 +297,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const totalBooks = books.length;
   const pendingReviewIds = new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId));
-  const normalizedCount = countAiProcessedBooks(
-    books,
-    requiredNormalizeFields,
-    pendingReviewIds,
-    processedBookIds,
-  );
+  const normalizedCount = countAiProcessedBooks(books, requiredNormalizeFields, pendingReviewIds);
   const hasNormalizationInProgress = books.some((book) => book.is_ai_normalized);
-  const pendingBooks = books.filter((b) => !isBookComplete(b));
+  const pendingBooks = books.filter((book) =>
+    !isBookComplete(book) && !pendingReviewIds.has(book.id),
+  );
   const activeReviewCount = reviewProposals?.length ?? pendingReviewCount;
-
-  useEffect(() => {
-    const availableIds = new Set(books.map((book) => book.id));
-    const aiProcessedIds = new Set(books.filter((book) => book.is_ai_normalized).map((book) => book.id));
-    setProcessedBookIds((current) => {
-      const remaining = Array.from(current).filter((id) => availableIds.has(id) && aiProcessedIds.has(id));
-      return remaining.length === current.size && remaining.every((id) => current.has(id))
-        ? current
-        : new Set(remaining);
-    });
-  }, [books, isBookComplete]);
-
-  useEffect(() => {
-    setProcessedBookIds(new Set());
-  }, [maintenanceTarget]);
 
   useEffect(() => {
     const syncPendingReviews = () => {
@@ -624,17 +607,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       : resolveNormalizeFields(
           maintenanceTarget === 'ebook' ? settings.normalizeEbookFields : settings.normalizeFields,
         );
-    const applyTitle = activeFields.includes('title');
-    const applyAuthor = activeFields.includes('author');
-    const applyCategory = activeFields.includes('category');
-    const applyPublisher = activeFields.includes('publisher');
-    const applySummary = activeFields.includes('summary');
     const applyCover = activeFields.includes('cover_url');
-    const metadataFields = activeFields.filter((field) => field !== 'cover_url');
     const coverOnlyBooks = applyCover
-      ? pendingBooks.filter((book) =>
-          isAiNormalizationComplete(book, metadataFields) && !book.cover_url?.trim(),
-        )
+      ? pendingBooks.filter((book) => {
+          const missingFields = getMissingAiFields(book, activeFields);
+          return missingFields.length === 1 && missingFields[0] === 'cover_url';
+        })
       : [];
     const coverOnlyIds = new Set(coverOnlyBooks.map((book) => book.id));
     const normalizationPending = pendingBooks.filter((book) => !coverOnlyIds.has(book.id));
@@ -680,6 +658,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     let hasLocalUpdates = false;
     const updatedEbookIds = new Set<string>();
     const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
+    let fieldsForCurrentBatch = activeFields;
 
     console.log(
       `[Normalize] Khởi chạy hiệu chỉnh thủ công: AI=${localPending.length}, chỉ tìm bìa=${coverOnlyBooks.length} cuốn • ` +
@@ -717,21 +696,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const normAuthorTrim = String(normItem.author || '').trim();
         const origAuthorTrim = (orig.author || '').trim();
 
-        const titleMeaningfullyChanged = applyTitle && isMeaningfulChange(origTitleTrim, normTitleTrim, false);
-        const authorMeaningfullyChanged = applyAuthor && isMeaningfulChange(origAuthorTrim, normAuthorTrim, true);
+        const titleMeaningfullyChanged = fieldsForCurrentBatch.includes('title') &&
+          isMeaningfulChange(origTitleTrim, normTitleTrim, false);
+        const authorMeaningfullyChanged = fieldsForCurrentBatch.includes('author') &&
+          isMeaningfulChange(origAuthorTrim, normAuthorTrim, true);
 
-        const enrichedCategory = applyCategory
+        const enrichedCategory = fieldsForCurrentBatch.includes('category')
           ? resolveMetadataCategory(normItem.category, orig.category)
           : (orig.category || 'Chung');
-        const enrichedPublisher = applyPublisher
+        const enrichedPublisher = fieldsForCurrentBatch.includes('publisher')
           ? resolveMetadataText(normItem.publisher, orig.publisher)
           : (orig.publisher || '');
 
-        const resolvedTitle = !applyTitle ? orig.title : (titleMeaningfullyChanged ? orig.title : (normTitleTrim || orig.title));
-        const resolvedAuthor = !applyAuthor
+        const resolvedTitle = !fieldsForCurrentBatch.includes('title')
+          ? orig.title
+          : (titleMeaningfullyChanged ? orig.title : (normTitleTrim || orig.title));
+        const resolvedAuthor = !fieldsForCurrentBatch.includes('author')
           ? orig.author
           : (authorMeaningfullyChanged ? orig.author : (normAuthorTrim || orig.author?.trim() || 'NONE'));
-        const enrichedSummary = applySummary
+        const enrichedSummary = fieldsForCurrentBatch.includes('summary')
           ? resolveMetadataText(normItem.summary, orig.summary)
           : (orig.summary || '');
 
@@ -744,7 +727,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const existingCover = (orig.cover_url || '').trim();
         const hasValidExistingCover = Boolean(existingCover && existingCover.toUpperCase() !== 'NONE');
 
-        const updatedBook: BookRecord = {
+        const completedFields = fieldsForCurrentBatch.filter((field) =>
+          !(field === 'title' && titleMeaningfullyChanged) &&
+          !(field === 'author' && authorMeaningfullyChanged) &&
+          !(field === 'cover_url' && !hasValidExistingCover),
+        );
+        const updatedBook: BookRecord = markAiFieldsComplete({
           ...orig,
           title: resolvedTitle,
           author: resolvedAuthor,
@@ -754,9 +742,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(hasValidExistingCover ? { cover_url: existingCover } : {}),
           is_ai_normalized: true,
           updated_at: Date.now(),
-        };
+        }, completedFields);
 
-        if (applyCover && !hasValidExistingCover) {
+        if (fieldsForCurrentBatch.includes('cover_url') && !hasValidExistingCover) {
           booksNeedingCoverMap.set(orig.id, {
             ...updatedBook,
             title: normTitleTrim || resolvedTitle,
@@ -804,11 +792,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
         safeUpdatedList.forEach((book) => completedInRun.add(book.id));
-        setProcessedBookIds((current) => {
-          const next = new Set(current);
-          safeUpdatedList.forEach((book) => next.add(book.id));
-          return next;
-        });
       }
 
       setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
@@ -824,21 +807,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     try {
-      const res = localPending.length > 0
-        ? await batchNormalize(localPending, {
+      const res: Awaited<ReturnType<typeof batchNormalize>> = {
+        success: true,
+        normalized: [],
+        failedChunks: [],
+        stopped: false,
+      };
+      for (const group of groupBooksByMissingAiFields(localPending, activeFields)) {
+        fieldsForCurrentBatch = group.fields;
+        const groupResult = await batchNormalize(group.books, {
             onChunkComplete,
             onProgress: (status) => {
               if (!stopNormalizingRef.current && !abortController.signal.aborted) {
                 setCurrentBatchText(status);
               }
             },
-            normalizeFields: activeFields,
+            normalizeFields: group.fields,
             stopSignal: stopNormalizingRef,
             abortSignal: abortController.signal,
             categories: settings.categoriesList,
             withSources: false,
-          })
-        : { success: true, normalized: [], failedChunks: [], stopped: false };
+          });
+        res.success = res.success && groupResult.success;
+        res.normalized.push(...groupResult.normalized);
+        res.failedChunks.push(...groupResult.failedChunks);
+        res.stopped = res.stopped || groupResult.stopped;
+        if (res.stopped || stopNormalizingRef.current || abortController.signal.aborted) break;
+      }
 
       const phase1Sec = ((Date.now() - normalizeStartedAt) / 1000).toFixed(1);
       console.log(
@@ -876,7 +871,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 if (matchingProposal) matchingProposal.cover_url = cu.cover_url;
               }
               return {
-                ...cu,
+                ...markAiFieldsComplete(cu, ['cover_url']),
                 title: matchingProposal?.titleChanged
                   ? (existingOrig?.title || cu.title)
                   : cu.title,
@@ -900,11 +895,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             });
             hasLocalUpdates = true;
             syncedUpdates.forEach((book) => completedInRun.add(book.id));
-            setProcessedBookIds((current) => {
-              const next = new Set(current);
-              syncedUpdates.forEach((book) => next.add(book.id));
-              return next;
-            });
           },
         });
         console.log(
@@ -1077,7 +1067,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const orig = books.find((b) => b.id === p.bookId);
         const finalSummary = p.summary || orig?.summary || '';
         const finalCover = p.cover_url || orig?.cover_url || '';
-        return {
+        const completedFields: NormalizeFieldKey[] = [];
+        if (p.titleChanged) completedFields.push('title');
+        if (p.authorChanged) completedFields.push('author');
+        return markAiFieldsComplete({
           ...orig,
           id: p.bookId,
           title: p.titleChanged
@@ -1090,16 +1083,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(finalCover ? { cover_url: finalCover } : {}),
           is_ai_normalized: true,
           updated_at: Date.now(),
-        } as BookRecord;
+        } as BookRecord, completedFields);
       });
 
       await onBatchUpdateBooks(updatedList, {
         approvedProposalIds: selectedOnes.map((proposal) => proposal.bookId),
       });
-      setProcessedBookIds((current) => new Set([
-        ...current,
-        ...selectedOnes.map((proposal) => proposal.bookId),
-      ]));
       showToast(`Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`, 'success');
 
       // Tự động đúc kết quy tắc, lưu kép LocalStorage + Sheet Config để nạp nóng cho lượt AI tiếp theo
@@ -1136,17 +1125,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleDismissAllProposals = () => {
-    setReviewProposals(null);
-    clearPendingTitleAuthorProposals(
-      maintenanceTarget,
-      new Set(books.map((book) => book.id)),
-    );
-    pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
-    setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
-    showToast('Đã giữ nguyên tên sách & tác giả gốc.', 'info');
-    if (maintenanceTarget === 'paper') {
-      flushSessionContributionsToCloud().catch(() => {});
+  const handleDismissAllProposals = async () => {
+    if (!onBatchUpdateBooks) return;
+    if (currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền xác nhận đề xuất.', 'warning');
+      return;
+    }
+    const proposals = loadTargetPendingReviews();
+    const proposalById = new Map(proposals.map((proposal) => [proposal.bookId, proposal]));
+    const updates = books.flatMap((book) => {
+      const proposal = proposalById.get(book.id);
+      if (!proposal) return [];
+      const completedFields: NormalizeFieldKey[] = [];
+      if (proposal.titleChanged) completedFields.push('title');
+      if (proposal.authorChanged) completedFields.push('author');
+      return [markAiFieldsComplete(book, completedFields)];
+    });
+    setIsSaving(true);
+    try {
+      if (updates.length > 0) {
+        await onBatchUpdateBooks(updates, { skipEpubWriteback: true });
+      }
+      setReviewProposals(null);
+      clearPendingTitleAuthorProposals(
+        maintenanceTarget,
+        new Set(books.map((book) => book.id)),
+      );
+      pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
+      setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
+      showToast('Đã giữ nguyên tên sách & tác giả gốc.', 'info');
+      if (maintenanceTarget === 'paper') {
+        flushSessionContributionsToCloud().catch(() => {});
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[Normalize] Không thể lưu việc giữ nguyên metadata gốc:', error);
+      showToast(`Không thể xác nhận đề xuất: ${message}`, 'error');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -1167,10 +1183,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const resetList: BookRecord[] = books.map((book) => ({
         ...book,
         is_ai_normalized: false,
+        ai_normalized_fields: [],
         updated_at: now,
       }));
       await onBatchUpdateBooks(resetList, { skipEpubWriteback: true });
-      setProcessedBookIds(new Set());
       pendingReviewAccumulatorRef.current = [];
       setPendingReviewCount(0);
       setCurrentBatchText('');

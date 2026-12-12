@@ -12,7 +12,8 @@ export interface BookRecord {
   summary?: string; // Tóm tắt nội dung; 'NONE' khi AI không thể bổ sung
   created_at?: number; // Epoch Timestamp (ms)
   updated_at?: number; // Epoch Timestamp (ms)
-  is_ai_normalized?: boolean; // Đã chuẩn hóa bằng AI chưa
+  is_ai_normalized?: boolean; // Cờ tương thích cho biết bản ghi từng được AI xử lý
+  ai_normalized_fields?: NormalizeFieldKey[]; // Trường AI đã hoàn tất và được xác nhận
   cover_url?: string; // URL hoặc ảnh bìa; 'NONE' khi đã tìm nhưng không thấy
 }
 
@@ -79,7 +80,7 @@ export type NormalizeFieldKey =
   | 'summary'
   | 'cover_url';
 
-export const DEFAULT_NORMALIZE_FIELDS: NormalizeFieldKey[] = [
+export const NORMALIZE_FIELD_KEYS: NormalizeFieldKey[] = [
   'title',
   'author',
   'publisher',
@@ -87,6 +88,8 @@ export const DEFAULT_NORMALIZE_FIELDS: NormalizeFieldKey[] = [
   'summary',
   'cover_url',
 ];
+
+export const DEFAULT_NORMALIZE_FIELDS: NormalizeFieldKey[] = [...NORMALIZE_FIELD_KEYS];
 
 export const NORMALIZE_FIELD_OPTIONS: Array<{ key: NormalizeFieldKey; label: string }> = [
   { key: 'title', label: 'Tên sách' },

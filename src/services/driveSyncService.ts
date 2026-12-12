@@ -1,4 +1,4 @@
-import { BookRecord, UserRole } from '../types';
+import { BookRecord, NORMALIZE_FIELD_KEYS, NormalizeFieldKey, UserRole } from '../types';
 import { sanitizeDocId, sanitizeSingleCategory, smartDriveFetch } from '../utils/driveSyncClient';
 import { checkDuplicateBook } from '../utils/fuzzyMatcher';
 import { getAccessToken } from './googleAuthService';
@@ -1381,21 +1381,30 @@ async function initializeSheetHeaders(
 
     // 1. Tab Khosach: Kiểm tra xem hàng tiêu đề dòng 1 đã có chưa
     try {
-      const headerCheck = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A1:J1`, {
+      const headerCheck = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A1:K1`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       const headerData = headerCheck.ok ? await headerCheck.json() : null;
       if (!headerData?.values || headerData.values.length === 0 || !headerData.values[0] || headerData.values[0].length === 0) {
         const khosachHeader = [
-          ['ID', 'Tên Sách', 'Tác Giả', 'Thể Loại', 'Nhà Xuất Bản', 'Ngày Cập Nhật', 'Đã AI', 'Ảnh Bìa', 'Tóm Tắt', 'Ngày Tạo']
+          ['ID', 'Tên Sách', 'Tác Giả', 'Thể Loại', 'Nhà Xuất Bản', 'Ngày Cập Nhật', 'Đã AI', 'Ảnh Bìa', 'Tóm Tắt', 'Ngày Tạo', 'Trường đã AI']
         ];
-        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A1:J1?valueInputOption=USER_ENTERED`, {
+        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A1:K1?valueInputOption=USER_ENTERED`, {
           method: 'PUT',
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ values: khosachHeader }),
+        });
+      } else if (String(headerData.values[0]?.[10] || '').trim() !== 'Trường đã AI') {
+        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!K1?valueInputOption=USER_ENTERED`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ values: [['Trường đã AI']] }),
         });
       }
       // Tự động áp dụng ẩn các cột kỹ thuật (ID, Ngày Cập Nhật, Đã AI, Ảnh Bìa, Tóm Tắt, Ngày Tạo) và chỉ hiển thị 4 cột người dùng cần xem
@@ -1457,7 +1466,7 @@ export async function applySheetColumnVisibility(
   if (!accessToken || !spreadsheetId) return false;
   if (!force) {
     try {
-      if (sessionStorage.getItem(`sheet_columns_optimized_v2_${spreadsheetId}`)) {
+      if (sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`)) {
         return true;
       }
     } catch {}
@@ -1477,8 +1486,8 @@ export async function applySheetColumnVisibility(
     }
 
     const khosachSheetId = khosachSheet.properties.sheetId;
-    const totalCols = khosachSheet.properties?.gridProperties?.columnCount || 10;
-    const safeEndIndex = Math.max(10, totalCols);
+    const totalCols = khosachSheet.properties?.gridProperties?.columnCount || 11;
+    const safeEndIndex = Math.max(11, totalCols);
 
     const requests: any[] = [
       // 1. Ẩn cột A (ID) - index 0 đến 1
@@ -1588,6 +1597,17 @@ export async function applySheetColumnVisibility(
         },
       },
     ];
+    if (totalCols < 11) {
+      requests.unshift({
+        updateSheetProperties: {
+          properties: {
+            sheetId: khosachSheetId,
+            gridProperties: { columnCount: 11 },
+          },
+          fields: 'gridProperties.columnCount',
+        },
+      });
+    }
 
     // Định dạng màu nền và chữ đậm cho hàng tiêu đề 4 cột hiển thị (B1:E1)
     requests.push({
@@ -1640,7 +1660,7 @@ export async function applySheetColumnVisibility(
     if (batchResp.ok) {
       log.info(`[DriveSync] Đã tối ưu hiển thị Google Sheet (${spreadsheetId}): Ẩn cột A & F:H, chỉ hiện 4 cột Tên sách, Tác giả, Thể loại, NXB.`);
       try {
-        sessionStorage.setItem(`sheet_columns_optimized_v2_${spreadsheetId}`, 'true');
+        sessionStorage.setItem(`sheet_columns_optimized_v3_${spreadsheetId}`, 'true');
       } catch {}
       return true;
     } else {
@@ -1665,7 +1685,7 @@ export async function fetchBooksFromGoogleSheet(
   accessToken: string,
   spreadsheetId: string
 ): Promise<BookRecord[]> {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A:J`;
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${KHOSACH_SHEET_TITLE}!A:K`;
 
   const resp = await fetch(url, {
     cache: 'no-store',
@@ -1708,6 +1728,7 @@ export async function fetchBooksFromGoogleSheet(
   let aiIdx = headerRow.findIndex((h) => h.includes('ai'));
   let coverIdx = headerRow.findIndex((h) => h.includes('bìa') || h.includes('bia') || h.includes('cover') || h.includes('image') || h.includes('url'));
   let summaryIdx = headerRow.findIndex((h) => h.includes('tóm') || h.includes('tom') || h.includes('summary') || h.includes('mô tả') || h.includes('giới thiệu'));
+  const normalizedFieldsIdx = headerRow.findIndex((h) => h === 'trường đã ai' || h === 'ai normalized fields');
 
   // Chỉ số chuẩn mặc định nếu hàng tiêu đề không khớp
   if (titleIdx === -1) titleIdx = 1;
@@ -1760,6 +1781,20 @@ export async function fetchBooksFromGoogleSheet(
 
     const rawCover = coverIdx >= 0 ? String(row[coverIdx] || '').trim() : '';
     const rawSummary = summaryIdx >= 0 ? String(row[summaryIdx] || '').trim() : '';
+    let aiNormalizedFields: NormalizeFieldKey[] = [];
+    if (normalizedFieldsIdx >= 0) {
+      try {
+        const parsedFields: unknown = JSON.parse(String(row[normalizedFieldsIdx] || '[]'));
+        if (Array.isArray(parsedFields)) {
+          aiNormalizedFields = Array.from(new Set(parsedFields.filter(
+            (field): field is NormalizeFieldKey =>
+              typeof field === 'string' && NORMALIZE_FIELD_KEYS.includes(field as NormalizeFieldKey),
+          )));
+        }
+      } catch {
+        aiNormalizedFields = [];
+      }
+    }
 
     const bookItem: BookRecord = {
       id: bookId,
@@ -1768,6 +1803,7 @@ export async function fetchBooksFromGoogleSheet(
       category: category || 'Chung',
       publisher,
       is_ai_normalized: isNormalized,
+      ...(aiNormalizedFields.length > 0 ? { ai_normalized_fields: aiNormalizedFields } : {}),
       ...(rawCover ? { cover_url: rawCover } : {}),
       ...(rawSummary ? { summary: rawSummary } : {}),
       created_at: createdAt,
@@ -1797,9 +1833,9 @@ export async function saveBooksToGoogleSheet(
   books: BookRecord[]
 ): Promise<void> {
   clearSyncCaches(spreadsheetId);
-  // Chuẩn bị mảng hàng: Cột A là ID (ẩn), Cột B:E là Tên Sách, Tác Giả, Thể Loại, NXB (hiện), Cột F:J là Ngày Cập Nhật, Đã AI, Ảnh Bìa, Tóm Tắt, Ngày Tạo (ẩn)
+  // Cột K lưu danh sách trường AI đã hoàn tất; các cột kỹ thuật từ F trở đi được ẩn.
   const rows = [
-    ['ID', 'Tên Sách', 'Tác Giả', 'Thể Loại', 'Nhà Xuất Bản', 'Ngày Cập Nhật', 'Đã AI', 'Ảnh Bìa', 'Tóm Tắt', 'Ngày Tạo'],
+    ['ID', 'Tên Sách', 'Tác Giả', 'Thể Loại', 'Nhà Xuất Bản', 'Ngày Cập Nhật', 'Đã AI', 'Ảnh Bìa', 'Tóm Tắt', 'Ngày Tạo', 'Trường đã AI'],
     ...books.map((b) => {
       const safeCover = b.cover_url && b.cover_url.length <= 45000 ? b.cover_url.trim() : '';
       const safeSummary = b.summary && b.summary.length <= 45000 ? b.summary.trim() : '';
@@ -1816,6 +1852,7 @@ export async function saveBooksToGoogleSheet(
         safeCover,
         safeSummary,
         formatVietnameseDateWithMs(createdTs),
+        JSON.stringify(b.ai_normalized_fields || []),
       ];
     }),
   ];
@@ -1826,7 +1863,7 @@ export async function saveBooksToGoogleSheet(
   });
 
   // 2. Xóa vùng dữ liệu cũ trước để tránh rác
-  await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(KHOSACH_SHEET_TITLE + '!A:J')}:clear`, {
+  await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(KHOSACH_SHEET_TITLE + '!A:K')}:clear`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -1846,7 +1883,7 @@ export async function saveBooksToGoogleSheet(
       valueInputOption: 'USER_ENTERED',
       data: [
         {
-          range: `${KHOSACH_SHEET_TITLE}!A1:J${rows.length}`,
+          range: `${KHOSACH_SHEET_TITLE}!A1:K${rows.length}`,
           majorDimension: 'ROWS',
           values: rows,
         },
@@ -1865,7 +1902,7 @@ export async function saveBooksToGoogleSheet(
 
   // Tự động kiểm tra và đảm bảo các cột hiển thị được tối ưu
   try {
-    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v2_${spreadsheetId}`);
+    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`);
     if (!isOptimized) {
       applySheetColumnVisibility(accessToken, spreadsheetId).catch(() => {});
     }
@@ -2692,6 +2729,8 @@ export async function syncBooksTwoWay(
 
   // 2. Với ADMIN/EDITOR, hợp nhất dựa trên Master Database kết hợp Hàng Đợi Mutation Ngoại Tuyến
   const mergedMap = new Map<string, BookRecord>();
+  const normalizedFieldsSignature = (book: BookRecord): string =>
+    Array.from(new Set(book.ai_normalized_fields || [])).sort().join(',');
 
   // Đưa toàn bộ sách từ Master Database trên Drive vào trước
   for (const rBook of remoteBooks) {
@@ -2842,18 +2881,31 @@ export async function syncBooksTwoWay(
     } else {
       // Sách có ở cả 2 nơi: Kiểm tra nếu local có mutation UPDATE hoặc nội dung thực sự thay đổi
       const hasUpdateMutation = pendingMutations.some((m) => m.bookId === lBook.id && m.type === 'UPDATE');
-      const isContentDifferent =
+      const isMetadataDifferent =
         (lBook.title || '').trim() !== (existing.title || '').trim() ||
         (lBook.author || '').trim() !== (existing.author || '').trim() ||
         (lBook.category || '').trim() !== (existing.category || '').trim() ||
         (lBook.publisher || '').trim() !== (existing.publisher || '').trim() ||
         (lBook.summary || '').trim() !== (existing.summary || '').trim() ||
-        (lBook.cover_url || '').trim() !== (existing.cover_url || '').trim() ||
+        (lBook.cover_url || '').trim() !== (existing.cover_url || '').trim();
+      const isAiStateDifferent =
+        normalizedFieldsSignature(lBook) !== normalizedFieldsSignature(existing) ||
         !!lBook.is_ai_normalized !== !!existing.is_ai_normalized;
 
       const preservedCreatedAt = resolvePreservedCreatedAt(existing, lBook);
 
-      if (hasUpdateMutation) {
+      if (!isMetadataDifferent && isAiStateDifferent) {
+        mergedMap.set(lBook.id, {
+          ...existing,
+          ai_normalized_fields: Array.from(new Set([
+            ...(existing.ai_normalized_fields || []),
+            ...(lBook.ai_normalized_fields || []),
+          ])),
+          is_ai_normalized: Boolean(existing.is_ai_normalized || lBook.is_ai_normalized),
+          ...(preservedCreatedAt ? { created_at: preservedCreatedAt } : {}),
+        });
+        localChangesMade = true;
+      } else if (hasUpdateMutation) {
         mergedMap.set(lBook.id, {
           ...existing,
           ...lBook,
@@ -2861,7 +2913,7 @@ export async function syncBooksTwoWay(
           updated_at: lBook.updated_at || Date.now(),
         });
         localChangesMade = true;
-      } else if (isContentDifferent) {
+      } else if (isMetadataDifferent) {
         const lTime = lBook.updated_at || 0;
         const rTime = existing.updated_at || existing.created_at || 0;
         if (lTime > rTime) {
@@ -2912,6 +2964,7 @@ export async function syncBooksTwoWay(
         (a.publisher || '').trim() !== (b.publisher || '').trim() ||
         (a.summary || '').trim() !== (b.summary || '').trim() ||
         (a.cover_url || '').trim() !== (b.cover_url || '').trim() ||
+        normalizedFieldsSignature(a) !== normalizedFieldsSignature(b) ||
         !!a.is_ai_normalized !== !!b.is_ai_normalized
       ) {
         return true;
@@ -2943,7 +2996,7 @@ export async function syncBooksTwoWay(
 
   // Tự động đảm bảo các cột hiển thị trên Google Sheet được tối ưu (chỉ hiện 4 cột chính)
   try {
-    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v2_${spreadsheetId}`);
+    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`);
     if (!isOptimized) {
       applySheetColumnVisibility(accessToken, spreadsheetId).catch(() => {});
     }

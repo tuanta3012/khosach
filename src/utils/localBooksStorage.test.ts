@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_NORMALIZE_FIELDS } from '../types';
-import { loadLocalSettings, saveLocalSettings, SETTINGS_STORAGE_KEY } from './localBooksStorage';
+import {
+  loadLocalSettings,
+  sanitizeBookRecord,
+  saveLocalSettings,
+  SETTINGS_STORAGE_KEY,
+} from './localBooksStorage';
 
 function withLocalStorage(values: Map<string, string>, run: () => void): void {
   const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
@@ -46,6 +51,18 @@ test('paper and ebook normalization field selections persist independently', () 
       ...settings,
       normalizeFields: ['title', 'author'],
       normalizeEbookFields: ['publisher', 'cover_url'],
+    });
+
+    test('paper-book sanitization preserves field-level AI completion markers', () => {
+      const saved = sanitizeBookRecord({
+        id: 'paper-ai-fields',
+        title: 'Title',
+        author: 'Author',
+        is_ai_normalized: true,
+        ai_normalized_fields: ['title', 'author'],
+      });
+
+      assert.deepEqual(saved.ai_normalized_fields, ['title', 'author']);
     });
 
     const savedSettings = loadLocalSettings();

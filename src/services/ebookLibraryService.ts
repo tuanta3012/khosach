@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
-import type { BookRecord, EbookLibraryFile, EbookRecord } from '../types';
+import { NORMALIZE_FIELD_KEYS, type BookRecord, type EbookLibraryFile, type EbookRecord } from '../types';
 import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
 import {
@@ -39,6 +39,14 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.created_at === 'number' ? { created_at: value.created_at } : {}),
     ...(typeof value.updated_at === 'number' ? { updated_at: value.updated_at } : {}),
     ...(typeof value.is_ai_normalized === 'boolean' ? { is_ai_normalized: value.is_ai_normalized } : {}),
+    ...(Array.isArray(value.ai_normalized_fields)
+      ? {
+          ai_normalized_fields: Array.from(new Set(value.ai_normalized_fields.filter(
+            (field): field is (typeof NORMALIZE_FIELD_KEYS)[number] =>
+              typeof field === 'string' && NORMALIZE_FIELD_KEYS.includes(field as (typeof NORMALIZE_FIELD_KEYS)[number]),
+          ))),
+        }
+      : {}),
     filePath,
     format: 'epub',
     ...(typeof value.pairedBookId === 'string' && value.pairedBookId
@@ -240,6 +248,7 @@ export function mergeScannedEbookFiles(
         ...(sourceChanged
           ? {
               is_ai_normalized: false,
+              ai_normalized_fields: [],
               metadataWritebackStatus: undefined,
               metadataWritebackError: undefined,
               metadataWritebackSignature: undefined,
@@ -388,6 +397,7 @@ export function copySharedMetadata(source: BookRecord): Partial<BookRecord> {
     summary: source.summary,
     cover_url: source.cover_url,
     is_ai_normalized: source.is_ai_normalized,
+    ai_normalized_fields: source.ai_normalized_fields,
   };
 }
 
@@ -429,6 +439,37 @@ export function reconcileEbookPairs(
     const bothAi = Boolean(ebook.is_ai_normalized && paper.is_ai_normalized);
     if (bothAi && !sharedMetadataMatches(ebook, paper)) {
       conflictCount++;
+      return;
+    }
+
+    if (bothAi) {
+      const ebookFields = new Set(ebook.ai_normalized_fields || []);
+      const paperFields = new Set(paper.ai_normalized_fields || []);
+      const matchingFields = new Set(
+        NORMALIZE_FIELD_KEYS.filter((field) =>
+          String(ebook[field] || '').trim() === String(paper[field] || '').trim(),
+        ),
+      );
+      const ebookCompletedFields = Array.from(new Set([
+        ...ebookFields,
+        ...Array.from(paperFields).filter((field) => matchingFields.has(field)),
+      ]));
+      const paperCompletedFields = Array.from(new Set([
+        ...paperFields,
+        ...Array.from(ebookFields).filter((field) => matchingFields.has(field)),
+      ]));
+      const pairChanged = ebook.pairedBookId !== paper.id;
+      nextEbooks.set(ebook.id, {
+        ...ebook,
+        ai_normalized_fields: ebookCompletedFields,
+        pairedBookId: paper.id,
+        ...(pairChanged
+          ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
+          : {}),
+      });
+      nextBooks.set(paper.id, { ...paper, ai_normalized_fields: paperCompletedFields });
+      if (pairChanged) pairedCount++;
+      reservedPaperIds.add(paper.id);
       return;
     }
 
