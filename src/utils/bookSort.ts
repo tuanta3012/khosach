@@ -1,5 +1,26 @@
 import type { BookRecord, EbookRecord } from '../types';
 
+export function shuffleBookIds(
+  ids: readonly string[],
+  random: () => number = Math.random,
+  previousOrder: readonly string[] = [],
+): string[] {
+  const shuffled = [...ids];
+  for (let index = shuffled.length - 1; index > 0; index--) {
+    const randomIndex = Math.min(index, Math.max(0, Math.floor(random() * (index + 1))));
+    [shuffled[index], shuffled[randomIndex]] = [shuffled[randomIndex], shuffled[index]];
+  }
+
+  if (
+    shuffled.length > 1 &&
+    shuffled.length === previousOrder.length &&
+    shuffled.every((id, index) => id === previousOrder[index])
+  ) {
+    [shuffled[0], shuffled[1]] = [shuffled[1], shuffled[0]];
+  }
+  return shuffled;
+}
+
 function isEbookRecord(book: BookRecord): book is EbookRecord {
   return 'filePath' in book && 'format' in book && book.format === 'epub';
 }

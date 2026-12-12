@@ -29,6 +29,7 @@ interface AddEditBookModalProps {
   categories: string[];
   books?: BookRecord[];
   ebookFilePaths?: string[];
+  hasPaper?: boolean;
   hasEbook?: boolean;
   onOpenEbook?: (filePath: string) => void;
 }
@@ -41,6 +42,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   categories,
   books = [],
   ebookFilePaths = [],
+  hasPaper = false,
   hasEbook = false,
   onOpenEbook,
 }) => {
@@ -348,6 +350,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     title={title || 'Sách'}
                     author={author}
                     category={category}
+                    hasPaper={hasPaper}
                     hasEbook={hasEbook}
                     size="grid"
                     className="w-full h-full"
@@ -485,6 +488,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     title={title || 'Sách'}
                     author={author}
                     category={category}
+                    hasPaper={hasPaper}
                     hasEbook={hasEbook}
                     size="grid"
                     className="w-full h-full"

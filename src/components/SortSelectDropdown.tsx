@@ -5,9 +5,10 @@ import {
   ArrowDownAZ,
   ArrowUpZA,
   Check,
+  Shuffle,
 } from 'lucide-react';
 
-export type BookSortOption = 'newest' | 'recent' | 'title_asc' | 'oldest' | 'title_desc';
+export type BookSortOption = 'newest' | 'recent' | 'random' | 'title_asc' | 'oldest' | 'title_desc';
 
 interface SortSelectDropdownProps {
   value: BookSortOption;
@@ -22,6 +23,7 @@ export const SORT_OPTIONS: {
 }[] = [
   { id: 'newest', label: 'Mới nhất', icon: Clock },
   { id: 'recent', label: 'Recent', icon: History },
+  { id: 'random', label: 'Ngẫu nhiên', icon: Shuffle },
   { id: 'title_asc', label: 'A → Z', icon: ArrowDownAZ },
   { id: 'oldest', label: 'Cũ nhất', icon: History },
   { id: 'title_desc', label: 'Z → A', icon: ArrowUpZA },

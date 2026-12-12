@@ -23,6 +23,15 @@
   padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
 }
 
+.book-library-scroll-area {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.book-library-scroll-area::-webkit-scrollbar {
+  display: none;
+}
+
 .reader-content foliate-view {
   display: block;
   width: 100%;

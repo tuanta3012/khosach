@@ -7,6 +7,7 @@ interface BookCoverProps {
   title: string;
   author?: string;
   category?: string;
+  hasPaper?: boolean;
   hasEbook?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
   className?: string;
@@ -103,6 +104,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
   title,
   author,
   category,
+  hasPaper = false,
   hasEbook = false,
   size = 'sm',
   className = '',
@@ -128,6 +130,15 @@ export const BookCover: React.FC<BookCoverProps> = ({
         onClick ? 'cursor-pointer active:scale-95 transition-transform' : ''
       } ${className}`}
     >
+      {hasPaper && (
+        <span
+          title="Có bản sách giấy"
+          aria-label="Có bản sách giấy"
+          className="absolute left-1 bottom-1 z-20 rounded-md bg-sky-700 p-1 text-white shadow-sm"
+        >
+          <BookOpen className="h-3 w-3" />
+        </span>
+      )}
       {hasEbook && (
         <span
           title="Có bản ebook trên thiết bị này"

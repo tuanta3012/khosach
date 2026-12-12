@@ -149,7 +149,7 @@ interface SettingsModalProps {
       completed: number;
       total: number;
     }) => void,
-  ) => Promise<{ deletedIds: string[]; failures: BookDeleteFailure[] }>;
+  ) => Promise<{ deletedIds: string[]; failures: BookDeleteFailure[]; syncError?: string }>;
   isAutoNormalizing?: boolean;
   appMode?: 'offline' | 'online';
   onSwitchMode?: () => void;
@@ -1532,7 +1532,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
 
       const deleteIdsList = Array.from(idsToDelete);
-      let deletionResult = { deletedIds: deleteIdsList, failures: [] as BookDeleteFailure[] };
+      let deletionResult: {
+        deletedIds: string[];
+        failures: BookDeleteFailure[];
+        syncError?: string;
+      } = {
+        deletedIds: deleteIdsList,
+        failures: [] as BookDeleteFailure[],
+      };
       if (maintenanceTarget === 'ebook' && !onBatchDeleteBooks) {
         throw new Error('Không thể xóa EPUB vì thao tác xóa file và bản ghi chưa được kết nối.');
       }
@@ -1547,11 +1554,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
-      if (deletionResult.failures.length > 0) {
+      if (deletionResult.failures.length > 0 || deletionResult.syncError) {
         setBatchDeleteFailures(deletionResult.failures);
-        console.error('[DuplicateCleanup] Một số sách không được xóa:', deletionResult.failures);
+        console.error('[DuplicateCleanup] Có lỗi khi xóa hoặc đồng bộ sách:', {
+          failures: deletionResult.failures,
+          syncError: deletionResult.syncError,
+        });
         showToast(
-          `Đã xóa ${deletionResult.deletedIds.length}; ${deletionResult.failures.length} cuốn chưa xóa được. Lỗi đầu tiên: ${deletionResult.failures[0].reason}`,
+          [
+            `Đã xóa ${deletionResult.deletedIds.length} cuốn`,
+            deletionResult.failures.length > 0
+              ? `${deletionResult.failures.length} cuốn chưa xóa được: ${deletionResult.failures[0].reason}`
+              : '',
+            deletionResult.syncError
+              ? `Đồng bộ Drive thất bại; sách giấy đã bị xóa cục bộ: ${deletionResult.syncError}`
+              : '',
+          ].filter(Boolean).join('. '),
           'warning',
           10000,
         );

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
-import { compareBooksByRecent } from './bookSort';
+import { compareBooksByRecent, shuffleBookIds } from './bookSort';
 
 function paper(overrides: Partial<BookRecord> = {}): BookRecord {
   return {
@@ -45,4 +45,14 @@ test('Recent uses title order when timestamps tie', () => {
   assert.ok(
     compareBooksByRecent(paper({ title: 'B', updated_at: 10 }), paper({ title: 'A', updated_at: 10 }), {}) > 0,
   );
+});
+
+test('random book order preserves all ids and changes when the shuffle repeats', () => {
+  const ids = ['book-a', 'book-b', 'book-c'];
+  const firstOrder = shuffleBookIds(ids, () => 0);
+  const nextOrder = shuffleBookIds(ids, () => 0, firstOrder);
+
+  assert.deepEqual([...firstOrder].sort(), [...ids].sort());
+  assert.deepEqual([...nextOrder].sort(), [...ids].sort());
+  assert.notDeepEqual(nextOrder, firstOrder);
 });

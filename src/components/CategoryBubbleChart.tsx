@@ -1,10 +1,12 @@
 import React, { useMemo } from 'react';
 import { BookRecord } from '../types';
-import { BookOpen, Layers, ArrowUpRight, Sparkles, Loader2, Square } from 'lucide-react';
+import { BookOpen, BookOpenCheck, Layers, ArrowUpRight, Sparkles, Loader2, Square } from 'lucide-react';
 import { getCategoryDisplayValue } from '../utils/metadataSentinel';
 
 interface CategoryBubbleChartProps {
   books: BookRecord[];
+  categoryDisplayBooks?: BookRecord[];
+  categoryKinds?: Record<string, { hasPaper: boolean; hasEbook: boolean }>;
   onSelectCategory: (category: string) => void;
   onReclassifyCategories?: () => Promise<void>;
   onStopReclassify?: () => void;
@@ -19,6 +21,8 @@ interface HorizontalBookTagItem {
   spineColor: string;
   accentColor: string;
   textColor: string;
+  hasPaper: boolean;
+  hasEbook: boolean;
 }
 
 // Bảng màu các cuốn sách chủ đạo từ App Icon + các sắc thái trang nhã
@@ -35,6 +39,8 @@ const BRAND_SHELF_BOOK_PALETTES: { bg: string; accent: string; text: string }[] 
 
 export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.memo(({
   books,
+  categoryDisplayBooks = books,
+  categoryKinds = {},
   onSelectCategory,
   onReclassifyCategories,
   onStopReclassify,
@@ -45,7 +51,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
     const counts: Record<string, number> = {};
     const total = books.length;
 
-    books.forEach((b) => {
+    categoryDisplayBooks.forEach((b) => {
       const cat = getCategoryDisplayValue(b.category);
       counts[cat] = (counts[cat] || 0) + 1;
     });
@@ -61,6 +67,8 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
           spineColor: palette.bg,
           accentColor: palette.accent,
           textColor: palette.text,
+          hasPaper: categoryKinds[category]?.hasPaper ?? true,
+          hasEbook: categoryKinds[category]?.hasEbook ?? false,
         };
       });
 
@@ -70,7 +78,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
       totalCategories: items.length,
       topCategory: items[0],
     };
-  }, [books]);
+  }, [books, categoryDisplayBooks, categoryKinds]);
 
   const progressPercent = reclassifyProgress && reclassifyProgress.total > 0
     ? Math.min(100, Math.round((reclassifyProgress.processed / reclassifyProgress.total) * 100))
@@ -208,6 +216,10 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
                     }}
                   >
                     {book.category}
+                  </span>
+                  <span className="inline-flex items-center gap-0.5 text-white">
+                    {book.hasPaper && <BookOpen className="h-3 w-3" aria-label="Có sách giấy" />}
+                    {book.hasEbook && <BookOpenCheck className="h-3 w-3" aria-label="Có ebook" />}
                   </span>
                   <span
                     className="px-1.5 py-0.5 rounded-xs text-[10px] font-black text-slate-900 shadow-2xs shrink-0 leading-none"

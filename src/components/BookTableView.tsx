@@ -14,13 +14,13 @@ import {
   Camera,
   ArrowUpDown,
   PlusCircle,
+  BookOpen,
   BookOpenCheck,
-  Link2,
   FolderOpen,
 } from "lucide-react";
 import { BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
-import { compareBooksByRecent } from "../utils/bookSort";
+import { compareBooksByRecent, shuffleBookIds } from "../utils/bookSort";
 import { loadLocalEbookSelection } from "../utils/localEbookStorage";
 import {
   loadReaderProgressRecentTimes,
@@ -51,7 +51,6 @@ interface BookTableViewProps {
   onSyncDriveNow?: () => Promise<void>;
   onOpenAddModal: (target?: 'paper' | 'ebook') => void;
   onOpenEditModal?: (book: BookRecord) => void;
-  onPairEbook?: (ebookId: string) => void;
   onOpenImportModal: () => void;
   onSwitchToScanner?: () => void;
   onOpenSettingsKey?: () => void;
@@ -93,7 +92,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   onSyncDriveNow,
   onOpenAddModal,
   onOpenEditModal,
-  onPairEbook,
   onOpenImportModal,
   onSwitchToScanner,
   onOpenSettingsKey,
@@ -128,14 +126,19 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     [ebooks],
   );
   const paperById = useMemo(() => new Map(books.map((book) => [book.id, book])), [books]);
-  const pairedPaperIds = useMemo(
-    () => new Set(ebooks.filter((ebook) => ebook.pairedBookId && paperById.has(ebook.pairedBookId)).map((ebook) => ebook.pairedBookId!)),
-    [ebooks, paperById],
-  );
   const combinedBooks = useMemo(() => [
     ...books,
     ...ebooks.filter((ebook) => !ebook.pairedBookId || !paperById.has(ebook.pairedBookId)),
   ], [books, ebooks, paperById]);
+  const categoryChartBooks = useMemo(() => [
+    ...combinedBooks,
+    ...ebooks.filter((ebook) => {
+      if (!ebook.pairedBookId) return false;
+      const paper = paperById.get(ebook.pairedBookId);
+      return paper &&
+        getCategoryDisplayValue(ebook.category) !== getCategoryDisplayValue(paper.category);
+    }),
+  ], [combinedBooks, ebooks, paperById]);
   const isEbookView = selectedCategory === 'Ebook';
   const viewBooks = isEbookView
     ? ebooks
@@ -143,10 +146,21 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       ? books
       : combinedBooks;
 
+  const isEbookRecord = (book: BookRecord): book is EbookRecord =>
+    'format' in book && book.format === 'epub';
   const hasEbook = (book: BookRecord) =>
-    ebookBookIdSet.has(book.id) || ebooksByPaperId.has(book.id);
+    isEbookRecord(book) || ebookBookIdSet.has(book.id) || ebooksByPaperId.has(book.id);
   const hasPaper = (book: BookRecord) =>
-    Boolean((book as EbookRecord).pairedBookId && paperById.has((book as EbookRecord).pairedBookId!));
+    !isEbookRecord(book) || Boolean(book.pairedBookId && paperById.has(book.pairedBookId));
+  const getDisplayedBookIndicators = (book: BookRecord) => {
+    if (selectedCategory === 'ALL') {
+      return { hasPaper: false, hasEbook: !isEbookRecord(book) && hasEbook(book) };
+    }
+    if (isEbookView) {
+      return { hasPaper: isEbookRecord(book) && hasPaper(book), hasEbook: false };
+    }
+    return { hasPaper: hasPaper(book), hasEbook: hasEbook(book) };
+  };
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -156,13 +170,28 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return "newest";
     }
   });
+  const [randomSortCycle, setRandomSortCycle] = useState(0);
+  const [randomOrderById, setRandomOrderById] = useState<Map<string, number>>(() => new Map());
+  const previousRandomOrderRef = useRef<string[]>([]);
 
   const handleSortChange = (newSort: BookSortOption) => {
     setSortBy(newSort);
+    if (newSort === 'random') setRandomSortCycle((cycle) => cycle + 1);
     try {
       localStorage.setItem("book_library_sort_by", newSort);
     } catch {}
   };
+
+  useEffect(() => {
+    if (sortBy !== 'random') return;
+    const shuffledIds = shuffleBookIds(
+      viewBooks.map((book) => book.id),
+      Math.random,
+      previousRandomOrderRef.current,
+    );
+    previousRandomOrderRef.current = shuffledIds;
+    setRandomOrderById(new Map(shuffledIds.map((id, index) => [id, index])));
+  }, [randomSortCycle, selectedCategory, sortBy, viewBooks]);
 
   const [ebookLastOpenedAt, setEbookLastOpenedAt] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -206,6 +235,120 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   }, [ebooks, sortBy]);
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
+  const bookScrollViewportRef = useRef<HTMLDivElement>(null);
+  const bookScrollTrackRef = useRef<HTMLDivElement>(null);
+  const bookScrollThumbRef = useRef<HTMLDivElement>(null);
+  const bookScrollDragOffsetRef = useRef<number | null>(null);
+
+  const updateBookScrollHandle = useCallback(() => {
+    const viewport = bookScrollViewportRef.current;
+    const track = bookScrollTrackRef.current;
+    const thumb = bookScrollThumbRef.current;
+    if (!viewport || !track || !thumb) return;
+
+    const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    const trackHeight = track.clientHeight;
+    const isScrollable = maxScrollTop > 1 && trackHeight > 0;
+    track.style.pointerEvents = isScrollable ? 'auto' : 'none';
+    thumb.tabIndex = isScrollable ? 0 : -1;
+    if (!isScrollable) {
+      track.style.opacity = '0';
+      thumb.style.height = '0px';
+      thumb.style.transform = 'translateY(0px)';
+      thumb.setAttribute('aria-valuemax', '0');
+      thumb.setAttribute('aria-valuenow', '0');
+      thumb.setAttribute('aria-valuetext', '0%');
+      return;
+    }
+
+    track.style.opacity = '';
+    const thumbHeight = Math.min(
+      trackHeight,
+      Math.max(28, trackHeight * viewport.clientHeight / viewport.scrollHeight),
+    );
+    const maxThumbTop = trackHeight - thumbHeight;
+    const scrollRatio = viewport.scrollTop / maxScrollTop;
+    thumb.style.height = `${thumbHeight}px`;
+    thumb.style.transform = `translateY(${maxThumbTop * scrollRatio}px)`;
+    thumb.setAttribute('aria-valuemax', String(maxScrollTop));
+    thumb.setAttribute('aria-valuenow', String(Math.round(viewport.scrollTop)));
+    thumb.setAttribute('aria-valuetext', `${Math.round(scrollRatio * 100)}%`);
+  }, []);
+
+  const handleBookScrollTrackPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || event.target === bookScrollThumbRef.current) return;
+    const viewport = bookScrollViewportRef.current;
+    const track = bookScrollTrackRef.current;
+    const thumb = bookScrollThumbRef.current;
+    if (!viewport || !track || !thumb) return;
+
+    const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
+    const maxThumbTop = track.clientHeight - thumb.offsetHeight;
+    if (maxScrollTop <= 0 || maxThumbTop <= 0) return;
+
+    event.preventDefault();
+    const trackTop = track.getBoundingClientRect().top;
+    const thumbTop = Math.max(
+      0,
+      Math.min(maxThumbTop, event.clientY - trackTop - thumb.offsetHeight / 2),
+    );
+    viewport.scrollTop = thumbTop / maxThumbTop * maxScrollTop;
+  };
+
+  const handleBookScrollThumbPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    bookScrollDragOffsetRef.current =
+      event.clientY - event.currentTarget.getBoundingClientRect().top;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handleBookScrollThumbPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const dragOffset = bookScrollDragOffsetRef.current;
+    const viewport = bookScrollViewportRef.current;
+    const track = bookScrollTrackRef.current;
+    const thumb = bookScrollThumbRef.current;
+    if (dragOffset === null || !viewport || !track || !thumb) return;
+
+    const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
+    const maxThumbTop = track.clientHeight - thumb.offsetHeight;
+    if (maxScrollTop <= 0 || maxThumbTop <= 0) return;
+
+    const thumbTop = Math.max(
+      0,
+      Math.min(
+        maxThumbTop,
+        event.clientY - track.getBoundingClientRect().top - dragOffset,
+      ),
+    );
+    viewport.scrollTop = thumbTop / maxThumbTop * maxScrollTop;
+  };
+
+  const handleBookScrollThumbPointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    bookScrollDragOffsetRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleBookScrollThumbKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const viewport = bookScrollViewportRef.current;
+    if (!viewport) return;
+
+    const pageSize = Math.max(40, viewport.clientHeight);
+    const keyDeltas: Record<string, number> = {
+      ArrowDown: 48,
+      ArrowUp: -48,
+      PageDown: pageSize,
+      PageUp: -pageSize,
+      Home: -viewport.scrollTop,
+      End: viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
+    };
+    if (!(event.key in keyDeltas)) return;
+    event.preventDefault();
+    viewport.scrollTop += keyDeltas[event.key];
+  };
 
   // Tối ưu hóa đếm số lượng sách theo danh mục trong O(N) duy nhất
   const categoryCounts = useMemo(() => {
@@ -233,6 +376,26 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     Object.keys(categoryCounts).forEach((cat) => merged.add(cat));
     return Array.from(merged).filter((cat) => cat !== 'Ebook');
   }, [categories, categoryCounts]);
+
+  const categoryKinds = useMemo(() => {
+    const kinds: Record<string, { hasPaper: boolean; hasEbook: boolean }> = {};
+    const mark = (category: string, kind: 'paper' | 'ebook') => {
+      if (!kinds[category]) kinds[category] = { hasPaper: false, hasEbook: false };
+      kinds[category][kind === 'paper' ? 'hasPaper' : 'hasEbook'] = true;
+    };
+
+    for (const book of books) {
+      const category = getCategoryDisplayValue(book.category);
+      mark(category, 'paper');
+      if (ebooksByPaperId.has(book.id)) mark(category, 'ebook');
+    }
+    for (const ebook of ebooks) {
+      const category = getCategoryDisplayValue(ebook.category);
+      mark(category, 'ebook');
+      if (ebook.pairedBookId && paperById.has(ebook.pairedBookId)) mark(category, 'paper');
+    }
+    return kinds;
+  }, [books, ebooks, ebooksByPaperId, paperById]);
 
   const ebookCount = useMemo(
     () => ebooks.length,
@@ -265,6 +428,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     };
 
     const sortFn = (a: BookRecord, b: BookRecord) => {
+      if (sortBy === 'random') {
+        return (randomOrderById.get(a.id) ?? 0) - (randomOrderById.get(b.id) ?? 0);
+      }
       if (sortBy === "newest") {
         const timeDiff = getBookTime(b) - getBookTime(a);
         if (timeDiff !== 0) return timeDiff;
@@ -389,11 +555,41 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     }
 
     scored.sort((a, b) => {
+      if (sortBy === 'random') return sortFn(a.book, b.book);
       if (b.score !== a.score) return b.score - a.score;
       return sortFn(a.book, b.book);
     });
     return scored.map((s) => s.book);
-  }, [viewBooks, deferredFilter, selectedCategory, sortBy, ebooksByPaperId, ebookLastOpenedAt]);
+  }, [
+    viewBooks,
+    deferredFilter,
+    selectedCategory,
+    sortBy,
+    ebooksByPaperId,
+    ebookLastOpenedAt,
+    randomOrderById,
+  ]);
+
+  useEffect(() => {
+    const viewport = bookScrollViewportRef.current;
+    if (!viewport) return;
+
+    const update = () => updateBookScrollHandle();
+    viewport.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    const resizeObserver = typeof ResizeObserver === 'undefined'
+      ? null
+      : new ResizeObserver(update);
+    resizeObserver?.observe(viewport);
+    if (viewport.firstElementChild) resizeObserver?.observe(viewport.firstElementChild);
+    update();
+
+    return () => {
+      viewport.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      resizeObserver?.disconnect();
+    };
+  }, [filteredData.length, selectedCategory, updateBookScrollHandle, viewMode]);
 
   const handleFilterChange = (val: string) => {
     setGlobalFilter(val);
@@ -531,7 +727,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const isSearching = Boolean(globalFilter.trim());
 
   return (
-    <div className="space-y-2.5">
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
       {/* Search & Filter Bar - Warm Sienna Accents */}
       <div
         ref={searchContainerRef}
@@ -645,12 +841,13 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
                 <button
                   onClick={() => handleCategorySelect('ALL')}
-                  className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 transition ${
+                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold shrink-0 transition ${
                     selectedCategory === 'ALL'
                       ? 'bg-[#10B981] text-white shadow-xs'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
+                  <BookOpen className="h-3 w-3" />
                   Kho sách ({books.length})
                 </button>
                 {ebookCount > 0 && (
@@ -681,6 +878,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       }`}
                     >
                       {cat} ({count})
+                      <span className="ml-1 inline-flex items-center gap-0.5">
+                        {categoryKinds[cat]?.hasPaper && (
+                          <BookOpen className="h-3 w-3" aria-label="Có sách giấy" />
+                        )}
+                        {categoryKinds[cat]?.hasEbook && (
+                          <BookOpenCheck className="h-3 w-3" aria-label="Có ebook" />
+                        )}
+                      </span>
                     </button>
                   );
                 })}
@@ -691,8 +896,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       </div>
 
       {/* Main Content Area */}
-      {viewMode !== 'chart' ? (
-        <div className="space-y-2.5">
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={bookScrollViewportRef}
+          id="book-list-scroll-area"
+          className="book-library-scroll-area absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y pr-3 pb-2"
+        >
+          {viewMode !== 'chart' ? (
+            <div className="space-y-2.5 pb-2">
           {/* Books List or Grid Shelf */}
           <div
             className={
@@ -707,6 +918,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 const categoryDisplay = getCategoryDisplayValue(book.category);
                 const publisherDisplay = getMetadataDisplayValue(book.publisher);
                 const badgeStyle = getCategoryBadgeStyle(categoryDisplay);
+                const indicators = getDisplayedBookIndicators(book);
 
                 if (viewMode === 'grid') {
                   return (
@@ -720,42 +932,18 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         title={book.title}
                         author={book.author}
                         category={book.category}
-                        hasEbook={hasEbook(book)}
+                        hasPaper={indicators.hasPaper}
+                        hasEbook={indicators.hasEbook}
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
                         <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2">
                           {book.title}
-                          {hasEbook(book) && (
-                            <BookOpenCheck
-                              className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
-                              aria-label="Có phiên bản ebook"
-                            />
-                          )}
-                          {hasPaper(book) && (
-                            <BookOpenCheck
-                              className="inline-block h-3 w-3 ml-1 text-sky-600 align-[-2px] rotate-180"
-                              aria-label="Ghép với sách giấy"
-                            />
-                          )}
                         </h2>
                         {book.author && (
                           <p className="text-[10px] text-slate-500 font-medium truncate">
                             {book.author}
                           </p>
-                        )}
-                        {isEbookView && (
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onPairEbook?.(book.id);
-                            }}
-                            className="mt-1 flex items-center gap-1 self-start text-[9px] font-bold text-sky-700"
-                          >
-                            <Link2 className="h-3 w-3" />
-                            {hasPaper(book) ? 'Đã ghép sách giấy' : 'Ghép sách giấy'}
-                          </button>
                         )}
                       </div>
                     </div>
@@ -773,16 +961,16 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
                         <span className="text-slate-400 font-mono font-bold mr-1">{displayIndex}.</span>
                         {book.title}
-                        {hasEbook(book) && (
+                        {indicators.hasEbook && (
                           <BookOpenCheck
                             className="inline-block h-3 w-3 ml-1 text-emerald-600 align-[-2px]"
                             aria-label="Có phiên bản ebook"
                           />
                         )}
-                        {hasPaper(book) && (
-                          <BookOpenCheck
-                            className="inline-block h-3 w-3 ml-1 text-sky-600 align-[-2px] rotate-180"
-                            aria-label="Ghép với sách giấy"
+                        {indicators.hasPaper && (
+                          <BookOpen
+                            className="inline-block h-3 w-3 ml-1 text-sky-700 align-[-2px]"
+                            aria-label="Có bản sách giấy"
                           />
                         )}
                       </h2>
@@ -791,17 +979,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         className="flex items-center gap-0.5 shrink-0 pt-0.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {isEbookView && (
-                          <button
-                            type="button"
-                            onClick={() => onPairEbook?.(book.id)}
-                            className="rounded-md p-1 text-sky-700 hover:bg-sky-50"
-                            title={hasPaper(book) ? 'Quản lý ghép sách giấy' : 'Ghép với sách giấy'}
-                            aria-label="Ghép với sách giấy"
-                          >
-                            <Link2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
                         {confirmDeleteId === book.id ? (
                           <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-lg animate-in fade-in duration-150">
                             <span className="text-[9.5px] font-bold text-rose-700 shrink-0">Xóa?</span>
@@ -963,17 +1140,45 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               </div>
             )}
           </div>
+            </div>
+          ) : (
+            <CategoryBubbleChart
+              books={combinedBooks}
+              categoryDisplayBooks={categoryChartBooks}
+              categoryKinds={categoryKinds}
+              onSelectCategory={handleSelectCategoryFromChart}
+              onReclassifyCategories={onBatchUpdateBooks ? handleStartReclassifyCategories : undefined}
+              onStopReclassify={handleStopReclassifyCategories}
+              isReclassifying={isReclassifyingCategories}
+              reclassifyProgress={reclassifyProgress}
+            />
+          )}
         </div>
-      ) : (
-        <CategoryBubbleChart
-          books={combinedBooks}
-          onSelectCategory={handleSelectCategoryFromChart}
-          onReclassifyCategories={onBatchUpdateBooks ? handleStartReclassifyCategories : undefined}
-          onStopReclassify={handleStopReclassifyCategories}
-          isReclassifying={isReclassifyingCategories}
-          reclassifyProgress={reclassifyProgress}
-        />
-      )}
+        <div
+          ref={bookScrollTrackRef}
+          onPointerDown={handleBookScrollTrackPointerDown}
+          className="group absolute right-0 top-1 bottom-1 z-20 w-3 cursor-pointer rounded-full opacity-35 transition-opacity hover:opacity-90 focus-within:opacity-100"
+        >
+          <div className="absolute right-1 top-0 bottom-0 w-0.5 rounded-full bg-slate-400/25" />
+          <div
+            ref={bookScrollThumbRef}
+            role="scrollbar"
+            tabIndex={0}
+            aria-label="Thanh kéo danh sách sách"
+            aria-controls="book-list-scroll-area"
+            aria-orientation="vertical"
+            aria-valuemin={0}
+            aria-valuemax={0}
+            aria-valuenow={0}
+            onPointerDown={handleBookScrollThumbPointerDown}
+            onPointerMove={handleBookScrollThumbPointerMove}
+            onPointerUp={handleBookScrollThumbPointerEnd}
+            onPointerCancel={handleBookScrollThumbPointerEnd}
+            onKeyDown={handleBookScrollThumbKeyDown}
+            className="absolute right-0 top-0 h-9 w-1.5 rounded-full bg-slate-500/45 shadow-sm outline-none transition-colors hover:bg-slate-600/70 focus:bg-sky-600/75 active:cursor-grabbing cursor-grab touch-none"
+          />
+        </div>
+      </div>
     </div>
   );
 });
