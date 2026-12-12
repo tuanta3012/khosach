@@ -15,6 +15,44 @@ export interface BookCoverCandidate {
   sourceUrl?: string;
 }
 
+export async function collectBookCoverCandidatesWithinTimeLimit(
+  tasks: readonly Promise<BookCoverCandidate[]>[],
+  timeLimitMs: number,
+): Promise<BookCoverCandidate[]> {
+  if (tasks.length === 0 || timeLimitMs <= 0) return [];
+
+  const candidates: BookCoverCandidate[] = [];
+  let completed = 0;
+  let finished = false;
+
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve(candidates);
+    };
+
+    timer = setTimeout(finish, timeLimitMs);
+    for (const task of tasks) {
+      void task.then(
+        (results) => {
+          if (finished) return;
+          candidates.push(...results);
+          completed += 1;
+          if (completed === tasks.length) finish();
+        },
+        () => {
+          if (finished) return;
+          completed += 1;
+          if (completed === tasks.length) finish();
+        },
+      );
+    }
+  });
+}
+
 interface GoogleBooksResponse {
   items?: Array<{
     volumeInfo?: {
@@ -763,6 +801,7 @@ export async function findBookCoverCandidates(
     altSearchQuery?: string;
     isbn?: string;
     skipCache?: boolean;
+    maxWaitMs?: number;
   }
 ): Promise<BookCoverCandidate[]> {
   loadCoverCache();
@@ -799,6 +838,12 @@ export async function findBookCoverCandidates(
   const uniqueQueries = Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean)));
 
   const allCandidates: BookCoverCandidate[] = [];
+  const searchStartedAt = Date.now();
+  const waitForCandidates = async (tasks: Promise<BookCoverCandidate[]>[]) => {
+    if (options?.maxWaitMs === undefined) return (await Promise.all(tasks)).flat();
+    const remainingMs = options.maxWaitMs - (Date.now() - searchStartedAt);
+    return collectBookCoverCandidatesWithinTimeLimit(tasks, remainingMs);
+  };
   const intlTitle = origTitle || shortTitle || cleanTitle;
   const intlAuthor = origAuthor || cleanAuthor;
   const primaryGoodreadsQuery = uniqueQueries[0] || '';
@@ -821,13 +866,12 @@ export async function findBookCoverCandidates(
     searchWikipediaCoverCandidate(cleanTitle, author),
   ];
 
-  const primarySettled = await Promise.all(primaryTasks);
-  for (const group of primarySettled) {
-    allCandidates.push(...group);
-  }
+  allCandidates.push(...await waitForCandidates(primaryTasks));
 
   // Chỉ gọi thêm Goodreads phụ/ASCII nếu vòng song song chưa có kết quả độ khớp cao (>= 82)
-  if (!allCandidates.some((c) => c.score >= 82)) {
+  const searchTimeRemains = () =>
+    options?.maxWaitMs === undefined || Date.now() - searchStartedAt < options.maxWaitMs;
+  if (!allCandidates.some((c) => c.score >= 82) && searchTimeRemains()) {
     const asciiFallbackQuery = normalizedBookText([shortTitle || cleanTitle, cleanAuthor].filter(Boolean).join(' '));
     const extraTasks: Array<Promise<BookCoverCandidate[]>> = [];
     if (secondaryGoodreadsQuery) {
@@ -841,10 +885,7 @@ export async function findBookCoverCandidates(
       extraTasks.push(searchGoodreadsCoverCandidates(asciiFallbackQuery, cleanTitle, author, origTitle));
     }
     if (extraTasks.length > 0) {
-      const extraSettled = await Promise.all(extraTasks);
-      for (const group of extraSettled) {
-        allCandidates.push(...group);
-      }
+      allCandidates.push(...await waitForCandidates(extraTasks));
     }
   }
 

@@ -8,6 +8,7 @@ import {
   groupBooksByMissingAiFields,
   isAiNormalizationComplete,
   isAiNormalizationCompleteForPair,
+  markAiFieldsComplete,
 } from './normalizationProgress';
 
 const completeBook: BookRecord = {
@@ -90,6 +91,21 @@ test('a normalized book is complete when unavailable fields carry NONE sentinels
     ),
     false,
   );
+});
+
+test('a not-found cover marked AI-complete is not queued again', () => {
+  const completedBook = markAiFieldsComplete(
+    {
+      id: 'cover-not-found',
+      title: 'Book',
+      author: 'Author',
+      cover_url: 'NONE',
+      ai_normalized_fields: [],
+    },
+    ['cover_url'],
+  );
+
+  assert.deepEqual(getMissingAiFields(completedBook, ['cover_url']), []);
 });
 
 test('only individually marked fields count as complete; legacy global flags are unverified', () => {

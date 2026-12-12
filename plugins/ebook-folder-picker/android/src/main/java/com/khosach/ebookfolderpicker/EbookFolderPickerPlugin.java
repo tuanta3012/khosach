@@ -442,7 +442,8 @@ public class EbookFolderPickerPlugin extends Plugin {
         String publisher,
         String category,
         String summary,
-        String coverUrl
+        String coverUrl,
+        boolean updateCover
     ) throws Exception {
         try (ZipFile zip = new ZipFile(source)) {
             if (zip.getEntry("META-INF/signatures.xml") != null) {
@@ -467,7 +468,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                     publisher,
                     category,
                     summary,
-                    coverUrl
+                    coverUrl,
+                    updateCover
                 );
             }
 
@@ -520,7 +522,8 @@ public class EbookFolderPickerPlugin extends Plugin {
         String publisher,
         String category,
         String summary,
-        String coverUrl
+        String coverUrl,
+        boolean updateCover
     ) throws Exception {
         Document document = parseXml(opfBytes);
         Element packageElement = document.getDocumentElement();
@@ -536,7 +539,7 @@ public class EbookFolderPickerPlugin extends Plugin {
         replaceDcField(document, metadata, "publisher", publisher);
         replaceDcField(document, metadata, "subject", category);
         replaceDcField(document, metadata, "description", summary);
-        replaceCoverUrl(document, packageElement, metadata, coverUrl);
+        if (updateCover) replaceCoverUrl(document, packageElement, metadata, coverUrl);
 
         TransformerFactory transformerFactory = TransformerFactory.newInstance();
         Transformer transformer = transformerFactory.newTransformer();
@@ -624,7 +627,8 @@ public class EbookFolderPickerPlugin extends Plugin {
         String publisher,
         String category,
         String summary,
-        String coverUrl
+        String coverUrl,
+        boolean updateCover
     ) throws Exception {
         try (ZipFile zip = new ZipFile(epub)) {
             String opfPath = findOpfPath(zip);
@@ -640,7 +644,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                 !publisher.trim().equals(firstDcText(document, "publisher")) ||
                 !category.trim().equals(firstDcText(document, "subject")) ||
                 !summary.trim().equals(firstDcText(document, "description")) ||
-                !coverUrl.trim().equals(getCoverUrl(document))
+                (updateCover && !coverUrl.trim().equals(getCoverUrl(document)))
             ) {
                 throw new IllegalStateException("Kiểm tra lại metadata EPUB sau khi ghi không khớp.");
             }
@@ -920,6 +924,7 @@ public class EbookFolderPickerPlugin extends Plugin {
         String category = call.getString("category");
         String summary = call.getString("summary");
         String coverUrl = call.getString("coverUrl");
+        boolean updateCover = call.getBoolean("updateCover", true);
         if (
             uriValue == null || uriValue.isEmpty() ||
             relativePath == null || relativePath.isEmpty() ||
@@ -955,7 +960,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                         publisher,
                         category,
                         summary,
-                        coverUrl
+                        coverUrl,
+                        updateCover
                     ) &&
                     (sourceModifiedAt <= 0 || target.lastModified() == sourceModifiedAt)
                 ) {
@@ -977,8 +983,27 @@ public class EbookFolderPickerPlugin extends Plugin {
                     output.flush();
                 }
 
-                updateEpubArchive(sourceTemp, updatedTemp, title, author, publisher, category, summary, coverUrl);
-                verifyUpdatedEpub(updatedTemp, title, author, publisher, category, summary, coverUrl);
+                updateEpubArchive(
+                    sourceTemp,
+                    updatedTemp,
+                    title,
+                    author,
+                    publisher,
+                    category,
+                    summary,
+                    coverUrl,
+                    updateCover
+                );
+                verifyUpdatedEpub(
+                    updatedTemp,
+                    title,
+                    author,
+                    publisher,
+                    category,
+                    summary,
+                    coverUrl,
+                    updateCover
+                );
 
                 DocumentFile parent = findParentDocument(root, relativePath);
                 String originalName = target.getName();
@@ -1072,14 +1097,15 @@ public class EbookFolderPickerPlugin extends Plugin {
         String publisher,
         String category,
         String summary,
-        String coverUrl
+        String coverUrl,
+        boolean updateCover
     ) {
         return metadataValue(metadata, "title").equals(title.trim()) &&
             metadataValue(metadata, "author").equals(author.trim()) &&
             metadataValue(metadata, "publisher").equals(publisher.trim()) &&
             metadataValue(metadata, "category").equals(category.trim()) &&
             metadataValue(metadata, "summary").equals(summary.trim()) &&
-            metadataValue(metadata, "coverUrl").equals(coverUrl.trim());
+            (!updateCover || metadataValue(metadata, "coverUrl").equals(coverUrl.trim()));
     }
 
     private static String metadataValue(JSObject metadata, String key) {

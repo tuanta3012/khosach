@@ -276,6 +276,7 @@ export default function App() {
     onlyBookIds?: ReadonlySet<string>,
     approvedProposalIds: ReadonlySet<string> = new Set(),
     onProgress?: (completed: number, total: number) => void,
+    preserveCoverIds: ReadonlySet<string> = new Set(),
   ): Promise<EbookRecord[]> => {
     if (Capacitor.getPlatform() !== 'android') return booksToWrite;
     const generation = ebookLibraryGenerationRef.current;
@@ -339,7 +340,9 @@ export default function App() {
         continue;
       }
       try {
-        const result = await writeEpubMetadataToSource(folderUri, latestCandidate);
+        const result = await writeEpubMetadataToSource(folderUri, latestCandidate, {
+          updateCover: !preserveCoverIds.has(candidate.id),
+        });
         const latestAfterWrite = ebookBooksRef.current.find((book) => book.id === candidate.id);
         if (
           latestAfterWrite &&
@@ -405,6 +408,7 @@ export default function App() {
     bookIds: string[],
     onProgress?: (completed: number, total: number) => void,
     approvedProposalIds: string[] = [],
+    preserveCoverIds: string[] = [],
   ) => {
     if (bookIds.length === 0) return;
     const generation = ebookLibraryGenerationRef.current;
@@ -416,6 +420,7 @@ export default function App() {
           new Set(bookIds),
           new Set(approvedProposalIds),
           onProgress,
+          new Set(preserveCoverIds),
         );
         if (!isEbookLibraryOperationCurrent(generation)) return;
         ebookBooksRef.current = updatedBooks;
@@ -2435,15 +2440,23 @@ export default function App() {
         let hasUpdatedBooks = false;
         let hasUpdatedPapers = false;
         const updatedEbookIds = new Set<string>();
+        const updatedCoverEbookIds = new Set<string>();
         const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
         let fieldsForCurrentBatch = activeFields;
         const coverHintsMap = new Map<string, PrecomputedCoverHint>();
         const booksNeedingCover = new Map<string, EbookRecord>();
         const pendingProposalBookIds = new Set<string>();
 
-        const persistEbookUpdates = async (updates: BookRecord[]) => {
+        const persistEbookUpdates = async (
+          updates: BookRecord[],
+          options?: { trackForEpubWriteback?: boolean },
+        ) => {
           if (updates.length === 0) return;
-          updates.forEach((book) => updatedEbookIds.add(book.id));
+          const trackForEpubWriteback = options?.trackForEpubWriteback !== false &&
+            fieldsForCurrentBatch.some((field) => field !== 'cover_url');
+          if (trackForEpubWriteback) {
+            updates.forEach((book) => updatedEbookIds.add(book.id));
+          }
           const updateTask = ebookMutationQueueRef.current.then(async () => {
             if (!isEbookLibraryOperationCurrent(ebookGeneration)) return;
             const currentEbooks = ebookBooksRef.current;
@@ -2596,9 +2609,12 @@ export default function App() {
               useAiFallback: false,
               skipGrounding: true,
               precomputedHints: coverHintsMap,
-              catalogWorkers: 12,
+              catalogWorkers: 8,
+              perBookSearchTimeoutMs: 7000,
+              parallelProbes: true,
               stopSignal: ebookAutoNormalizeStopRef,
               onChunkSave: async (coverUpdates) => {
+                coverUpdates.forEach((cover) => updatedCoverEbookIds.add(cover.id));
                 const coverMap = new Map<string, string>();
                 coverUpdates.forEach((cover) => {
                   if (cover.cover_url?.trim()) coverMap.set(cover.id, cover.cover_url);
@@ -2614,7 +2630,7 @@ export default function App() {
                     : {}),
                   is_ai_normalized: true,
                 }, ['cover_url']));
-                await persistEbookUpdates(updates);
+                await persistEbookUpdates(updates, { trackForEpubWriteback: false });
               },
             });
           }
@@ -2633,7 +2649,12 @@ export default function App() {
           }
         } finally {
           if (updatedEbookIds.size > 0) {
-            void writeBackCompletedEbookIds(Array.from(updatedEbookIds));
+            void writeBackCompletedEbookIds(
+              Array.from(updatedEbookIds),
+              undefined,
+              [],
+              Array.from(updatedCoverEbookIds),
+            );
           }
           ebookAutoNormalizeRunningRef.current = false;
           isBatchTaskActiveRef.current = false;
@@ -3822,7 +3843,8 @@ export default function App() {
         isLibraryScanning={isScanningEbooks}
         onRefreshEbookLibrary={refreshEbookLibrary}
         onBatchUpdateBooks={handleBatchUpdateBooks}
-        onFinalizeEbookWriteback={writeBackCompletedEbookIds}
+        onFinalizeEbookWriteback={(bookIds, onProgress, preserveCoverIds) =>
+          writeBackCompletedEbookIds(bookIds, onProgress, [], preserveCoverIds)}
         onSyncDriveNow={syncDriveNow}
         onBatchStateChange={(active) => {
           isBatchTaskActiveRef.current = active;

@@ -139,6 +139,7 @@ interface SettingsModalProps {
   onFinalizeEbookWriteback?: (
     bookIds: string[],
     onProgress?: (completed: number, total: number) => void,
+    preserveCoverIds?: string[],
   ) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
@@ -682,6 +683,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const completedInRun = new Set<string>();
     let hasLocalUpdates = false;
     const updatedEbookIds = new Set<string>();
+    const updatedCoverEbookIds = new Set<string>();
     const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
     let fieldsForCurrentBatch = activeFields;
     const recordProgressBooks = (updatedBooks: BookRecord[]) => {
@@ -896,7 +898,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           useAiFallback: false,
           skipGrounding: true,
           precomputedHints: coverHintsMap,
-          catalogWorkers: 12,
+          catalogWorkers: maintenanceTarget === 'ebook' ? 8 : 12,
+          ...(maintenanceTarget === 'ebook'
+            ? { perBookSearchTimeoutMs: 7000, parallelProbes: true }
+            : {}),
           stopSignal: stopNormalizingRef,
           onProgress: (prog) => {
             if (!stopNormalizingRef.current && !abortController.signal.aborted && prog.statusMessage) {
@@ -926,7 +931,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               };
             });
             if (deferEpubWriteback) {
-              syncedUpdates.forEach((book) => updatedEbookIds.add(book.id));
+              syncedUpdates.forEach((book) => updatedCoverEbookIds.add(book.id));
             }
             if (coverMap.size > 0) {
               updatePendingProposalCovers(coverMap);
@@ -982,6 +987,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         void onFinalizeEbookWriteback?.(
           Array.from(updatedEbookIds),
           (completed, total) => setCurrentBatchText(`Đồng bộ EPUB nền: ${completed}/${total}...`),
+          Array.from(updatedCoverEbookIds),
         ).catch((error) => {
           const message = error instanceof Error ? error.message : String(error);
           console.error('[Normalize] Không thể ghi metadata EPUB sau hiệu chỉnh:', error);

@@ -35,6 +35,8 @@ export interface BatchFindCoversOptions {
   useAiFallback?: boolean;
   skipGrounding?: boolean;
   catalogWorkers?: number;
+  perBookSearchTimeoutMs?: number;
+  parallelProbes?: boolean;
   precomputedHints?: Map<string, PrecomputedCoverHint>;
   stopSignal?: { current: boolean };
   onProgress?: (progress: BatchCoverProgress) => void;
@@ -45,6 +47,15 @@ export interface BatchFindCoversResult {
   updatedCount: number;
   processedCount: number;
   stopped: boolean;
+}
+
+export function createNotFoundCoverUpdate(book: BookRecord): BookRecord {
+  const currentCover = (book.cover_url || '').trim();
+  return {
+    ...book,
+    cover_url: currentCover && !isMetadataNotFound(currentCover) ? currentCover : 'NONE',
+    updated_at: Date.now(),
+  };
 }
 
 export function getBooksNeedingCoverSearch(
@@ -67,9 +78,18 @@ export function getBooksNeedingCoverSearch(
 export async function pickFirstLoadableCover(
   candidates: BookCoverCandidate[],
   maxProbe = 4,
-  timeoutMs = 2800
+  timeoutMs = 2800,
+  parallel = false,
 ): Promise<BookCoverCandidate | null> {
-  for (const cand of candidates.slice(0, maxProbe)) {
+  const candidatesToProbe = candidates.slice(0, maxProbe);
+  if (parallel) {
+    const results = await Promise.all(
+      candidatesToProbe.map((candidate) => verifyCoverImageLoadable(candidate.coverUrl, timeoutMs)),
+    );
+    return candidatesToProbe.find((_candidate, index) => results[index]) || null;
+  }
+
+  for (const cand of candidatesToProbe) {
     const ok = await verifyCoverImageLoadable(cand.coverUrl, timeoutMs);
     if (ok) return cand;
   }
@@ -236,6 +256,8 @@ export async function batchFindBookCovers(
     useAiFallback = true,
     skipGrounding = false,
     catalogWorkers = 12,
+    perBookSearchTimeoutMs,
+    parallelProbes = false,
     precomputedHints,
     stopSignal,
     onProgress,
@@ -260,6 +282,7 @@ export async function batchFindBookCovers(
   let totalProcessed = 0;
   const pendingSaveBuffer: BookRecord[] = [];
   const foundIds = new Set<string>();
+  const notFoundSavedIds = new Set<string>();
   const summaryMap = new Map<string, string>();
 
   console.log(
@@ -288,6 +311,12 @@ export async function batchFindBookCovers(
     await flushSaves(false);
   };
 
+  const recordBookWithoutCover = async (book: BookRecord) => {
+    notFoundSavedIds.add(book.id);
+    pendingSaveBuffer.push(createNotFoundCoverUpdate(book));
+    await flushSaves(false);
+  };
+
   // === VÒNG 1: TRA CỨU THƯ MỤC MỞ MIỄN PHÍ SONG SONG ===
   const v1StartedAt = Date.now();
   let catalogIdx = 0;
@@ -306,19 +335,26 @@ export async function batchFindBookCovers(
         continue;
       }
 
+      let best: BookCoverCandidate | null = null;
       try {
         const preHint = precomputedHints?.get(book.id);
         const candidates = await findBookCoverCandidates(book.title, book.author || '', {
           ...(preHint?.originalTitle ? { originalTitle: preHint.originalTitle } : {}),
           ...(preHint?.isbn ? { isbn: preHint.isbn } : {}),
           ...(preHint?.searchQuery ? { altSearchQuery: preHint.searchQuery } : {}),
+          ...(perBookSearchTimeoutMs !== undefined
+            ? { maxWaitMs: perBookSearchTimeoutMs }
+            : {}),
         });
-        const best = await pickFirstLoadableCover(candidates, 2, 2400);
-        if (best) {
-          await recordBookCover(book, best.coverUrl);
-        }
+        best = await pickFirstLoadableCover(candidates, 2, 2400, parallelProbes);
       } catch (err) {
         console.warn('[CoverBatch] Catalog lookup warning:', book.title, err);
+      }
+      if (stopSignal?.current) break;
+      if (best) {
+        await recordBookCover(book, best.coverUrl);
+      } else if (perBookSearchTimeoutMs !== undefined) {
+        await recordBookWithoutCover(book);
       }
 
       totalProcessed += 1;
@@ -533,7 +569,7 @@ export async function batchFindBookCovers(
 
   // Đánh dấu 'NONE' ở cột H cho các sách không tìm thấy bìa để không quét lại lần sau
   if (!stopSignal?.current) {
-    const notFoundBooks = targetBooks.filter((b) => !foundIds.has(b.id));
+    const notFoundBooks = targetBooks.filter((b) => !foundIds.has(b.id) && !notFoundSavedIds.has(b.id));
     for (const book of notFoundBooks) {
       const summaryToSave = summaryMap.get(book.id) || book.summary;
       const currentCover = (book.cover_url || '').trim();

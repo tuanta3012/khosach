@@ -431,6 +431,7 @@ function getEpubSignatureValues(signature: string): string[] {
 export async function writeEpubMetadataToSource(
   folderUri: string,
   book: EbookRecord,
+  options?: { updateCover?: boolean },
 ): Promise<{ modifiedAt: number; written: boolean }> {
   if (Capacitor.getPlatform() !== 'android' || !folderUri) {
     throw new Error('Ghi metadata ngược vào EPUB chỉ hỗ trợ trên APK Android sau khi cấp quyền folder.');
@@ -447,6 +448,7 @@ export async function writeEpubMetadataToSource(
     category: isMetadataNotFound(book.category) ? '' : book.category || '',
     summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
     coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
+    updateCover: options?.updateCover !== false,
   });
   return result;
 }
