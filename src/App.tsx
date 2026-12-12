@@ -12,7 +12,6 @@ import {
   LibrarySettings,
   AuthUser,
   UserRole,
-  DEFAULT_NORMALIZE_FIELDS,
 } from './types';
 import {
   initLocalBooksStorage,
@@ -2312,7 +2311,7 @@ export default function App() {
       currentUserRef.current?.userRole === 'VIEWER'
     ) return;
 
-    const activeFields = DEFAULT_NORMALIZE_FIELDS;
+    const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
     const papersById = new Map(books.map((book) => [book.id, book]));
     const pending = ebookBooks.filter((ebook) => {
       const pairedPaper = ebook.pairedBookId ? papersById.get(ebook.pairedBookId) : undefined;
@@ -2337,7 +2336,7 @@ export default function App() {
         let hasUpdatedBooks = false;
         let hasUpdatedPapers = false;
         const updatedEbookIds = new Set<string>();
-        const activeFields = DEFAULT_NORMALIZE_FIELDS;
+        const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
         const coverHintsMap = new Map<string, PrecomputedCoverHint>();
         const booksNeedingCover = new Map<string, EbookRecord>();
         const pendingProposalBookIds = new Set<string>();
@@ -2553,7 +2552,7 @@ export default function App() {
     ebookBooks,
     books,
     settings.autoNormalizeEbookEnabled,
-    settings.normalizeFields,
+    settings.normalizeEbookFields,
     settings.categoriesList,
     isAutoNormalizing,
     isLoading,

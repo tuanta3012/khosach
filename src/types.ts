@@ -109,6 +109,7 @@ export interface Settings {
   autoNormalizePaperEnabled?: boolean;
   autoNormalizeEbookEnabled?: boolean;
   normalizeFields?: NormalizeFieldKey[];
+  normalizeEbookFields?: NormalizeFieldKey[];
   geminiApiKeys: string[];
   shareGeminiKeys?: boolean;
   selectedModel?: string;
@@ -126,6 +127,7 @@ export interface LibrarySettings {
   autoNormalizePaperEnabled?: boolean;
   autoNormalizeEbookEnabled?: boolean;
   normalizeFields?: NormalizeFieldKey[];
+  normalizeEbookFields?: NormalizeFieldKey[];
   geminiApiKeys?: string[];
   shareGeminiKeys?: boolean;
   selectedModel?: string;

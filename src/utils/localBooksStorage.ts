@@ -107,6 +107,7 @@ export const DEFAULT_SETTINGS: LibrarySettings = {
   autoNormalizePaperEnabled: false,
   autoNormalizeEbookEnabled: false,
   normalizeFields: [...DEFAULT_NORMALIZE_FIELDS],
+  normalizeEbookFields: [...DEFAULT_NORMALIZE_FIELDS],
 };
 
 // Bộ nhớ đệm RAM tức thì (in-memory cache) đồng bộ 2 chiều với IndexedDB (không chặn UI)
@@ -653,6 +654,7 @@ export function loadLocalSettings(): LibrarySettings {
           : parsed.autoNormalizeEnabled === true,
         autoNormalizeEbookEnabled: parsed.autoNormalizeEbookEnabled === true,
         normalizeFields: resolveNormalizeFields(parsed.normalizeFields),
+        normalizeEbookFields: resolveNormalizeFields(parsed.normalizeEbookFields),
         categoriesList: resolveExpandedCategories(parsed.categoriesList),
       };
     } else if (storedKeys.length > 0) {

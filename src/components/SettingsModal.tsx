@@ -38,7 +38,6 @@ import {
   EbookRefreshProgress,
   NormalizeFieldKey,
   NORMALIZE_FIELD_OPTIONS,
-  DEFAULT_NORMALIZE_FIELDS,
 } from '../types';
 import { useToast } from '../context/ToastContext';
 import { CURRENT_APP_VERSION } from '../version';
@@ -266,14 +265,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   });
 
   useEffect(() => {
-    setSelectedNormalizeFields(resolveNormalizeFields(settings.normalizeFields));
-  }, [settings.normalizeFields, isOpen]);
+    const savedFields = maintenanceTarget === 'ebook'
+      ? settings.normalizeEbookFields
+      : settings.normalizeFields;
+    setSelectedNormalizeFields(resolveNormalizeFields(savedFields));
+  }, [settings.normalizeFields, settings.normalizeEbookFields, maintenanceTarget, isOpen]);
 
-  const requiredNormalizeFields = maintenanceTarget === 'ebook'
-    ? DEFAULT_NORMALIZE_FIELDS
-    : selectedNormalizeFields.length > 0
-      ? selectedNormalizeFields
-      : resolveNormalizeFields(settings.normalizeFields);
+  const requiredNormalizeFields = selectedNormalizeFields.length > 0
+    ? selectedNormalizeFields
+    : resolveNormalizeFields(
+        maintenanceTarget === 'ebook' ? settings.normalizeEbookFields : settings.normalizeFields,
+      );
 
   // Chỉ tính hoàn tất khi đủ trường và không còn đề xuất tên/tác giả chờ duyệt.
   const isBookComplete = useCallback((b: BookRecord) => {
@@ -283,7 +285,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           : undefined)
       : ebookBooks.find((ebook) => ebook.pairedBookId === b.id);
     return isAiNormalizationCompleteForPair(b, pairedBook, requiredNormalizeFields);
-  }, [maintenanceTarget, requiredNormalizeFields, paperBooks, ebookBooks, settings.normalizeFields]);
+  }, [
+    maintenanceTarget,
+    requiredNormalizeFields,
+    paperBooks,
+    ebookBooks,
+    settings.normalizeFields,
+    settings.normalizeEbookFields,
+  ]);
 
   const totalBooks = books.length;
   const pendingReviewIds = new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId));
@@ -360,7 +369,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       updated = [...selectedNormalizeFields, fieldKey];
     }
     setSelectedNormalizeFields(updated);
-    await onSaveSettings({ ...settings, normalizeFields: updated });
+    await onSaveSettings(maintenanceTarget === 'ebook'
+      ? { ...settings, normalizeEbookFields: updated }
+      : { ...settings, normalizeFields: updated });
   };
 
   const [shareKeys, setShareKeys] = useState<boolean>(() => !!settings.shareGeminiKeys);
@@ -608,11 +619,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
-    const activeFields = maintenanceTarget === 'ebook'
-      ? DEFAULT_NORMALIZE_FIELDS
-      : selectedNormalizeFields.length > 0
-        ? selectedNormalizeFields
-        : resolveNormalizeFields(settings.normalizeFields);
+    const activeFields = selectedNormalizeFields.length > 0
+      ? selectedNormalizeFields
+      : resolveNormalizeFields(
+          maintenanceTarget === 'ebook' ? settings.normalizeEbookFields : settings.normalizeFields,
+        );
     const applyTitle = activeFields.includes('title');
     const applyAuthor = activeFields.includes('author');
     const applyCategory = activeFields.includes('category');
@@ -2245,7 +2256,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Chọn các trường thông tin được hiệu chỉnh */}
-              {maintenanceTarget !== 'ebook' && (
               <div className="p-2.5 bg-slate-50 border border-purple-100/70 rounded-xl space-y-1.5 shadow-3xs">
                 <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
                   <span>Trường hiệu chỉnh ({selectedNormalizeFields.length}/6):</span>
@@ -2257,7 +2267,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? (['category', 'summary'] as NormalizeFieldKey[])
                         : allKeys;
                       setSelectedNormalizeFields(updated);
-                      await onSaveSettings({ ...settings, normalizeFields: updated });
+                      await onSaveSettings(maintenanceTarget === 'ebook'
+                        ? { ...settings, normalizeEbookFields: updated }
+                        : { ...settings, normalizeFields: updated });
                     }}
                     className="text-[10px] text-[#653f96] hover:underline cursor-pointer font-bold"
                   >
@@ -2291,7 +2303,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   })}
                 </div>
               </div>
-              )}
 
               {/* Progress: AI processed percentage and pending reviews */}
               <div className="space-y-1.5">
