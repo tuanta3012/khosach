@@ -614,6 +614,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           return missingFields.length === 1 && missingFields[0] === 'cover_url';
         })
       : [];
+    const coverOnlyBooksAlreadyCovered = coverOnlyBooks.filter((book) => {
+      const cover = (book.cover_url || '').trim();
+      return Boolean(cover && cover.toUpperCase() !== 'NONE');
+    });
+    const coverOnlyBooksAlreadyCoveredIds = new Set(
+      coverOnlyBooksAlreadyCovered.map((book) => book.id),
+    );
+    const coverOnlyBooksNeedingSearch = coverOnlyBooks.filter(
+      (book) => !coverOnlyBooksAlreadyCoveredIds.has(book.id),
+    );
     const coverOnlyIds = new Set(coverOnlyBooks.map((book) => book.id));
     const normalizationPending = pendingBooks.filter((book) => !coverOnlyIds.has(book.id));
     let finalKeys = getEffectiveGeminiKeys();
@@ -673,7 +683,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     const coverHintsMap = new Map<string, PrecomputedCoverHint>();
     const booksNeedingCoverMap = new Map<string, BookRecord>();
-    coverOnlyBooks.forEach((book) => {
+    coverOnlyBooksNeedingSearch.forEach((book) => {
       booksNeedingCoverMap.set(book.id, book);
       coverHintsMap.set(book.id, { alreadyAnalyzedByAi: true });
     });
@@ -807,6 +817,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     try {
+      if (coverOnlyBooksAlreadyCovered.length > 0) {
+        const updates = coverOnlyBooksAlreadyCovered.map((book) =>
+          markAiFieldsComplete(book, ['cover_url']),
+        );
+        await onBatchUpdateBooks(updates, {
+          skipSync: true,
+          skipEpubWriteback: true,
+        });
+        hasLocalUpdates = true;
+        currentProcessed += updates.length;
+        updates.forEach((book) => completedInRun.add(book.id));
+      }
+
       const res: Awaited<ReturnType<typeof batchNormalize>> = {
         success: true,
         normalized: [],

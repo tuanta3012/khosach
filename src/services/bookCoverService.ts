@@ -12,6 +12,7 @@ import {
   resolveBookCoverQueriesBatch,
   searchBookCoverWithGeminiGrounding,
 } from './geminiService';
+import { isMetadataNotFound } from '../utils/metadataSentinel';
 
 export interface BatchCoverProgress {
   phase: 'catalog' | 'ai-hints' | 'ai-grounding' | 'done';
@@ -44,6 +45,20 @@ export interface BatchFindCoversResult {
   updatedCount: number;
   processedCount: number;
   stopped: boolean;
+}
+
+export function getBooksNeedingCoverSearch(
+  books: BookRecord[],
+  overwriteExisting: boolean,
+  enrichSummary: boolean,
+): BookRecord[] {
+  if (overwriteExisting) return [...books];
+  return books.filter((book) => {
+    const cover = (book.cover_url || '').trim();
+    const hasCover = Boolean(cover && !isMetadataNotFound(cover));
+    const hasSummary = Boolean(book.summary && book.summary.trim());
+    return enrichSummary ? !hasCover || !hasSummary : !hasCover;
+  });
 }
 
 /**
@@ -227,16 +242,7 @@ export async function batchFindBookCovers(
     onChunkSave,
   } = options;
 
-  const targetBooks = overwriteExisting
-    ? [...books]
-    : books.filter((b) => {
-        const hasCover = Boolean(b.cover_url && b.cover_url.trim());
-        const hasSummary = Boolean(b.summary && b.summary.trim());
-        if (enrichSummary) {
-          return !hasCover || !hasSummary;
-        }
-        return !hasCover;
-      });
+  const targetBooks = getBooksNeedingCoverSearch(books, overwriteExisting, enrichSummary);
 
   if (targetBooks.length === 0) {
     onProgress?.({
@@ -531,7 +537,7 @@ export async function batchFindBookCovers(
     for (const book of notFoundBooks) {
       const summaryToSave = summaryMap.get(book.id) || book.summary;
       const currentCover = (book.cover_url || '').trim();
-      const finalCover = currentCover && currentCover !== 'NONE' ? currentCover : 'NONE';
+      const finalCover = currentCover && !isMetadataNotFound(currentCover) ? currentCover : 'NONE';
       pendingSaveBuffer.push({
         ...book,
         cover_url: finalCover,
