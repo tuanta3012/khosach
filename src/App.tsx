@@ -218,8 +218,14 @@ export default function App() {
   const ebookRefreshPromiseRef = useRef<Promise<EbookRecord[]> | null>(null);
   const ebookScanStartedThisLaunchRef = useRef(false);
   const ebookWasInactiveRef = useRef(false);
+  const ebookLibraryGenerationRef = useRef(0);
   const ebookBooksRef = useRef(ebookBooks);
   const ebookMutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isEbookLibraryOperationCurrent = useCallback((generation: number): boolean => {
+    const selection = loadLocalEbookSelection();
+    return generation === ebookLibraryGenerationRef.current &&
+      Boolean(selection.folderUri || selection.fileNames.length > 0);
+  }, []);
   useEffect(() => {
     ebookBooksRef.current = ebookBooks;
   }, [ebookBooks]);
@@ -236,6 +242,7 @@ export default function App() {
     onProgress?: (completed: number, total: number) => void,
   ): Promise<EbookRecord[]> => {
     if (Capacitor.getPlatform() !== 'android') return booksToWrite;
+    const generation = ebookLibraryGenerationRef.current;
     const folderUri = loadLocalEbookSelection().folderUri;
     if (!folderUri) return booksToWrite;
 
@@ -268,6 +275,7 @@ export default function App() {
     onProgress?.(0, candidates.length);
 
     const currentLibrary = await loadEbookLibrary(folderUri);
+    if (!isEbookLibraryOperationCurrent(generation)) return [];
     let updatedBooks = booksToWrite.map((book) =>
       candidates.some((candidate) => candidate.id === book.id)
         ? {
@@ -283,6 +291,7 @@ export default function App() {
       currentLibrary.blockedFiles,
       currentLibrary.ignoredDuplicatePairs,
     );
+    if (!isEbookLibraryOperationCurrent(generation)) return [];
     ebookBooksRef.current = updatedBooks;
     setEbookBooks(updatedBooks);
 
@@ -290,6 +299,7 @@ export default function App() {
     let failed = 0;
     let completed = 0;
     for (const candidate of candidates) {
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       try {
         const modifiedAt = await writeEpubMetadataToSource(folderUri, candidate);
         const signature = getEpubMetadataSignature(candidate);
@@ -323,6 +333,7 @@ export default function App() {
         currentLibrary.blockedFiles,
         currentLibrary.ignoredDuplicatePairs,
       );
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       ebookBooksRef.current = updatedBooks;
       completed++;
       if (completed % 10 === 0 || completed === candidates.length) {
@@ -340,7 +351,7 @@ export default function App() {
       showToast(`Đã đồng bộ 6 trường metadata vào ${succeeded} tệp EPUB và file JSON.`, 'success');
     }
     return updatedBooks;
-  }, [showToast]);
+  }, [isEbookLibraryOperationCurrent, showToast]);
 
   const writeBackCompletedEbookIds = useCallback(async (
     bookIds: string[],
@@ -404,6 +415,7 @@ export default function App() {
       setEbookBooks([]);
       return [];
     }
+    const generation = ebookLibraryGenerationRef.current;
     if (ebookRefreshPromiseRef.current) {
       let activeBooks: EbookRecord[] = [];
       try {
@@ -411,6 +423,7 @@ export default function App() {
       } catch (error) {
         if (!forceScan) throw error;
       }
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       if (forceScan) return refreshEbookLibrary(true, explicitSelection, scannedContents);
       return activeBooks;
     }
@@ -423,13 +436,16 @@ export default function App() {
       const currentLibrary = selection.folderUri
         ? await loadEbookLibrary(selection.folderUri)
         : await loadEbookLibrary('');
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       if (!canScanFolder) {
         const currentPapers = loadLocalBooks();
         onProgress?.({ stage: 'matching', ebookCount: currentLibrary.books.length });
         const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
+        if (!isEbookLibraryOperationCurrent(generation)) return [];
         const savedLibrary = areEbookBookListsEqual(currentLibrary.books, reconciled.ebooks)
           ? currentLibrary
           : await saveEbookLibrary('', reconciled.ebooks);
+        if (!isEbookLibraryOperationCurrent(generation)) return [];
         if (savedLibrary.books.some((book) => book.metadataWritebackStatus === 'pending')) {
           void writeBackCompletedEbooks(savedLibrary.books, true).catch((error) => {
             console.error('[EpubMetadata] Không thể thử ghi metadata EPUB đang chờ:', error);
@@ -438,6 +454,7 @@ export default function App() {
         }
         const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
         if (changedPapers.length > 0) {
+          if (!isEbookLibraryOperationCurrent(generation)) return [];
           const savedPapers = batchUpsertLocalBooks(changedPapers);
           setBooks(savedPapers);
           const isOnlineMode = (() => {
@@ -451,6 +468,7 @@ export default function App() {
             await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
           }
         }
+        if (!isEbookLibraryOperationCurrent(generation)) return [];
         setEbookBooks(savedLibrary.books);
         if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
           showToast(
@@ -585,6 +603,7 @@ export default function App() {
         sourceMetadataByPath,
         fileModifiedAt,
       );
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       let nextBooks = scannedBooks;
       const currentPapers = loadLocalBooks();
       onProgress?.({
@@ -593,6 +612,7 @@ export default function App() {
       });
       const reconciled = reconcileEbookPairs(currentPapers, nextBooks);
       nextBooks = reconciled.ebooks;
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       const savedLibrary = areEbookBookListsEqual(currentLibrary.books, nextBooks)
         ? currentLibrary
         : await saveEbookLibrary(
@@ -601,8 +621,10 @@ export default function App() {
             currentLibrary.blockedFiles,
             currentLibrary.ignoredDuplicatePairs,
           );
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
       if (changedPapers.length > 0) {
+        if (!isEbookLibraryOperationCurrent(generation)) return [];
         const savedPapers = batchUpsertLocalBooks(changedPapers);
         setBooks(savedPapers);
         const isOnlineMode = (() => {
@@ -616,6 +638,7 @@ export default function App() {
           await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
         }
       }
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
         showToast(
           `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
@@ -629,6 +652,7 @@ export default function App() {
         );
       }
       const nextSelection = { ...selection, folderName, fileNames };
+      if (!isEbookLibraryOperationCurrent(generation)) return [];
       saveLocalEbookSelection(nextSelection);
       saveLocalEbookLastScanAt();
       setEbookBooks(savedLibrary.books);
@@ -658,7 +682,7 @@ export default function App() {
         ebookRefreshPromiseRef.current = null;
       }
     }
-  }, [showToast, writeBackCompletedEbooks]);
+  }, [isEbookLibraryOperationCurrent, showToast, writeBackCompletedEbooks]);
 
   const reconcileActiveEbookPairs = useCallback(async (
     paperBooks: BookRecord[],
@@ -666,9 +690,12 @@ export default function App() {
     const selection = loadLocalEbookSelection();
     if (!selection.folderUri && selection.fileNames.length === 0) return paperBooks;
 
+    const generation = ebookLibraryGenerationRef.current;
     const folderUri = selection.folderUri || '';
     const library = await loadEbookLibrary(folderUri);
+    if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
     const reconciliation = reconcileEbookPairs(paperBooks, library.books);
+    if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
     const savedLibrary = areEbookBookListsEqual(library.books, reconciliation.ebooks)
       ? library
       : await saveEbookLibrary(
@@ -678,6 +705,7 @@ export default function App() {
           library.ignoredDuplicatePairs,
         );
 
+    if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
     ebookBooksRef.current = savedLibrary.books;
     setEbookBooks(savedLibrary.books);
 
@@ -706,12 +734,21 @@ export default function App() {
       });
     }
     return savedPapers;
-  }, [showToast, writeBackCompletedEbooks]);
+  }, [isEbookLibraryOperationCurrent, showToast, writeBackCompletedEbooks]);
 
   const handleDisconnectEbookLibrary = useCallback(() => {
-    if (isScanningEbooks) {
-      throw new Error('Hãy chờ lượt quét ebook hiện tại hoàn tất trước khi gỡ kho.');
+    if (
+      isScanningEbooks ||
+      ebookAutoNormalizeRunningRef.current ||
+      isBatchTaskActiveRef.current
+    ) {
+      throw new Error('Hãy chờ tác vụ hiện tại hoàn tất trước khi gỡ kho.');
     }
+    ebookLibraryGenerationRef.current += 1;
+    ebookScanStartedThisLaunchRef.current = true;
+    ebookAutoNormalizeStopRef.current = true;
+    ebookAutoNormalizeAbortControllerRef.current?.abort();
+    ebookAutoNormalizeAbortControllerRef.current = null;
     disconnectLocalEbookLibrary();
     ebookBooksRef.current = [];
     setEbookBooks([]);
@@ -2296,6 +2333,7 @@ export default function App() {
         isBatchTaskActiveRef.current = true;
         setIsAutoNormalizing(true);
         const autoStartedAt = Date.now();
+        const ebookGeneration = ebookLibraryGenerationRef.current;
         let hasUpdatedBooks = false;
         let hasUpdatedPapers = false;
         const updatedEbookIds = new Set<string>();
@@ -2308,6 +2346,7 @@ export default function App() {
           if (updates.length === 0) return;
           updates.forEach((book) => updatedEbookIds.add(book.id));
           const updateTask = ebookMutationQueueRef.current.then(async () => {
+            if (!isEbookLibraryOperationCurrent(ebookGeneration)) return;
             const currentEbooks = ebookBooksRef.current;
             const updatesById = new Map(updates.map((book) => [book.id, book]));
             let nextEbooks = currentEbooks.map((ebook) => {
@@ -2317,6 +2356,7 @@ export default function App() {
                 : ebook;
             });
             await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
+            if (!isEbookLibraryOperationCurrent(ebookGeneration)) return;
             ebookBooksRef.current = nextEbooks;
             hasUpdatedBooks = true;
 
@@ -2519,6 +2559,7 @@ export default function App() {
     isLoading,
     showToast,
     writeBackCompletedEbookIds,
+    isEbookLibraryOperationCurrent,
   ]);
 
   // Kiểm tra cập nhật thủ công khi người dùng bấm nút (Chỉ khả dụng ở bản APK)
@@ -2916,6 +2957,8 @@ export default function App() {
       deferEbookUiUpdate?: boolean;
     }
   ) => {
+    const ebookGeneration = ebookLibraryGenerationRef.current;
+    const ebookIdsAtRequest = new Set(ebookBooksRef.current.map((ebook) => ebook.id));
     if (currentUser?.userRole === 'VIEWER') {
       showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền cập nhật sách!', 'warning');
       return;
@@ -2924,8 +2967,13 @@ export default function App() {
       const currentEbooks = ebookBooksRef.current;
       const currentPapers = loadLocalBooks();
       const currentPapersById = new Map(currentPapers.map((book) => [book.id, book]));
-      const ebookIds = new Set(currentEbooks.map((ebook) => ebook.id));
-      const ebookUpdates = updatedBooksList.filter((book) => ebookIds.has(book.id));
+      const canUpdateEbookLibrary = isEbookLibraryOperationCurrent(ebookGeneration);
+      const ebookIds = new Set(
+        canUpdateEbookLibrary ? currentEbooks.map((ebook) => ebook.id) : ebookIdsAtRequest,
+      );
+      const ebookUpdates = canUpdateEbookLibrary
+        ? updatedBooksList.filter((book) => ebookIds.has(book.id))
+        : [];
       const requestedPaperUpdates = updatedBooksList.filter((book) => !ebookIds.has(book.id));
       const paperUpdateMap = new Map(
         requestedPaperUpdates.map((book) => [book.id, book]),
@@ -2965,7 +3013,8 @@ export default function App() {
         nextEbooks.some((ebook, index) => ebook !== currentEbooks[index]);
       if (ebookNeedsSave) {
         await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
-        if (!options?.skipEpubWriteback) {
+        const stillCurrent = isEbookLibraryOperationCurrent(ebookGeneration);
+        if (stillCurrent && !options?.skipEpubWriteback) {
           const writebackIds = new Set(ebookUpdateMap.keys());
           for (const ebook of currentEbooks) {
             if (ebook.pairedBookId && paperUpdateMap.has(ebook.pairedBookId)) {
@@ -2979,8 +3028,8 @@ export default function App() {
             new Set(options?.approvedProposalIds || []),
           );
         }
-        ebookBooksRef.current = nextEbooks;
-        if (!options?.deferEbookUiUpdate) {
+        if (stillCurrent) ebookBooksRef.current = nextEbooks;
+        if (stillCurrent && !options?.deferEbookUiUpdate) {
           setEbookBooks(nextEbooks);
         }
       }

@@ -1341,7 +1341,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleDisconnectEbookLibrary = () => {
-    if (isSelectingEbookFolder || isScanningEbooks || isLibraryScanning) return;
+    if (
+      isSelectingEbookFolder ||
+      isScanningEbooks ||
+      isLibraryScanning ||
+      isAutoNormalizing ||
+      isNormalizing
+    ) return;
     try {
       onDisconnectEbookLibrary();
       setEbookSelection({ folderName: '', fileNames: [] });
@@ -2157,7 +2163,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     (!ebookSelection.folderUri && ebookSelection.fileNames.length === 0) ||
                     isSelectingEbookFolder ||
                     isScanningEbooks ||
-                    isLibraryScanning
+                    isLibraryScanning ||
+                    isAutoNormalizing ||
+                    isNormalizing
                   }
                   className="px-2.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40"
                   title="Gỡ kho ebook khỏi ứng dụng; giữ nguyên file và JSON trong thư mục"

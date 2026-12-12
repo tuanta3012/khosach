@@ -122,20 +122,20 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const bookcaseName = spreadsheetInfo?.name || 'Kho Sách Online';
   const statusLabel = activeOperation === 'both'
-    ? 'Đang cập nhật cả hai kho...'
+    ? 'Đang cập nhật 2 kho'
     : activeOperation === 'paper'
-      ? 'Đang đồng bộ kho sách giấy...'
+      ? 'Đang đồng bộ sách giấy'
       : activeOperation === 'ebook'
-        ? 'Đang cập nhật kho ebook...'
+        ? 'Đang quét ebook'
         : completedOperation === 'both'
-          ? 'Đã cập nhật cả hai kho'
+          ? 'Đã cập nhật 2 kho'
           : completedOperation === 'paper'
-            ? 'Đã đồng bộ kho sách giấy'
+            ? 'Đã đồng bộ sách giấy'
             : completedOperation === 'ebook'
-              ? 'Đã cập nhật kho ebook'
+              ? 'Đã quét ebook'
               : appMode === 'online'
-                ? hasLinkedSpreadsheet ? 'Đang trực tuyến' : 'Chưa liên kết dữ liệu'
-                : 'Lưu trên thiết bị';
+                ? hasLinkedSpreadsheet ? 'Online' : 'Chưa liên kết'
+                : 'Offline';
   const statusDotClass = activeOperation
     ? 'bg-[#F59E0B] animate-ping'
     : completedOperation || (appMode === 'online' && hasLinkedSpreadsheet)
@@ -186,7 +186,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                   type="button"
                   onClick={onOpenModeModal}
                   className={`min-w-0 max-w-full text-[9.5px] sm:text-xs flex items-center gap-1 font-bold hover:text-white transition text-left ${statusTextClass}`}
-                  title={statusLabel}
+                  title={
+                    activeOperation === 'paper'
+                      ? 'Đang đồng bộ sách giấy với Google Drive'
+                      : activeOperation === 'ebook'
+                        ? 'Đang quét và cập nhật kho ebook trên thiết bị'
+                        : activeOperation === 'both'
+                          ? 'Đang đồng bộ sách giấy và cập nhật kho ebook'
+                          : appMode === 'online' && hasLinkedSpreadsheet
+                            ? 'Chế độ Online · Sách giấy đồng bộ với Google Drive'
+                            : appMode === 'online'
+                              ? 'Đã đăng nhập Online nhưng chưa liên kết Google Sheet'
+                              : 'Chế độ Offline · Dữ liệu sách giấy lưu trên thiết bị'
+                  }
                   role="status"
                   aria-live="polite"
                 >
