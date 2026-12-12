@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Save,
   Pencil,
-  BookOpenCheck,
+  Tablet,
 } from 'lucide-react';
 import { BookRecord } from '../types';
 import { useToast } from '../context/ToastContext';
@@ -579,7 +579,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     }}
                     className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
                   >
-                    <BookOpenCheck className="w-4 h-4" />
+                    <Tablet className="w-4 h-4 text-violet-700" />
                     Ebook
                   </button>
                 ) : <span />}

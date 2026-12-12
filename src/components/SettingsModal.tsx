@@ -2314,7 +2314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? `Đang đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
                         : ebookScanProgress.stage === 'matching'
                           ? `Đang ghép ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB với sách giấy…`
-                          : 'Đang quét kho ebook…'
+                            : ''
                       : ''}
               </span>
             </div>

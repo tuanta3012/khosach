@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BookOpen, BookOpenCheck } from 'lucide-react';
+import { BookMarked, BookOpen, Tablet } from 'lucide-react';
 import { getMetadataDisplayValue } from '../utils/metadataSentinel';
 
 interface BookCoverProps {
@@ -134,18 +134,18 @@ export const BookCover: React.FC<BookCoverProps> = ({
         <span
           title="Có bản sách giấy"
           aria-label="Có bản sách giấy"
-          className="absolute left-1 bottom-1 z-20 rounded-md bg-sky-700 p-1 text-white shadow-sm"
+          className="absolute left-1 bottom-1 z-20 rounded-md bg-amber-700 p-1 text-white shadow-sm"
         >
-          <BookOpen className="h-3 w-3" />
+          <BookMarked className="h-3 w-3" />
         </span>
       )}
       {hasEbook && (
         <span
           title="Có bản ebook trên thiết bị này"
           aria-label="Có bản ebook trên thiết bị này"
-          className="absolute right-1 bottom-1 z-20 rounded-md bg-emerald-600 p-1 text-white shadow-sm"
+          className="absolute right-1 bottom-1 z-20 rounded-md bg-violet-700 p-1 text-white shadow-sm"
         >
-          <BookOpenCheck className="h-3 w-3" />
+          <Tablet className="h-3 w-3" />
         </span>
       )}
       {showImage ? (
