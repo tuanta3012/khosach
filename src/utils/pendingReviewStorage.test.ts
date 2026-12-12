@@ -5,6 +5,7 @@ import {
   loadPendingTitleAuthorProposalsForCollection,
   mergePendingReviewDrafts,
   removePendingTitleAuthorProposalsForCollection,
+  resolveApprovedProposalTitle,
   savePendingTitleAuthorProposals,
   upsertPendingTitleAuthorProposals,
   updatePendingProposalCovers,
@@ -136,6 +137,22 @@ test('loading review proposals strips foreign titles from Vietnamese originals',
     loadPendingTitleAuthorProposals()[0].proposedTitle,
     'Đức mẹ mặc áo choàng lông',
   );
+});
+
+test('a manually cleared title remains empty until approval and resolves to the original title', () => {
+  const manuallyCleared = {
+    ...proposal('book-1', true),
+    proposedTitle: '',
+    titleManuallyEdited: true,
+  };
+  savePendingTitleAuthorProposals([manuallyCleared]);
+
+  const loaded = loadPendingTitleAuthorProposals()[0];
+  const merged = mergePendingReviewDrafts([proposal('book-1', true)], [loaded])[0];
+
+  assert.equal(loaded.proposedTitle, '');
+  assert.equal(merged.proposedTitle, '');
+  assert.equal(resolveApprovedProposalTitle(merged), 'Original book-1');
 });
 
 test('refreshing proposals keeps unsaved edits and selections while adding new proposals', () => {

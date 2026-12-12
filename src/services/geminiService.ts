@@ -32,6 +32,7 @@ import { sanitizeSingleCategory } from '../utils/driveSyncClient';
 import { findBookSources } from './bookLookupService';
 import {
   normalizeTitleForInputLanguage,
+  normalizeTitleWithPublishedVietnameseEvidence,
 } from '../utils/titleLanguageNormalization';
 import {
   getActiveLearnedRules,
@@ -1281,7 +1282,9 @@ function formatCategoryGuidelines(categories: string[]): string {
 function formatTitleLanguageGuidelines(): string {
   return `- Xác định ngôn ngữ theo tên sách đầu vào của người dùng, không theo ngôn ngữ gốc của tác phẩm hay ngôn ngữ trong nguồn tra cứu.
 - Nếu tên đầu vào đã là tiếng Việt (kể cả bản dịch phổ biến): chỉ trả tên tiếng Việt đã sửa chính tả/chuẩn hóa; tuyệt đối không thêm tên ngoại ngữ ở trước, ở sau hoặc trong ngoặc. Ví dụ "Đức mẹ mặc áo choàng lông" chỉ trả "Đức mẹ mặc áo choàng lông", không trả "Kürk Mantolu Madonna (Đức mẹ mặc áo choàng lông)"; "Kế hoạch hoàn hảo" không trả "The Other Side of Midnight (Kế hoạch hoàn hảo)".
-- Chỉ khi tên đầu vào chính là tiếng nước ngoài mới giữ tên đó và thêm tên tiếng Việt được dịch phổ biến/chính thức trong ngoặc đơn phía sau, theo dạng "Tên nước ngoài (Tên tiếng Việt phổ biến)". Không dịch word-by-word; nếu không biết chắc tên dịch phổ biến thì giữ nguyên tên đầu vào, không tự dịch.
+- Với tên đầu vào tiếng nước ngoài, nếu đã có một tên tiếng Việt trong ngoặc thì giữ nguyên toàn bộ tên đầu vào; không thêm bản dịch thứ hai, từ đồng nghĩa hoặc cách diễn đạt khác.
+- Chỉ thêm một tên tiếng Việt trong ngoặc sau tên gốc khi có nguồn thư mục trong <catalog_sources> ghi đúng tên tiếng Việt đó cùng nhà xuất bản hoặc năm phát hành. Đây phải là nhan đề của ấn bản tiếng Việt đã xuất bản; không dùng bản dịch từ điển, bản dịch tự suy đoán hay kiến thức nhớ lại. Nếu không có bằng chứng khớp chính xác, chỉ giữ tên ngoại ngữ đầu vào.
+- Định dạng duy nhất khi có bằng chứng: "Tên gốc (Tên ấn bản tiếng Việt)". Không ghép nhiều cặp ngoặc, không thêm một bản dịch khác sau tên đã có trong ngoặc.
 - Tên gốc ngoại ngữ nếu cần chỉ dùng trong trường "originalTitle", không ghép vào trường "title".`;
 }
 
@@ -1588,7 +1591,11 @@ NHIỆM VỤ BIÊN MỤC & TRA CỨU:
         success: true,
         enriched: {
           ...enriched,
-          title: normalizeTitleForInputLanguage(enriched.title.trim(), cleanTitle),
+          title: normalizeTitleWithPublishedVietnameseEvidence(
+            enriched.title.trim(),
+            cleanTitle,
+            lookup.sources,
+          ),
           author: typeof enriched.author === 'string' ? enriched.author.trim() : '',
           publisher: typeof enriched.publisher === 'string' ? enriched.publisher.trim() : '',
           category: sanitizeSingleCategory(enriched.category || 'Chung'),
@@ -1615,7 +1622,10 @@ NHIỆM VỤ BIÊN MỤC & TRA CỨU:
   };
 }
 
-export { normalizeTitleForInputLanguage };
+export {
+  normalizeTitleForInputLanguage,
+  normalizeTitleWithPublishedVietnameseEvidence,
+};
 
 /**
  * CHUẨN HÓA MỘT LÔ SÁCH (100% Client-Side)
@@ -1816,7 +1826,11 @@ Trả về mảng JSON đúng cấu trúc và BẮT BUỘC đúng trường "id"
     const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
 
     const resolvedTitle = applyTitle && rawTitle
-      ? (normalizeTitleForInputLanguage(rawTitle, origBook.title) || origBook.title)
+      ? normalizeTitleWithPublishedVietnameseEvidence(
+          rawTitle,
+          origBook.title,
+          sourceEntry?.sources || [],
+        )
       : origBook.title;
     const resolvedAuthor = applyAuthor && typeof item.author === 'string' && item.author.trim() ? item.author.trim() : origBook.author;
     const resolvedPublisher = applyPublisher && typeof item.publisher === 'string' ? item.publisher.trim() : (origBook.publisher || '');

@@ -164,7 +164,6 @@ import {
   isAiNormalizationCompleteForPair,
   markAiFieldsComplete,
 } from './utils/normalizationProgress';
-import { normalizeTitleForInputLanguage } from './utils/titleLanguageNormalization';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
 import { isMeaningfulChange } from './utils/fuzzyMatcher';
 import {
@@ -2172,10 +2171,7 @@ export default function App() {
               const orig = bookById.get(found.id);
               if (!orig) continue;
 
-              const normTitle = normalizeTitleForInputLanguage(
-                (found.title || orig.title).trim(),
-                orig.title,
-              );
+              const normTitle = (found.title || orig.title).trim();
               const normAuthor = (found.author || orig.author || '').trim();
               const origTitleTrim = (orig.title || '').trim();
               const origAuthorTrim = (orig.author || '').trim();
@@ -2501,10 +2497,7 @@ export default function App() {
               for (const found of normalizedChunk) {
                 const original = currentById.get(found.id);
                 if (!original) continue;
-                const proposedTitle = normalizeTitleForInputLanguage(
-                  (found.title || original.title).trim(),
-                  original.title,
-                );
+                const proposedTitle = (found.title || original.title).trim();
                 const proposedAuthor = (found.author || original.author || '').trim();
                 const titleChanged = fieldsForCurrentBatch.includes('title') &&
                   isMeaningfulChange(original.title, proposedTitle, false);

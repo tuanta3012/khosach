@@ -96,6 +96,7 @@ import {
   mergePendingReviewDrafts,
   PENDING_REVIEWS_CHANGED_EVENT,
   removePendingTitleAuthorProposalsForCollection,
+  resolveApprovedProposalTitle,
   TitleAuthorProposal,
   updatePendingProposalCovers,
   upsertPendingTitleAuthorProposals,
@@ -107,7 +108,6 @@ import {
   isAiNormalizationCompleteForPair,
   markAiFieldsComplete,
 } from '../utils/normalizationProgress';
-import { normalizeTitleForInputLanguage } from '../utils/titleLanguageNormalization';
 
 export type { TitleAuthorProposal };
 
@@ -719,10 +719,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const orig = localPendingById.get(normItem.id);
         if (!orig) continue;
 
-        const normTitleTrim = normalizeTitleForInputLanguage(
-          String(normItem.title || '').trim(),
-          orig.title,
-        );
+        const normTitleTrim = String(normItem.title || orig.title).trim();
         const origTitleTrim = (orig.title || '').trim();
         const normAuthorTrim = String(normItem.author || '').trim();
         const origAuthorTrim = (orig.author || '').trim();
@@ -1048,7 +1045,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const copy = [...prev];
       copy[index] = {
         ...copy[index],
-        proposedTitle: normalizeTitleForInputLanguage(newTitle, copy[index].originalTitle),
+        proposedTitle: newTitle,
+        titleManuallyEdited: true,
         titleChanged: true,
       };
       return copy;
@@ -1113,6 +1111,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const orig = books.find((b) => b.id === p.bookId);
         const finalSummary = p.summary || orig?.summary || '';
         const finalCover = p.cover_url || orig?.cover_url || '';
+        const finalTitle = resolveApprovedProposalTitle(p);
+        const finalAuthor = p.proposedAuthor.trim() || p.originalAuthor.trim() || orig?.author || 'Chưa rõ';
         const completedFields: NormalizeFieldKey[] = [];
         if (p.titleChanged) completedFields.push('title');
         if (p.authorChanged) completedFields.push('author');
@@ -1120,9 +1120,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...orig,
           id: p.bookId,
           title: p.titleChanged
-            ? normalizeTitleForInputLanguage(p.proposedTitle, p.originalTitle)
+            ? finalTitle
             : (orig?.title || p.originalTitle),
-          author: p.authorChanged ? p.proposedAuthor : (orig?.author || p.originalAuthor),
+          author: p.authorChanged ? finalAuthor : (orig?.author || p.originalAuthor),
           category: p.category || orig?.category || 'Chung',
           publisher: p.publisher || orig?.publisher || '',
           ...(finalSummary ? { summary: finalSummary } : {}),
@@ -1720,13 +1720,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               placeholder="Nhập tên sách hiệu chỉnh..."
                             />
                           </div>
-                        ) : proposal.titleChanged ? (
+                        ) : proposal.titleChanged &&
+                          proposal.proposedTitle.trim() !== proposal.originalTitle.trim() ? (
                           <div className="space-y-1">
                             <div className="text-slate-500 line-through text-[11px] whitespace-normal break-words">{proposal.originalTitle}</div>
                             <div className="text-[#653f96] font-bold flex items-start gap-1">
                               <ArrowRight className="w-3 h-3 text-[#653f96] shrink-0 mt-0.5" />
                               <span className="whitespace-normal break-words">{proposal.proposedTitle}</span>
                             </div>
+                          </div>
+                        ) : proposal.titleChanged ? (
+                          <div className="text-[#653f96] font-semibold whitespace-normal break-words">
+                            Giữ nguyên tên gốc: {proposal.originalTitle}
                           </div>
                         ) : (
                           <div className="text-slate-800 font-semibold whitespace-normal break-words">{proposal.originalTitle}</div>
@@ -1748,13 +1753,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 placeholder="Nhập tên tác giả hiệu chỉnh..."
                               />
                             </div>
-                          ) : proposal.authorChanged ? (
+                          ) : proposal.authorChanged &&
+                            proposal.proposedAuthor.trim() !== proposal.originalAuthor.trim() ? (
                             <div className="space-y-1">
                               <div className="text-slate-500 line-through text-[11px] whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>
                               <div className="text-[#653f96] font-bold flex items-start gap-1">
                                 <ArrowRight className="w-3 h-3 text-[#653f96] shrink-0 mt-0.5" />
                                 <span className="whitespace-normal break-words">{proposal.proposedAuthor}</span>
                               </div>
+                            </div>
+                          ) : proposal.authorChanged ? (
+                            <div className="text-[#653f96] font-semibold whitespace-normal break-words">
+                              Giữ nguyên tác giả gốc: {proposal.originalAuthor || 'Chưa rõ'}
                             </div>
                           ) : (
                             <div className="text-slate-800 font-semibold whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>

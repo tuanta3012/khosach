@@ -1,5 +1,5 @@
 import { BookSource } from '../types';
-import { normalizeTitleForInputLanguage } from './titleLanguageNormalization';
+import { normalizeTitleWithPublishedVietnameseEvidence } from './titleLanguageNormalization';
 
 export type PendingReviewCollection = 'paper' | 'ebook';
 
@@ -8,6 +8,7 @@ export interface TitleAuthorProposal {
   collection?: PendingReviewCollection;
   originalTitle: string;
   proposedTitle: string;
+  titleManuallyEdited?: boolean;
   titleChanged: boolean;
   originalAuthor: string;
   proposedAuthor: string;
@@ -31,7 +32,16 @@ export function mergePendingReviewDrafts(
     return draft
       ? {
           ...proposal,
-          proposedTitle: normalizeTitleForInputLanguage(draft.proposedTitle, proposal.originalTitle),
+          proposedTitle: draft.titleManuallyEdited
+            ? draft.proposedTitle
+            : normalizeTitleWithPublishedVietnameseEvidence(
+                draft.proposedTitle,
+                proposal.originalTitle,
+                proposal.sources || [],
+              ),
+          ...(draft.titleManuallyEdited !== undefined
+            ? { titleManuallyEdited: draft.titleManuallyEdited }
+            : {}),
           titleChanged: draft.titleChanged,
           proposedAuthor: draft.proposedAuthor,
           authorChanged: draft.authorChanged,
@@ -40,6 +50,17 @@ export function mergePendingReviewDrafts(
         }
       : proposal;
   });
+}
+
+export function resolveApprovedProposalTitle(proposal: TitleAuthorProposal): string {
+  const proposedTitle = proposal.titleManuallyEdited
+    ? proposal.proposedTitle
+    : normalizeTitleWithPublishedVietnameseEvidence(
+        proposal.proposedTitle,
+        proposal.originalTitle,
+        proposal.sources || [],
+      );
+  return proposedTitle.trim() || proposal.originalTitle.trim();
 }
 
 const PENDING_REVIEW_STORAGE_KEY = 'pending_ai_title_author_reviews_v1';
@@ -64,13 +85,21 @@ export function loadPendingTitleAuthorProposals(): TitleAuthorProposal[] {
         (item): item is TitleAuthorProposal =>
           Boolean(item && typeof item === 'object' && typeof item.bookId === 'string' && item.bookId)
       )
-      .map((item) => ({
-        ...item,
-        proposedTitle: normalizeTitleForInputLanguage(
-          typeof item.proposedTitle === 'string' ? item.proposedTitle : item.originalTitle,
-          item.originalTitle,
-        ),
-      }));
+      .map((item) => {
+        const proposedTitle = typeof item.proposedTitle === 'string'
+          ? item.proposedTitle
+          : item.originalTitle;
+        return {
+          ...item,
+          proposedTitle: item.titleManuallyEdited
+            ? proposedTitle
+            : normalizeTitleWithPublishedVietnameseEvidence(
+                proposedTitle,
+                item.originalTitle,
+                item.sources || [],
+              ),
+        };
+      });
   } catch {
     return [];
   }
@@ -99,7 +128,13 @@ export function savePendingTitleAuthorProposals(
     if (!item || !item.bookId) continue;
     deduped.set(`${item.collection || 'legacy'}::${item.bookId}`, {
       ...item,
-      proposedTitle: normalizeTitleForInputLanguage(item.proposedTitle, item.originalTitle),
+      proposedTitle: item.titleManuallyEdited
+        ? item.proposedTitle
+        : normalizeTitleWithPublishedVietnameseEvidence(
+            item.proposedTitle,
+            item.originalTitle,
+            item.sources || [],
+          ),
     });
   }
   const cleanList = Array.from(deduped.values());
@@ -139,6 +174,7 @@ export function upsertPendingTitleAuthorProposals(
       byId.set(key, {
         ...prev,
         ...item,
+        titleManuallyEdited: item.titleManuallyEdited ?? false,
         cover_url: item.cover_url || prev.cover_url || '',
         selected: prev.selected,
       });
