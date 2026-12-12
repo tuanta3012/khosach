@@ -30,6 +30,7 @@ import {
   ensureAssignedFilesPublishedForMembers,
 } from './firebaseShareRelayService';
 import { findClosestExistingCategory, insertCategoryIntoList } from '../utils/categoryMatcher';
+import { shouldRejectEmptyDriveSnapshot } from '../utils/driveSyncSafety';
 
 export interface FamilyMember {
   email: string;
@@ -1701,7 +1702,10 @@ export async function fetchBooksFromGoogleSheet(
 
   const data = await resp.json();
   const rows: any[][] = data.values || [];
-  if (rows.length <= 1) return [];
+  if (rows.length <= 1) {
+    log.info(`[DriveSync] Tab "${KHOSACH_SHEET_TITLE}" trả về ${rows.length} hàng thô; không có sách để phân tích.`);
+    return [];
+  }
 
   // Tự động định dạng và ẩn các cột kỹ thuật theo cấu hình mặc định cho mọi file làm việc
   applySheetColumnVisibility(accessToken, spreadsheetId).catch(() => {});
@@ -1821,6 +1825,12 @@ export async function fetchBooksFromGoogleSheet(
     books.push(bookItem);
   }
 
+  log.info(
+    `[DriveSync] Tab "${KHOSACH_SHEET_TITLE}" trả về ${rows.length} hàng thô, phân tích được ${books.length} sách.`,
+  );
+  if (books.length === 0) {
+    log.warn(`[DriveSync] Không nhận diện được tên sách từ hàng tiêu đề: ${JSON.stringify(headerRow)}.`);
+  }
   return books;
 }
 
@@ -2689,6 +2699,38 @@ export async function syncBooksTwoWay(
   const remoteBooks = await fetchBooksFromGoogleSheet(accessToken, spreadsheetId);
   log.info(`[DriveSync] Đã nạp ${remoteBooks.length} sách từ Google Sheet, local hiện có ${localBooks.length} sách.`);
 
+  const pendingMutations = getPendingBookMutations();
+  const lastSyncTimestamp = getLastDriveSyncTimestamp();
+  const currentSavedSheetId = (() => {
+    try {
+      return (JSON.parse(localStorage.getItem('library_spreadsheet_info_v2') || 'null') as SpreadsheetInfo | null)?.id;
+    } catch {
+      return undefined;
+    }
+  })();
+  const isSheetEverSynced = Boolean(
+    (spreadsheetId && localStorage.getItem(`sheet_synced_${spreadsheetId}`)) ||
+    (spreadsheetId && localStorage.getItem('last_synced_spreadsheet_id') === spreadsheetId) ||
+    (spreadsheetId && currentSavedSheetId === spreadsheetId && (lastSyncTimestamp && lastSyncTimestamp > 0)) ||
+    (spreadsheetId && currentSavedSheetId === spreadsheetId && localStorage.getItem('last_drive_sync_time'))
+  );
+  const restoreRequired = isMasterRestoreRequired();
+
+  if (shouldRejectEmptyDriveSnapshot({
+    remoteBookCount: remoteBooks.length,
+    localBookCount: localBooks.length,
+    previouslySynced: isSheetEverSynced,
+    pendingMutations,
+    restoreRequired,
+  })) {
+    log.error(
+      `[DriveSync] Bảo vệ dữ liệu: file đã đồng bộ trước đây nhưng lần đọc này trả về 0 sách (local=${localBooks.length}). Không áp dụng snapshot rỗng.`,
+    );
+    throw new Error(
+      'Google Drive trả về 0 sách cho file đã từng đồng bộ. Đã giữ nguyên dữ liệu trên thiết bị để tránh xóa nhầm toàn bộ kho; hãy kiểm tra tab Khosach trong file Drive.',
+    );
+  }
+
   // Tự động đồng bộ danh sách cặp không trùng lặp (Ignored Duplicates) từ Tab Config ẩn
   try {
     await syncIgnoredDuplicatePairsWithDrive(accessToken, spreadsheetId);
@@ -2704,7 +2746,7 @@ export async function syncBooksTwoWay(
 
   // 1b. KIỂM TRA CỜ PHỤC HỒI MASTER (Master Restore Protection)
   // Nếu local bị người dùng xóa trắng (clear all) hoặc cài đặt mới, kéo toàn bộ Master về máy
-  if (isMasterRestoreRequired()) {
+  if (restoreRequired) {
     log.info('[DriveSync] Phát hiện cờ Master Restore. Khôi phục toàn bộ sách từ Google Drive về máy...');
     setMasterRestoreRequired(false);
     clearPendingBookMutations();
@@ -2740,7 +2782,6 @@ export async function syncBooksTwoWay(
   }
 
   let localChangesMade = false;
-  const pendingMutations = getPendingBookMutations();
   const appliedMutationIds: string[] = [];
 
   const resolvePreservedCreatedAt = (remoteBook?: BookRecord, localBook?: BookRecord): number | undefined => {
@@ -2801,7 +2842,6 @@ export async function syncBooksTwoWay(
   }
 
   // 2b. Đối chiếu bổ sung các sách local hiện tại với remote: Google Drive là Master Database
-  const lastSyncTimestamp = getLastDriveSyncTimestamp();
   const remoteIds = new Set(remoteBooks.map((b) => b.id).filter(Boolean));
   const remoteTitleAuthorMap = new Map<string, BookRecord>();
   for (const rBook of remoteBooks) {
@@ -2812,21 +2852,6 @@ export async function syncBooksTwoWay(
   }
 
   // Đã từng đồng bộ file này thành công trước đó chưa?
-  const currentSavedSheetId = (() => {
-    try {
-      return (JSON.parse(localStorage.getItem('library_spreadsheet_info_v2') || 'null') as SpreadsheetInfo | null)?.id;
-    } catch {
-      return undefined;
-    }
-  })();
-
-  const isSheetEverSynced = Boolean(
-    (spreadsheetId && localStorage.getItem(`sheet_synced_${spreadsheetId}`)) ||
-    (spreadsheetId && localStorage.getItem('last_synced_spreadsheet_id') === spreadsheetId) ||
-    (spreadsheetId && currentSavedSheetId === spreadsheetId && (lastSyncTimestamp && lastSyncTimestamp > 0)) ||
-    (spreadsheetId && currentSavedSheetId === spreadsheetId && localStorage.getItem('last_drive_sync_time'))
-  );
-
   // CHỈ coi là nạp lần đầu lên sheet mới tinh khi: Remote hoàn toàn rỗng VÀ chưa từng có bất kỳ lần đồng bộ nào trước đây
   // Nếu file này đã từng đồng bộ, việc remoteBooks.length === 0 có nghĩa là người dùng ĐÃ XÓA TOÀN BỘ SÁCH TRÊN GOOGLE DRIVE!
   const isInitialSheetUpload = remoteBooks.length === 0 && !isSheetEverSynced;
