@@ -60,6 +60,9 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.pairedBookId === 'string' && value.pairedBookId
       ? { pairedBookId: value.pairedBookId }
       : {}),
+    ...(typeof value.lastOpenedAt === 'number' && Number.isFinite(value.lastOpenedAt)
+      ? { lastOpenedAt: value.lastOpenedAt }
+      : {}),
     fileAvailable: value.fileAvailable !== false,
     ...(typeof value.fileModifiedAt === 'number' ? { fileModifiedAt: value.fileModifiedAt } : {}),
     ...(['pending', 'synced', 'error'].includes(String(value.metadataWritebackStatus))
@@ -522,6 +525,13 @@ export function reconcileEbookPairs(
     const bothAi = Boolean(ebook.is_ai_normalized && paper.is_ai_normalized);
     if (bothAi && !sharedMetadataMatches(ebook, paper)) {
       conflictCount++;
+      const pairChanged = ebook.pairedBookId !== paper.id;
+      nextEbooks.set(ebook.id, {
+        ...ebook,
+        pairedBookId: paper.id,
+      });
+      if (pairChanged) pairedCount++;
+      reservedPaperIds.add(paper.id);
       return;
     }
 

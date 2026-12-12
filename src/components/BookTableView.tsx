@@ -20,6 +20,12 @@ import {
 } from "lucide-react";
 import { BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
+import { compareBooksByRecent } from "../utils/bookSort";
+import { loadLocalEbookSelection } from "../utils/localEbookStorage";
+import {
+  loadReaderProgressRecentTimes,
+  READER_RECENT_UPDATED_EVENT,
+} from "../utils/readerProgressStorage";
 import { useToast } from "../context/ToastContext";
 import { CategoryBubbleChart } from "./CategoryBubbleChart";
 import { SortSelectDropdown, BookSortOption } from "./SortSelectDropdown";
@@ -158,6 +164,47 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     } catch {}
   };
 
+  const [ebookLastOpenedAt, setEbookLastOpenedAt] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (sortBy !== 'recent') return;
+
+    let isActive = true;
+    const refreshEbookRecents = async () => {
+      const selection = loadLocalEbookSelection();
+      const readerFileKeys = ebooks.map((ebook) => [
+        ebook.id,
+        JSON.stringify([
+          selection.folderUri || '',
+          `${selection.folderName}/${ebook.filePath}`,
+        ]),
+        ebook.lastOpenedAt,
+      ] as const);
+      try {
+        const recentTimes = await loadReaderProgressRecentTimes(
+          readerFileKeys.map(([, fileKey]) => fileKey),
+        );
+        if (!isActive) return;
+        setEbookLastOpenedAt(Object.fromEntries(
+          readerFileKeys.flatMap(([ebookId, fileKey, jsonOpenedAt]) => {
+            const openedAt = typeof jsonOpenedAt === 'number' && jsonOpenedAt > 0
+              ? jsonOpenedAt
+              : recentTimes.get(fileKey);
+            return openedAt ? [[ebookId, openedAt]] : [];
+          }),
+        ));
+      } catch (error) {
+        console.error('[BookSort] Không thể đọc thời gian mở ebook:', error);
+      }
+    };
+
+    void refreshEbookRecents();
+    window.addEventListener(READER_RECENT_UPDATED_EVENT, refreshEbookRecents);
+    return () => {
+      isActive = false;
+      window.removeEventListener(READER_RECENT_UPDATED_EVENT, refreshEbookRecents);
+    };
+  }, [ebooks, sortBy]);
+
   const searchContainerRef = useRef<HTMLDivElement>(null);
 
   // Tối ưu hóa đếm số lượng sách theo danh mục trong O(N) duy nhất
@@ -222,6 +269,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         const timeDiff = getBookTime(b) - getBookTime(a);
         if (timeDiff !== 0) return timeDiff;
         return (a.title || "").localeCompare(b.title || "", "vi", { sensitivity: "base" });
+      }
+      if (sortBy === "recent") {
+        return compareBooksByRecent(a, b, ebookLastOpenedAt);
       }
       if (sortBy === "oldest") {
         const timeDiff = getBookTime(a) - getBookTime(b);
@@ -343,7 +393,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return sortFn(a.book, b.book);
     });
     return scored.map((s) => s.book);
-  }, [viewBooks, deferredFilter, selectedCategory, sortBy, ebooksByPaperId]);
+  }, [viewBooks, deferredFilter, selectedCategory, sortBy, ebooksByPaperId, ebookLastOpenedAt]);
 
   const handleFilterChange = (val: string) => {
     setGlobalFilter(val);

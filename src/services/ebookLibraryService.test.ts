@@ -144,7 +144,7 @@ test('removing a paired paper book clears the stale link and can pair the ebook 
   assert.equal(result.pairedCount, 1);
 });
 
-test('ambiguous and conflicting AI matches are left for manual resolution', () => {
+test('ambiguous matches stay unpaired while conflicting AI metadata keeps the unique pair without overwriting', () => {
   const ebookBook = ebook();
   const ambiguous = reconcileEbookPairs(
     [paper({ id: 'paper-a' }), paper({ id: 'paper-b' })],
@@ -155,11 +155,19 @@ test('ambiguous and conflicting AI matches are left for manual resolution', () =
 
   const conflict = reconcileEbookPairs(
     [paper({ summary: 'Sách giấy summary' })],
-    [ebook({ title: 'Dế mèn phiêu lưu ký', author: 'Tô Hoài', is_ai_normalized: true, summary: 'Ebook summary' })],
+    [ebook({
+      title: 'Dế mèn phiêu lưu ký',
+      author: 'Tô Hoài',
+      is_ai_normalized: true,
+      summary: 'Ebook summary',
+      pairedBookId: 'paper-removed',
+    })],
   );
   assert.equal(conflict.conflictCount, 1);
-  assert.equal(conflict.ebooks[0].pairedBookId, undefined);
+  assert.equal(conflict.pairedCount, 1);
+  assert.equal(conflict.ebooks[0].pairedBookId, 'paper-1');
   assert.equal(conflict.books[0].summary, 'Sách giấy summary');
+  assert.equal(conflict.ebooks[0].summary, 'Ebook summary');
 });
 
 test('a volume-marked filename does not pair with a different unnumbered volume', () => {
@@ -205,7 +213,7 @@ test('EPUB scanning imports embedded metadata and ignores other formats', () => 
 });
 
 test('unchanged EPUB scans preserve JSON records while additions and removals are detected', () => {
-  const existing = ebook({ is_ai_normalized: true, fileModifiedAt: 123 });
+  const existing = ebook({ is_ai_normalized: true, fileModifiedAt: 123, lastOpenedAt: 456 });
   const rescanned = mergeScannedEbookFiles(
     [existing],
     [existing.filePath],
@@ -225,6 +233,7 @@ test('unchanged EPUB scans preserve JSON records while additions and removals ar
   const withMissingFile = mergeScannedEbookFiles([existing], [], 'Library');
 
   assert.equal(areEbookBookListsEqual([existing], rescanned), true);
+  assert.equal(rescanned[0].lastOpenedAt, 456);
   assert.equal(areEbookBookListsEqual([existing], withAddedFile), false);
   assert.equal(areEbookBookListsEqual([existing], withMissingFile), false);
 });
@@ -463,6 +472,7 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
       cover_url: 'NONE',
       is_ai_normalized: true,
       ai_normalized_fields: ['title', 'author', 'summary'],
+      lastOpenedAt: 456,
     })], [], []);
     const sentinelLibrary = await loadEbookLibrary('');
     assert.equal(sentinelLibrary.books[0].category, 'NONE');
@@ -470,6 +480,7 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
     assert.equal(sentinelLibrary.books[0].summary, 'NONE');
     assert.equal(sentinelLibrary.books[0].cover_url, 'NONE');
     assert.deepEqual(sentinelLibrary.books[0].ai_normalized_fields, ['title', 'author', 'summary']);
+    assert.equal(sentinelLibrary.books[0].lastOpenedAt, 456);
 
     const firstDuplicate = ebook({ title: 'Repeated title', author: 'Same author' });
     const secondDuplicate = ebook({

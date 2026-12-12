@@ -33,6 +33,7 @@ import {
 } from '../services/bookReaderEngine';
 import {
   loadReaderProgress,
+  recordReaderOpened,
   saveReaderProgress,
   type ReaderProgress,
 } from '../utils/readerProgressStorage';
@@ -56,6 +57,7 @@ interface ReaderViewProps {
   filePath: string;
   folderUri?: string;
   onClose: () => void;
+  onReaderOpened?: (openedAt: number) => Promise<void>;
 }
 
 const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
@@ -114,6 +116,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   filePath,
   folderUri,
   onClose,
+  onReaderOpened,
 }) => {
   const format = useMemo(() => getReaderFormat(filePath), [filePath]);
   const fileKey = useMemo(() => JSON.stringify([folderUri || '', filePath]), [folderUri, filePath]);
@@ -455,6 +458,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setContents(activeEngine.getContents());
         setStatus('ready');
         console.info(`[Reader][${attemptId}] event=ready format=${format}`);
+        const openedAt = Date.now();
+        void recordReaderOpened(fileKey, format, openedAt).catch((error: unknown) => {
+          console.error('[ReaderProgress] Không thể cập nhật thời gian mở sách:', error);
+          if (!cancelled) setSaveError('Không lưu được thời gian mở sách.');
+        });
+        if (format === 'epub' && onReaderOpened) {
+          void onReaderOpened(openedAt).catch((error: unknown) => {
+            console.error('[ReaderProgress] Không thể lưu thời gian mở ebook vào JSON:', error);
+            if (!cancelled) setSaveError('Không lưu được nhật ký mở ebook vào file JSON.');
+          });
+        }
         void progressPromise.then(async (savedProgress) => {
           if (cancelled || engineRef.current !== activeEngine) return;
 
@@ -570,7 +584,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           });
       }
     };
-  }, [fileKey, filePath, folderUri, format, retryIndex]);
+  }, [fileKey, filePath, folderUri, format, onReaderOpened, retryIndex]);
 
   useEffect(() => {
     if (status !== 'ready') return;

@@ -4,6 +4,7 @@ export interface ReaderProgress {
   locator: string;
   progress: number;
   updatedAt: number;
+  lastOpenedAt?: number;
   tts?: {
     locator: string;
     offset: number;
@@ -13,6 +14,7 @@ export interface ReaderProgress {
 const DATABASE_NAME = 'khosach-reader';
 const DATABASE_VERSION = 1;
 const STORE_NAME = 'progress';
+export const READER_RECENT_UPDATED_EVENT = 'khosach-reader-recent-updated';
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
@@ -74,7 +76,15 @@ function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgr
     typeof progress.locator === 'string' &&
     typeof progress.progress === 'number' &&
     typeof progress.updatedAt === 'number' &&
+    (progress.lastOpenedAt === undefined ||
+      (typeof progress.lastOpenedAt === 'number' && Number.isFinite(progress.lastOpenedAt))) &&
     validTtsPosition;
+}
+
+function notifyReaderRecentUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(READER_RECENT_UPDATED_EVENT));
+  }
 }
 
 export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {
@@ -111,13 +121,99 @@ export async function loadReaderProgress(fileKey: string): Promise<ReaderProgres
   });
 }
 
+export async function loadReaderProgressRecentTimes(
+  fileKeys: readonly string[],
+): Promise<Map<string, number>> {
+  const requestedKeys = new Set(fileKeys);
+  if (requestedKeys.size === 0) return new Map();
+
+  const database = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly');
+    const request = transaction.objectStore(STORE_NAME).getAll();
+    request.onsuccess = () => {
+      const recentTimes = new Map<string, number>();
+      for (const value of request.result as unknown[]) {
+        if (typeof value !== 'object' || value === null || !('fileKey' in value)) continue;
+        const fileKey = value.fileKey;
+        if (typeof fileKey !== 'string' || !requestedKeys.has(fileKey) || !isReaderProgress(value, fileKey)) {
+          continue;
+        }
+        const recentAt = value.lastOpenedAt || value.updatedAt;
+        if (Number.isFinite(recentAt) && recentAt > 0) recentTimes.set(fileKey, recentAt);
+      }
+      resolve(recentTimes);
+    };
+    request.onerror = () => {
+      reject(request.error || new Error('Không thể đọc thời gian mở sách đã lưu.'));
+    };
+    transaction.onabort = () => {
+      reject(transaction.error || new Error('Giao dịch đọc thời gian mở sách đã bị hủy.'));
+    };
+  });
+}
+
+export async function recordReaderOpened(
+  fileKey: string,
+  format: string,
+  openedAt = Date.now(),
+): Promise<void> {
+  const database = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(STORE_NAME);
+    const request = store.get(fileKey);
+    request.onsuccess = () => {
+      const existing: unknown = request.result;
+      const progress = isReaderProgress(existing, fileKey) && existing.format === format
+        ? { ...existing, lastOpenedAt: openedAt }
+        : {
+            fileKey,
+            format,
+            locator: '',
+            progress: 0,
+            updatedAt: 0,
+            lastOpenedAt: openedAt,
+          };
+      store.put(progress);
+    };
+    request.onerror = () => {
+      reject(request.error || new Error('Không thể cập nhật thời gian mở sách.'));
+    };
+    transaction.oncomplete = () => {
+      notifyReaderRecentUpdated();
+      resolve();
+    };
+    transaction.onerror = () => {
+      reject(transaction.error || new Error('Không thể cập nhật thời gian mở sách.'));
+    };
+    transaction.onabort = () => {
+      reject(transaction.error || new Error('Giao dịch cập nhật thời gian mở sách đã bị hủy.'));
+    };
+  });
+}
+
 export async function saveReaderProgress(progress: ReaderProgress): Promise<void> {
   const startedAt = Date.now();
   console.info('[ReaderProgress] save event=start');
   const database = await openDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
-    transaction.objectStore(STORE_NAME).put(progress);
+    const store = transaction.objectStore(STORE_NAME);
+    const request = store.get(progress.fileKey);
+    request.onsuccess = () => {
+      const existing: unknown = request.result;
+      const lastOpenedAt = isReaderProgress(existing, progress.fileKey)
+        ? existing.lastOpenedAt
+        : undefined;
+      store.put({
+        ...progress,
+        ...(lastOpenedAt ? { lastOpenedAt } : {}),
+      });
+    };
+    request.onerror = () => {
+      reject(request.error || new Error('Không thể lưu vị trí đọc.'));
+    };
     transaction.oncomplete = () => {
       console.info(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
       resolve();

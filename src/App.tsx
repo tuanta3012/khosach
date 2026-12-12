@@ -947,7 +947,23 @@ export default function App() {
     title: string;
     filePath: string;
     folderUri?: string;
+    ebookId?: string;
   } | null>(null);
+  const handleReaderOpened = useCallback(async (openedAt: number) => {
+    const ebookId = readerFile?.ebookId;
+    if (!ebookId || !readerFile) {
+      throw new Error('Không xác định được ebook cần lưu nhật ký mở.');
+    }
+    const generation = ebookLibraryGenerationRef.current;
+    const updatedBooks = await persistEbookWritebackPatches(
+      readerFile.folderUri || '',
+      generation,
+      new Map([[ebookId, { lastOpenedAt: openedAt }]]),
+    );
+    if (updatedBooks.find((book) => book.id === ebookId)?.lastOpenedAt !== openedAt) {
+      throw new Error('Thư viện ebook đã thay đổi trước khi lưu nhật ký mở.');
+    }
+  }, [persistEbookWritebackPatches, readerFile]);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isFamilyShareModalOpen, setIsFamilyShareModalOpen] = useState(false);
@@ -3710,10 +3726,18 @@ export default function App() {
           : false}
         onOpenEbook={(filePath) => {
           if (!editingBook) return;
+          const selection = loadLocalEbookSelection();
+          const normalizedFilePath = filePath.replace(/\\/g, '/').toLocaleLowerCase();
+          const ebook = ebookBooks.find((item) =>
+            `${selection.folderName}/${item.filePath}`
+              .replace(/\\/g, '/')
+              .toLocaleLowerCase() === normalizedFilePath,
+          );
           setReaderFile({
             title: editingBook.title,
             filePath,
-            folderUri: loadLocalEbookSelection().folderUri,
+            folderUri: selection.folderUri,
+            ebookId: ebook?.id,
           });
         }}
         categories={currentCategories}
@@ -3926,6 +3950,7 @@ export default function App() {
           filePath={readerFile.filePath}
           folderUri={readerFile.folderUri}
           onClose={() => setReaderFile(null)}
+          onReaderOpened={handleReaderOpened}
         />
       )}
       </Suspense>
