@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { shouldRejectEmptyDriveSnapshot } from './driveSyncSafety';
+import {
+  isExplicitDeletionOfRemoteBooks,
+  shouldRejectEmptyDriveSnapshot,
+} from './driveSyncSafety';
 
 test('protects a previously synced library when Drive returns no books', () => {
   assert.equal(shouldRejectEmptyDriveSnapshot({
@@ -40,4 +43,19 @@ test('protects a pending master restore even when local books were cleared', () 
     pendingMutations: [],
     restoreRequired: true,
   }), true);
+});
+
+test('allows an empty Drive write only when every remote book has an explicit delete', () => {
+  assert.equal(isExplicitDeletionOfRemoteBooks(
+    ['book-1', 'book-2'],
+    [{ type: 'DELETE', bookId: 'book-1' }, { type: 'DELETE', bookId: 'book-2' }],
+  ), true);
+  assert.equal(isExplicitDeletionOfRemoteBooks(
+    ['book-1', 'book-2'],
+    [{ type: 'DELETE', bookId: 'book-1' }],
+  ), false);
+  assert.equal(isExplicitDeletionOfRemoteBooks(
+    ['book-1'],
+    [{ type: 'UPDATE', bookId: 'book-1' }],
+  ), false);
 });

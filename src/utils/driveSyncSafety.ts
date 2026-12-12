@@ -23,3 +23,14 @@ export function shouldRejectEmptyDriveSnapshot({
 
   return !isExplicitDeleteAll;
 }
+
+export function isExplicitDeletionOfRemoteBooks(
+  remoteBookIds: readonly string[],
+  pendingMutations: readonly Pick<BookMutation, 'type' | 'bookId'>[],
+): boolean {
+  if (remoteBookIds.length === 0 || pendingMutations.length === 0) return false;
+  if (!pendingMutations.every((mutation) => mutation.type === 'DELETE')) return false;
+
+  const deletedBookIds = new Set(pendingMutations.map((mutation) => mutation.bookId));
+  return remoteBookIds.every((bookId) => deletedBookIds.has(bookId));
+}

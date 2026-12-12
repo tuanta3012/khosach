@@ -30,7 +30,10 @@ import {
   ensureAssignedFilesPublishedForMembers,
 } from './firebaseShareRelayService';
 import { findClosestExistingCategory, insertCategoryIntoList } from '../utils/categoryMatcher';
-import { shouldRejectEmptyDriveSnapshot } from '../utils/driveSyncSafety';
+import {
+  isExplicitDeletionOfRemoteBooks,
+  shouldRejectEmptyDriveSnapshot,
+} from '../utils/driveSyncSafety';
 
 export interface FamilyMember {
   email: string;
@@ -1746,6 +1749,9 @@ export async function fetchBooksFromGoogleSheet(
   if (idIdx === -1) idIdx = 0;
 
   const books: BookRecord[] = [];
+  const nonEmptyDataRows = rows.slice(1).filter((row) =>
+    Array.isArray(row) && row.some((value) => String(value ?? '').trim() !== ''),
+  );
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row) continue;
@@ -1828,6 +1834,14 @@ export async function fetchBooksFromGoogleSheet(
   log.info(
     `[DriveSync] Tab "${KHOSACH_SHEET_TITLE}" trả về ${rows.length} hàng thô, phân tích được ${books.length} sách.`,
   );
+  if (books.length < nonEmptyDataRows.length) {
+    log.error(
+      `[DriveSync] Bảo vệ dữ liệu: ${nonEmptyDataRows.length - books.length} hàng có dữ liệu chưa được nhận diện thành sách.`,
+    );
+    throw new Error(
+      'Không thể nhận diện đầy đủ các hàng sách trên Google Drive. Đã hủy đồng bộ để tránh ghi đè hoặc xóa dữ liệu.',
+    );
+  }
   if (books.length === 0) {
     log.warn(`[DriveSync] Không nhận diện được tên sách từ hàng tiêu đề: ${JSON.stringify(headerRow)}.`);
   }
@@ -1840,8 +1854,13 @@ export async function fetchBooksFromGoogleSheet(
 export async function saveBooksToGoogleSheet(
   accessToken: string,
   spreadsheetId: string,
-  books: BookRecord[]
+  books: BookRecord[],
+  options: { allowEmpty?: boolean } = {},
 ): Promise<void> {
+  if (books.length === 0 && !options.allowEmpty) {
+    throw new Error('Từ chối ghi danh sách sách rỗng lên Google Drive khi chưa có thao tác xóa tường minh.');
+  }
+
   clearSyncCaches(spreadsheetId);
   // Cột K lưu danh sách trường AI đã hoàn tất; các cột kỹ thuật từ F trở đi được ẩn.
   const rows = [
@@ -1872,16 +1891,7 @@ export async function saveBooksToGoogleSheet(
     console.warn('[DriveSync] ensureSpreadsheetTabs trước khi lưu gặp cảnh báo:', err);
   });
 
-  // 2. Xóa vùng dữ liệu cũ trước để tránh rác
-  await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(KHOSACH_SHEET_TITLE + '!A:K')}:clear`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-  }).catch(() => {});
-
-  // 3. Ghi toàn bộ dữ liệu mới bằng values:batchUpdate chuẩn xác với đầy đủ ValueRange
+  // 2. Ghi dữ liệu mới trước; chỉ dọn các hàng cũ phía sau khi bước này thành công.
   const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`;
   const writeResp = await fetch(batchUrl, {
     method: 'POST',
@@ -1908,6 +1918,21 @@ export async function saveBooksToGoogleSheet(
     }
     console.error(`[DriveSync] Lỗi lưu sách lên Google Sheet (${writeResp.status}):`, errJson);
     throw new Error(errJson?.error?.message || `Không thể lưu sách lên Google Sheet (${writeResp.status})`);
+  }
+
+  const clearTailResp = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${KHOSACH_SHEET_TITLE}!A${rows.length + 1}:K`)}:clear`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+    },
+  );
+  if (!clearTailResp.ok) {
+    const errJson = await clearTailResp.json().catch(() => ({}));
+    throw new Error(errJson?.error?.message || 'Đã ghi sách mới nhưng không thể dọn các hàng cũ dư trên Google Drive.');
   }
 
   // Tự động kiểm tra và đảm bảo các cột hiển thị được tối ưu
@@ -2975,6 +3000,10 @@ export async function syncBooksTwoWay(
   }
 
   const finalMergedList = Array.from(mergedMap.values()).map(stripInternalSyncFlags);
+  const isExplicitDeleteAll = isExplicitDeletionOfRemoteBooks(
+    remoteBooks.map((book) => book.id).filter(Boolean),
+    pendingMutations,
+  );
 
   const hasActualContentDifference = (listA: BookRecord[], listB: BookRecord[]): boolean => {
     if (listA.length !== listB.length) return true;
@@ -3006,10 +3035,21 @@ export async function syncBooksTwoWay(
     hasDriveBooksMissingId ||
     hasDriveBooksMissingCreatedAt;
 
+  if (remoteBooks.length > 0 && finalMergedList.length === 0 && !isExplicitDeleteAll) {
+    log.error(
+      `[DriveSync] Bảo vệ dữ liệu: từ chối ghi 0 sách khi Drive đang có ${remoteBooks.length} sách và không có lệnh xóa tường minh cho tất cả.`,
+    );
+    throw new Error(
+      'Đã hủy đồng bộ vì kết quả sẽ xóa toàn bộ sách trên Drive nhưng không có lệnh xóa tường minh cho từng sách.',
+    );
+  }
+
   // 3. Nếu phát sinh thay đổi thực sự, ghi đè cập nhật lại lên Master Database trên Google Drive
   if (isContentChanged) {
     log.info(`[DriveSync] Đang ghi đè cập nhật ${finalMergedList.length} sách lên Google Sheet...`);
-    await saveBooksToGoogleSheet(accessToken, spreadsheetId, finalMergedList);
+    await saveBooksToGoogleSheet(accessToken, spreadsheetId, finalMergedList, {
+      allowEmpty: isExplicitDeleteAll,
+    });
     // Sau khi lưu lên Google Sheet thành công, dọn dẹp các mutation đã áp dụng
     if (appliedMutationIds.length > 0) {
       removePendingBookMutationsByIds(appliedMutationIds);
