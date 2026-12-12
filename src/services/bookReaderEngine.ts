@@ -394,6 +394,13 @@ class EpubReaderEngine implements BookReaderEngine {
     private readonly onTapNavigation: (action: ReaderTapAction) => void,
   ) {}
 
+  private getGeneratedProgress(locator: string): number | null {
+    const locations = this.book?.locations;
+    if (!locations || locations.length() === 0) return null;
+    const progress = locations.percentageFromCfi(locator);
+    return Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : null;
+  }
+
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
     const book = ePub(source);
     this.book = book;
@@ -457,10 +464,11 @@ class EpubReaderEngine implements BookReaderEngine {
       const pageProgress = location.start.displayed.total > 0
         ? (location.start.displayed.page - 1) / location.start.displayed.total
         : 0;
-      const progress = typeof location.start.percentage === 'number' &&
+      const progress = this.getGeneratedProgress(location.start.cfi) ??
+        (typeof location.start.percentage === 'number' &&
         Number.isFinite(location.start.percentage)
         ? location.start.percentage
-        : (location.start.index + pageProgress) / sectionCount;
+        : (location.start.index + pageProgress) / sectionCount);
       this.onLocationChange({ locator: location.start.cfi, progress });
     });
     rendition.on('removed', (section: unknown, view: { contents?: { document?: Document } }) => {
@@ -535,7 +543,15 @@ class EpubReaderEngine implements BookReaderEngine {
 
     void book.locations.generate(1200)
       .then(() => {
-        if (!this.destroyed) void rendition.reportLocation();
+        if (this.destroyed) return;
+        const latestLocation = this.latestStartLocation;
+        const progress = latestLocation
+          ? this.getGeneratedProgress(latestLocation.cfi)
+          : null;
+        if (latestLocation && progress !== null) {
+          this.onLocationChange({ locator: latestLocation.cfi, progress });
+        }
+        void rendition.reportLocation();
       })
       .catch((error: unknown) => {
         console.warn('[Reader] Không thể tạo chỉ mục tiến độ EPUB:', error);

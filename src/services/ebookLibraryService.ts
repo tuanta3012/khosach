@@ -11,6 +11,14 @@ import { isMetadataNotFound } from '../utils/metadataSentinel';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
 const EBOOK_LIBRARY_SCHEMA_VERSION = 4;
+const EPUB_METADATA_SIGNATURE_FIELDS = [
+  'title',
+  'author',
+  'publisher',
+  'category',
+  'cover_url',
+  'summary',
+] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -226,35 +234,70 @@ export function mergeScannedEbookFiles(
         modifiedAt.get(pathKey) !== book.fileModifiedAt,
       );
       const extracted = sourceMetadata.get(pathKey);
-      const sourceMetadataFields = book.is_ai_normalized && !sourceChanged
-        ? {}
-        : {
-            ...metadataToBookFields({
+      const sourceFields = extracted
+        ? metadataToBookFields(extracted, scannedPath, true)
+        : {};
+      const sourceSignature = extracted
+        ? getEpubMetadataSignature({ ...book, ...sourceFields })
+        : undefined;
+      const baselineSignature = book.metadataWritebackSignature || getEpubMetadataSignature(book);
+      const baselineValues = getEpubSignatureValues(baselineSignature);
+      const sourceValues = sourceSignature ? getEpubSignatureValues(sourceSignature) : [];
+      const changedSourceFields = sourceChanged && extracted
+        ? EPUB_METADATA_SIGNATURE_FIELDS.filter((_field, index) =>
+            sourceValues[index] !== baselineValues[index],
+          )
+        : [];
+      const importedSourceFields = Object.fromEntries(
+        changedSourceFields.map((field) => [field, sourceFields[field]]),
+      ) as Partial<EbookRecord>;
+      const shouldImportFilenameMetadata = !book.is_ai_normalized && !sourceChanged;
+      const sourceMetadataFields = {
+        ...(shouldImportFilenameMetadata
+          ? metadataToBookFields({
               title: book.title,
               author: book.author,
               category: book.category,
               publisher: book.publisher,
               summary: book.summary,
               coverUrl: book.cover_url,
-            }, scannedPath),
-            ...(extracted ? metadataToBookFields(extracted, scannedPath) : {}),
-          };
-      next.set(book.id, {
+            }, scannedPath)
+          : {}),
+        ...importedSourceFields,
+      };
+      const changedSourceFieldSet = new Set<string>(changedSourceFields);
+      const remainingAiFields = (book.ai_normalized_fields || [])
+        .filter((field) => !changedSourceFieldSet.has(field));
+      const mergedBook: EbookRecord = {
         ...book,
         ...sourceMetadataFields,
         filePath: scannedPath,
         fileAvailable: true,
-        ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
-        ...(sourceChanged
+        ...(modifiedAt.get(pathKey) && (!sourceChanged || extracted)
+          ? { fileModifiedAt: modifiedAt.get(pathKey) }
+          : {}),
+        ...(changedSourceFields.length > 0
           ? {
-              is_ai_normalized: false,
-              ai_normalized_fields: [],
-              metadataWritebackStatus: undefined,
-              metadataWritebackError: undefined,
-              metadataWritebackSignature: undefined,
+              updated_at: Date.now(),
+              is_ai_normalized: remainingAiFields.length > 0,
+              ai_normalized_fields: remainingAiFields,
             }
           : {}),
-      });
+      };
+      if (sourceChanged && extracted && sourceSignature) {
+        const mergedSignature = getEpubMetadataSignature(mergedBook);
+        const metadataMatchesSource = mergedSignature === sourceSignature;
+        mergedBook.metadataWritebackStatus = metadataMatchesSource ? 'synced' : 'pending';
+        mergedBook.metadataWritebackError = undefined;
+        if (metadataMatchesSource) {
+          mergedBook.metadataWritebackSignature = mergedSignature;
+        }
+      } else if (sourceChanged) {
+        mergedBook.metadataWritebackStatus = 'error';
+        mergedBook.metadataWritebackError =
+          'EPUB đã thay đổi nhưng chưa đọc được metadata; cần quét lại trước khi ghi đồng bộ.';
+      }
+      next.set(book.id, mergedBook);
     }
   }
 
@@ -266,7 +309,7 @@ export function mergeScannedEbookFiles(
     const extracted = sourceMetadata.get(pathKey);
     const sourceFields = metadataToBookFields(extracted || {}, filePath);
     const id = createEbookId();
-    next.set(id, {
+    const newBook: EbookRecord = {
       id,
       title: sourceFields.title || fileName.replace(/\.epub$/i, '').replace(/[._-]+/g, ' ').trim() || fileName,
       author: sourceFields.author || 'Chưa rõ',
@@ -279,20 +322,44 @@ export function mergeScannedEbookFiles(
       fileAvailable: true,
       ...sourceFields,
       ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
-    });
+    };
+    if (extracted) {
+      newBook.metadataWritebackStatus = 'synced';
+      newBook.metadataWritebackSignature = getEpubMetadataSignature(newBook);
+    }
+    next.set(id, newBook);
   }
   return Array.from(next.values());
 }
 
-function metadataToBookFields(metadata: EpubMetadata, filePath?: string): Partial<EbookRecord> {
+function metadataToBookFields(
+  metadata: EpubMetadata,
+  filePath?: string,
+  includeEmpty = false,
+): Partial<EbookRecord> {
   const filenameMetadata = filePath ? parseEbookFilenameMetadata(filePath) : null;
   const metadataAuthor = metadata.author?.trim() || '';
-  const author = metadataAuthor && !isUnknownAuthor(metadataAuthor)
-    ? metadataAuthor
-    : filenameMetadata?.author || metadataAuthor;
-  let title = metadata.title?.trim() || filenameMetadata?.title || '';
+  const author = includeEmpty
+    ? (isUnknownAuthor(metadataAuthor) ? '' : metadataAuthor)
+    : metadataAuthor && !isUnknownAuthor(metadataAuthor)
+      ? metadataAuthor
+      : filenameMetadata?.author || metadataAuthor;
+  let title = includeEmpty
+    ? metadata.title?.trim() || ''
+    : metadata.title?.trim() || filenameMetadata?.title || '';
   title = removeMatchingAuthorSuffix(title, author || filenameMetadata?.author || '');
-  if (!title) title = filenameMetadata?.title || '';
+  if (!title && !includeEmpty) title = filenameMetadata?.title || '';
+
+  if (includeEmpty) {
+    return {
+      title,
+      author,
+      publisher: metadata.publisher?.trim() || '',
+      category: metadata.category?.trim() || '',
+      summary: metadata.summary?.trim() || '',
+      cover_url: metadata.coverUrl?.trim() || '',
+    };
+  }
 
   return {
     ...(title ? { title } : {}),
@@ -332,20 +399,36 @@ export function isEpubMetadataComplete(book: EbookRecord): boolean {
 }
 
 export function getEpubMetadataSignature(book: EbookRecord): string {
+  const cleanField = (value: string | undefined) =>
+    isMetadataNotFound(value) ? '' : value?.trim() || '';
   return JSON.stringify([
     book.title.trim(),
     book.author.trim(),
-    book.publisher?.trim() || '',
-    book.category?.trim() || '',
-    book.cover_url?.trim() || '',
-    book.summary?.trim() || '',
+    cleanField(book.publisher),
+    cleanField(book.category),
+    cleanField(book.cover_url),
+    cleanField(book.summary),
   ]);
+}
+
+function getEpubSignatureValues(signature: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(signature);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === EPUB_METADATA_SIGNATURE_FIELDS.length &&
+      parsed.every((value) => typeof value === 'string')
+    ) return parsed;
+  } catch {
+    // Older records may contain an invalid signature; treat the current metadata as its baseline.
+  }
+  return [];
 }
 
 export async function writeEpubMetadataToSource(
   folderUri: string,
   book: EbookRecord,
-): Promise<number> {
+): Promise<{ modifiedAt: number; written: boolean }> {
   if (Capacitor.getPlatform() !== 'android' || !folderUri) {
     throw new Error('Ghi metadata ngược vào EPUB chỉ hỗ trợ trên APK Android sau khi cấp quyền folder.');
   }
@@ -362,7 +445,7 @@ export async function writeEpubMetadataToSource(
     summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
     coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
   });
-  return result.modifiedAt;
+  return result;
 }
 
 export function pairEbookWithPaper(

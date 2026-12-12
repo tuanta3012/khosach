@@ -456,7 +456,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setStatus('ready');
         console.info(`[Reader][${attemptId}] event=ready format=${format}`);
         void progressPromise.then(async (savedProgress) => {
-          positionRestoreSettled = true;
           if (cancelled || engineRef.current !== activeEngine) return;
 
           if (savedProgress?.format === format && savedProgress.locator && !userInteractedRef.current) {
@@ -478,16 +477,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   progressRestoreRef.current = null;
                 }
               }
+              const restoredEventLocation = pendingLocation;
+              pendingLocation = null;
+              const restoredProgress = Number.isFinite(savedProgress.progress)
+                ? Math.min(1, Math.max(0, savedProgress.progress))
+                : restoredEventLocation?.progress ?? openingLocation?.progress ?? 0;
+              const restoredLocation: ReaderLocation = {
+                locator: savedProgress.locator,
+                progress: restoredProgress,
+                ...(restoredEventLocation?.current !== undefined
+                  ? { current: restoredEventLocation.current }
+                  : {}),
+                ...(restoredEventLocation?.total !== undefined
+                  ? { total: restoredEventLocation.total }
+                  : {}),
+              };
+              latestLocationRef.current = restoredLocation;
+              setLocation(restoredLocation);
+              positionRestoreSettled = true;
               ttsPositionRef.current =
                 savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
               log.tts('reader.progress.restored', {
                 format,
                 locator: savedProgress.locator,
-                progress: savedProgress.progress,
+                progress: restoredProgress,
                 hasTtsCursor: Boolean(ttsPositionRef.current),
                 ttsOffset: ttsPositionRef.current?.offset,
               });
             } catch (error) {
+              positionRestoreSettled = true;
+              pendingLocation = null;
               console.error(`[Reader][${attemptId}] phase=progress.restore fallback=current-position`, error);
               setSaveError('Không thể khôi phục vị trí cũ; tiếp tục tại vị trí hiện tại.');
               if (openingLocation) scheduleProgressSave(openingLocation);
@@ -501,6 +520,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             );
           }
 
+          positionRestoreSettled = true;
           if (pendingLocation) scheduleProgressSave(pendingLocation);
         });
       } catch (error) {

@@ -56,7 +56,7 @@ export interface EbookFolderPickerPlugin {
     category: string;
     summary: string;
     coverUrl: string;
-  }): Promise<{ modifiedAt: number }>;
+  }): Promise<{ modifiedAt: number; written: boolean }>;
   readLibraryMetadata(options: { uri: string }): Promise<{ exists: boolean; content?: string }>;
   writeLibraryMetadata(options: { uri: string; content: string }): Promise<void>;
   deleteEbook(options: { uri: string; relativePath: string }): Promise<void>;

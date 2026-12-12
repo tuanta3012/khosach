@@ -229,23 +229,110 @@ test('unchanged EPUB scans preserve JSON records while additions and removals ar
   assert.equal(areEbookBookListsEqual([existing], withMissingFile), false);
 });
 
-test('changed EPUB source clears AI field-completion markers', () => {
+test('changed EPUB metadata imports only changed fields and clears their AI markers', () => {
   const existing = ebook({
+    title: 'Dế mèn phiêu lưu ký',
     is_ai_normalized: true,
     ai_normalized_fields: ['title', 'author', 'summary'],
     fileModifiedAt: 123,
+    author: 'Tô Hoài',
+    category: 'Văn học',
+    publisher: 'NXB Kim Đồng',
+    summary: 'Bản tóm tắt',
+    cover_url: 'https://example.test/cover.png',
   });
+  existing.metadataWritebackSignature = getEpubMetadataSignature(existing);
   const scanned = mergeScannedEbookFiles(
     [existing],
     [existing.filePath],
     'Library',
     [],
-    {},
+    {
+      [existing.filePath]: {
+        title: 'Tựa sách đã cập nhật',
+        author: existing.author,
+        category: existing.category,
+        publisher: existing.publisher,
+        summary: existing.summary,
+        coverUrl: existing.cover_url,
+      },
+    },
     { [existing.filePath]: 456 },
   );
 
-  assert.equal(scanned[0].is_ai_normalized, false);
-  assert.deepEqual(scanned[0].ai_normalized_fields, []);
+  assert.equal(scanned[0].title, 'Tựa sách đã cập nhật');
+  assert.equal(scanned[0].is_ai_normalized, true);
+  assert.deepEqual(scanned[0].ai_normalized_fields, ['author', 'summary']);
+  assert.equal(scanned[0].metadataWritebackStatus, 'synced');
+});
+
+test('EPUB timestamp-only changes preserve AI markers when metadata matches the sync baseline', () => {
+  const existing = ebook({
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    category: 'Văn học',
+    publisher: 'NXB Kim Đồng',
+    summary: 'Bản tóm tắt',
+    cover_url: 'https://example.test/cover.png',
+    is_ai_normalized: true,
+    ai_normalized_fields: ['title', 'author', 'summary'],
+    fileModifiedAt: 123,
+  });
+  existing.metadataWritebackSignature = getEpubMetadataSignature(existing);
+  const scanned = mergeScannedEbookFiles(
+    [existing],
+    [existing.filePath],
+    'Library',
+    [],
+    {
+      [existing.filePath]: {
+        title: existing.title,
+        author: existing.author,
+        category: existing.category,
+        publisher: existing.publisher,
+        summary: existing.summary,
+        coverUrl: existing.cover_url,
+      },
+    },
+    { [existing.filePath]: 456 },
+  );
+
+  assert.deepEqual(scanned[0].ai_normalized_fields, ['title', 'author', 'summary']);
+  assert.equal(scanned[0].metadataWritebackStatus, 'synced');
+});
+
+test('JSON-only metadata changes are preserved when an EPUB rescan finds no metadata change', () => {
+  const existing = ebook({
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    category: 'Văn học',
+    publisher: 'NXB Kim Đồng',
+    summary: 'Bản tóm tắt cũ',
+    cover_url: 'https://example.test/cover.png',
+    fileModifiedAt: 123,
+  });
+  existing.metadataWritebackSignature = getEpubMetadataSignature(existing);
+  const jsonUpdated = { ...existing, publisher: 'NXB cập nhật' };
+  const scanned = mergeScannedEbookFiles(
+    [jsonUpdated],
+    [jsonUpdated.filePath],
+    'Library',
+    [],
+    {
+      [jsonUpdated.filePath]: {
+        title: jsonUpdated.title,
+        author: jsonUpdated.author,
+        category: jsonUpdated.category,
+        publisher: existing.publisher,
+        summary: existing.summary,
+        coverUrl: existing.cover_url,
+      },
+    },
+    { [jsonUpdated.filePath]: 456 },
+  );
+
+  assert.equal(scanned[0].publisher, 'NXB cập nhật');
+  assert.equal(scanned[0].metadataWritebackStatus, 'pending');
 });
 
 test('EPUB scan uses filename title and author as fallback and keeps OPF metadata authoritative', () => {
@@ -329,12 +416,24 @@ test('metadata writeback requires all six fields, including a cover result', () 
 });
 
 test('explicit NONE metadata is complete and will not be retried as empty data', () => {
-  assert.equal(isEpubMetadataComplete(ebook({
+  const withSentinels = ebook({
     publisher: 'NONE',
     category: 'NONE',
     summary: 'NONE',
     cover_url: 'NONE',
-  })), true);
+  });
+  const withEmptyFields = {
+    ...withSentinels,
+    publisher: '',
+    category: '',
+    summary: '',
+    cover_url: '',
+  };
+  assert.equal(isEpubMetadataComplete(withSentinels), true);
+  assert.equal(
+    getEpubMetadataSignature(withSentinels),
+    getEpubMetadataSignature(withEmptyFields),
+  );
 });
 
 test('ebook metadata and duplicate exclusions persist in the library JSON and migrate old files', async () => {

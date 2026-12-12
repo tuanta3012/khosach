@@ -250,6 +250,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
+  const [normalizationProgressBookOverrides, setNormalizationProgressBookOverrides] =
+    useState<Map<string, BookRecord>>(() => new Map());
   const [isStopRequested, setIsStopRequested] = useState(false);
   const stopNormalizingRef = useRef(false);
   const normalizeAbortControllerRef = useRef<AbortController | null>(null);
@@ -297,12 +299,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const totalBooks = books.length;
   const pendingReviewIds = new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId));
-  const normalizedCount = countAiProcessedBooks(books, requiredNormalizeFields, pendingReviewIds);
+  const booksWithCurrentRunProgress = books.map((book) =>
+    normalizationProgressBookOverrides.get(book.id) || book,
+  );
+  const normalizedCount = countAiProcessedBooks(
+    booksWithCurrentRunProgress,
+    requiredNormalizeFields,
+    pendingReviewIds,
+  );
   const hasNormalizationInProgress = books.some((book) => book.is_ai_normalized);
   const pendingBooks = books.filter((book) =>
     !isBookComplete(book) && !pendingReviewIds.has(book.id),
   );
   const activeReviewCount = reviewProposals?.length ?? pendingReviewCount;
+
+  useEffect(() => {
+    setNormalizationProgressBookOverrides(new Map());
+  }, [maintenanceTarget, isOpen]);
 
   useEffect(() => {
     const syncPendingReviews = () => {
@@ -657,6 +670,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsNormalizing(true);
     onBatchStateChange?.(true);
     stopNormalizingRef.current = false;
+    setNormalizationProgressBookOverrides(new Map());
     pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
     setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
     sourceLookupWarningsRef.current.clear();
@@ -669,6 +683,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const updatedEbookIds = new Set<string>();
     const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
     let fieldsForCurrentBatch = activeFields;
+    const recordProgressBooks = (updatedBooks: BookRecord[]) => {
+      setNormalizationProgressBookOverrides((current) => {
+        const next = new Map(current);
+        updatedBooks.forEach((book) => next.set(book.id, book));
+        return next;
+      });
+    };
 
     console.log(
       `[Normalize] Khởi chạy hiệu chỉnh thủ công: AI=${localPending.length}, chỉ tìm bìa=${coverOnlyBooks.length} cuốn • ` +
@@ -799,6 +820,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           skipEpubWriteback: deferEpubWriteback,
           deferEbookUiUpdate: deferEpubWriteback,
         });
+        recordProgressBooks(safeUpdatedList);
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
         safeUpdatedList.forEach((book) => completedInRun.add(book.id));
@@ -825,6 +847,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           skipSync: true,
           skipEpubWriteback: true,
         });
+        recordProgressBooks(updates);
         hasLocalUpdates = true;
         currentProcessed += updates.length;
         updates.forEach((book) => completedInRun.add(book.id));
@@ -916,6 +939,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               skipEpubWriteback: deferEpubWriteback,
               deferEbookUiUpdate: deferEpubWriteback,
             });
+            recordProgressBooks(syncedUpdates);
             hasLocalUpdates = true;
             syncedUpdates.forEach((book) => completedInRun.add(book.id));
           },
@@ -956,18 +980,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
     } finally {
       if (deferEpubWriteback && updatedEbookIds.size > 0) {
-        setCurrentBatchText(`Đang ghi metadata vào ${updatedEbookIds.size} tệp EPUB...`);
-        try {
-          await onFinalizeEbookWriteback?.(
-            Array.from(updatedEbookIds),
-            (completed, total) => setCurrentBatchText(`Đang ghi metadata EPUB: ${completed}/${total}...`),
-          );
-        } catch (error) {
+        setCurrentBatchText(`Đã xếp ${updatedEbookIds.size} EPUB vào hàng đợi đồng bộ nền.`);
+        void onFinalizeEbookWriteback?.(
+          Array.from(updatedEbookIds),
+          (completed, total) => setCurrentBatchText(`Đồng bộ EPUB nền: ${completed}/${total}...`),
+        ).catch((error) => {
           const message = error instanceof Error ? error.message : String(error);
           console.error('[Normalize] Không thể ghi metadata EPUB sau hiệu chỉnh:', error);
           showToast(`Metadata đã lưu trong JSON nhưng ghi vào EPUB chưa hoàn tất: ${message}`, 'warning');
-        }
+        });
       }
+      setNormalizationProgressBookOverrides(new Map());
       onBatchStateChange?.(false);
       setIsNormalizing(false);
       setIsStopRequested(false);
