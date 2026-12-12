@@ -3384,8 +3384,11 @@ export default function App() {
             categories={currentCategories}
             existingBooks={books}
             onSaveToLibrary={async (newBooks) => {
-              await handleImportBooks(newBooks, false);
-              showToast(`🎉 Đã thêm ${newBooks.length} cuốn sách vào kho!`, 'success');
+              const result = await handleImportBooks(newBooks, false);
+              if (result.addedCount > 0) {
+                showToast(`🎉 Đã thêm ${result.addedCount} cuốn sách vào kho!`, 'success');
+              }
+              return result;
             }}
             onSwitchToTable={() => setCurrentTab('table')}
             onOpenSettingsKey={() => {

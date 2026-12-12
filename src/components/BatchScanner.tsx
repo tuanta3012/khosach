@@ -31,7 +31,7 @@ import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 interface BatchScannerProps {
   existingBooks: BookRecord[];
   categories: string[];
-  onSaveToLibrary: (books: BookRecord[]) => Promise<void>;
+  onSaveToLibrary: (books: BookRecord[]) => Promise<{ addedCount: number; skippedCount: number }>;
   onSwitchToTable: () => void;
   onOpenSettingsKey?: () => void;
 }
@@ -563,13 +563,17 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
         };
       });
 
-      await onSaveToLibrary(booksToSave);
-      
-      // Chỉ giữ lại các cuốn sách TRÙNG (bỏ các cuốn mới đã được lưu thành công)
-      setDraftItems((prev) => prev.filter((d) => d.isDuplicate));
+      const result = await onSaveToLibrary(booksToSave);
+      if (result.addedCount !== booksToSave.length) {
+        throw new Error(`Chỉ lưu được ${result.addedCount} trên ${booksToSave.length} sách.`);
+      }
+
+      localStorage.setItem('batch_scanner_drafts', '[]');
+      setDraftItems([]);
       onSwitchToTable();
     } catch (err: any) {
       console.error('Lỗi khi lưu sách:', err);
+      showToast(`Không thể lưu danh sách đã quét: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setIsSaving(false);
     }
@@ -584,18 +588,18 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
     <div className="space-y-3">
       {/* 1. Nút Chụp Ảnh / Thư Viện */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-3.5 sm:p-4">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-base font-black text-slate-900 flex items-center gap-2.5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2.5 min-w-0">
             <span className="p-1.5 bg-purple-100 text-[#6b21a8] rounded-xl relative inline-flex items-center justify-center">
               <Camera className="w-4 h-4" />
               <span className="absolute -top-1.5 -right-1.5 bg-amber-400 text-slate-950 text-[6.5px] font-black px-0.5 rounded leading-tight shadow-xs">
                 AI
               </span>
             </span>
-            <span>Thêm sách bằng ảnh</span>
+            <span className="whitespace-nowrap">Thêm sách bằng ảnh</span>
           </h2>
 
-          <div className="flex items-center gap-2">
+          <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
             {/* Input Camera */}
             <input
               type="file"
@@ -618,7 +622,7 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
             <button
               onClick={handleTriggerCamera}
               disabled={isScanning}
-              className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
+              className="flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 whitespace-nowrap bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
             >
               <Camera className="w-4 h-4" />
               <span>Chụp Ảnh</span>
@@ -627,7 +631,7 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
             <button
               onClick={handleTriggerLibrary}
               disabled={isScanning}
-              className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#10B981] hover:bg-[#059669] active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
+              className="flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 whitespace-nowrap bg-[#10B981] hover:bg-[#059669] active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
             >
               <UploadCloud className="w-4 h-4" />
               <span>Thư Viện</span>
