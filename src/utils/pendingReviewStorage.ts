@@ -1,4 +1,5 @@
 import { BookSource } from '../types';
+import { normalizeTitleForInputLanguage } from './titleLanguageNormalization';
 
 export type PendingReviewCollection = 'paper' | 'ebook';
 
@@ -30,7 +31,7 @@ export function mergePendingReviewDrafts(
     return draft
       ? {
           ...proposal,
-          proposedTitle: draft.proposedTitle,
+          proposedTitle: normalizeTitleForInputLanguage(draft.proposedTitle, proposal.originalTitle),
           titleChanged: draft.titleChanged,
           proposedAuthor: draft.proposedAuthor,
           authorChanged: draft.authorChanged,
@@ -58,10 +59,18 @@ export function loadPendingTitleAuthorProposals(): TitleAuthorProposal[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is TitleAuthorProposal =>
-        Boolean(item && typeof item === 'object' && typeof item.bookId === 'string' && item.bookId)
-    );
+    return parsed
+      .filter(
+        (item): item is TitleAuthorProposal =>
+          Boolean(item && typeof item === 'object' && typeof item.bookId === 'string' && item.bookId)
+      )
+      .map((item) => ({
+        ...item,
+        proposedTitle: normalizeTitleForInputLanguage(
+          typeof item.proposedTitle === 'string' ? item.proposedTitle : item.originalTitle,
+          item.originalTitle,
+        ),
+      }));
   } catch {
     return [];
   }
@@ -88,7 +97,10 @@ export function savePendingTitleAuthorProposals(
   const deduped = new Map<string, TitleAuthorProposal>();
   for (const item of proposals) {
     if (!item || !item.bookId) continue;
-    deduped.set(`${item.collection || 'legacy'}::${item.bookId}`, item);
+    deduped.set(`${item.collection || 'legacy'}::${item.bookId}`, {
+      ...item,
+      proposedTitle: normalizeTitleForInputLanguage(item.proposedTitle, item.originalTitle),
+    });
   }
   const cleanList = Array.from(deduped.values());
   try {

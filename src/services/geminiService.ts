@@ -31,6 +31,9 @@ import {
 import { sanitizeSingleCategory } from '../utils/driveSyncClient';
 import { findBookSources } from './bookLookupService';
 import {
+  normalizeTitleForInputLanguage,
+} from '../utils/titleLanguageNormalization';
+import {
   getActiveLearnedRules,
   applyActiveRulesToBookRecord,
   formatRulesForGeminiPrompt,
@@ -1275,6 +1278,13 @@ function formatCategoryGuidelines(categories: string[]): string {
   return `Chỉ chọn duy nhất 1 thể loại phù hợp nhất trong danh sách tối đa ${categoryList.length} thể loại sau:\n${categoryList.map((category) => `- ${category}`).join('\n')}\nGợi ý phân biệt: "Văn học kinh điển" dùng cho tác phẩm kinh điển thế giới; "Văn học hiện đại" dùng cho tiểu thuyết/văn học nước ngoài hiện đại; "Trinh thám" gồm cả hình sự/kinh dị; "Giả tưởng" gồm cả kỳ ảo/viễn tưởng; "Tâm lý" thiên về tâm lý học/thấu hiểu nội tâm; "Kỹ năng sống" thiên về phát triển bản thân/giao tiếp/tư duy thực hành; "Quản trị - Kinh doanh" gồm quản trị/khởi nghiệp/marketing; "Kinh tế" gồm kinh tế học/tài chính/đầu tư; "Y học - Sức khỏe" gồm y học/dinh dưỡng/thể chất; "Giáo dục - Gia đình" gồm nuôi dạy con/giáo dục/học tập; "Nghệ thuật - Đời sống" gồm nghệ thuật/kiến trúc/ẩm thực/du ký; chỉ dùng "Chung" khi thật sự không thuộc thể loại cụ thể nào.`;
 }
 
+function formatTitleLanguageGuidelines(): string {
+  return `- Xác định ngôn ngữ theo tên sách đầu vào của người dùng, không theo ngôn ngữ gốc của tác phẩm hay ngôn ngữ trong nguồn tra cứu.
+- Nếu tên đầu vào đã là tiếng Việt (kể cả bản dịch phổ biến): chỉ trả tên tiếng Việt đã sửa chính tả/chuẩn hóa; tuyệt đối không thêm tên ngoại ngữ ở trước, ở sau hoặc trong ngoặc. Ví dụ "Đức mẹ mặc áo choàng lông" chỉ trả "Đức mẹ mặc áo choàng lông", không trả "Kürk Mantolu Madonna (Đức mẹ mặc áo choàng lông)"; "Kế hoạch hoàn hảo" không trả "The Other Side of Midnight (Kế hoạch hoàn hảo)".
+- Chỉ khi tên đầu vào chính là tiếng nước ngoài mới giữ tên đó và thêm tên tiếng Việt được dịch phổ biến/chính thức trong ngoặc đơn phía sau, theo dạng "Tên nước ngoài (Tên tiếng Việt phổ biến)". Không dịch word-by-word; nếu không biết chắc tên dịch phổ biến thì giữ nguyên tên đầu vào, không tự dịch.
+- Tên gốc ngoại ngữ nếu cần chỉ dùng trong trường "originalTitle", không ghép vào trường "title".`;
+}
+
 /**
  * Xử lý quét một micro-batch ảnh (1-2 ảnh) trực tiếp bằng SDK
  */
@@ -1530,8 +1540,8 @@ NHIỆM VỤ BIÊN MỤC & TRA CỨU:
    - Hãy tự động nhận diện chính xác tác phẩm văn học / sách tương ứng được xuất bản phổ biến tại Việt Nam.
 
 2. NGUYÊN TẮC TÊN SÁCH (title):
-   - SÁCH TIẾNG VIỆT (kể cả tác phẩm dịch sang tiếng Việt): BẮT BUỘC trả về TÊN TIẾNG VIỆT chuẩn chính tả, viết hoa chữ cái đầu và tên riêng (ví dụ: "Những cuộc phiêu lưu của Mít Đặc và các bạn", "Dế Mèn phiêu lưu ký", "Đắc nhân tâm", "Nhà giả kim", "Rừng Na Uy", "Chiến tranh và hòa bình"). TUYỆT ĐỐI KHÔNG dịch ngược sang tiếng Anh hay chèn tên gốc nước ngoài.
-   - SÁCH NGOẠI VĂN GỐC (khi người dùng nhập tên tiếng nước ngoài như "Thinking, Fast and Slow", "Atomic Habits"): BẮT BUỘC trả về theo định dạng "Tên sách tiếng anh (Tên sách tiếng việt phổ biến)" (ví dụ: "Atomic Habits (Thói quen nguyên tử)"). Tìm kiếm bản dịch tiếng Việt chính thức phổ biến tại Việt Nam thay vì dịch thô word-by-word.
+   ${formatTitleLanguageGuidelines()}
+   - Với sách tiếng Việt, chỉ sửa lỗi tên đang có; giữ nguyên tập/phần/ấn bản có trong tên đầu vào.
 
 3. TÁC GIẢ (author):
    - Tác giả chuẩn xác của cuốn sách (ví dụ: "mit dac" -> "Nikolay Nosov", "de men" -> "Tô Hoài", "nha gia kim" -> "Paulo Coelho", "khong gia dinh" -> "Hector Malot", "hoang tu be" -> "Antoine de Saint-Exupéry").
@@ -1578,7 +1588,7 @@ NHIỆM VỤ BIÊN MỤC & TRA CỨU:
         success: true,
         enriched: {
           ...enriched,
-          title: enriched.title.trim(),
+          title: normalizeTitleForInputLanguage(enriched.title.trim(), cleanTitle),
           author: typeof enriched.author === 'string' ? enriched.author.trim() : '',
           publisher: typeof enriched.publisher === 'string' ? enriched.publisher.trim() : '',
           category: sanitizeSingleCategory(enriched.category || 'Chung'),
@@ -1605,65 +1615,7 @@ NHIỆM VỤ BIÊN MỤC & TRA CỨU:
   };
 }
 
-/**
- * Tự động loại bỏ các định dạng trùng lặp vô nghĩa dạng "Tên (Tên)" ví dụ "Lolita (Lolita)" -> "Lolita"
- */
-export function cleanDuplicateParenthesis(title: string): string {
-  if (!title) return '';
-  const trimmed = title.trim();
-  const match = trimmed.match(/^(.+?)\s*\((.+?)\)$/);
-  if (match) {
-    const left = match[1].trim().toLowerCase();
-    const right = match[2].trim().toLowerCase();
-    if (left === right) {
-      return match[1].trim();
-    }
-  }
-  return trimmed;
-}
-
-function normalizeTitleForIdentity(title: string): string {
-  return title
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '');
-}
-
-function hasVietnameseTitleSignals(title: string): boolean {
-  const lower = title.toLowerCase();
-  const distinctiveVietnameseLetters = /[ăằắẳẵặđơờớởỡợưừứửữự]/u.test(lower);
-  const vietnameseMarkedLetters = lower.match(/[áàảãạâầấẩẫậăằắẳẵặéèẻẽẹêềếểễệíìỉĩịóòỏõọôồốổỗộơờớởỡợúùủũụưừứửữựýỳỷỹỵ]/gu) || [];
-  return distinctiveVietnameseLetters || vietnameseMarkedLetters.length >= 2;
-}
-
-function getEnglishParentheticalBase(title: string): string | undefined {
-  const match = title.match(/^(.+?)\s*\(([^()]*)\)$/u);
-  if (!match) return undefined;
-  const parenthetical = match[2].trim();
-  if (
-    !/^[A-Za-z0-9 .,'’&:!?-]+$/.test(parenthetical) ||
-    !/[A-Za-z]/.test(parenthetical) ||
-    /^(?:tập|quyển|phần|cuốn|vol(?:ume)?|part|book|chapter)\s*(?:\d+|[ivxlcdm]+)$/i.test(parenthetical)
-  ) {
-    return undefined;
-  }
-  return match[1].trim();
-}
-
-export function removeEnglishOriginalTitleForVietnameseInput(title: string, inputTitle: string): string {
-  const cleanedTitle = cleanDuplicateParenthesis(title);
-  if (!cleanedTitle) return '';
-  const cleanedInputTitle = cleanDuplicateParenthesis(inputTitle);
-  const canonicalInputTitle = getEnglishParentheticalBase(cleanedInputTitle) || cleanedInputTitle;
-  const englishOutputBase = getEnglishParentheticalBase(cleanedTitle);
-  if (!hasVietnameseTitleSignals(canonicalInputTitle) || !englishOutputBase) return cleanedTitle;
-
-  return normalizeTitleForIdentity(englishOutputBase) === normalizeTitleForIdentity(canonicalInputTitle)
-    ? canonicalInputTitle
-    : cleanedTitle;
-}
+export { normalizeTitleForInputLanguage };
 
 /**
  * CHUẨN HÓA MỘT LÔ SÁCH (100% Client-Side)
@@ -1744,14 +1696,10 @@ async function processChunk(
     ruleSections.push(`1. TÊN SÁCH (title):
    a. NGUYÊN TẮC BẢO TỒN TỰA SÁCH TIẾNG VIỆT HỢP LỆ:
       - Nếu tựa sách người dùng nhập ĐÃ LÀ TIẾNG VIỆT HỢP LỆ (kể cả tác phẩm dịch nước ngoài như "Rừng Na Uy", "Ba người lính ngự lâm", "21 bài học cho thế kỷ 21", "80 ngày vòng quanh thế giới", "Đắc nhân tâm", "Nhà giả kim", "Đời con", "Chiến tranh và hòa bình") -> BẮT BUỘC GIỮ NGUYÊN TỰA TIẾNG VIỆT ĐÓ.
-      - TUYỆT ĐỐI CẤM đổi sang từ đồng nghĩa hoặc bản dịch khác nếu tên hiện tại đã đúng (ví dụ: "80 ngày vòng quanh thế giới" thì GIỮ NGUYÊN "80 ngày vòng quanh thế giới", CẤM tự ý đổi thành "Vòng quanh thế giới trong 80 ngày").
-      - Nếu tên đầu vào đã là tiếng Việt, trường "title" CHỈ chứa tên tiếng Việt; TUYỆT ĐỐI KHÔNG chèn tên gốc tiếng Anh hoặc ngôn ngữ khác vào đầu hay trong ngoặc đơn, kể cả khi nguồn tra cứu hiển thị tên gốc. Tên gốc chỉ được trả ở trường "originalTitle" nếu trường này được yêu cầu.
-      - Xóa bỏ các phụ chú tiếng Anh sai lệch hoặc thừa trong ngoặc đơn nếu có (ví dụ: "Đời con (The Good Earth)" -> sửa thành "Đời con").
+      ${formatTitleLanguageGuidelines()}
    b. NGUYÊN TẮC CHO SÁCH NGOẠI VĂN GỐC & CHỐNG LẶP LẠI TÊN:
-     - Với sách ngoại văn gốc (tiêu đề đầu vào là tiếng Anh/Pháp): Giữ tên tiếng nước ngoài và bổ sung tên tiếng Việt trong ngoặc đơn: "Tên Tiếng Nước Ngoài (Tên Tiếng Việt)". Chỉ áp dụng nếu tiêu đề đầu vào là tiếng nước ngoài; không áp dụng khi đầu vào đã là tiếng Việt.
       - TUYỆT ĐỐI CẤM LẶP LẠI TÊN DẠNG "Lolita (Lolita)" hay "Heidi (Heidi)": Nếu tên gốc tiếng nước ngoài và tên bản dịch tiếng Việt giống hệt nhau hoặc là tên nhân vật (ví dụ: "Lolita", "Heidi", "Sherlock Holmes", "Oliver Twist", "Don Quixote", "Frankenstein", "Dracula", "Hamlet", "Steve Jobs"), BẮT BUỘC CHỈ GIỮ 1 TÊN DUY NHẤT.
-      - CHỈ bổ sung tên tiếng Việt nếu cuốn sách đó ĐÃ CÓ BẢN DỊCH XUẤT BẢN CHÍNH THỨC, PHỔ BIẾN.
-      - TUYỆT ĐỐI CẤM DỊCH THÔ TỪNG TỪ (WORD-BY-WORD).
+      - Khi đầu vào là tiếng Việt, chỉ sửa lỗi tên đang có và giữ nguyên thông tin tập/phần/ấn bản trong tên.
    c. QUY TẮC VIẾT HOA CHỮ TRONG TIẾNG VIỆT:
       - Tiếng Việt CHỈ viết hoa chữ cái đầu tiên của tựa đề và các Tên riêng / Danh từ riêng. TUYỆT ĐỐI KHÔNG VIẾT HOA TẤT CẢ CÁC TỪ như kiểu Title Case.
    d. BẢO TỒN THÔNG TIN TẬP / PHẦN / BỘ SÁCH:
@@ -1868,7 +1816,7 @@ Trả về mảng JSON đúng cấu trúc và BẮT BUỘC đúng trường "id"
     const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
 
     const resolvedTitle = applyTitle && rawTitle
-      ? (removeEnglishOriginalTitleForVietnameseInput(rawTitle, origBook.title) || origBook.title)
+      ? (normalizeTitleForInputLanguage(rawTitle, origBook.title) || origBook.title)
       : origBook.title;
     const resolvedAuthor = applyAuthor && typeof item.author === 'string' && item.author.trim() ? item.author.trim() : origBook.author;
     const resolvedPublisher = applyPublisher && typeof item.publisher === 'string' ? item.publisher.trim() : (origBook.publisher || '');

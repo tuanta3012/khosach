@@ -123,6 +123,21 @@ test('upserting a proposal in one collection keeps the other collection item', (
   );
 });
 
+test('loading review proposals strips foreign titles from Vietnamese originals', () => {
+  savePendingTitleAuthorProposals([
+    {
+      ...proposal('đức-me', true),
+      originalTitle: 'Đức mẹ mặc áo choàng lông',
+      proposedTitle: 'Kürk Mantolu Madonna (Đức mẹ mặc áo choàng lông)',
+    },
+  ]);
+
+  assert.equal(
+    loadPendingTitleAuthorProposals()[0].proposedTitle,
+    'Đức mẹ mặc áo choàng lông',
+  );
+});
+
 test('refreshing proposals keeps unsaved edits and selections while adding new proposals', () => {
   const edited = {
     ...proposal('book-1', false),

@@ -417,7 +417,9 @@ export function reconcileEbookPairs(
   const nextBooks = new Map(books.map((book) => [book.id, book]));
   const nextEbooks = new Map(ebooks.map((ebook) => [ebook.id, ebook]));
   const reservedPaperIds = new Set(
-    ebooks.map((ebook) => ebook.pairedBookId).filter((id): id is string => Boolean(id)),
+    ebooks
+      .map((ebook) => ebook.pairedBookId)
+      .filter((id): id is string => Boolean(id && nextBooks.has(id))),
   );
   let pairedCount = 0;
   let reusedAiMetadataCount = 0;
@@ -458,7 +460,11 @@ export function reconcileEbookPairs(
   for (const ebook of ebooks) {
     if (!ebook.pairedBookId) continue;
     const paper = nextBooks.get(ebook.pairedBookId);
-    if (paper) linkPair(ebook, paper);
+    if (paper) {
+      linkPair(ebook, paper);
+    } else {
+      nextEbooks.set(ebook.id, { ...ebook, pairedBookId: undefined, updated_at: Date.now() });
+    }
   }
 
   const candidatesByPaperId = new Map<string, EbookRecord[]>();

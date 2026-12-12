@@ -103,6 +103,17 @@ test('a unique ebook-paper match reuses AI metadata on both records', () => {
   assert.equal(result.books[0].is_ai_normalized, true);
 });
 
+test('removing a paired paper book clears the stale link and can pair the ebook to its replacement', () => {
+  const replacementPaper = paper({ id: 'paper-replacement' });
+  const result = reconcileEbookPairs(
+    [replacementPaper],
+    [ebook({ pairedBookId: 'paper-removed' })],
+  );
+
+  assert.equal(result.ebooks[0].pairedBookId, replacementPaper.id);
+  assert.equal(result.pairedCount, 1);
+});
+
 test('ambiguous and conflicting AI matches are left for manual resolution', () => {
   const ebookBook = ebook();
   const ambiguous = reconcileEbookPairs(

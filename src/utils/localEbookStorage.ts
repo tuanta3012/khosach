@@ -78,6 +78,13 @@ export function saveLocalEbookSelection(selection: LocalEbookSelection): void {
   }
 }
 
+export function disconnectLocalEbookLibrary(): void {
+  localStorage.setItem(LOCAL_EBOOK_SELECTION_KEY, JSON.stringify({ folderName: '', fileNames: [] }));
+  localStorage.setItem(LOCAL_EBOOK_BOOK_IDS_KEY, JSON.stringify([]));
+  localStorage.setItem(LOCAL_EBOOK_FILE_PATHS_KEY, JSON.stringify({}));
+  localStorage.removeItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY);
+}
+
 export function loadLocalEbookLastScanAt(): number {
   try {
     const saved = localStorage.getItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY);

@@ -27,7 +27,6 @@ import {
   ChevronUp,
   Pencil,
   FolderOpen,
-  BookOpenCheck,
 } from 'lucide-react';
 import {
   LibrarySettings,
@@ -102,7 +101,12 @@ import {
   updatePendingProposalCovers,
   upsertPendingTitleAuthorProposals,
 } from '../utils/pendingReviewStorage';
-import { isAiNormalizationComplete, isAiNormalizationCompleteForPair } from '../utils/normalizationProgress';
+import {
+  countAiProcessedBooks,
+  isAiNormalizationComplete,
+  isAiNormalizationCompleteForPair,
+} from '../utils/normalizationProgress';
+import { normalizeTitleForInputLanguage } from '../utils/titleLanguageNormalization';
 
 export type { TitleAuthorProposal };
 
@@ -114,6 +118,8 @@ interface SettingsModalProps {
   onCheckUpdates?: () => void;
   books?: BookRecord[];
   ebookBooks: EbookRecord[];
+  onDisconnectEbookLibrary: () => void;
+  isLibraryScanning?: boolean;
   onRefreshEbookLibrary: (
     forceScan?: boolean,
     selection?: LocalEbookSelection,
@@ -163,6 +169,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCheckUpdates,
   books: paperBooks = [],
   ebookBooks = [],
+  onDisconnectEbookLibrary,
+  isLibraryScanning = false,
   onRefreshEbookLibrary,
   onBatchUpdateBooks,
   onFinalizeEbookWriteback,
@@ -202,18 +210,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ebookCount: number;
   } | null>(null);
   const [ebookMetadataProgress, setEbookMetadataProgress] = useState<{ processed: number; total: number } | null>(null);
-  const [isEbookScanDialogOpen, setIsEbookScanDialogOpen] = useState(false);
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [ebookScanProgress, setEbookScanProgress] = useState<EbookRefreshProgress>({
     stage: 'scanning',
     scannedItems: 0,
     ebookCount: 0,
   });
-  const [ebookScanResult, setEbookScanResult] = useState<{
-    scannedCount: number;
-    matchedBooks: EbookRecord[];
-  } | null>(null);
-  const [ebookScanError, setEbookScanError] = useState('');
   const [maintenanceTarget, setMaintenanceTarget] = useState<'paper' | 'ebook'>('paper');
   const books: BookRecord[] = maintenanceTarget === 'ebook' ? ebookBooks : paperBooks;
   const loadTargetPendingReviews = useCallback(
@@ -247,7 +249,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         isSaving),
   );
   const [currentBatchText, setCurrentBatchText] = useState('');
-  const [completedBookIds, setCompletedBookIds] = useState<Set<string>>(() => new Set());
+  const [processedBookIds, setProcessedBookIds] = useState<Set<string>>(() => new Set());
   const [isStopRequested, setIsStopRequested] = useState(false);
   const stopNormalizingRef = useRef(false);
   const normalizeAbortControllerRef = useRef<AbortController | null>(null);
@@ -267,31 +269,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSelectedNormalizeFields(resolveNormalizeFields(settings.normalizeFields));
   }, [settings.normalizeFields, isOpen]);
 
-  // Chỉ tính hoàn tất khi các trường yêu cầu đã có giá trị hoặc trạng thái NONE.
-  // Đề xuất chờ duyệt không chặn hoàn tất vì dữ liệu AI đã được lưu.
+  const requiredNormalizeFields = maintenanceTarget === 'ebook'
+    ? DEFAULT_NORMALIZE_FIELDS
+    : selectedNormalizeFields.length > 0
+      ? selectedNormalizeFields
+      : resolveNormalizeFields(settings.normalizeFields);
+
+  // Chỉ tính hoàn tất khi đủ trường và không còn đề xuất tên/tác giả chờ duyệt.
   const isBookComplete = useCallback((b: BookRecord) => {
-    const requiredFields = maintenanceTarget === 'ebook' ? DEFAULT_NORMALIZE_FIELDS : selectedNormalizeFields;
     const pairedBook = maintenanceTarget === 'ebook'
       ? ('pairedBookId' in b && b.pairedBookId
           ? paperBooks.find((paper) => paper.id === b.pairedBookId)
           : undefined)
       : ebookBooks.find((ebook) => ebook.pairedBookId === b.id);
-    return isAiNormalizationCompleteForPair(b, pairedBook, requiredFields);
-  }, [maintenanceTarget, selectedNormalizeFields, paperBooks, ebookBooks]);
+    return isAiNormalizationCompleteForPair(b, pairedBook, requiredNormalizeFields);
+  }, [maintenanceTarget, requiredNormalizeFields, paperBooks, ebookBooks, settings.normalizeFields]);
 
   const totalBooks = books.length;
-  const normalizedCount = books.filter((book) =>
-    isBookComplete(book) || completedBookIds.has(book.id)
-  ).length;
+  const pendingReviewIds = new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId));
+  const normalizedCount = countAiProcessedBooks(
+    books,
+    requiredNormalizeFields,
+    pendingReviewIds,
+    processedBookIds,
+  );
   const hasNormalizationInProgress = books.some((book) => book.is_ai_normalized);
   const pendingBooks = books.filter((b) => !isBookComplete(b));
   const activeReviewCount = reviewProposals?.length ?? pendingReviewCount;
 
   useEffect(() => {
     const availableIds = new Set(books.map((book) => book.id));
-    const completedIds = new Set(books.filter(isBookComplete).map((book) => book.id));
-    setCompletedBookIds((current) => {
-      const remaining = Array.from(current).filter((id) => availableIds.has(id) && !completedIds.has(id));
+    const aiProcessedIds = new Set(books.filter((book) => book.is_ai_normalized).map((book) => book.id));
+    setProcessedBookIds((current) => {
+      const remaining = Array.from(current).filter((id) => availableIds.has(id) && aiProcessedIds.has(id));
       return remaining.length === current.size && remaining.every((id) => current.has(id))
         ? current
         : new Set(remaining);
@@ -299,7 +309,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [books, isBookComplete]);
 
   useEffect(() => {
-    setCompletedBookIds(new Set());
+    setProcessedBookIds(new Set());
   }, [maintenanceTarget]);
 
   useEffect(() => {
@@ -688,7 +698,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const orig = localPendingById.get(normItem.id);
         if (!orig) continue;
 
-        const normTitleTrim = String(normItem.title || '').trim();
+        const normTitleTrim = normalizeTitleForInputLanguage(
+          String(normItem.title || '').trim(),
+          orig.title,
+        );
         const origTitleTrim = (orig.title || '').trim();
         const normAuthorTrim = String(normItem.author || '').trim();
         const origAuthorTrim = (orig.author || '').trim();
@@ -704,7 +717,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           : (orig.publisher || '');
 
         const resolvedTitle = !applyTitle ? orig.title : (titleMeaningfullyChanged ? orig.title : (normTitleTrim || orig.title));
-        const resolvedAuthor = !applyAuthor ? orig.author : (authorMeaningfullyChanged ? orig.author : (normAuthorTrim || orig.author));
+        const resolvedAuthor = !applyAuthor
+          ? orig.author
+          : (authorMeaningfullyChanged ? orig.author : (normAuthorTrim || orig.author?.trim() || 'NONE'));
         const enrichedSummary = applySummary
           ? resolveMetadataText(normItem.summary, orig.summary)
           : (orig.summary || '');
@@ -777,10 +792,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
-        safeUpdatedList.filter(isBookComplete).forEach((book) => completedInRun.add(book.id));
-        setCompletedBookIds((current) => {
+        safeUpdatedList.forEach((book) => completedInRun.add(book.id));
+        setProcessedBookIds((current) => {
           const next = new Set(current);
-          safeUpdatedList.filter(isBookComplete).forEach((book) => next.add(book.id));
+          safeUpdatedList.forEach((book) => next.add(book.id));
           return next;
         });
       }
@@ -873,10 +888,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               deferEbookUiUpdate: deferEpubWriteback,
             });
             hasLocalUpdates = true;
-            syncedUpdates.filter(isBookComplete).forEach((book) => completedInRun.add(book.id));
-            setCompletedBookIds((current) => {
+            syncedUpdates.forEach((book) => completedInRun.add(book.id));
+            setProcessedBookIds((current) => {
               const next = new Set(current);
-              syncedUpdates.filter(isBookComplete).forEach((book) => next.add(book.id));
+              syncedUpdates.forEach((book) => next.add(book.id));
               return next;
             });
           },
@@ -890,15 +905,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         // Người dùng đã chủ động bấm Dừng
         if (currentProcessed > 0 || completedInRun.size > 0) {
           showToast(
-            `Đã dừng: hoàn tất ${completedInRun.size} cuốn, AI đã xử lý ${currentProcessed} cuốn.`,
+            `Đã dừng: AI đã xử lý ${currentProcessed} cuốn. Các cuốn còn thiếu trường hoặc chờ duyệt chưa được tính hoàn tất.`,
             'info',
           );
         }
       } else if (res.normalized.length > 0 && res.failedChunks.length > 0) {
         const failedBookCount = res.failedChunks.reduce((count, chunk) => count + chunk.bookIds.length, 0);
-        showToast(`Đã hiệu chỉnh ${currentProcessed} cuốn; ${failedBookCount} cuốn chưa xử lý và có thể chạy lại thủ công.`, 'warning');
+        showToast(`AI đã xử lý ${currentProcessed} cuốn; ${failedBookCount} cuốn chưa xử lý và có thể chạy lại thủ công.`, 'warning');
       } else if (completedInRun.size > 0 && res.success) {
-        showToast(`Đã hoàn tất hiệu chỉnh ${completedInRun.size} cuốn sách!`, 'success');
+        showToast(
+          `AI đã xử lý ${completedInRun.size} cuốn. Tiến độ hoàn tất chỉ tính sách đủ trường và đã xử lý xong duyệt tên/tác giả.`,
+          'success',
+        );
       } else if (!stopNormalizingRef.current) {
         const failure = res.failedChunks[0]?.message;
         showToast(failure
@@ -981,7 +999,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setReviewProposals((prev) => {
       if (!prev) return null;
       const copy = [...prev];
-      copy[index] = { ...copy[index], proposedTitle: newTitle, titleChanged: true };
+      copy[index] = {
+        ...copy[index],
+        proposedTitle: normalizeTitleForInputLanguage(newTitle, copy[index].originalTitle),
+        titleChanged: true,
+      };
       return copy;
     });
   };
@@ -1047,7 +1069,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         return {
           ...orig,
           id: p.bookId,
-          title: p.titleChanged ? p.proposedTitle : (orig?.title || p.originalTitle),
+          title: p.titleChanged
+            ? normalizeTitleForInputLanguage(p.proposedTitle, p.originalTitle)
+            : (orig?.title || p.originalTitle),
           author: p.authorChanged ? p.proposedAuthor : (orig?.author || p.originalAuthor),
           category: p.category || orig?.category || 'Chung',
           publisher: p.publisher || orig?.publisher || '',
@@ -1061,6 +1085,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await onBatchUpdateBooks(updatedList, {
         approvedProposalIds: selectedOnes.map((proposal) => proposal.bookId),
       });
+      setProcessedBookIds((current) => new Set([
+        ...current,
+        ...selectedOnes.map((proposal) => proposal.bookId),
+      ]));
       showToast(`Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`, 'success');
 
       // Tự động đúc kết quy tắc, lưu kép LocalStorage + Sheet Config để nạp nóng cho lượt AI tiếp theo
@@ -1131,7 +1159,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         updated_at: now,
       }));
       await onBatchUpdateBooks(resetList, { skipEpubWriteback: true });
-      setCompletedBookIds(new Set());
+      setProcessedBookIds(new Set());
       pendingReviewAccumulatorRef.current = [];
       setPendingReviewCount(0);
       setCurrentBatchText('');
@@ -1223,14 +1251,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const selection = { folderName, fileNames };
 
     setEbookSelection(selection);
-    setEbookScanResult(null);
-    setEbookScanError('');
     try {
       saveLocalEbookSelection(selection);
       saveLocalEbookLastScanAt(0);
-      void onRefreshEbookLibrary(true, selection).catch((error) => {
+      setIsScanningEbooks(true);
+      setEbookScanProgress({ stage: 'scanning', scannedItems: 0, ebookCount: 0 });
+      void onRefreshEbookLibrary(true, selection, undefined, setEbookScanProgress).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
-        setEbookScanError(message);
+        showToast(`Không thể quét kho ebook: ${message}`, 'error');
+      }).finally(() => {
+        setIsScanningEbooks(false);
       });
     } catch {
       showToast('Không thể lưu lựa chọn thư mục ebook trên thiết bị.', 'error');
@@ -1266,8 +1296,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         folderUri: pickedFolder.uri,
       };
       setEbookSelection(selection);
-      setEbookScanResult(null);
-      setEbookScanError('');
       try {
         saveLocalEbookSelection(selection);
         saveLocalEbookLastScanAt(0);
@@ -1282,7 +1310,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } catch (error) {
         console.warn('[Ebook] Không thể theo dõi tiến trình đọc metadata EPUB:', error);
       }
-      await onRefreshEbookLibrary(true, selection, contents);
+      setIsScanningEbooks(true);
+      setEbookScanProgress({ stage: 'scanning', scannedItems: 0, ebookCount: contents.files.length });
+      await onRefreshEbookLibrary(true, selection, contents, setEbookScanProgress);
       showToast(`Đã nhận ${contents.files.length} tệp ebook.`, 'success');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1305,51 +1335,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       setEbookFolderScanProgress(null);
       setEbookMetadataProgress(null);
+      setIsScanningEbooks(false);
       setIsSelectingEbookFolder(false);
     }
   };
 
-  const handleStartEbookScan = async () => {
-    if (ebookSelection.fileNames.length === 0 || isScanningEbooks) return;
-
-    setEbookScanResult(null);
-    setEbookScanError('');
-    setEbookScanProgress({
-      stage: 'scanning',
-      scannedItems: 0,
-      ebookCount: 0,
-    });
-    setIsEbookScanDialogOpen(true);
-    setIsScanningEbooks(true);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-
+  const handleDisconnectEbookLibrary = () => {
+    if (isSelectingEbookFolder || isScanningEbooks || isLibraryScanning) return;
     try {
-      let scannedCount = ebookSelection.fileNames.length;
-      const refreshedBooks = await onRefreshEbookLibrary(
-        true,
-        ebookSelection,
-        undefined,
-        (progress) => {
-          setEbookScanProgress(progress);
-          if (progress.stage === 'matching' && progress.ebookCount !== undefined) {
-            scannedCount = progress.ebookCount;
-          }
-        },
-      );
-      const paperBookIds = new Set(paperBooks.map((book) => book.id));
-      const matchedBooks = refreshedBooks.filter(
-        (ebook) => Boolean(ebook.pairedBookId && paperBookIds.has(ebook.pairedBookId)),
-      );
-      setEbookScanResult({
-        scannedCount,
-        matchedBooks,
-      });
+      onDisconnectEbookLibrary();
+      setEbookSelection({ folderName: '', fileNames: [] });
+      setEbookMetadataProgress(null);
+      setEbookScanProgress({ stage: 'scanning', scannedItems: 0, ebookCount: 0 });
+      showToast('Đã gỡ kho ebook khỏi ứng dụng. File EPUB và JSON trong thư mục được giữ nguyên.', 'info');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error('[Ebook] Lỗi đối chiếu thư mục ebook:', error);
-      setEbookScanError(message);
-    } finally {
-      setIsScanningEbooks(false);
+      showToast(`Không thể gỡ kho ebook: ${message}`, 'error');
     }
   };
 
@@ -2151,12 +2152,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleStartEbookScan}
-                  disabled={ebookSelection.fileNames.length === 0 || isScanningEbooks || isSelectingEbookFolder}
-                  className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40"
+                  onClick={handleDisconnectEbookLibrary}
+                  disabled={
+                    (!ebookSelection.folderUri && ebookSelection.fileNames.length === 0) ||
+                    isSelectingEbookFolder ||
+                    isScanningEbooks ||
+                    isLibraryScanning
+                  }
+                  className="px-2.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40"
+                  title="Gỡ kho ebook khỏi ứng dụng; giữ nguyên file và JSON trong thư mục"
                 >
-                  <BookOpenCheck className="w-3.5 h-3.5" />
-                  Đối chiếu
+                  <X className="w-3.5 h-3.5" />
+                  Gỡ kho
                 </button>
                 <input
                   ref={(input) => {
@@ -2179,9 +2186,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="text-[10px] text-slate-500">
                 {isSelectingEbookFolder && ebookMetadataProgress
                   ? `Đang đọc metadata EPUB ${ebookMetadataProgress.processed.toLocaleString('vi-VN')}/${ebookMetadataProgress.total.toLocaleString('vi-VN')}`
-                  : isSelectingEbookFolder && ebookFolderScanProgress
+                  : (isSelectingEbookFolder || isScanningEbooks || isLibraryScanning) && ebookFolderScanProgress
                     ? `Đang quét ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} EPUB`
-                    : ''}
+                    : isScanningEbooks || isLibraryScanning
+                      ? ebookScanProgress.stage === 'reading-metadata'
+                        ? `Đang đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
+                        : ebookScanProgress.stage === 'matching'
+                          ? `Đang ghép ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB với sách giấy…`
+                          : 'Đang quét kho ebook…'
+                      : ''}
               </span>
             </div>
             )}
@@ -2196,7 +2209,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div
-                  title="Số sách AI đã hoàn tất đủ trường; đề xuất chờ duyệt vẫn được tính."
+                  title="Chỉ tính sách đủ các trường đang chọn (giá trị không tìm thấy là NONE) và đã xử lý xong đề xuất tên/tác giả."
                   className="px-3 py-1 bg-purple-50 text-[#653f96] text-xs font-extrabold rounded-xl shrink-0 text-center leading-tight"
                 >
                   {normalizedCount}/{totalBooks}
@@ -2276,7 +2289,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2 text-xs text-slate-700">
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="font-semibold">AI hoàn tất: </span>
+                    <span className="font-semibold">Hiệu chỉnh thành công: </span>
                     <span className="font-bold text-[#653f96]">
                       {Math.round((normalizedCount / (totalBooks || 1)) * 100)}%
                     </span>
@@ -2437,114 +2450,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
       </div>
-
-      {isEbookScanDialogOpen && (
-        <div
-          className="fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => {
-            if (!isScanningEbooks) setIsEbookScanDialogOpen(false);
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ebook-scan-title"
-            className="w-full max-w-xs bg-white rounded-2xl shadow-2xl p-4 space-y-3"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h3 id="ebook-scan-title" className="text-sm font-black text-slate-900">
-              {isScanningEbooks
-                ? ebookScanProgress.stage === 'scanning'
-                  ? 'Đang quét ebook'
-                  : ebookScanProgress.stage === 'reading-metadata'
-                    ? 'Đang đọc metadata'
-                    : 'Đang ghép với sách giấy'
-                : ebookScanError
-                  ? 'Đối chiếu thất bại'
-                  : 'Kết quả đối chiếu'}
-            </h3>
-
-            {isScanningEbooks ? (
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs text-slate-600">
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                  <span>
-                    {ebookScanProgress.stage === 'scanning'
-                      ? `Đã quét ${ebookScanProgress.scannedItems?.toLocaleString('vi-VN') || 0} mục · tìm thấy ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB`
-                      : ebookScanProgress.stage === 'reading-metadata'
-                        ? `Đã đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
-                        : `Đã quét ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB · đang ghép với sách giấy…`}
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                  {ebookScanProgress.stage === 'reading-metadata' && (ebookScanProgress.total || 0) > 0 ? (
-                    <div
-                      className="h-full rounded-full bg-emerald-500 transition-all"
-                      style={{
-                        width: `${Math.round(
-                          ((ebookScanProgress.completed || 0) / (ebookScanProgress.total || 1)) * 100,
-                        )}%`,
-                      }}
-                    />
-                  ) : (
-                    <div className="h-full w-1/3 animate-pulse rounded-full bg-emerald-500" />
-                  )}
-                </div>
-              </div>
-            ) : ebookScanError ? (
-              <p className="text-xs text-rose-600">{ebookScanError}</p>
-            ) : ebookScanResult ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-2 gap-2 text-center">
-                  <div className="rounded-xl bg-slate-50 p-2">
-                    <strong className="block text-base text-slate-900">
-                      {ebookScanResult.scannedCount.toLocaleString('vi-VN')}
-                    </strong>
-                    <span className="text-[10px] text-slate-500">EPUB quét được</span>
-                  </div>
-                  <div className="rounded-xl bg-emerald-50 p-2">
-                    <strong className="block text-base text-emerald-700">
-                      {ebookScanResult.matchedBooks.length.toLocaleString('vi-VN')}
-                    </strong>
-                    <span className="text-[10px] text-slate-600">ghép với sách giấy</span>
-                  </div>
-                </div>
-                {ebookScanResult.matchedBooks.length > 0 ? (
-                  <div>
-                    <p className="mb-1 text-[10px] font-bold text-slate-600">Sách ebook đã ghép</p>
-                    <div className="max-h-32 space-y-1 overflow-y-auto">
-                      {ebookScanResult.matchedBooks.slice(0, 5).map((book) => (
-                        <p key={book.id} className="truncate text-[11px] font-medium text-slate-700">
-                          {book.title}
-                        </p>
-                      ))}
-                      {ebookScanResult.matchedBooks.length > 5 && (
-                        <p className="text-[10px] text-slate-500">
-                          +{ebookScanResult.matchedBooks.length - 5} sách
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-slate-500">
-                    Chưa ghép được ebook nào với sách giấy.
-                  </p>
-                )}
-              </div>
-            ) : null}
-
-            {!isScanningEbooks && (
-              <button
-                type="button"
-                onClick={() => setIsEbookScanDialogOpen(false)}
-                className="w-full rounded-xl bg-slate-100 py-2 text-xs font-bold text-slate-700 hover:bg-slate-200"
-              >
-                Đóng
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* POPUP NATIVE XÁC NHẬN XÓA TẤT CẢ SÁCH (ĐƠN GIẢN, GỌN GÀNG) */}
       {showClearConfirm && (

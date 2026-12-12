@@ -1,6 +1,6 @@
 import { BookRecord, UserRole } from '../types';
 import { sanitizeDocId, sanitizeSingleCategory, smartDriveFetch } from '../utils/driveSyncClient';
-import { checkDuplicateBook, deduplicateExactBooks } from '../utils/fuzzyMatcher';
+import { checkDuplicateBook } from '../utils/fuzzyMatcher';
 import { getAccessToken } from './googleAuthService';
 
 // Toàn bộ lệnh gọi Google API trong module này được định tuyến tự động qua smartDriveFetch:
@@ -2895,16 +2895,6 @@ export async function syncBooksTwoWay(
         });
       }
     }
-  }
-
-  const deduplicated = deduplicateExactBooks(Array.from(mergedMap.values()));
-  if (deduplicated.removedBooks.length > 0) {
-    mergedMap.clear();
-    deduplicated.books.forEach((book) => mergedMap.set(book.id, book));
-    localChangesMade = true;
-    log.info(
-      `[DriveSync] Đã gộp ${deduplicated.removedBooks.length} bản ghi trùng tên/tác giả chính xác trong dữ liệu nhập.`,
-    );
   }
 
   const finalMergedList = Array.from(mergedMap.values()).map(stripInternalSyncFlags);
