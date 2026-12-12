@@ -101,11 +101,25 @@ export async function checkRealInternetAccess(timeoutMs = 4000): Promise<boolean
  * - Thiết bị đã bật Wifi hoặc Mobile Data
  * - VÀ ĐÃ PING THÀNH CÔNG ra Internet thực tế
  */
+const NETWORK_RECOVERY_COOLDOWN_MS = 5000;
+
 export function setupNetworkRecoveryListener(onInternetRestored: () => void): () => void {
   let isChecking = false;
+  let lastNotifiedAt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const notifyRestored = () => {
+    const now = Date.now();
+    if (now - lastNotifiedAt < NETWORK_RECOVERY_COOLDOWN_MS) {
+      return;
+    }
+    lastNotifiedAt = now;
+    onInternetRestored();
+  };
 
   const handlePotentialConnection = async () => {
     if (isChecking) return;
+    if (Date.now() - lastNotifiedAt < NETWORK_RECOVERY_COOLDOWN_MS) return;
     isChecking = true;
 
     try {
@@ -120,14 +134,16 @@ export function setupNetworkRecoveryListener(onInternetRestored: () => void): ()
 
       if (hasRealInternet) {
         console.log('[Network] Ping thành công! Internet thực tế đã sẵn sàng, tiến hành quy trình tiếp theo.');
-        onInternetRestored();
+        notifyRestored();
       } else {
         console.log('[Network] Có sóng nhưng ping thất bại (chưa có internet). Chờ 3s thử lại 1 lần...');
-        setTimeout(async () => {
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(async () => {
+          retryTimer = null;
           const retrySuccess = await checkRealInternetAccess(4000);
           if (retrySuccess) {
             console.log('[Network] Ping lần 2 thành công! Tiến hành quy trình tiếp theo.');
-            onInternetRestored();
+            notifyRestored();
           } else {
             console.log('[Network] Ping lần 2 vẫn thất bại, giữ nguyên chế độ chờ.');
           }
@@ -161,6 +177,10 @@ export function setupNetworkRecoveryListener(onInternetRestored: () => void): ()
 
   return () => {
     window.removeEventListener('online', onOnline);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (removeCapacitorListener) {
       removeCapacitorListener();
     }

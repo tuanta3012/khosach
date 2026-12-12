@@ -1,4 +1,37 @@
+import type { BookRecord } from '../types';
 import type { BookMutation } from './localBooksStorage';
+
+function normalizeAiFieldsSignature(book: Pick<BookRecord, 'ai_normalized_fields'>): string {
+  return Array.from(new Set(book.ai_normalized_fields || [])).sort().join(',');
+}
+
+export function arePaperBookFieldsEquivalent(left: BookRecord, right: BookRecord): boolean {
+  return (
+    (left.title || '').trim() === (right.title || '').trim() &&
+    (left.author || '').trim() === (right.author || '').trim() &&
+    (left.category || '').trim() === (right.category || '').trim() &&
+    (left.publisher || '').trim() === (right.publisher || '').trim() &&
+    (left.summary || '').trim() === (right.summary || '').trim() &&
+    (left.cover_url || '').trim() === (right.cover_url || '').trim() &&
+    normalizeAiFieldsSignature(left) === normalizeAiFieldsSignature(right) &&
+    Boolean(left.is_ai_normalized) === Boolean(right.is_ai_normalized)
+  );
+}
+
+export function arePaperBookListsEquivalent(
+  left: readonly BookRecord[],
+  right: readonly BookRecord[],
+): boolean {
+  if (left.length !== right.length) return false;
+  const rightById = new Map(right.map((book) => [book.id, book]));
+  for (const leftBook of left) {
+    const rightBook = rightById.get(leftBook.id);
+    if (!rightBook || !arePaperBookFieldsEquivalent(leftBook, rightBook)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function shouldRejectEmptyDriveSnapshot({
   remoteBookCount,

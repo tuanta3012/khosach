@@ -12,7 +12,11 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+        '@khosach/ebook-folder-picker': path.resolve(__dirname, 'plugins/ebook-folder-picker/src/index.ts'),
       },
+    },
+    optimizeDeps: {
+      exclude: ['@khosach/ebook-folder-picker'],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

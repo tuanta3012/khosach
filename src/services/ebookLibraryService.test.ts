@@ -512,3 +512,140 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
     }
   }
 });
+
+test('reconcileEbookPairs preserves exact object references and metadataWritebackStatus on repeat scans', () => {
+  const bothAiPaper = paper({
+    id: 'paper-both-ai',
+    updated_at: 1000,
+    ai_normalized_fields: ['title', 'author', 'category', 'publisher', 'summary', 'cover_url'],
+  });
+  const bothAiEbook = ebook({
+    id: 'ebook-both-ai',
+    pairedBookId: 'paper-both-ai',
+    title: bothAiPaper.title,
+    author: bothAiPaper.author,
+    category: bothAiPaper.category,
+    publisher: bothAiPaper.publisher,
+    summary: bothAiPaper.summary,
+    cover_url: bothAiPaper.cover_url,
+    is_ai_normalized: true,
+    ai_normalized_fields: ['cover_url', 'summary', 'publisher', 'category', 'author', 'title'],
+    metadataWritebackStatus: 'synced',
+    updated_at: 1000,
+  });
+
+  const paperAiOnly = paper({
+    id: 'paper-ai-source',
+    title: 'Số đỏ',
+    author: 'Vũ Trọng Phụng',
+    is_ai_normalized: true,
+    updated_at: 2000,
+  });
+  const unnormalizedEbookSynced = ebook({
+    id: 'ebook-from-paper',
+    pairedBookId: 'paper-ai-source',
+    title: paperAiOnly.title,
+    author: paperAiOnly.author,
+    category: paperAiOnly.category,
+    publisher: paperAiOnly.publisher,
+    summary: paperAiOnly.summary,
+    cover_url: paperAiOnly.cover_url,
+    is_ai_normalized: false,
+    filePath: 'So do - Vu Trong Phung.epub',
+    metadataWritebackStatus: 'synced',
+    updated_at: 2000,
+  });
+
+  const unnormalizedPaper = paper({
+    id: 'paper-unnormalized',
+    title: 'Tắt đèn',
+    author: 'Ngô Tất Tố',
+    is_ai_normalized: false,
+    updated_at: 3000,
+  });
+  const ebookAiOnly = ebook({
+    id: 'ebook-ai-source',
+    pairedBookId: 'paper-unnormalized',
+    title: unnormalizedPaper.title,
+    author: unnormalizedPaper.author,
+    category: unnormalizedPaper.category,
+    publisher: unnormalizedPaper.publisher,
+    summary: unnormalizedPaper.summary,
+    cover_url: unnormalizedPaper.cover_url,
+    is_ai_normalized: true,
+    filePath: 'Tat den - Ngo Tat To.epub',
+    metadataWritebackStatus: 'synced',
+    updated_at: 3000,
+  });
+
+  const conflictPaper = paper({
+    id: 'paper-conflict',
+    title: 'Chí Phèo',
+    author: 'Nam Cao',
+    summary: 'Paper conflict summary',
+    updated_at: 4000,
+  });
+  const conflictEbook = ebook({
+    id: 'ebook-conflict',
+    pairedBookId: 'paper-conflict',
+    title: 'Chí Phèo',
+    author: 'Nam Cao',
+    summary: 'Ebook conflict summary',
+    is_ai_normalized: true,
+    filePath: 'Chi Pheo - Nam Cao.epub',
+    metadataWritebackStatus: 'synced',
+    updated_at: 4000,
+  });
+
+  const unpairedBothRawPaper = paper({
+    id: 'paper-both-raw',
+    title: 'Lão Hạc',
+    author: 'Nam Cao',
+    is_ai_normalized: false,
+    updated_at: 5000,
+  });
+  const pairedBothRawEbook = ebook({
+    id: 'ebook-both-raw',
+    pairedBookId: 'paper-both-raw',
+    title: unpairedBothRawPaper.title,
+    author: unpairedBothRawPaper.author,
+    category: unpairedBothRawPaper.category,
+    publisher: unpairedBothRawPaper.publisher,
+    summary: unpairedBothRawPaper.summary,
+    cover_url: unpairedBothRawPaper.cover_url,
+    is_ai_normalized: false,
+    filePath: 'Lao Hac - Nam Cao.epub',
+    metadataWritebackStatus: 'synced',
+    updated_at: 5000,
+  });
+
+  const initialBooks = [bothAiPaper, paperAiOnly, unnormalizedPaper, conflictPaper, unpairedBothRawPaper];
+  const initialEbooks = [bothAiEbook, unnormalizedEbookSynced, ebookAiOnly, conflictEbook, pairedBothRawEbook];
+
+  const firstRun = reconcileEbookPairs(initialBooks, initialEbooks);
+  assert.equal(firstRun.pairedCount, 0);
+  // Pair 2 and Pair 3 reuse AI status from their partner on first reconciliation; Pair 1, 4, and 5 are untouched.
+  assert.equal(firstRun.reusedAiMetadataCount, 2);
+  assert.equal(firstRun.conflictCount, 1);
+
+  assert.equal(firstRun.books[0], bothAiPaper);
+  assert.equal(firstRun.ebooks[0], bothAiEbook);
+  assert.equal(firstRun.books[1], paperAiOnly);
+  assert.equal(firstRun.ebooks[2], ebookAiOnly);
+  assert.equal(firstRun.books[3], conflictPaper);
+  assert.equal(firstRun.ebooks[3], conflictEbook);
+  assert.equal(firstRun.books[4], unpairedBothRawPaper);
+  assert.equal(firstRun.ebooks[4], pairedBothRawEbook);
+
+  // Subsequent runs with the reconciled arrays must perform zero changes and keep every object reference intact.
+  const secondRun = reconcileEbookPairs(firstRun.books, firstRun.ebooks);
+  assert.equal(secondRun.pairedCount, 0);
+  assert.equal(secondRun.reusedAiMetadataCount, 0);
+  assert.equal(secondRun.conflictCount, 1);
+  secondRun.books.forEach((book, index) => {
+    assert.equal(book, firstRun.books[index]);
+  });
+  secondRun.ebooks.forEach((item, index) => {
+    assert.equal(item, firstRun.ebooks[index]);
+  });
+});

@@ -65,95 +65,88 @@ export interface ReaderTtsGenre {
 }
 
 export const READER_TTS_VOICES: readonly ReaderTtsVoice[] = [
-  // --- Giọng Nam ---
+  // --- Giọng Đọc Truyện Đêm Khuya (Xếp trên cùng) ---
   {
     id: 'Charon',
     name: 'Charon',
     gender: 'male',
-    tone: 'Trầm ấm, điềm đạm',
-    bestFor: 'Đêm khuya, hồi ký',
-    description: 'Trầm ấm, điềm đạm · Đêm khuya, hồi ký',
-  },
-  {
-    id: 'Gacrux',
-    name: 'Gacrux',
-    gender: 'male',
-    tone: 'Chững chạc, trưởng thành',
-    bestFor: 'Tiểu thuyết, lịch sử',
-    description: 'Chững chạc, trưởng thành · Tiểu thuyết, lịch sử',
-  },
-  {
-    id: 'Algenib',
-    name: 'Algenib',
-    gender: 'male',
-    tone: 'Trầm sâu, nội lực',
-    bestFor: 'Tự sự, cổ tích/kiếm hiệp',
-    description: 'Trầm sâu, nội lực · Tự sự, cổ tích/kiếm hiệp',
-  },
-  {
-    id: 'Puck',
-    name: 'Puck',
-    gender: 'male',
-    tone: 'Tươi tắn, linh hoạt',
-    bestFor: 'Phiêu lưu, đời thường',
-    description: 'Tươi tắn, linh hoạt · Phiêu lưu, đời thường',
-  },
-  {
-    id: 'Orus',
-    name: 'Orus',
-    gender: 'male',
-    tone: 'Đĩnh đạc, rõ ràng',
-    bestFor: 'Kiến thức, khảo cứu',
-    description: 'Đĩnh đạc, rõ ràng · Kiến thức, khảo cứu',
-  },
-  {
-    id: 'Fenrir',
-    name: 'Fenrir',
-    gender: 'male',
-    tone: 'Mạnh mẽ, kịch tính',
-    bestFor: 'Cao trào, hành động',
-    description: 'Mạnh mẽ, kịch tính · Cao trào, hành động',
-  },
-  // --- Giọng Nữ ---
-  {
-    id: 'Sulafat',
-    name: 'Sulafat',
-    gender: 'female',
-    tone: 'Ấm áp, giàu cảm xúc',
-    bestFor: 'Đêm khuya, tình cảm',
-    description: 'Ấm áp, giàu cảm xúc · Đêm khuya, tình cảm',
+    tone: 'Trầm ấm, điềm đạm, thủ thỉ',
+    bestFor: 'Đọc truyện đêm khuya, hồi ký, tự sự',
+    description: 'Trầm ấm, điềm đạm · Đọc truyện đêm khuya, hồi ký, tự sự',
   },
   {
     id: 'Vindemiatrix',
     name: 'Vindemiatrix',
     gender: 'female',
-    tone: 'Dịu êm, nhẹ nhàng',
-    bestFor: 'Thư giãn, tản văn',
-    description: 'Dịu êm, nhẹ nhàng · Thư giãn, tản văn',
+    tone: 'Dịu êm, mềm mại, thư thái',
+    bestFor: 'Đọc truyện đêm khuya, tản văn, thư giãn',
+    description: 'Dịu êm, mềm mại · Đọc truyện đêm khuya, tản văn, thư giãn',
+  },
+  // --- Giọng Nam (Miền Bắc) ---
+  {
+    id: 'Algenib',
+    name: 'Algenib',
+    gender: 'male',
+    tone: 'Trầm sâu, nội lực, hào sảng',
+    bestFor: 'Lịch sử, kiếm hiệp, sử thi',
+    description: 'Trầm sâu, nội lực · Lịch sử, kiếm hiệp, sử thi',
+  },
+  {
+    id: 'Puck',
+    name: 'Puck',
+    gender: 'male',
+    tone: 'Tươi tắn, linh hoạt, gần gũi',
+    bestFor: 'Phiêu lưu, đời thường, truyện ngắn',
+    description: 'Tươi tắn, linh hoạt · Phiêu lưu, đời thường, truyện ngắn',
+  },
+  {
+    id: 'Orus',
+    name: 'Orus',
+    gender: 'male',
+    tone: 'Đĩnh đạc, rõ ràng, rành mạch',
+    bestFor: 'Kiến thức, khảo cứu, kinh doanh',
+    description: 'Đĩnh đạc, rõ ràng · Kiến thức, khảo cứu, kinh doanh',
+  },
+  {
+    id: 'Fenrir',
+    name: 'Fenrir',
+    gender: 'male',
+    tone: 'Mạnh mẽ, kịch tính, dứt khoát',
+    bestFor: 'Hành động, trinh thám gay cấn',
+    description: 'Mạnh mẽ, kịch tính · Hành động, trinh thám gay cấn',
+  },
+  // --- Giọng Nữ (Miền Bắc) ---
+  {
+    id: 'Sulafat',
+    name: 'Sulafat',
+    gender: 'female',
+    tone: 'Ấm áp, giàu cảm xúc, truyền cảm',
+    bestFor: 'Tiểu thuyết, tình cảm, tâm lý',
+    description: 'Ấm áp, truyền cảm · Tiểu thuyết, tình cảm, tâm lý',
   },
   {
     id: 'Kore',
     name: 'Kore',
     gender: 'female',
-    tone: 'Rõ ràng, mạch lạc',
-    bestFor: 'Kiến thức, truyện ngắn',
-    description: 'Rõ ràng, mạch lạc · Kiến thức, truyện ngắn',
+    tone: 'Rõ ràng, mạch lạc, đĩnh đạc',
+    bestFor: 'Kiến thức, kỹ năng, tài liệu khoa học',
+    description: 'Rõ ràng, mạch lạc · Kiến thức, kỹ năng, khoa học',
   },
   {
     id: 'Aoede',
     name: 'Aoede',
     gender: 'female',
-    tone: 'Nhẹ nhàng, tự nhiên',
-    bestFor: 'Du ký, hồi ức',
-    description: 'Nhẹ nhàng, tự nhiên · Du ký, hồi ức',
+    tone: 'Nhẹ nhàng, thanh thoát, sâu lắng',
+    bestFor: 'Hồi ký, du ký, truyện ngắn',
+    description: 'Nhẹ nhàng, thanh thoát · Hồi ký, du ký, truyện ngắn',
   },
   {
     id: 'Zephyr',
     name: 'Zephyr',
     gender: 'female',
-    tone: 'Trong trẻo, tươi sáng',
-    bestFor: 'Thiếu nhi, vui tươi',
-    description: 'Trong trẻo, tươi sáng · Thiếu nhi, vui tươi',
+    tone: 'Trong trẻo, tươi sáng, linh hoạt',
+    bestFor: 'Thiếu nhi, hài hước, giải trí',
+    description: 'Trong trẻo, tươi sáng · Thiếu nhi, hài hước, giải trí',
   },
 ] as const;
 
@@ -325,7 +318,7 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       ...DEFAULT_SETTINGS,
       ...stored,
       mode: stored.mode === 'dialogue' ? 'dialogue' : 'single',
-      region: stored.region === 'south' ? 'south' : 'north',
+      region: 'north',
       singleVoice,
       narratorVoice,
       characterVoice,
@@ -348,7 +341,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
       narratorVoice: settings.narratorVoice,
       characterVoice: settings.characterVoice,
       stylePreset: settings.stylePreset,
-      region: settings.region,
+      region: 'north' as const,
       character1Voice: settings.characterVoice,
       character2Voice: settings.characterVoice,
       style: settings.style,
@@ -643,12 +636,11 @@ async function generateAudioForSegments(
   }
 }
 
-export function buildEffectiveTtsStyle(settings: ReaderTtsSettings): string {
-  const customStyle = settings.style?.trim();
-  if (customStyle) return customStyle;
-  return settings.region === 'south'
-    ? 'natural Southern Vietnamese narration, clear pronunciation, expressive delivery, and natural sentence rhythm'
-    : 'natural Northern Vietnamese narration, clear pronunciation, expressive delivery, and natural sentence rhythm';
+export function buildEffectiveTtsStyle(settings: ReaderTtsSettings, voiceId?: string): string {
+  const targetVoiceId = voiceId || (settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice);
+  const voice = READER_TTS_VOICES.find((item) => item.id === targetVoiceId);
+  const toneDesc = voice ? `${voice.tone}, phù hợp thể loại ${voice.bestFor}` : 'truyền cảm, ấm áp';
+  return `Giọng đọc tiếng Việt miền Bắc (Hà Nội) chuẩn mực, âm sắc ${toneDesc}, phát âm tròn vành rõ chữ, thanh điệu chuẩn xác, ngắt nghỉ tự nhiên theo ngữ điệu câu chuyện. Expressive Northern Vietnamese narration with authentic Hanoi accent, clear tones, smooth cadence, and natural sentence pacing.`;
 }
 
 export async function blobToBase64(blob: Blob): Promise<string> {
@@ -667,7 +659,6 @@ function buildTtsPayload(
   settings: ReaderTtsSettings,
 ): { content: Array<Record<string, unknown>>; speechConfig: Array<Record<string, string>> | Record<string, unknown> } {
   const multiSpeaker = settings.mode === 'dialogue';
-  const effectiveStyle = buildEffectiveTtsStyle(settings);
   const speakers = Array.from(new Set(segments.map((segment) => segment.speaker)));
   const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
     if (speaker === 'Character1') return settings.character1Voice;
@@ -676,15 +667,19 @@ function buildTtsPayload(
   };
   const toApiSpeaker = (speaker: ReaderDialogueSegment['speaker']) =>
     speaker === 'Character1' ? 'Character 1' : speaker === 'Character2' ? 'Character 2' : 'Narrator';
-  const content = segments.map((segment) => ({
-    type: 'text',
-    text: segment.text,
-    annotations: [{
-      type: 'speech_metadata',
-      style: effectiveStyle,
-      ...(multiSpeaker ? { speaker: toApiSpeaker(segment.speaker) } : {}),
-    }],
-  }));
+  const content = segments.map((segment) => {
+    const speakerVoice = multiSpeaker ? voiceFor(segment.speaker) : settings.singleVoice;
+    const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice);
+    return {
+      type: 'text',
+      text: segment.text,
+      annotations: [{
+        type: 'speech_metadata',
+        style: effectiveStyle,
+        ...(multiSpeaker ? { speaker: toApiSpeaker(segment.speaker) } : {}),
+      }],
+    };
+  });
   const speechConfig = multiSpeaker
     ? {
         speakers: speakers.map((speaker) => ({

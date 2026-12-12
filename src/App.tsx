@@ -2,7 +2,6 @@ import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { useKeepScreenAwake } from './hooks/useKeepScreenAwake';
-import { App as CapacitorApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   BookRecord,
@@ -206,6 +205,15 @@ import {
   copySharedMetadata,
   writeEpubMetadataToSource,
 } from './services/ebookLibraryService';
+import { arePaperBookListsEquivalent } from './utils/driveSyncSafety';
+
+const BACKGROUND_SYNC_COOLDOWN_MS = 30 * 60 * 1000;
+const WORKSPACE_LINK_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+const WORKSPACE_LINK_VISIBILITY_COOLDOWN_MS = 3 * 60 * 1000;
+const RELAY_UNLINKED_POLL_INTERVAL_MS = 60 * 1000;
+const RELAY_LINKED_POLL_INTERVAL_MS = 15 * 60 * 1000;
+const RELAY_UNLINKED_VISIBILITY_COOLDOWN_MS = 15 * 1000;
+const RELAY_LINKED_VISIBILITY_COOLDOWN_MS = 3 * 60 * 1000;
 
 function getEbookWritebackCandidateIds(books: EbookRecord[]): string[] {
   return books
@@ -231,7 +239,6 @@ export default function App() {
   );
   const ebookRefreshPromiseRef = useRef<Promise<EbookRecord[]> | null>(null);
   const ebookScanStartedThisLaunchRef = useRef(false);
-  const ebookWasInactiveRef = useRef(false);
   const ebookLibraryGenerationRef = useRef(0);
   const ebookBooksRef = useRef(ebookBooks);
   const ebookMutationQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -438,15 +445,43 @@ export default function App() {
 
   useEffect(() => {
     const paired = ebookBooks.filter((ebook) => ebook.pairedBookId);
-    setEbookBookIds(paired.map((ebook) => ebook.pairedBookId!));
+    const nextIds = paired.map((ebook) => ebook.pairedBookId!);
     const folderName = loadLocalEbookSelection().folderName;
-    setEbookFilePathsByBookId(Object.fromEntries(paired.map((ebook) => [
+    const nextPaths: LocalEbookFilePaths = Object.fromEntries(paired.map((ebook) => [
       ebook.pairedBookId!,
       [`${folderName}/${ebook.filePath}`],
-    ])));
+    ]));
+
+    setEbookBookIds((prev) => {
+      if (prev.length === nextIds.length && prev.every((id, index) => id === nextIds[index])) {
+        return prev;
+      }
+      return nextIds;
+    });
+
+    setEbookFilePathsByBookId((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(nextPaths);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((key) => {
+          const prevArr = prev[key];
+          const nextArr = nextPaths[key];
+          return prevArr && nextArr && prevArr.length === nextArr.length && prevArr[0] === nextArr[0];
+        })
+      ) {
+        return prev;
+      }
+      return nextPaths;
+    });
   }, [ebookBooks]);
 
+  const didMountEbookIdsRef = useRef(false);
   useEffect(() => {
+    if (!didMountEbookIdsRef.current) {
+      didMountEbookIdsRef.current = true;
+      return;
+    }
     try {
       saveLocalEbookBookIds(ebookBookIds);
     } catch {
@@ -454,7 +489,12 @@ export default function App() {
     }
   }, [ebookBookIds, showToast]);
 
+  const didMountEbookPathsRef = useRef(false);
   useEffect(() => {
+    if (!didMountEbookPathsRef.current) {
+      didMountEbookPathsRef.current = true;
+      return;
+    }
     try {
       saveLocalEbookFilePaths(ebookFilePathsByBookId);
     } catch {
@@ -467,6 +507,7 @@ export default function App() {
     explicitSelection?: ReturnType<typeof loadLocalEbookSelection>,
     scannedContents?: EbookFolderContents,
     onProgress?: (progress: EbookRefreshProgress) => void,
+    options?: { silentWhenUnchanged?: boolean },
   ): Promise<EbookRecord[]> => {
     const selection = explicitSelection || loadLocalEbookSelection();
     if (!selection.folderUri && selection.fileNames.length === 0) {
@@ -483,14 +524,16 @@ export default function App() {
         if (!forceScan) throw error;
       }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      if (forceScan) return refreshEbookLibrary(true, explicitSelection, scannedContents);
+      if (forceScan) return refreshEbookLibrary(true, explicitSelection, scannedContents, onProgress, options);
       return activeBooks;
     }
 
     const canScanFolder = Boolean(
       (selection.folderUri && Capacitor.isNativePlatform()) || explicitSelection,
     );
-    if (canScanFolder) setIsScanningEbooks(true);
+    const isQuietAutoCheck = Boolean(options?.silentWhenUnchanged && !forceScan);
+    if (canScanFolder && !isQuietAutoCheck) setIsScanningEbooks(true);
+
     const operation = (async () => {
       const currentLibrary = selection.folderUri
         ? await loadEbookLibrary(selection.folderUri)
@@ -501,9 +544,10 @@ export default function App() {
         onProgress?.({ stage: 'matching', ebookCount: currentLibrary.books.length });
         const reconciled = reconcileEbookPairs(currentPapers, currentLibrary.books);
         if (!isEbookLibraryOperationCurrent(generation)) return [];
-        const savedLibrary = areEbookBookListsEqual(currentLibrary.books, reconciled.ebooks)
-          ? currentLibrary
-          : await saveEbookLibrary('', reconciled.ebooks);
+        const ebooksChanged = !areEbookBookListsEqual(currentLibrary.books, reconciled.ebooks);
+        const savedLibrary = ebooksChanged
+          ? await saveEbookLibrary('', reconciled.ebooks)
+          : currentLibrary;
         if (!isEbookLibraryOperationCurrent(generation)) return [];
         const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
         if (changedPapers.length > 0) {
@@ -518,12 +562,17 @@ export default function App() {
             }
           })();
           if (isOnlineMode && syncWithGoogleDriveRef.current) {
-            await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
+            await syncWithGoogleDriveRef.current(savedPapers, {
+              skipAutoCoverCheck: true,
+              silentWhenUnchanged: true,
+            });
           }
         }
         if (!isEbookLibraryOperationCurrent(generation)) return [];
-        ebookBooksRef.current = savedLibrary.books;
-        setEbookBooks(savedLibrary.books);
+        if (ebooksChanged || ebookBooksRef.current.length === 0) {
+          ebookBooksRef.current = savedLibrary.books;
+          setEbookBooks(savedLibrary.books);
+        }
         const pendingWritebackIds = getEbookWritebackCandidateIds(savedLibrary.books);
         if (pendingWritebackIds.length > 0) {
           void writeBackCompletedEbookIds(pendingWritebackIds);
@@ -534,7 +583,7 @@ export default function App() {
             'success',
           );
         }
-        if (reconciled.conflictCount > 0) {
+        if (reconciled.conflictCount > 0 && (!isQuietAutoCheck || ebooksChanged || changedPapers.length > 0)) {
           showToast(
             `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
             'warning',
@@ -548,7 +597,7 @@ export default function App() {
       let fileModifiedAt: Record<string, number> = {};
       const sourceMetadataByPath: Record<string, EpubMetadata> = {};
       if (selection.folderUri && Capacitor.isNativePlatform()) {
-        setIsScanningEbooks(true);
+        if (!isQuietAutoCheck) setIsScanningEbooks(true);
         let progressListener: PluginListenerHandle | null = null;
         if (!scannedContents) {
           onProgress?.({ stage: 'scanning', scannedItems: 0, ebookCount: 0 });
@@ -602,6 +651,7 @@ export default function App() {
               Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
+          setIsScanningEbooks(true);
           onProgress?.({
             stage: 'reading-metadata',
             completed: 0,
@@ -671,16 +721,20 @@ export default function App() {
       const reconciled = reconcileEbookPairs(currentPapers, nextBooks);
       nextBooks = reconciled.ebooks;
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      const savedLibrary = areEbookBookListsEqual(currentLibrary.books, nextBooks)
-        ? currentLibrary
-        : await saveEbookLibrary(
+      const ebooksChanged = !areEbookBookListsEqual(currentLibrary.books, nextBooks);
+      const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
+      if ((ebooksChanged || changedPapers.length > 0) && isQuietAutoCheck) {
+        setIsScanningEbooks(true);
+      }
+      const savedLibrary = ebooksChanged
+        ? await saveEbookLibrary(
             selection.folderUri || '',
             nextBooks,
             currentLibrary.blockedFiles,
             currentLibrary.ignoredDuplicatePairs,
-          );
+          )
+        : currentLibrary;
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
       if (changedPapers.length > 0) {
         if (!isEbookLibraryOperationCurrent(generation)) return [];
         const savedPapers = batchUpsertLocalBooks(changedPapers);
@@ -693,7 +747,10 @@ export default function App() {
           }
         })();
         if (isOnlineMode && syncWithGoogleDriveRef.current) {
-          await syncWithGoogleDriveRef.current(savedPapers, { skipAutoCoverCheck: true });
+          await syncWithGoogleDriveRef.current(savedPapers, {
+            skipAutoCoverCheck: true,
+            silentWhenUnchanged: true,
+          });
         }
       }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
@@ -703,18 +760,26 @@ export default function App() {
           'success',
         );
       }
-      if (reconciled.conflictCount > 0) {
+      if (reconciled.conflictCount > 0 && (!isQuietAutoCheck || ebooksChanged || changedPapers.length > 0)) {
         showToast(
           `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
           'warning',
         );
       }
-      const nextSelection = { ...selection, folderName, fileNames };
-      if (!isEbookLibraryOperationCurrent(generation)) return [];
-      saveLocalEbookSelection(nextSelection);
-      saveLocalEbookLastScanAt();
-      ebookBooksRef.current = savedLibrary.books;
-      setEbookBooks(savedLibrary.books);
+      const selectionChanged =
+        selection.folderName !== folderName ||
+        selection.fileNames.length !== fileNames.length ||
+        selection.fileNames.some((name, index) => name !== fileNames[index]);
+      if (selectionChanged || forceScan) {
+        const nextSelection = { ...selection, folderName, fileNames };
+        if (!isEbookLibraryOperationCurrent(generation)) return [];
+        saveLocalEbookSelection(nextSelection);
+        saveLocalEbookLastScanAt();
+      }
+      if (ebooksChanged || ebookBooksRef.current.length === 0) {
+        ebookBooksRef.current = savedLibrary.books;
+        setEbookBooks(savedLibrary.books);
+      }
       const pendingWritebackIds = getEbookWritebackCandidateIds(savedLibrary.books);
       if (pendingWritebackIds.length > 0) {
         void writeBackCompletedEbookIds(pendingWritebackIds);
@@ -726,7 +791,9 @@ export default function App() {
     try {
       return await operation;
     } catch (error) {
-      ebookScanStartedThisLaunchRef.current = false;
+      if (forceScan) {
+        ebookScanStartedThisLaunchRef.current = false;
+      }
       console.warn('[EbookLibrary] Không thể nạp hoặc cập nhật kho ebook:', error);
       showToast(
         `Không thể cập nhật kho ebook: ${error instanceof Error ? error.message : String(error)}`,
@@ -753,7 +820,8 @@ export default function App() {
     if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
     const reconciliation = reconcileEbookPairs(paperBooks, library.books);
     if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
-    const savedLibrary = areEbookBookListsEqual(library.books, reconciliation.ebooks)
+    const ebooksChanged = !areEbookBookListsEqual(library.books, reconciliation.ebooks);
+    const savedLibrary = !ebooksChanged
       ? library
       : await saveEbookLibrary(
           folderUri,
@@ -763,8 +831,10 @@ export default function App() {
         );
 
     if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
-    ebookBooksRef.current = savedLibrary.books;
-    setEbookBooks(savedLibrary.books);
+    if (ebooksChanged || ebookBooksRef.current.length === 0) {
+      ebookBooksRef.current = savedLibrary.books;
+      setEbookBooks(savedLibrary.books);
+    }
 
     const changedPapers = reconciliation.books.filter((book, index) => book !== paperBooks[index]);
     const savedPapers = changedPapers.length > 0
@@ -812,42 +882,9 @@ export default function App() {
   }, [isScanningEbooks]);
 
   useEffect(() => {
-    if (isLoading || Capacitor.getPlatform() !== 'android') return;
-
-    let isDisposed = false;
-    let appStateListener: PluginListenerHandle | null = null;
-    const listenerPromise = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-      if (!isActive) {
-        ebookWasInactiveRef.current = true;
-      } else if (ebookWasInactiveRef.current) {
-        ebookWasInactiveRef.current = false;
-        ebookScanStartedThisLaunchRef.current = false;
-        void refreshEbookLibrary().catch((error) => {
-          console.warn('[EbookLibrary] Tự động làm mới thất bại:', error);
-        });
-      }
-    });
-    listenerPromise
-      .then((listener) => {
-        if (isDisposed) {
-          void listener.remove();
-        } else {
-          appStateListener = listener;
-        }
-      })
-      .catch((error) => {
-        console.warn('[Ebook] Không thể đăng ký kiểm tra ebook khi mở lại app:', error);
-      });
-
-    return () => {
-      isDisposed = true;
-      if (appStateListener) void appStateListener.remove();
-    };
-  }, [isLoading, refreshEbookLibrary]);
-
-  useEffect(() => {
     if (isLoading || ebookScanStartedThisLaunchRef.current) return;
-    void refreshEbookLibrary().catch((error) => {
+    ebookScanStartedThisLaunchRef.current = true;
+    void refreshEbookLibrary(false, undefined, undefined, undefined, { silentWhenUnchanged: true }).catch((error) => {
       console.warn('[EbookLibrary] Nạp kho ebook thất bại:', error);
     });
   }, [isLoading, refreshEbookLibrary]);
@@ -860,6 +897,10 @@ export default function App() {
     } catch {}
     return 'offline';
   });
+  const appModeRef = useRef(appMode);
+  useEffect(() => {
+    appModeRef.current = appMode;
+  }, [appMode]);
 
   const [showSplash, setShowSplash] = useState<boolean>(true);
   const firstLaunchGateRef = useRef<Promise<boolean> | null>(null);
@@ -1005,8 +1046,13 @@ export default function App() {
   const ebookAutoNormalizeStopRef = useRef(false);
   const ebookAutoNormalizeAbortControllerRef = useRef<AbortController | null>(null);
   const ebookAutoNormalizeAttemptsRef = useRef(new Set<string>());
+  const lastWorkspaceCheckAtRef = useRef(0);
+  const lastRelayPollAtRef = useRef(0);
   const syncWithGoogleDriveRef = useRef<
-    ((currentBooks: BookRecord[], options?: { skipAutoCoverCheck?: boolean }) => Promise<BookRecord[]>) | null
+    ((
+      currentBooks: BookRecord[],
+      options?: { skipAutoCoverCheck?: boolean; manual?: boolean; silentWhenUnchanged?: boolean },
+    ) => Promise<BookRecord[]>) | null
   >(null);
   
   // App Auto Update
@@ -1091,13 +1137,6 @@ export default function App() {
       return true;
     });
   }, [currentTab]);
-
-  // Lưu cache sách vào localStorage khi books thay đổi
-  useEffect(() => {
-    if (books && books.length > 0) {
-      saveAllLocalBooks(books);
-    }
-  }, [books]);
 
   const preloadValidCoverUrls = useCallback((bookList: BookRecord[]) => {
     if (typeof window === 'undefined' || !Array.isArray(bookList)) return;
@@ -1196,17 +1235,17 @@ export default function App() {
     async (
       token: string,
       userEmail: string,
-      options?: { isBackgroundPoll?: boolean }
+      options?: { isBackgroundPoll?: boolean; silentWhenUnchanged?: boolean; skipSyncIfAlreadyLinked?: boolean }
     ): Promise<SpreadsheetInfo | null> => {
       if (!token || !userEmail) return null;
 
       const currentLinkedId = spreadsheetInfoRef.current?.id;
       const currentCachedRole = currentUserRef.current?.userRole;
 
-      // Khi chạy polling ngầm định kỳ mà thiết bị ĐÃ liên kết sẵn với một file:
+      // Khi chạy polling ngầm định kỳ hoặc khởi động lại phiên đã liên kết sẵn:
       // Chỉ kiểm tra nhẹ bản ghi relay trên Firestore để phát hiện đổi file hoặc đổi vai trò,
-      // tránh đồng bộ lại toàn bộ và hiện toast lặp lại mỗi 15 giây.
-      if (options?.isBackgroundPoll && currentLinkedId) {
+      // tránh đồng bộ lại toàn bộ và hiện toast/spinner lặp lại khi không có thay đổi.
+      if ((options?.isBackgroundPoll || options?.skipSyncIfAlreadyLinked) && currentLinkedId) {
         try {
           const relay = await consumeAssignedFileForMember(userEmail);
           if (!relay || relay.status === 'unlinked') {
@@ -1222,7 +1261,8 @@ export default function App() {
         }
       }
 
-      setIsSyncingDrive(true);
+      const isQuietDiscovery = Boolean(options?.silentWhenUnchanged && currentLinkedId);
+      if (!isQuietDiscovery) setIsSyncingDrive(true);
       try {
         log.info('[AutoConnect] Khởi chạy luồng Auto-Discovery & Firestore Relay cho:', userEmail);
         const discovery = await autoDiscoverCentralVault(token, userEmail);
@@ -1236,42 +1276,58 @@ export default function App() {
 
           log.info(`[AutoConnect] Đã tự động nhận diện file dữ liệu (${discovery.source}):`, activeSheet.id, activeSheet.name, role);
 
-          spreadsheetInfoRef.current = activeSheet;
-          setSpreadsheetInfo(activeSheet);
-          saveKnownSpreadsheet(activeSheet);
-          try {
-            localStorage.setItem('library_spreadsheet_info_v2', JSON.stringify(activeSheet));
-            localStorage.removeItem('unlinked_spreadsheet_explicitly');
-            localStorage.removeItem('explicitly_unlinked');
-          } catch {}
+          if (
+            currentLinkedId !== activeSheet.id ||
+            spreadsheetInfoRef.current?.name !== activeSheet.name
+          ) {
+            spreadsheetInfoRef.current = activeSheet;
+            setSpreadsheetInfo(activeSheet);
+            saveKnownSpreadsheet(activeSheet);
+            try {
+              localStorage.setItem('library_spreadsheet_info_v2', JSON.stringify(activeSheet));
+              localStorage.removeItem('unlinked_spreadsheet_explicitly');
+              localStorage.removeItem('explicitly_unlinked');
+            } catch {}
+          }
 
-          setCurrentUser((prev) => {
-            const nextUser = prev ? { ...prev, userRole: role } : null;
-            if (nextUser) {
+          if (currentUserRef.current?.userRole !== role) {
+            setCurrentUser((prev) => {
+              if (!prev || prev.userRole === role) return prev;
+              const nextUser = { ...prev, userRole: role };
+              currentUserRef.current = nextUser;
               try {
                 localStorage.setItem('library_user_v2', JSON.stringify(nextUser));
               } catch {}
-            }
-            return nextUser;
-          });
+              return nextUser;
+            });
+          }
 
-          // Đồng bộ 2 chiều dữ liệu tức thì
+          // Đồng bộ 2 chiều dữ liệu tức thì (chờ sync đang chạy nếu có, chỉ ghi cục bộ & báo UI khi có thay đổi thật)
+          if (activeSyncPromiseRef.current) {
+            await activeSyncPromiseRef.current.catch(() => undefined);
+          }
           const localBooks = loadLocalBooks();
           let latestBooksForCategories = localBooks;
           try {
             const syncRes = await syncBooksTwoWay(localBooks, token, activeSheet.id, role);
             latestBooksForCategories = syncRes.mergedBooks;
-            if (syncRes.hasChanges || localBooks.length === 0) {
+            if (syncRes.hasLocalChanges) {
+              if (isQuietDiscovery) setIsSyncingDrive(true);
               saveAllLocalBooks(syncRes.mergedBooks);
               setBooks(syncRes.mergedBooks);
+              latestBooksForCategories = await reconcileActiveEbookPairs(syncRes.mergedBooks);
+            }
+            if (syncRes.hasChanges || localBooks.length === 0) {
               setLastDriveSyncTimestamp(Date.now(), activeSheet.id);
             }
-            void triggerAutoCoverLoadAfterSync(syncRes.mergedBooks, role);
+            if (syncRes.hasLocalChanges || autoCoverCheckedIdsRef.current.size === 0) {
+              void triggerAutoCoverLoadAfterSync(latestBooksForCategories, role);
+            }
           } catch (syncErr) {
             log.warn('[AutoConnect] Lỗi đồng bộ dữ liệu sau liên kết:', syncErr);
           }
 
-          // Đồng bộ tuần tự API key (cho mọi vai trò kể cả VIEWER để kéo kho key chia sẻ) và danh sách thể loại chung trong Tab __CONFIG__
+          // Đồng bộ tuần tự API key và danh sách thể loại chung trong Tab __CONFIG__
           await (async () => {
             try {
               const localKeys = getStoredGeminiApiKeys();
@@ -1320,17 +1376,17 @@ export default function App() {
             } catch {}
           })();
 
-          // Đảm bảo gắn nhãn com.khosach.app
-          tagSpreadsheetAsAppCreated(token, activeSheet.id).catch(() => {});
+          lastWorkspaceCheckAtRef.current = Date.now();
+          lastRelayPollAtRef.current = Date.now();
 
           if (isNewOrChangedSheet) {
+            tagSpreadsheetAsAppCreated(token, activeSheet.id).catch(() => {});
             const roleLabel = role === 'ADMIN' ? 'Quản trị viên' : role === 'EDITOR' ? 'Quyền Chỉnh sửa' : 'Quyền Xem';
             showToast(`✨ Đã tự động kết nối với "${activeSheet.name}" (${roleLabel})`, 'success');
           }
           return activeSheet;
         } else {
           log.info('[AutoConnect] Không tìm thấy file active phù hợp trong config.');
-          // Nếu có các file gắn nhãn com.khosach.app trên Drive, thông báo và mở modal chọn file
           if (discovery.taggedSheets.length > 0 && !options?.isBackgroundPoll) {
             log.info('[AutoConnect] Tìm thấy', discovery.taggedSheets.length, 'file gắn nhãn com.khosach.app.');
             showToast(`Tìm thấy ${discovery.taggedSheets.length} file Kho Sách trên Drive. Vui lòng chọn file liên kết.`, 'info');
@@ -1345,7 +1401,7 @@ export default function App() {
         setIsSyncingDrive(false);
       }
     },
-    [showToast, triggerAutoCoverLoadAfterSync]
+    [reconcileActiveEbookPairs, showToast, triggerAutoCoverLoadAfterSync]
   );
 
   const getCachedUserRole = (): UserRole => {
@@ -1369,17 +1425,23 @@ export default function App() {
           photoURL: user.photoURL || undefined,
           userRole: getCachedUserRole(),
         };
+        currentUserRef.current = u;
         setCurrentUser(u);
 
-        // NẾU phát hiện phiên Google Auth hợp lệ, tự động chuyển sang chế độ Online và chạy Auto-Discovery
+        // NẾU phát hiện phiên Google Auth hợp lệ, tự động chuyển sang chế độ Online và kiểm tra liên kết nếu chưa có
         if (token) {
+          appModeRef.current = 'online';
           setAppMode('online');
           try {
             localStorage.setItem('app_mode_v2', 'online');
           } catch {}
 
           if (user.email) {
-            handleAutoDiscoverAndConnect(token, user.email).catch((e) => {
+            lastRelayPollAtRef.current = Date.now();
+            handleAutoDiscoverAndConnect(token, user.email, {
+              silentWhenUnchanged: true,
+              skipSyncIfAlreadyLinked: true,
+            }).catch((e) => {
               log.warn('[InitAuth] Auto-Discovery gặp lỗi:', e);
             });
           }
@@ -1390,6 +1452,7 @@ export default function App() {
       () => {
         // Sign out callback (khi user chủ động đăng xuất hoặc Firebase mất phiên)
         console.log('[Auth] Người dùng đã đăng xuất hoặc mất phiên.');
+        currentUserRef.current = null;
         setCurrentUser(null);
       }
     );
@@ -1400,7 +1463,7 @@ export default function App() {
   const syncWithGoogleDrive = useCallback(
     async (
       currentBooks: BookRecord[],
-      options?: { skipAutoCoverCheck?: boolean }
+      options?: { skipAutoCoverCheck?: boolean; manual?: boolean; silentWhenUnchanged?: boolean }
     ): Promise<BookRecord[]> => {
       if (activeSyncPromiseRef.current) {
         return activeSyncPromiseRef.current;
@@ -1408,7 +1471,7 @@ export default function App() {
 
       const executeSync = async (): Promise<BookRecord[]> => {
         driveSyncOutcomeRef.current = 'pending';
-        if (appMode !== 'online') {
+        if (appModeRef.current !== 'online') {
           driveSyncOutcomeRef.current = 'skipped';
           return currentBooks;
         }
@@ -1425,271 +1488,309 @@ export default function App() {
           return currentBooks;
         }
 
-        setIsSyncingDrive(true);
-      
-      // Reload spreadsheetInfo from localStorage to ensure we have the latest
-      let currentSpreadsheetInfo = spreadsheetInfo;
-      try {
-        const saved = localStorage.getItem('library_spreadsheet_info_v2');
-        log.info('[Sync] Dữ liệu sheet trong localStorage:', saved);
-        if (saved) {
-          currentSpreadsheetInfo = JSON.parse(saved);
-        }
-      } catch (e) {
-        log.error('[Sync] Lỗi đọc localStorage:', e);
-      }
-
-      const sheetInfo = currentSpreadsheetInfo;
-      let activeRole = currentUser?.userRole || 'VIEWER';
-      try {
-        if (!sheetInfo || !sheetInfo.id) {
-          log.info('[Sync] Chưa có Google Sheet nào được liên kết (trong bộ nhớ hoặc localStorage). Bỏ qua đồng bộ Drive.');
-          driveSyncOutcomeRef.current = 'skipped';
-          setIsSyncingDrive(false);
-          return currentBooks;
+        const hasPendingMutations = getPendingBookMutations().length > 0;
+        const isQuietCheck = Boolean(options?.silentWhenUnchanged && !options?.manual && !hasPendingMutations);
+        if (!isQuietCheck) {
+          setIsSyncingDrive(true);
         }
 
-        log.info(`[Sync] Bắt đầu đồng bộ file "${sheetInfo.name}" (${sheetInfo.id})...`);
-
-        // 0. Xác thực sự tồn tại thực tế của file trên Google Drive trước khi đồng bộ
-        const fileStatus = await checkSpreadsheetStatusOnDrive(token, sheetInfo.id);
-        if (fileStatus.trashed) {
-          log.warn(`[Sync] File liên kết "${sheetInfo.name}" (${sheetInfo.id}) đã bị đưa vào thùng rác trên Drive`);
-          setSpreadsheetInfo(null);
-          localStorage.removeItem('library_spreadsheet_info_v2');
-          localStorage.removeItem('last_drive_sync_time');
-          removeKnownSpreadsheet(sheetInfo.id);
-          showToast(`⚠️ File "${sheetInfo.name}" đã bị đưa vào thùng rác trên Google Drive.`, 'warning');
-          driveSyncOutcomeRef.current = 'failed';
-          setIsSyncingDrive(false);
-          return currentBooks;
-        }
-
-        void refreshEbookLibrary().catch((error) => {
-          console.warn('[EbookLibrary] Quét song song với đồng bộ Drive thất bại:', error);
-        });
-
-        // Tự động cập nhật tên file hiển thị nếu fileStatus trả về tên thực tế khác với cache
-        if (fileStatus.name && fileStatus.name !== sheetInfo.name) {
-          log.info(`[Sync] Tên file Google Drive thực tế đã thay đổi: "${sheetInfo.name}" -> "${fileStatus.name}"`);
-          const updatedSheet: SpreadsheetInfo = {
-            ...sheetInfo,
-            name: fileStatus.name,
-          };
-          setSpreadsheetInfo(updatedSheet);
-          saveKnownSpreadsheet(updatedSheet);
-          try {
-            localStorage.setItem('library_spreadsheet_info_v2', JSON.stringify(updatedSheet));
-          } catch {}
-        }
-
-        let workspaceMetadata = await fetchSheetConfigMetadata(token, sheetInfo.id);
-        const userEmailClean = (currentUser?.email || '').trim().toLowerCase();
-
-        // CHỈ CÓ QUẢN TRỊ VIÊN (ADMIN) mới được quyền khởi tạo cấu hình nếu thiếu Tab __CONFIG__
-        // Thành viên Editor hoặc Viewer tuyệt đối không tự gọi updateSheetConfigStatus để tránh chiếm quyền Admin
-        if (!workspaceMetadata && currentUser?.userRole === 'ADMIN') {
-          log.info('[Sync] Tab __CONFIG__ chưa có dữ liệu. Admin khởi tạo cấu hình mặc định...');
-          try {
-            await updateSheetConfigStatus(token, sheetInfo.id, 'active', currentUser?.email || '', sheetInfo.name);
-            workspaceMetadata = await fetchSheetConfigMetadata(token, sheetInfo.id);
-          } catch (initErr) {
-            log.warn('[Sync] Không thể tự tạo cấu hình ngầm, vẫn tiếp tục đồng bộ sách:', initErr);
+        // Reload spreadsheetInfo from localStorage/ref to ensure we have the latest
+        let currentSpreadsheetInfo = spreadsheetInfoRef.current;
+        try {
+          const saved = localStorage.getItem('library_spreadsheet_info_v2');
+          if (saved) {
+            currentSpreadsheetInfo = JSON.parse(saved);
           }
+        } catch (e) {
+          log.error('[Sync] Lỗi đọc localStorage:', e);
         }
 
-        if (workspaceMetadata && (workspaceMetadata.status === 'unlinked' || workspaceMetadata.lastAction === 'unlink')) {
-          const adminEmailClean = (workspaceMetadata.adminEmail || '').trim().toLowerCase();
-          const isCurrentUserAdmin = userEmailClean && adminEmailClean && userEmailClean === adminEmailClean;
+        const sheetInfo = currentSpreadsheetInfo;
+        const activeUser = currentUserRef.current;
+        let activeRole = activeUser?.userRole || 'VIEWER';
 
-          if (isCurrentUserAdmin) {
-            // Admin đang chủ động đồng bộ: Tự động kích hoạt lại Workspace
-            log.info('[Sync] Admin tái kích hoạt Workspace. Đang cập nhật trạng thái active lên Drive...');
-            await updateSheetConfigStatus(token, sheetInfo.id, 'active', currentUser?.email || '', sheetInfo.name).catch(() => {});
-          } else {
-            // Chỉ thành viên thường (Editor/Viewer) mới ngắt liên kết khi Admin chủ động hủy
-            log.info('[Sync] Workspace đã bị Admin hủy liên kết; ngắt liên kết trên thiết bị thành viên.');
+        try {
+          if (!sheetInfo || !sheetInfo.id) {
+            log.info('[Sync] Chưa có Google Sheet nào được liên kết. Bỏ qua đồng bộ Drive.');
+            driveSyncOutcomeRef.current = 'skipped';
+            return currentBooks;
+          }
+
+          log.info(`[Sync] Bắt đầu kiểm tra & đồng bộ file "${sheetInfo.name}" (${sheetInfo.id})...`);
+
+          // 0. Xác thực sự tồn tại thực tế của file trên Google Drive trước khi đồng bộ
+          const fileStatus = await checkSpreadsheetStatusOnDrive(token, sheetInfo.id);
+          if (fileStatus.trashed) {
+            log.warn(`[Sync] File liên kết "${sheetInfo.name}" (${sheetInfo.id}) đã bị đưa vào thùng rác trên Drive`);
+            spreadsheetInfoRef.current = null;
             setSpreadsheetInfo(null);
             localStorage.removeItem('library_spreadsheet_info_v2');
             localStorage.removeItem('last_drive_sync_time');
             removeKnownSpreadsheet(sheetInfo.id);
-            showToast('⚡ Admin đã hủy liên kết Workspace. Thiết bị này đã ngắt kết nối.', 'warning');
+            showToast(`⚠️ File "${sheetInfo.name}" đã bị đưa vào thùng rác trên Google Drive.`, 'warning');
             driveSyncOutcomeRef.current = 'failed';
             return currentBooks;
           }
-        }
 
-        // 1. Dynamic Authorization: Xác thực chéo vai trò thực tế từ Tab Config ẩn
-        activeRole = await determineCurrentUserRole(token, sheetInfo.id, currentUser?.email || '');
-        if (currentUser && currentUser.userRole !== activeRole) {
-          log.info(`[Sync] Cập nhật vai trò thành viên thực tế: ${currentUser.userRole} -> ${activeRole}`);
-          const updatedUser = { ...currentUser, userRole: activeRole };
-          setCurrentUser(updatedUser);
-          try {
-            localStorage.setItem('library_user_v2', JSON.stringify(updatedUser));
-          } catch {}
-        }
-
-        // 2. Thực hiện đồng bộ 2 chiều
-        const syncRes = await syncBooksTwoWay(
-          currentBooks,
-          token,
-          sheetInfo.id,
-          activeRole
-        );
-
-        // 3. Nếu là ADMIN (Owner), chạy kiểm toán quyền trên Google Drive & đồng bộ tuần tự cấu hình __CONFIG__
-        const liveDriveName = fileStatus.name || sheetInfo.name;
-        if (activeRole === 'ADMIN') {
-          synchronizeDrivePermissionsWithJsonMembers(token, sheetInfo.id, currentUser?.email || '')
-            .then(() => log.info('[Sync] Đã tự động dọn dẹp và kiểm toán quyền truy cập Drive thành công.'))
-            .catch((err) => log.warn('[Sync] Kiểm toán quyền Drive thất bại:', err));
-        }
-
-        // 3b. Chạy tuần tự các thao tác cập nhật Tab __CONFIG__ (Vault Name, API Key cho mọi vai trò, Danh sách thể loại) để tránh ghi đè chéo
-        await (async () => {
-          if (
-            activeRole === 'ADMIN' &&
-            liveDriveName &&
-            (!workspaceMetadata || workspaceMetadata.activeFileName !== liveDriveName)
-          ) {
+          // Tự động cập nhật tên file hiển thị nếu fileStatus trả về tên thực tế khác với cache
+          if (fileStatus.name && fileStatus.name !== sheetInfo.name) {
+            log.info(`[Sync] Tên file Google Drive thực tế đã thay đổi: "${sheetInfo.name}" -> "${fileStatus.name}"`);
+            const updatedSheet: SpreadsheetInfo = {
+              ...sheetInfo,
+              name: fileStatus.name,
+            };
+            spreadsheetInfoRef.current = updatedSheet;
+            setSpreadsheetInfo(updatedSheet);
+            saveKnownSpreadsheet(updatedSheet);
             try {
-              log.info(`[Sync] Quản trị viên tự động cập nhật Vault Name trong Sheet thành "${liveDriveName}"...`);
-              await syncSheetConfigVaultName(token, sheetInfo.id, liveDriveName, currentUser?.email || '');
-            } catch (e) {
-              log.warn('[Sync] Đồng bộ Vault Name với Drive thất bại:', e);
+              localStorage.setItem('library_spreadsheet_info_v2', JSON.stringify(updatedSheet));
+            } catch {}
+          }
+
+          let workspaceMetadata = await fetchSheetConfigMetadata(token, sheetInfo.id);
+          const userEmailClean = (activeUser?.email || '').trim().toLowerCase();
+
+          // CHỈ CÓ QUẢN TRỊ VIÊN (ADMIN) mới được quyền khởi tạo cấu hình nếu thiếu Tab __CONFIG__
+          if (!workspaceMetadata && activeUser?.userRole === 'ADMIN') {
+            log.info('[Sync] Tab __CONFIG__ chưa có dữ liệu. Admin khởi tạo cấu hình mặc định...');
+            try {
+              await updateSheetConfigStatus(token, sheetInfo.id, 'active', activeUser?.email || '', sheetInfo.name);
+              workspaceMetadata = await fetchSheetConfigMetadata(token, sheetInfo.id);
+            } catch (initErr) {
+              log.warn('[Sync] Không thể tự tạo cấu hình ngầm, vẫn tiếp tục đồng bộ sách:', initErr);
             }
           }
 
-          if (currentUser?.email) {
+          if (workspaceMetadata && (workspaceMetadata.status === 'unlinked' || workspaceMetadata.lastAction === 'unlink')) {
+            const adminEmailClean = (workspaceMetadata.adminEmail || '').trim().toLowerCase();
+            const isCurrentUserAdmin = userEmailClean && adminEmailClean && userEmailClean === adminEmailClean;
+
+            if (isCurrentUserAdmin) {
+              log.info('[Sync] Admin tái kích hoạt Workspace. Đang cập nhật trạng thái active lên Drive...');
+              await updateSheetConfigStatus(token, sheetInfo.id, 'active', activeUser?.email || '', sheetInfo.name).catch(() => {});
+            } else {
+              log.info('[Sync] Workspace đã bị Admin hủy liên kết; ngắt liên kết trên thiết bị thành viên.');
+              spreadsheetInfoRef.current = null;
+              setSpreadsheetInfo(null);
+              localStorage.removeItem('library_spreadsheet_info_v2');
+              localStorage.removeItem('last_drive_sync_time');
+              removeKnownSpreadsheet(sheetInfo.id);
+              showToast('⚡ Admin đã hủy liên kết Workspace. Thiết bị này đã ngắt kết nối.', 'warning');
+              driveSyncOutcomeRef.current = 'failed';
+              return currentBooks;
+            }
+          }
+
+          // 1. Dynamic Authorization: Xác thực chéo vai trò thực tế từ Tab Config ẩn
+          activeRole = await determineCurrentUserRole(token, sheetInfo.id, activeUser?.email || '');
+          if (activeUser && activeUser.userRole !== activeRole) {
+            log.info(`[Sync] Cập nhật vai trò thành viên thực tế: ${activeUser.userRole} -> ${activeRole}`);
+            const updatedUser = { ...activeUser, userRole: activeRole };
+            currentUserRef.current = updatedUser;
+            setCurrentUser(updatedUser);
             try {
-              const localKeys = getStoredGeminiApiKeys();
-              const latestLocalSettings = loadLocalSettings();
-              const keyRes = await syncUserApiKeyWithSheetConfig(
+              localStorage.setItem('library_user_v2', JSON.stringify(updatedUser));
+            } catch {}
+          }
+
+          // 2. Thực hiện đồng bộ 2 chiều
+          const syncRes = await syncBooksTwoWay(
+            currentBooks,
+            token,
+            sheetInfo.id,
+            activeRole
+          );
+
+          const hasDataSyncActivity = syncRes.hasLocalChanges || syncRes.hasRemoteChanges;
+          if (hasDataSyncActivity && isQuietCheck) {
+            setIsSyncingDrive(true);
+          }
+
+          // 3. Nếu là ADMIN (Owner), chạy kiểm toán quyền trên Google Drive & đồng bộ tuần tự cấu hình __CONFIG__
+          const liveDriveName = fileStatus.name || sheetInfo.name;
+          if (activeRole === 'ADMIN') {
+            synchronizeDrivePermissionsWithJsonMembers(token, sheetInfo.id, activeUser?.email || '')
+              .then(() => log.info('[Sync] Đã tự động dọn dẹp và kiểm toán quyền truy cập Drive thành công.'))
+              .catch((err) => log.warn('[Sync] Kiểm toán quyền Drive thất bại:', err));
+          }
+
+          // 3b. Chạy tuần tự các thao tác cập nhật Tab __CONFIG__ (Vault Name, API Key, Danh sách thể loại)
+          let configUpdatedLocal = false;
+          await (async () => {
+            if (
+              activeRole === 'ADMIN' &&
+              liveDriveName &&
+              (!workspaceMetadata || workspaceMetadata.activeFileName !== liveDriveName)
+            ) {
+              try {
+                log.info(`[Sync] Quản trị viên tự động cập nhật Vault Name trong Sheet thành "${liveDriveName}"...`);
+                await syncSheetConfigVaultName(token, sheetInfo.id, liveDriveName, activeUser?.email || '');
+              } catch (e) {
+                log.warn('[Sync] Đồng bộ Vault Name với Drive thất bại:', e);
+              }
+            }
+
+            if (activeUser?.email) {
+              try {
+                const localKeys = getStoredGeminiApiKeys();
+                const latestLocalSettings = loadLocalSettings();
+                const keyRes = await syncUserApiKeyWithSheetConfig(
+                  token,
+                  sheetInfo.id,
+                  activeUser.email,
+                  activeRole,
+                  localKeys,
+                  latestLocalSettings.shareGeminiKeys
+                );
+                if (keyRes.hasUpdatedLocal || keyRes.hasUpdatedShareSetting) {
+                  configUpdatedLocal = true;
+                  const updatedSettings: LibrarySettings = {
+                    ...loadLocalSettings(),
+                    ...(keyRes.hasUpdatedLocal ? { geminiApiKeys: keyRes.syncedKeys } : {}),
+                    ...(keyRes.hasUpdatedShareSetting ? { shareGeminiKeys: keyRes.resolvedShareKeys } : {}),
+                  };
+                  saveLocalSettings(updatedSettings);
+                  setSettings((prev) => ({
+                    ...prev,
+                    ...(keyRes.hasUpdatedLocal ? { geminiApiKeys: keyRes.syncedKeys } : {}),
+                    ...(keyRes.hasUpdatedShareSetting ? { shareGeminiKeys: keyRes.resolvedShareKeys } : {}),
+                  }));
+                  if (keyRes.hasUpdatedLocal) {
+                    saveStoredGeminiApiKeys(keyRes.syncedKeys);
+                  }
+                }
+              } catch (err) {
+                log.warn('[Sync] Đồng bộ API Key trong 2-way sync thất bại:', err);
+              }
+            }
+
+            try {
+              const localCats = loadLocalSettings().categoriesList || DEFAULT_CATEGORIES;
+              const catRes = await syncCategoriesListWithSheetConfig(
                 token,
                 sheetInfo.id,
-                currentUser.email,
-                activeRole,
-                localKeys,
-                latestLocalSettings.shareGeminiKeys
-              );
-              if (keyRes.hasUpdatedLocal || keyRes.hasUpdatedShareSetting) {
-                const updatedSettings: LibrarySettings = {
-                  ...loadLocalSettings(),
-                  ...(keyRes.hasUpdatedLocal ? { geminiApiKeys: keyRes.syncedKeys } : {}),
-                  ...(keyRes.hasUpdatedShareSetting ? { shareGeminiKeys: keyRes.resolvedShareKeys } : {}),
-                };
-                saveLocalSettings(updatedSettings);
-                setSettings((prev) => ({
-                  ...prev,
-                  ...(keyRes.hasUpdatedLocal ? { geminiApiKeys: keyRes.syncedKeys } : {}),
-                  ...(keyRes.hasUpdatedShareSetting ? { shareGeminiKeys: keyRes.resolvedShareKeys } : {}),
-                }));
-                if (keyRes.hasUpdatedLocal) {
-                  saveStoredGeminiApiKeys(keyRes.syncedKeys);
-                }
-              }
-            } catch (err) {
-              log.warn('[Sync] Đồng bộ API Key trong 2-way sync thất bại:', err);
-            }
-          }
-
-          try {
-            const localCats = loadLocalSettings().categoriesList || DEFAULT_CATEGORIES;
-            const catRes = await syncCategoriesListWithSheetConfig(
-              token,
-              sheetInfo.id,
-              localCats,
-              DEFAULT_CATEGORIES,
-              syncRes.mergedBooks,
-              activeRole
-            );
-            if (catRes.hasUpdatedLocal) {
-              const updatedSettings = { ...loadLocalSettings(), categoriesList: catRes.syncedCategories };
-              saveLocalSettings(updatedSettings);
-              setSettings((prev) => ({ ...prev, categoriesList: catRes.syncedCategories }));
-            }
-          } catch (err) {
-            log.warn('[Sync] Đồng bộ danh sách thể loại trong 2-way sync thất bại:', err);
-          }
-        })();
-
-        saveAllLocalBooks(syncRes.mergedBooks);
-        setBooks(syncRes.mergedBooks);
-        setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
-        log.info(`[Sync] Đồng bộ thành công: Tổng cộng ${syncRes.mergedBooks.length} cuốn sách.`);
-        showToast(`🚀 Đã đồng bộ thành công ${syncRes.mergedBooks.length} sách với Google Drive!`, 'success');
-        driveSyncOutcomeRef.current = 'success';
-        if (!options?.skipAutoCoverCheck) {
-          void triggerAutoCoverLoadAfterSync(syncRes.mergedBooks, activeRole);
-        }
-        return syncRes.mergedBooks;
-      } catch (err: any) {
-        driveSyncOutcomeRef.current = 'failed';
-        const errMsg = err?.message || String(err);
-        const isNetworkErr =
-          errMsg.includes('Failed to fetch') ||
-          errMsg.includes('NetworkError') ||
-          errMsg.includes('network') ||
-          errMsg.includes('Load failed') ||
-          err instanceof TypeError;
-        if (isNetworkErr) {
-          log.warn('[Sync] Không thể kết nối tới Google Drive (mạng/CORS):', errMsg);
-          showToast('⚠️ Mất kết nối mạng hoặc không thể kết nối tới Google Drive. Đang sử dụng dữ liệu trên thiết bị.', 'warning');
-          return currentBooks;
-        }
-        log.error('[Sync] Đồng bộ Google Drive gặp lỗi:', errMsg);
-        if (
-          errMsg.includes('FILE_TRASHED') ||
-          errMsg.includes('đã bị xóa')
-        ) {
-          showToast(`⚠️ File "${spreadsheetInfo?.name || 'liên kết'}" đã bị đưa vào thùng rác trên Google Drive.`, 'warning');
-          return currentBooks;
-        } else if (err.message === 'Tài khoản Google hiện tại không có trong danh sách thành viên của Workspace.') {
-          showToast('⚡ Tài khoản này chưa được thêm vào danh sách thành viên của Workspace.', 'warning');
-          return currentBooks;
-        } else if (err.message === 'READ_ONLY_SCOPE_OR_PERMISSION') {
-          showToast('⚠️ File này chỉ được cấp quyền Đọc (Read-Only). Đã lấy sách thành công, nhưng không thể đồng bộ 2 chiều ngược lên Drive.', 'warning');
-          return currentBooks;
-        } else if (
-          errMsg.includes('invalid authentication credentials') ||
-          errMsg.includes('401') ||
-          errMsg.includes('TOKEN_EXPIRED')
-        ) {
-          log.warn('[Sync] Nhận mã lỗi token (401/hết hạn). Đang thử tự động gia hạn ngầm hoặc xin cấp lại quyền...');
-          const freshToken = await handleTokenErrorAndReauthorize();
-          if (freshToken) {
-            log.info('[Sync] Token đã hoạt động tốt trở lại. Đang tự động tiếp tục đồng bộ...');
-            try {
-              const retryRes = await syncBooksTwoWay(
-                currentBooks,
-                freshToken,
-                sheetInfo.id,
+                localCats,
+                DEFAULT_CATEGORIES,
+                syncRes.mergedBooks,
                 activeRole
               );
-              saveAllLocalBooks(retryRes.mergedBooks);
-              setBooks(retryRes.mergedBooks);
-              setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
-              showToast(`🚀 Đã khôi phục và đồng bộ thành công ${retryRes.mergedBooks.length} sách với Google Drive!`, 'success');
-              driveSyncOutcomeRef.current = 'success';
-              if (!options?.skipAutoCoverCheck) {
-                void triggerAutoCoverLoadAfterSync(retryRes.mergedBooks, activeRole);
+              if (catRes.hasUpdatedLocal) {
+                configUpdatedLocal = true;
+                const updatedSettings = { ...loadLocalSettings(), categoriesList: catRes.syncedCategories };
+                saveLocalSettings(updatedSettings);
+                setSettings((prev) => ({ ...prev, categoriesList: catRes.syncedCategories }));
               }
-              return retryRes.mergedBooks;
-            } catch (retryErr: any) {
-              log.error('[Sync] Thử lại sau khi khôi phục token thất bại:', retryErr?.message || retryErr);
+            } catch (err) {
+              log.warn('[Sync] Đồng bộ danh sách thể loại trong 2-way sync thất bại:', err);
+            }
+          })();
+
+          lastWorkspaceCheckAtRef.current = Date.now();
+
+          let finalBooks = syncRes.mergedBooks;
+          const localListChanged = syncRes.hasLocalChanges || !arePaperBookListsEquivalent(currentBooks, syncRes.mergedBooks);
+          if (localListChanged) {
+            saveAllLocalBooks(syncRes.mergedBooks);
+            setBooks(syncRes.mergedBooks);
+            // Đối chiếu ghép cặp trong bộ nhớ nếu kho sách giấy thực sự có thay đổi từ Drive (không quét lại thư mục SAF)
+            finalBooks = await reconcileActiveEbookPairs(syncRes.mergedBooks).catch(() => syncRes.mergedBooks);
+          }
+
+          setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
+          driveSyncOutcomeRef.current = 'success';
+
+          if (hasDataSyncActivity || configUpdatedLocal) {
+            log.info(`[Sync] Đồng bộ có thay đổi (${finalBooks.length} cuốn, localChanged=${localListChanged}, remoteChanged=${syncRes.hasRemoteChanges}).`);
+            if (!options?.manual) {
+              showToast(`🔄 Đã đồng bộ cập nhật mới (${finalBooks.length} sách) với Google Drive.`, 'success');
+            } else {
+              showToast(`🚀 Đã đồng bộ thành công ${finalBooks.length} sách với Google Drive!`, 'success');
             }
           } else {
-            showToast('⚠️ Không thể xác thực với Google Drive. Kho sách vẫn được lưu an toàn trên máy.', 'warning');
+            log.info('[Sync] Hai kho đã khớp 100%, bỏ qua yên tĩnh không ghi đè lại máy.');
+            if (options?.manual) {
+              showToast('✅ Dữ liệu đã khớp mới nhất với Google Drive (không có thay đổi).', 'info');
+            }
+          }
+
+          if (!options?.skipAutoCoverCheck && (options?.manual || localListChanged || autoCoverCheckedIdsRef.current.size === 0)) {
+            void triggerAutoCoverLoadAfterSync(finalBooks, activeRole);
+          }
+          return finalBooks;
+        } catch (err: any) {
+          driveSyncOutcomeRef.current = 'failed';
+          const errMsg = err?.message || String(err);
+          const isNetworkErr =
+            errMsg.includes('Failed to fetch') ||
+            errMsg.includes('NetworkError') ||
+            errMsg.includes('network') ||
+            errMsg.includes('Load failed') ||
+            err instanceof TypeError;
+          if (isNetworkErr) {
+            log.warn('[Sync] Không thể kết nối tới Google Drive (mạng/CORS):', errMsg);
+            if (!isQuietCheck) {
+              showToast('⚠️ Mất kết nối mạng hoặc không thể kết nối tới Google Drive. Đang sử dụng dữ liệu trên thiết bị.', 'warning');
+            }
+            return currentBooks;
+          }
+          log.error('[Sync] Đồng bộ Google Drive gặp lỗi:', errMsg);
+          if (
+            errMsg.includes('FILE_TRASHED') ||
+            errMsg.includes('đã bị xóa')
+          ) {
+            showToast(`⚠️ File "${sheetInfo?.name || 'liên kết'}" đã bị đưa vào thùng rác trên Google Drive.`, 'warning');
+            return currentBooks;
+          } else if (err.message === 'Tài khoản Google hiện tại không có trong danh sách thành viên của Workspace.') {
+            showToast('⚡ Tài khoản này chưa được thêm vào danh sách thành viên của Workspace.', 'warning');
+            return currentBooks;
+          } else if (err.message === 'READ_ONLY_SCOPE_OR_PERMISSION') {
+            showToast('⚠️ File này chỉ được cấp quyền Đọc (Read-Only). Đã lấy sách thành công, nhưng không thể đồng bộ 2 chiều ngược lên Drive.', 'warning');
+            return currentBooks;
+          } else if (
+            errMsg.includes('invalid authentication credentials') ||
+            errMsg.includes('401') ||
+            errMsg.includes('TOKEN_EXPIRED')
+          ) {
+            log.warn('[Sync] Nhận mã lỗi token (401/hết hạn). Đang thử tự động gia hạn ngầm hoặc xin cấp lại quyền...');
+            const freshToken = await handleTokenErrorAndReauthorize();
+            if (freshToken) {
+              log.info('[Sync] Token đã hoạt động tốt trở lại. Đang tự động tiếp tục đồng bộ...');
+              try {
+                const retryRes = await syncBooksTwoWay(
+                  currentBooks,
+                  freshToken,
+                  sheetInfo.id,
+                  activeRole
+                );
+                let finalRetryBooks = retryRes.mergedBooks;
+                if (retryRes.hasLocalChanges || !arePaperBookListsEquivalent(currentBooks, retryRes.mergedBooks)) {
+                  saveAllLocalBooks(retryRes.mergedBooks);
+                  setBooks(retryRes.mergedBooks);
+                  finalRetryBooks = await reconcileActiveEbookPairs(retryRes.mergedBooks).catch(() => retryRes.mergedBooks);
+                }
+                setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
+                if (retryRes.hasChanges || options?.manual) {
+                  showToast(`🚀 Đã khôi phục và đồng bộ thành công ${finalRetryBooks.length} sách với Google Drive!`, 'success');
+                }
+                driveSyncOutcomeRef.current = 'success';
+                if (!options?.skipAutoCoverCheck && (options?.manual || retryRes.hasLocalChanges || autoCoverCheckedIdsRef.current.size === 0)) {
+                  void triggerAutoCoverLoadAfterSync(finalRetryBooks, activeRole);
+                }
+                return finalRetryBooks;
+              } catch (retryErr: any) {
+                log.error('[Sync] Thử lại sau khi khôi phục token thất bại:', retryErr?.message || retryErr);
+              }
+            } else if (!isQuietCheck) {
+              showToast('⚠️ Không thể xác thực với Google Drive. Kho sách vẫn được lưu an toàn trên máy.', 'warning');
+            }
+            return currentBooks;
+          } else if (!isQuietCheck) {
+            showToast(`⚠️ Đồng bộ thất bại: ${errMsg}`, 'error');
           }
           return currentBooks;
-        } else {
-          showToast(`⚠️ Đồng bộ thất bại: ${errMsg}`, 'error');
+        } finally {
+          setIsSyncingDrive(false);
         }
-        return currentBooks;
-      } finally {
-        setIsSyncingDrive(false);
-      }
       };
 
       const promise = executeSync().finally(() => {
@@ -1698,12 +1799,12 @@ export default function App() {
       activeSyncPromiseRef.current = promise;
       return promise;
     },
-    [appMode, currentUser, spreadsheetInfo, showToast, triggerAutoCoverLoadAfterSync, refreshEbookLibrary]
+    [reconcileActiveEbookPairs, showToast, triggerAutoCoverLoadAfterSync]
   );
 
   const syncDriveNow = useCallback(async () => {
     driveSyncOutcomeRef.current = 'pending';
-    await syncWithGoogleDrive(loadLocalBooks(), { skipAutoCoverCheck: true });
+    await syncWithGoogleDrive(loadLocalBooks(), { skipAutoCoverCheck: true, manual: true });
     const getOutcome = (): 'pending' | 'success' | 'skipped' | 'failed' =>
       driveSyncOutcomeRef.current;
     const outcome = getOutcome();
@@ -1720,36 +1821,42 @@ export default function App() {
     syncWithGoogleDriveRef.current = syncWithGoogleDrive;
   }, [syncWithGoogleDrive]);
 
-  // Kiểm tra lại khi app được mở lại và định kỳ để nhận biết unlink/thu hồi quyền từ thiết bị Admin.
+  // Kiểm tra lại định kỳ (mỗi 15 phút, có cooldown 3 phút khi mở lại tab) để nhận biết unlink/thu hồi quyền từ Admin.
   useEffect(() => {
     if (appMode !== 'online' || !spreadsheetInfo?.id) return;
 
     let checkInProgress = false;
-    const checkWorkspaceLink = async () => {
-      if (checkInProgress) return;
+    const checkWorkspaceLink = async (forceCheck = false) => {
+      const activeSheet = spreadsheetInfoRef.current;
+      if (!activeSheet?.id || checkInProgress) return;
+      if (!forceCheck && Date.now() - lastWorkspaceCheckAtRef.current < WORKSPACE_LINK_VISIBILITY_COOLDOWN_MS) {
+        return;
+      }
       checkInProgress = true;
+      lastWorkspaceCheckAtRef.current = Date.now();
       try {
         const token = await getAccessToken();
         if (!token) return;
 
-        const driveStatus = await checkSpreadsheetStatusOnDrive(token, spreadsheetInfo.id);
+        const driveStatus = await checkSpreadsheetStatusOnDrive(token, activeSheet.id);
         if (driveStatus.trashed) {
+          spreadsheetInfoRef.current = null;
           setSpreadsheetInfo(null);
           localStorage.removeItem('library_spreadsheet_info_v2');
           localStorage.removeItem('last_drive_sync_time');
-          removeKnownSpreadsheet(spreadsheetInfo.id);
+          removeKnownSpreadsheet(activeSheet.id);
           showToast('⚡ File Workspace đã bị chuyển vào thùng rác trên Google Drive.', 'warning');
           return;
         }
 
-        // Tự động cập nhật tên file hiển thị nếu tên thực tế trên Google Drive / Sheets khác với tên đang lưu
-        const liveDriveName = driveStatus.name || spreadsheetInfo.name;
-        if (driveStatus.name && driveStatus.name !== spreadsheetInfo.name) {
-          log.info(`[Workspace] Tự động cập nhật tên file thực tế từ Google Drive: "${spreadsheetInfo.name}" -> "${driveStatus.name}"`);
+        const liveDriveName = driveStatus.name || activeSheet.name;
+        if (driveStatus.name && driveStatus.name !== activeSheet.name) {
+          log.info(`[Workspace] Tự động cập nhật tên file thực tế từ Google Drive: "${activeSheet.name}" -> "${driveStatus.name}"`);
           const updatedSheet: SpreadsheetInfo = {
-            ...spreadsheetInfo,
+            ...activeSheet,
             name: driveStatus.name,
           };
+          spreadsheetInfoRef.current = updatedSheet;
           setSpreadsheetInfo(updatedSheet);
           saveKnownSpreadsheet(updatedSheet);
           try {
@@ -1757,32 +1864,32 @@ export default function App() {
           } catch {}
         }
 
-        const metadata = await fetchSheetConfigMetadata(token, spreadsheetInfo.id);
-        const userEmailClean = (currentUser?.email || '').trim().toLowerCase();
+        const metadata = await fetchSheetConfigMetadata(token, activeSheet.id);
+        const activeUser = currentUserRef.current;
+        const userEmailClean = (activeUser?.email || '').trim().toLowerCase();
         const adminEmailClean = (metadata?.adminEmail || '').trim().toLowerCase();
-        const isCurrentUserAdmin = currentUser?.userRole === 'ADMIN' || (userEmailClean && adminEmailClean && userEmailClean === adminEmailClean);
+        const isCurrentUserAdmin = activeUser?.userRole === 'ADMIN' || (userEmailClean && adminEmailClean && userEmailClean === adminEmailClean);
 
-        // Nếu người dùng là Quản trị viên và tên trong tab __CONFIG__ chưa cập nhật theo tên thật trên Drive, tự động đồng bộ
         if (isCurrentUserAdmin && metadata && liveDriveName && metadata.activeFileName !== liveDriveName) {
           log.info(`[Workspace] Admin tự động đồng bộ tên thật "${liveDriveName}" vào Tab __CONFIG__ và Firestore Relay...`);
-          syncSheetConfigVaultName(token, spreadsheetInfo.id, liveDriveName, currentUser?.email || '').catch((e) => {
+          syncSheetConfigVaultName(token, activeSheet.id, liveDriveName, activeUser?.email || '').catch((e) => {
             log.warn('[Workspace] Đồng bộ Vault Name với Drive thất bại:', e);
           });
         }
 
         if (metadata && (metadata.status === 'unlinked' || metadata.lastAction === 'unlink')) {
           if (!isCurrentUserAdmin) {
+            spreadsheetInfoRef.current = null;
             setSpreadsheetInfo(null);
             clearStoredSharedGeminiApiKeys();
             localStorage.removeItem('library_spreadsheet_info_v2');
             localStorage.removeItem('last_drive_sync_time');
-            removeKnownSpreadsheet(spreadsheetInfo.id);
+            removeKnownSpreadsheet(activeSheet.id);
             showToast('⚡ Admin đã hủy liên kết Workspace. Thiết bị này đã ngắt kết nối.', 'warning');
           }
         } else if (userEmailClean) {
-          // Làm mới danh sách API Key chia sẻ từ các thành viên khác khi mở lại app hoặc kiểm tra định kỳ
           try {
-            const sharedResult = await fetchAllSharedApiKeys(token, spreadsheetInfo.id, userEmailClean, true);
+            const sharedResult = await fetchAllSharedApiKeys(token, activeSheet.id, userEmailClean, false);
             const personalSet = new Set(getStoredGeminiApiKeys());
             saveStoredSharedGeminiApiKeys(sharedResult.keys.filter((k) => !personalSet.has(k)));
           } catch {}
@@ -1795,11 +1902,10 @@ export default function App() {
     };
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') void checkWorkspaceLink();
+      if (document.visibilityState === 'visible') void checkWorkspaceLink(false);
     };
-    const timer = window.setInterval(() => void checkWorkspaceLink(), 180_000);
+    const timer = window.setInterval(() => void checkWorkspaceLink(true), WORKSPACE_LINK_CHECK_INTERVAL_MS);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    void checkWorkspaceLink();
 
     return () => {
       window.clearInterval(timer);
@@ -1821,13 +1927,14 @@ export default function App() {
     initStatusBar();
   }, []);
 
-  // 2. Nạp dữ liệu ban đầu từ IndexedDB (tự động di chuyển dữ liệu cũ từ LocalStorage nếu có) & đồng bộ Online
+  // 2. Nạp dữ liệu ban đầu từ IndexedDB (chỉ chạy đúng 1 lần khi mở app) & đồng bộ yên tĩnh nếu đang Online
   useEffect(() => {
     const initData = async () => {
       setIsLoading(true);
       try {
+        let isFirstLaunch = false;
         if (firstLaunchGateRef.current) {
-          await firstLaunchGateRef.current;
+          isFirstLaunch = await firstLaunchGateRef.current;
         }
         const localBooks = await initLocalBooksStorage();
         setBooks(localBooks);
@@ -1835,9 +1942,9 @@ export default function App() {
         const localSettings = loadLocalSettings();
         setSettings(localSettings);
 
-        if (appMode === 'online') {
+        if (!isFirstLaunch && appModeRef.current === 'online') {
           if (isGoogleTokenValid()) {
-            await syncWithGoogleDrive(localBooks).catch(() => {});
+            await syncWithGoogleDriveRef.current?.(localBooks, { silentWhenUnchanged: true }).catch(() => {});
           } else {
             console.log('[Init] Phiên Google chưa sẵn sàng hoặc đã hết hạn, giữ nguyên kho sách trên máy.');
           }
@@ -1850,30 +1957,34 @@ export default function App() {
       }
     };
 
-    initData();
-  }, [appMode, syncWithGoogleDrive]);
+    void initData();
+  }, []);
 
-  // Tự động kiểm tra mạng (Wifi + Mobile Data) và Ping Internet thực tế trước khi đẩy đồng bộ (Auto-Reconnect)
+  // Tự động kiểm tra mạng (Wifi + Mobile Data) và chỉ đồng bộ khi có thay đổi chờ đẩy hoặc đã quá 30 phút
   useEffect(() => {
     const cleanup = setupNetworkRecoveryListener(() => {
       if (isBatchTaskActiveRef.current || activeSyncPromiseRef.current) {
         log.info('[Network] Đang có tác vụ hàng loạt/đồng bộ đang chạy, hoãn đồng bộ khi có mạng lại.');
         return;
       }
-      console.log('[Network] Internet thực tế đã được xác nhận. Tiến hành đồng bộ tự động...');
-      if (appMode === 'online' && spreadsheetInfo?.id) {
-        syncWithGoogleDrive(loadLocalBooks()).catch((err) => {
-          console.warn('[Network] Tự động đồng bộ khi có mạng gặp lỗi:', err);
-        });
+      if (appModeRef.current === 'online' && spreadsheetInfoRef.current?.id) {
+        const pending = getPendingBookMutations();
+        const lastSync = getLastDriveSyncTimestamp();
+        if (pending.length > 0 || !lastSync || Date.now() - lastSync > BACKGROUND_SYNC_COOLDOWN_MS) {
+          console.log('[Network] Internet thực tế đã sẵn sàng & cần đồng bộ, tiến hành đồng bộ ngầm...');
+          syncWithGoogleDriveRef.current?.(loadLocalBooks(), { silentWhenUnchanged: true }).catch((err) => {
+            console.warn('[Network] Tự động đồng bộ khi có mạng gặp lỗi:', err);
+          });
+        }
       }
     });
 
     return () => {
       cleanup();
     };
-  }, [appMode, spreadsheetInfo?.id, syncWithGoogleDrive]);
+  }, []);
 
-  // CẢI TIẾN 1: Tự động đón đầu token và đồng bộ ngầm khi mở lại app từ Background (App Resume / Foreground)
+  // Tự động đón đầu token và chỉ đồng bộ ngầm khi quay lại app nếu có thay đổi chờ hoặc quá 30 phút
   useEffect(() => {
     const cleanupLifecycle = setupAppLifecycleListener({
       onTokenRefreshed: (_newToken) => {
@@ -1884,13 +1995,12 @@ export default function App() {
           log.info('[AppLifecycle] Đang chạy tác vụ hàng loạt, bỏ qua đồng bộ ngầm khi quay lại app.');
           return;
         }
-        if (appMode === 'online' && spreadsheetInfo?.id) {
+        if (appModeRef.current === 'online' && spreadsheetInfoRef.current?.id) {
           const pending = getPendingBookMutations();
           const lastSync = getLastDriveSyncTimestamp();
-          // Nếu có thay đổi chưa đẩy hoặc lần đồng bộ trước đã quá 5 phút
-          if (pending.length > 0 || !lastSync || Date.now() - lastSync > 5 * 60 * 1000) {
-            log.info('[AppLifecycle] Phát hiện thay đổi chờ hoặc đã lâu chưa đồng bộ, tiến hành đồng bộ ngầm...');
-            syncWithGoogleDrive(loadLocalBooks()).catch((err) => {
+          if (pending.length > 0 || !lastSync || Date.now() - lastSync > BACKGROUND_SYNC_COOLDOWN_MS) {
+            log.info('[AppLifecycle] Phát hiện thay đổi chờ hoặc đã quá 30 phút, tiến hành đồng bộ ngầm...');
+            syncWithGoogleDriveRef.current?.(loadLocalBooks(), { silentWhenUnchanged: true }).catch((err) => {
               log.warn('[AppLifecycle] Đồng bộ ngầm khi mở lại app gặp lỗi:', err);
             });
           }
@@ -1901,23 +2011,33 @@ export default function App() {
     return () => {
       cleanupLifecycle();
     };
-  }, [appMode, spreadsheetInfo?.id, syncWithGoogleDrive]);
+  }, []);
 
-
-  // Tự động kiểm tra liên kết chuyển tiếp Firestore (Zero-UI) định kỳ cho thành viên (chưa liên kết hoặc Admin đổi file mới)
+  // Kiểm tra liên kết chuyển tiếp Firestore cho thành viên (60s khi chưa liên kết, 15 phút khi đã liên kết ổn định)
   useEffect(() => {
     if (appMode !== 'online' || !currentUser?.email) return;
-    // Chỉ bỏ qua quét relay nếu ĐÃ CÓ file spreadsheet VÀ người dùng là Quản trị viên (ADMIN) của file đó
     if (spreadsheetInfo?.id && currentUser?.userRole === 'ADMIN') return;
 
+    const isLinkedMember = Boolean(spreadsheetInfo?.id);
+    const intervalMs = isLinkedMember ? RELAY_LINKED_POLL_INTERVAL_MS : RELAY_UNLINKED_POLL_INTERVAL_MS;
+    const visibilityCooldownMs = isLinkedMember ? RELAY_LINKED_VISIBILITY_COOLDOWN_MS : RELAY_UNLINKED_VISIBILITY_COOLDOWN_MS;
+
     let isPolling = false;
-    const pollRelay = async () => {
+    const pollRelay = async (forcePoll = false) => {
       if (isPolling) return;
+      if (!forcePoll && Date.now() - lastRelayPollAtRef.current < visibilityCooldownMs) {
+        return;
+      }
       isPolling = true;
+      lastRelayPollAtRef.current = Date.now();
       try {
         const token = await getAccessToken();
-        if (token && currentUser?.email) {
-          await handleAutoDiscoverAndConnect(token, currentUser.email, { isBackgroundPoll: true });
+        const email = currentUserRef.current?.email;
+        if (token && email) {
+          await handleAutoDiscoverAndConnect(token, email, {
+            isBackgroundPoll: true,
+            silentWhenUnchanged: true,
+          });
         }
       } catch (err) {
         log.warn('[ShareRelay] Polling background relay error:', err);
@@ -1927,11 +2047,13 @@ export default function App() {
     };
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') void pollRelay();
+      if (document.visibilityState === 'visible') void pollRelay(false);
     };
     document.addEventListener('visibilitychange', onVisibility);
-    const intervalTimer = setInterval(pollRelay, 15_000);
-    void pollRelay();
+    const intervalTimer = setInterval(() => void pollRelay(true), intervalMs);
+    if (!isLinkedMember && Date.now() - lastRelayPollAtRef.current > RELAY_UNLINKED_VISIBILITY_COOLDOWN_MS) {
+      void pollRelay(true);
+    }
 
     return () => {
       clearInterval(intervalTimer);
@@ -2755,15 +2877,22 @@ export default function App() {
       category: categoryResolution.resolvedCategory,
     };
 
-    const pairedEbooks = ebookBooks.filter((ebook) =>
-      ebook.pairedBookId === bookToSave.id,
-    );
-    if (pairedEbooks.length) {
-      let nextEbooks = ebookBooks.map((ebook) =>
-        ebook.pairedBookId === bookToSave.id
+    const sharedPaperMeta = copySharedMetadata(bookToSave);
+    const pairedEbooksToUpdate = ebookBooks.filter((ebook) => {
+      if (ebook.pairedBookId !== bookToSave.id) return false;
+      const nextPreview = { ...ebook, ...sharedPaperMeta };
+      return (
+        getEpubMetadataSignature(ebook) !== getEpubMetadataSignature(nextPreview) ||
+        Boolean(ebook.is_ai_normalized) !== Boolean(bookToSave.is_ai_normalized)
+      );
+    });
+    if (pairedEbooksToUpdate.length > 0) {
+      const updateIdSet = new Set(pairedEbooksToUpdate.map((ebook) => ebook.id));
+      const nextEbooks = ebookBooks.map((ebook) =>
+        updateIdSet.has(ebook.id)
           ? {
               ...ebook,
-              ...copySharedMetadata(bookToSave),
+              ...sharedPaperMeta,
               updated_at: Date.now(),
             }
           : ebook,
@@ -2771,7 +2900,7 @@ export default function App() {
       await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
       ebookBooksRef.current = nextEbooks;
       setEbookBooks(nextEbooks);
-      void writeBackCompletedEbookIds(pairedEbooks.map((ebook) => ebook.id));
+      void writeBackCompletedEbookIds(pairedEbooksToUpdate.map((ebook) => ebook.id));
     }
 
     const listChanged =

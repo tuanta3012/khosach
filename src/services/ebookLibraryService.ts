@@ -523,16 +523,40 @@ export function reconcileEbookPairs(
   let reusedAiMetadataCount = 0;
   let conflictCount = 0;
 
+  const haveSameNormalizedFields = (
+    left?: readonly string[],
+    right?: readonly string[],
+  ): boolean => {
+    const leftClean = Array.from(new Set(left || []));
+    const rightClean = Array.from(new Set(right || []));
+    if (leftClean.length !== rightClean.length) return false;
+    const rightSet = new Set(rightClean);
+    return leftClean.every((field) => rightSet.has(field));
+  };
+
+  const hasSharedMetadataChange = (target: BookRecord, source: BookRecord): boolean => (
+    String(target.title || '') !== String(source.title || '') ||
+    String(target.author || '') !== String(source.author || '') ||
+    String(target.category || '') !== String(source.category || '') ||
+    String(target.publisher || '') !== String(source.publisher || '') ||
+    String(target.summary || '') !== String(source.summary || '') ||
+    String(target.cover_url || '') !== String(source.cover_url || '') ||
+    Boolean(target.is_ai_normalized) !== Boolean(source.is_ai_normalized) ||
+    !haveSameNormalizedFields(target.ai_normalized_fields, source.ai_normalized_fields)
+  );
+
   const linkPair = (ebook: EbookRecord, paper: BookRecord): void => {
     const bothAi = Boolean(ebook.is_ai_normalized && paper.is_ai_normalized);
     if (bothAi && !sharedMetadataMatches(ebook, paper)) {
       conflictCount++;
       const pairChanged = ebook.pairedBookId !== paper.id;
-      nextEbooks.set(ebook.id, {
-        ...ebook,
-        pairedBookId: paper.id,
-      });
-      if (pairChanged) pairedCount++;
+      if (pairChanged) {
+        nextEbooks.set(ebook.id, {
+          ...ebook,
+          pairedBookId: paper.id,
+        });
+        pairedCount++;
+      }
       reservedPaperIds.add(paper.id);
       return;
     }
@@ -554,15 +578,22 @@ export function reconcileEbookPairs(
         ...Array.from(ebookFields).filter((field) => matchingFields.has(field)),
       ]));
       const pairChanged = ebook.pairedBookId !== paper.id;
-      nextEbooks.set(ebook.id, {
-        ...ebook,
-        ai_normalized_fields: ebookCompletedFields,
-        pairedBookId: paper.id,
-        ...(pairChanged
-          ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
-          : {}),
-      });
-      nextBooks.set(paper.id, { ...paper, ai_normalized_fields: paperCompletedFields });
+      const ebookFieldsChanged = !haveSameNormalizedFields(ebook.ai_normalized_fields, ebookCompletedFields);
+      const paperFieldsChanged = !haveSameNormalizedFields(paper.ai_normalized_fields, paperCompletedFields);
+
+      if (pairChanged || ebookFieldsChanged) {
+        nextEbooks.set(ebook.id, {
+          ...ebook,
+          ...(ebookFieldsChanged ? { ai_normalized_fields: ebookCompletedFields } : {}),
+          pairedBookId: paper.id,
+          ...(pairChanged
+            ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
+            : {}),
+        });
+      }
+      if (paperFieldsChanged) {
+        nextBooks.set(paper.id, { ...paper, ai_normalized_fields: paperCompletedFields });
+      }
       if (pairChanged) pairedCount++;
       reservedPaperIds.add(paper.id);
       return;
@@ -573,23 +604,29 @@ export function reconcileEbookPairs(
       : paper.is_ai_normalized
         ? paper
         : null;
-    const updatedEbook: EbookRecord = {
-      ...ebook,
-      ...(aiSource ? copySharedMetadata(aiSource) : {}),
-      pairedBookId: paper.id,
-      ...(aiSource && !bothAi ? { updated_at: Date.now() } : {}),
-      ...(aiSource || ebook.pairedBookId !== paper.id
-        ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
-        : {}),
-    };
-    const updatedPaper: BookRecord = aiSource && !bothAi
+    const pairChanged = ebook.pairedBookId !== paper.id;
+    const ebookMetadataChanged = Boolean(aiSource && aiSource !== ebook && hasSharedMetadataChange(ebook, aiSource));
+    const paperMetadataChanged = Boolean(aiSource && aiSource !== paper && hasSharedMetadataChange(paper, aiSource));
+
+    const updatedEbook: EbookRecord = (pairChanged || ebookMetadataChanged)
+      ? {
+          ...ebook,
+          ...(ebookMetadataChanged && aiSource ? copySharedMetadata(aiSource) : {}),
+          pairedBookId: paper.id,
+          ...(ebookMetadataChanged ? { updated_at: Date.now() } : {}),
+          ...(ebookMetadataChanged || pairChanged
+            ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
+            : {}),
+        }
+      : ebook;
+    const updatedPaper: BookRecord = paperMetadataChanged && aiSource
       ? { ...paper, ...copySharedMetadata(aiSource), updated_at: Date.now() }
       : paper;
 
-    if (ebook.pairedBookId !== paper.id) pairedCount++;
-    if (aiSource && !bothAi) reusedAiMetadataCount++;
-    nextEbooks.set(ebook.id, updatedEbook);
-    nextBooks.set(paper.id, updatedPaper);
+    if (pairChanged) pairedCount++;
+    if (ebookMetadataChanged || paperMetadataChanged) reusedAiMetadataCount++;
+    if (updatedEbook !== ebook) nextEbooks.set(ebook.id, updatedEbook);
+    if (updatedPaper !== paper) nextBooks.set(paper.id, updatedPaper);
     reservedPaperIds.add(paper.id);
   };
 

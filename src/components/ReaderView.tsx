@@ -40,7 +40,6 @@ import {
 import { registerBackButtonHandler } from '../services/backButtonService';
 import {
   READER_TTS_VOICES,
-  READER_TTS_STYLE_PRESETS,
   blobToBase64,
   chunkReaderText,
   generateReaderTtsAudio,
@@ -1327,7 +1326,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     speechAbortRef.current = controller;
     try {
       const result = await generateReaderTtsAudio(
-        'Xin chào, mời bạn cùng lắng nghe câu chuyện.',
+        'Xin chào, mời bạn cùng lắng nghe câu chuyện bằng giọng đọc miền Bắc.',
         {
           ...draftTtsSettings,
           singleVoice: previewVoice,
@@ -1338,10 +1337,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       );
       if (controller.signal.aborted) return;
       updateTtsPlayerState('playing', 'Đang phát thử giọng…');
+      const voiceInfo = READER_TTS_VOICES.find((voice) => voice.id === previewVoice);
       await playReaderAudio(result.blob, controller.signal, {
-        subtitle: `Nghe thử · ${previewVoice} · ${
-          READER_TTS_STYLE_PRESETS.find((preset) => preset.id === draftTtsSettings.stylePreset)?.label || 'Đang chọn'
-        }`,
+        subtitle: `Nghe thử · ${previewVoice} (${voiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'}) · Giọng miền Bắc`,
       });
       if (!controller.signal.aborted) {
         log.tts('voice-preview.success', { audioBytes: result.blob.size, model: result.model });
@@ -1920,7 +1918,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <div>
                   <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
                     {([
-                      { value: 'single' as const, label: 'Đọc 1 người' },
+                      { value: 'single' as const, label: 'Độc thoại' },
                       { value: 'dialogue' as const, label: 'Hội thoại' },
                     ]).map((option) => (
                       <button
@@ -1944,70 +1942,61 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       Giọng đang dùng: <span className={`font-bold ${palette.text}`}>
                         {selectedVoiceId} · {selectedVoice?.gender === 'male' ? 'Nam' : 'Nữ'}
                       </span>
+                      <span className="ml-1 text-[11px] font-semibold text-[#0284C7]">(Chuẩn miền Bắc)</span>
                     </p>
                   ) : (
-                    <div className={`mt-2 grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
-                      {([
-                        { key: 'narratorVoice' as const, label: 'Giọng dẫn chuyện' },
-                        { key: 'characterVoice' as const, label: 'Giọng nhân vật' },
-                      ]).map((role) => (
-                        <button
-                          key={role.key}
-                          type="button"
-                          aria-pressed={activeVoiceRole === role.key}
-                          onClick={() => {
-                            stopVoicePreview('Đã dừng nghe thử.');
-                            setActiveVoiceRole(role.key);
-                          }}
-                          className={`min-h-9 rounded-lg px-2 text-[11px] font-bold ${
-                            activeVoiceRole === role.key
-                              ? 'bg-[#0284C7] text-white'
-                              : palette.buttonMuted
-                          }`}
-                        >
-                          {role.label}
-                        </button>
-                      ))}
+                    <div className="mt-2 space-y-1">
+                      <p className={`px-1 text-[11px] font-bold ${palette.muted}`}>
+                        Chọn vai để gán giọng đọc:
+                      </p>
+                      <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
+                        {([
+                          { key: 'narratorVoice' as const, label: 'Người dẫn chuyện', voiceId: draftTtsSettings.narratorVoice },
+                          { key: 'characterVoice' as const, label: 'Nhân vật', voiceId: draftTtsSettings.characterVoice },
+                        ]).map((role) => {
+                          const roleVoice = READER_TTS_VOICES.find((v) => v.id === role.voiceId);
+                          const isRoleActive = activeVoiceRole === role.key;
+                          return (
+                            <button
+                              key={role.key}
+                              type="button"
+                              aria-pressed={isRoleActive}
+                              onClick={() => {
+                                stopVoicePreview('Đã dừng nghe thử.');
+                                setActiveVoiceRole(role.key);
+                              }}
+                              className={`flex min-h-10 flex-col items-center justify-center rounded-lg px-2 py-1 text-center transition ${
+                                isRoleActive
+                                  ? 'bg-[#0284C7] text-white shadow-xs'
+                                  : palette.buttonMuted
+                              }`}
+                            >
+                              <span className="text-xs font-bold">{role.label}</span>
+                              <span className={`text-[10px] ${isRoleActive ? 'text-sky-100' : palette.muted}`}>
+                                {role.voiceId} · {roleVoice?.gender === 'male' ? 'Nam' : 'Nữ'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>
 
                 <div>
-                  <p className={`mb-1.5 px-1 text-[11px] font-bold ${palette.muted}`}>Phong cách đọc</p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {READER_TTS_STYLE_PRESETS.map((preset) => {
-                      const active = draftTtsSettings.stylePreset === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => updateDraftTtsSettings({
-                            stylePreset: preset.id,
-                            style: preset.style,
-                            region: preset.id === 'night-vov' ? 'north' : draftTtsSettings.region,
-                          })}
-                          className={`min-h-9 rounded-full border px-3 py-1 text-left transition ${
-                            active ? 'border-[#0284C7] bg-sky-600 text-white' : palette.chip
-                          }`}
-                        >
-                          <span className="block text-[11px] font-bold">{preset.label}</span>
-                          <span className={`block text-[9px] ${active ? 'text-sky-100' : palette.muted}`}>
-                            {preset.detail}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className={`text-[11px] font-bold ${palette.muted}`}>
-                      {draftTtsSettings.mode === 'dialogue'
-                        ? activeVoiceRole === 'narratorVoice' ? 'Giọng dẫn chuyện' : 'Giọng nhân vật'
-                        : 'Chọn giọng đọc'}
-                    </span>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className={`text-xs font-bold ${palette.text}`}>
+                        {draftTtsSettings.mode === 'dialogue'
+                          ? activeVoiceRole === 'narratorVoice'
+                            ? 'Chọn giọng: Người dẫn chuyện'
+                            : 'Chọn giọng: Nhân vật'
+                          : 'Chọn giọng đọc'}
+                      </span>
+                      <p className={`text-[10px] ${palette.muted}`}>
+                        Tất cả các giọng đều chuẩn miền Bắc
+                      </p>
+                    </div>
                     <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
                       {([
                         { id: 'all' as const, label: 'Tất cả' },
@@ -2019,9 +2008,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           type="button"
                           aria-pressed={activeGenderTab === filter.id}
                           onClick={() => setActiveGenderTab(filter.id)}
-                          className={`min-h-8 rounded-md px-2.5 text-[10px] font-bold ${
+                          className={`min-h-8 rounded-md px-2.5 text-[11px] font-bold transition ${
                             activeGenderTab === filter.id
-                              ? 'bg-[#0284C7] text-white'
+                              ? 'bg-[#0284C7] text-white shadow-xs'
                               : palette.buttonMuted
                           }`}
                         >
@@ -2033,9 +2022,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <div className="space-y-1.5">
                     {filteredVoices.map((voice) => {
                       const active = voice.id === selectedVoiceId;
-                      const voiceColor = voice.gender === 'male'
-                        ? theme === 'dark' ? 'bg-blue-950 text-blue-200' : 'bg-blue-50 text-blue-700'
-                        : theme === 'dark' ? 'bg-pink-950 text-pink-200' : 'bg-pink-50 text-pink-700';
+                      const isMale = voice.gender === 'male';
+                      const voiceColor = isMale
+                        ? theme === 'dark' ? 'bg-blue-950 text-blue-200 border-blue-800' : 'bg-blue-50 text-blue-700 border-blue-200'
+                        : theme === 'dark' ? 'bg-pink-950 text-pink-200 border-pink-800' : 'bg-pink-50 text-pink-700 border-pink-200';
+                      const isNightStory = voice.bestFor.includes('Đọc truyện đêm khuya');
                       return (
                         <button
                           key={voice.id}
@@ -2048,19 +2039,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                 ? { characterVoice: voice.id }
                                 : { narratorVoice: voice.id },
                           )}
-                          className={`flex min-h-12 w-full items-center gap-2 rounded-xl border px-3 py-2 text-left ${
+                          className={`flex min-h-12 w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition ${
                             active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
                           }`}
                         >
-                          <span className={`w-2 h-2 shrink-0 rounded-full ${
-                            active ? 'bg-[#10B981]' : 'bg-transparent'
+                          <span className={`w-2.5 h-2.5 shrink-0 rounded-full transition ${
+                            active ? 'bg-[#10B981]' : 'border border-slate-300 dark:border-slate-600 bg-transparent'
                           }`} />
                           <span className="min-w-0 flex-1">
                             <span className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-extrabold">{voice.name}</span>
-                              <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold ${voiceColor}`}>
-                                {voice.gender === 'male' ? 'Nam' : 'Nữ'}
+                              <span className={`rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${voiceColor}`}>
+                                {isMale ? 'Nam' : 'Nữ'}
                               </span>
+                              {isNightStory && (
+                                <span className="rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-300/40 px-1.5 py-0.5 text-[9px] font-bold">
+                                  Đêm khuya
+                                </span>
+                              )}
                             </span>
                             <span className={`mt-0.5 block text-[10px] leading-snug ${palette.muted}`}>
                               {voice.description}

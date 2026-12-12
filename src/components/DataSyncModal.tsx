@@ -311,7 +311,6 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
       const timeStr = new Date().toLocaleTimeString('vi-VN') + ' ' + new Date().toLocaleDateString('vi-VN');
       setLastSyncTime(timeStr);
       localStorage.setItem('last_drive_sync_time', timeStr);
-      showToast('Đồng bộ dữ liệu thành công!', 'success');
     } catch (err: any) {
       showToast(`Đồng bộ thất bại: ${err.message || String(err)}`, 'error');
     } finally {

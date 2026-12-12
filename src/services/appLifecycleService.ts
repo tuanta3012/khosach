@@ -14,11 +14,21 @@ export interface AppResumeCallback {
  * - Tự động Silent Refresh ngầm nếu token đã hết hạn
  * - Kích hoạt callback để app cập nhật trạng thái hoặc đồng bộ nếu cần
  */
+const FOREGROUND_RESUME_COOLDOWN_MS = 5000;
+
 export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => void {
   let isChecking = false;
+  let wasBackgrounded = false;
+  let lastHandledAt = Date.now();
 
-  const handleAppResumed = async () => {
+  const handleAppResumed = async (requireBackgroundTransition = false) => {
+    const now = Date.now();
     if (isChecking) return;
+    if (requireBackgroundTransition && !wasBackgrounded) return;
+    if (now - lastHandledAt < FOREGROUND_RESUME_COOLDOWN_MS) return;
+
+    wasBackgrounded = false;
+    lastHandledAt = now;
     isChecking = true;
 
     try {
@@ -40,8 +50,6 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
           } else {
             console.log('[AppLifecycle] Chưa thể gia hạn ngầm (có thể mất mạng), giữ nguyên phiên offline.');
           }
-        } else {
-          console.log('[AppLifecycle] Token Google hiện tại vẫn còn hạn sử dụng hợp lệ.');
         }
       }
 
@@ -58,8 +66,10 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
   if (Capacitor.isNativePlatform() || (typeof window !== 'undefined' && 'Capacitor' in window)) {
     try {
       const listenerPromise = CapApp.addListener('appStateChange', (state) => {
-        if (state.isActive) {
-          void handleAppResumed();
+        if (!state.isActive) {
+          wasBackgrounded = true;
+        } else {
+          void handleAppResumed(true);
         }
       });
       removeCapacitorListener = () => {
@@ -72,20 +82,30 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
 
   // 2. Lắng nghe qua sự kiện VisibilityChange & Focus (trên Web / Browser)
   const handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible') {
-      void handleAppResumed();
+    if (document.visibilityState === 'hidden') {
+      wasBackgrounded = true;
+    } else if (document.visibilityState === 'visible') {
+      void handleAppResumed(true);
     }
   };
 
-  const handleFocus = () => {
-    void handleAppResumed();
+  const handleBlur = () => {
+    wasBackgrounded = true;
   };
 
-  window.addEventListener('visibilitychange', handleVisibilityChange);
+  const handleFocus = () => {
+    if (document.visibilityState === 'visible') {
+      void handleAppResumed(true);
+    }
+  };
+
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('blur', handleBlur);
   window.addEventListener('focus', handleFocus);
 
   return () => {
-    window.removeEventListener('visibilitychange', handleVisibilityChange);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('blur', handleBlur);
     window.removeEventListener('focus', handleFocus);
     if (removeCapacitorListener) {
       removeCapacitorListener();

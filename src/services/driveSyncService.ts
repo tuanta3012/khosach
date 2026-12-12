@@ -31,6 +31,7 @@ import {
 } from './firebaseShareRelayService';
 import { findClosestExistingCategory, insertCategoryIntoList } from '../utils/categoryMatcher';
 import {
+  arePaperBookListsEquivalent,
   isExplicitDeletionOfRemoteBooks,
   shouldRejectEmptyDriveSnapshot,
 } from '../utils/driveSyncSafety';
@@ -2717,6 +2718,8 @@ export async function syncBooksTwoWay(
   cloudCount: number;
   localCount: number;
   hasChanges: boolean;
+  hasLocalChanges: boolean;
+  hasRemoteChanges: boolean;
 }> {
   log.info(`[DriveSync] Bắt đầu đồng bộ 2 chiều (Vai trò: ${userRole})...`);
 
@@ -2775,22 +2778,29 @@ export async function syncBooksTwoWay(
     log.info('[DriveSync] Phát hiện cờ Master Restore. Khôi phục toàn bộ sách từ Google Drive về máy...');
     setMasterRestoreRequired(false);
     clearPendingBookMutations();
+    const restoredBooks = remoteBooks.map(stripInternalSyncFlags);
     return {
-      mergedBooks: remoteBooks.map(stripInternalSyncFlags),
+      mergedBooks: restoredBooks,
       cloudCount: remoteBooks.length,
       localCount: 0,
-      hasChanges: true,
+      hasChanges: restoredBooks.length > 0,
+      hasLocalChanges: restoredBooks.length > 0,
+      hasRemoteChanges: false,
     };
   }
 
   // Nếu là VIEWER, dữ liệu trên Drive luôn là tuyệt đối, không ghi đè, không thay đổi
   if (userRole === 'VIEWER') {
-    log.info(`[DriveSync] Quyền Viewer: Cập nhật thư viện theo chuẩn Master Drive (${remoteBooks.length} cuốn).`);
+    const cleanRemoteBooks = remoteBooks.map(stripInternalSyncFlags);
+    const hasLocalChanges = !arePaperBookListsEquivalent(localBooks, cleanRemoteBooks);
+    log.info(`[DriveSync] Quyền Viewer: Cập nhật thư viện theo chuẩn Master Drive (${remoteBooks.length} cuốn, changed=${hasLocalChanges}).`);
     return {
-      mergedBooks: remoteBooks.map(stripInternalSyncFlags),
+      mergedBooks: cleanRemoteBooks,
       cloudCount: remoteBooks.length,
       localCount: localBooks.length,
-      hasChanges: true, // Cho phép ghi đè hoàn toàn cục bộ
+      hasChanges: hasLocalChanges,
+      hasLocalChanges,
+      hasRemoteChanges: false,
     };
   }
 
@@ -3072,13 +3082,19 @@ export async function syncBooksTwoWay(
     setLastDriveSyncTimestamp(Date.now(), spreadsheetId);
   } catch {}
 
-  log.info(`[DriveSync] Đồng bộ thành công: Tổng hợp ${finalMergedList.length} cuốn (Drive trước đó: ${remoteBooks.length}, Máy: ${localBooks.length}).`);
+  const hasRemoteChanges = isContentChanged;
+  const hasLocalChanges = !arePaperBookListsEquivalent(localBooks, finalMergedList);
+  const hasChanges = hasLocalChanges || hasRemoteChanges;
+
+  log.info(`[DriveSync] Đồng bộ hoàn tất: Tổng hợp ${finalMergedList.length} cuốn (Drive trước đó: ${remoteBooks.length}, Máy: ${localBooks.length}, localChanged=${hasLocalChanges}, remoteChanged=${hasRemoteChanges}).`);
 
   return {
     mergedBooks: finalMergedList,
     cloudCount: remoteBooks.length,
     localCount: localBooks.length,
-    hasChanges: true,
+    hasChanges,
+    hasLocalChanges,
+    hasRemoteChanges,
   };
 }
 
