@@ -1,0 +1,1 @@
+export const DIGITAL_PDF_PARSER_VERSION = 4;

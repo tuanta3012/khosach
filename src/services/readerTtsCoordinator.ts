@@ -1,0 +1,1293 @@
+export const PRIMARY_TTS_MODEL = 'gemini-3.8-flash-tts';
+export const FALLBACK_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+
+export const ORDERED_TTS_MODELS = [
+  PRIMARY_TTS_MODEL,
+  FALLBACK_TTS_MODEL,
+] as const;
+
+export function formatTtsModelName(model?: string): string {
+  if (!model) return '';
+  const clean = model.replace(/^models\//, '').trim();
+  if (clean === PRIMARY_TTS_MODEL || clean === 'gemini-3.8-flash-tts') return '3.8 Flash TTS';
+  if (clean === FALLBACK_TTS_MODEL || clean === 'gemini-3.8-flash-lite-tts') return '3.8 Flash Lite TTS';
+  return clean;
+}
+
+export const DIALOGUE_MODEL = 'gemini-3.5-flash-lite';
+
+export const GEMINI_35_RPM_LIMIT = 15;
+export const GEMINI_35_TPM_LIMIT = 250_000;
+export const GEMINI_35_MIN_REQUEST_INTERVAL_MS = 4_100;
+export const GEMINI_35_PACE_FACTOR = 1.15;
+export const GEMINI_35_MIN_FLOOR_MS = 300;
+export const GEMINI_35_MAX_IN_FLIGHT = 3;
+export const TTS_RPM_LIMIT = 3;
+export const TTS_TPM_LIMIT = 10_000;
+export const TTS_RPM_WINDOW_MS = 60_000;
+export const TTS_MIN_REQUEST_INTERVAL_MS = 21_000;
+export const TTS_PACE_FACTOR = 1.1;
+export const TTS_MIN_FLOOR_MS = 3_000;
+export const TTS_MAX_IN_FLIGHT = 4;
+export const TTS_QUOTA_STORAGE_KEY = 'khosach_gemini_quota_v3';
+const LEGACY_QUOTA_STORAGE_KEYS = ['khosach_reader_tts_quota_v2', 'khosach_reader_tts_quota_v1'];
+const RPM_WINDOW_MS = 60_000;
+export const GEMINI_SUPPORTED_MODELS = [
+  DIALOGUE_MODEL,
+  PRIMARY_TTS_MODEL,
+  FALLBACK_TTS_MODEL,
+] as const;
+
+export type TtsQuotaKind =
+  | 'RPD'
+  | 'RPM'
+  | 'TPM'
+  | 'AUTH'
+  | 'MODEL_NOT_FOUND'
+  | 'NON_RETRYABLE'
+  | 'TRANSIENT'
+  | 'OTHER';
+
+export type GeminiRequestPriority = 'playback' | 'prefetch' | 'interactive' | 'normal' | 'background';
+
+export interface TtsModelLimits {
+  rpmLimit: number;
+  tpmLimit: number;
+  windowMs: number;
+  minIntervalMs: number;
+  paceFactor: number;
+  minFloorMs: number;
+  maxInFlight: number;
+}
+
+export interface TtsChannelState {
+  events: Array<{ ts: number; tokens: number }>;
+  inFlight: number;
+  lastUsedAt: number;
+  cooldownUntil: number;
+  rpdBlockedDate: string;
+  rpdBlockedUntil: number;
+}
+
+export interface TtsQuotaStore {
+  channels: Record<string, TtsChannelState>;
+  roundRobinIndex: number;
+  lastDispatchAt?: Record<string, number>;
+  modelRpdBlocks?: Record<string, TtsModelRpdBlock>;
+}
+
+export interface TtsModelRpdBlock {
+  keySetHash: string;
+  rpdBlockedDate: string;
+  rpdBlockedUntil: number;
+}
+
+export interface TtsKeyPoolAvailability {
+  totalKeys: number;
+  eligibleKeysCount: number;
+  availableKeysCount: number;
+  rpdBlockedKeysCount: number;
+  cooldownKeysCount: number;
+  inFlightKeysCount: number;
+  rateLimitedKeysCount: number;
+  rpdBlockedUntil: number | null;
+}
+
+export interface TtsClassifiedApiError extends Error {
+  status?: number;
+  retryAfterMs?: number;
+  quotaKind?: TtsQuotaKind;
+  failureKind?: string;
+}
+
+export interface TtsCoordinatorStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface TtsCoordinatorOptions {
+  storage?: TtsCoordinatorStorage | null;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onEvent?: (event: string, details: Record<string, unknown>) => void;
+  networkProbe?: (signal?: AbortSignal) => Promise<boolean>;
+}
+
+export function getModelLimits(model: string): TtsModelLimits {
+  if (
+    model === PRIMARY_TTS_MODEL ||
+    model === FALLBACK_TTS_MODEL ||
+    model === 'gemini-3.8-flash-tts' ||
+    model === 'gemini-3.8-flash-lite-tts'
+  ) {
+    return {
+      rpmLimit: TTS_RPM_LIMIT,
+      tpmLimit: TTS_TPM_LIMIT,
+      windowMs: TTS_RPM_WINDOW_MS,
+      minIntervalMs: TTS_MIN_REQUEST_INTERVAL_MS,
+      paceFactor: TTS_PACE_FACTOR,
+      minFloorMs: TTS_MIN_FLOOR_MS,
+      maxInFlight: TTS_MAX_IN_FLIGHT,
+    };
+  }
+  if (model === DIALOGUE_MODEL) {
+    return {
+      rpmLimit: GEMINI_35_RPM_LIMIT,
+      tpmLimit: GEMINI_35_TPM_LIMIT,
+      windowMs: RPM_WINDOW_MS,
+      minIntervalMs: GEMINI_35_MIN_REQUEST_INTERVAL_MS,
+      paceFactor: GEMINI_35_PACE_FACTOR,
+      minFloorMs: GEMINI_35_MIN_FLOOR_MS,
+      maxInFlight: GEMINI_35_MAX_IN_FLIGHT,
+    };
+  }
+  throw new Error(`Model Gemini không được hỗ trợ: ${model}`);
+}
+
+export function calculateGeminiMinGapMs(model: string, availableKeysCount: number): number {
+  const limits = getModelLimits(model);
+  const clusterRpm = Math.max(1, availableKeysCount) * limits.rpmLimit;
+  return Math.max(
+    limits.minFloorMs,
+    Math.ceil((60_000 / clusterRpm) * limits.paceFactor),
+  );
+}
+
+export function getPacificDateKey(timestamp = Date.now()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(timestamp);
+  const values = new Map(parts.map((part) => [part.type, part.value]));
+  return `${values.get('year')}-${values.get('month')}-${values.get('day')}`;
+}
+
+export function getNextPacificResetAt(timestamp = Date.now()): number {
+  const currentDate = getPacificDateKey(timestamp);
+  let cursor = Math.floor(timestamp / 3_600_000) * 3_600_000 + 3_600_000;
+  for (let step = 0; step < 30; step += 1) {
+    if (getPacificDateKey(cursor) !== currentDate) {
+      return cursor;
+    }
+    cursor += 3_600_000;
+  }
+  return timestamp + 24 * 60 * 60 * 1000;
+}
+
+export function fingerprintKey(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+export function isAbortLikeError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === 'object' &&
+    ((error as { name?: unknown }).name === 'AbortError' ||
+      (error as { message?: unknown }).message === 'CLIENT_ABORTED'),
+  );
+}
+
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function extractRetryAfterMs(messageText: string, headers?: Record<string, string>): number | undefined {
+  const headerValue = headers?.['retry-after'] || headers?.['Retry-After'];
+  if (headerValue) {
+    const seconds = Number(headerValue);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.ceil(seconds * 1000);
+    }
+    const parsedDate = Date.parse(headerValue);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max(0, parsedDate - Date.now());
+    }
+  }
+  const retryMatch = messageText.match(/retry(?:\s+in\s+|\s*delay["':\s]+)(\d+(?:\.\d+)?)\s*s/i);
+  if (retryMatch) {
+    const seconds = Number(retryMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000);
+    }
+  }
+  return undefined;
+}
+
+export function extractApiErrorMessage(data: unknown, fallback = ''): string {
+  if (typeof data === 'string') return data.trim() || fallback;
+  if (!data || typeof data !== 'object') return fallback;
+
+  const obj = data as {
+    error?: unknown;
+    message?: unknown;
+  };
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return obj.error.trim();
+  }
+  if (obj.error && typeof obj.error === 'object') {
+    const nested = obj.error as { message?: unknown };
+    if (typeof nested.message === 'string' && nested.message.trim()) {
+      return nested.message.trim();
+    }
+  }
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    return obj.message.trim();
+  }
+  return fallback;
+}
+
+export function classifyTtsApiError(
+  status: number,
+  data: unknown,
+  headers?: Record<string, string>,
+): TtsClassifiedApiError {
+  const message = extractApiErrorMessage(data, `Gemini API trả về HTTP ${status}.`);
+  let serialized = '';
+  try {
+    serialized = typeof data === 'string' ? data : JSON.stringify(data || '');
+  } catch {
+    serialized = '';
+  }
+
+  const rawFailureKind = data && typeof data === 'object'
+    ? String((data as { failureKind?: unknown }).failureKind || '').toUpperCase()
+    : '';
+  const combined = `${message} ${serialized} ${rawFailureKind} http_${status}`.toLowerCase();
+
+  let quotaKind: TtsQuotaKind = 'OTHER';
+  if (
+    rawFailureKind === 'RPD' ||
+    ((status === 429 || /resource_exhausted|quota/i.test(combined)) &&
+      (/per.?day|daily|free_tier_daily_limit|requests_per_day|requests per day|perday|tokens.?per.?day|\brpd\b|\btpd\b/i.test(combined) ||
+        (/\blimit\s*[:=]?\s*500\b/.test(combined) && /requests|generate_content/.test(combined))))
+  ) {
+    quotaKind = 'RPD';
+  } else if (
+    status === 401 ||
+    status === 403 ||
+    rawFailureKind === 'AUTH' ||
+    /api.?key.?not.?valid|invalid api key|api_key_invalid|api.?key.?expired|api_key_expired|unauthenticated|permission_denied/.test(combined)
+  ) {
+    quotaKind = 'AUTH';
+  } else if (
+    status === 404 ||
+    rawFailureKind === 'MODEL_NOT_FOUND' ||
+    /is not found for api version|not supported for generatecontent|models\/[^"'\s]+ is not found|not_found/.test(combined)
+  ) {
+    quotaKind = 'MODEL_NOT_FOUND';
+  } else if (
+    status === 429 ||
+    rawFailureKind === 'RPM' ||
+    rawFailureKind === 'TPM' ||
+    /rate.?limit|resource_exhausted|too many requests|quota exceeded/.test(combined)
+  ) {
+    quotaKind = /tokens.?per.?min|tokensperminute|input_tokens|\btpm\b/.test(combined)
+      ? 'TPM'
+      : 'RPM';
+  } else if (
+    status === 400 ||
+    status === 422 ||
+    rawFailureKind === 'NON_RETRYABLE' ||
+    /invalid_argument|safety|recitation|blocked by|prompt was blocked/.test(combined)
+  ) {
+    quotaKind = 'NON_RETRYABLE';
+  } else if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    rawFailureKind === 'TRANSIENT' ||
+    /timeout|timed out|network|failed to fetch|unavailable|socket/.test(combined)
+  ) {
+    quotaKind = 'TRANSIENT';
+  }
+
+  const error = new Error(message) as TtsClassifiedApiError;
+  error.status = status;
+  error.quotaKind = quotaKind;
+  error.retryAfterMs = extractRetryAfterMs(`${message} ${serialized}`, headers);
+  return error;
+}
+
+export function classifyUnknownTtsError(error: unknown): TtsQuotaKind {
+  if (!error || typeof error !== 'object') return 'OTHER';
+  const apiError = error as TtsClassifiedApiError;
+  if (apiError.quotaKind) return apiError.quotaKind;
+  const status = typeof apiError.status === 'number' ? apiError.status : 0;
+  return classifyTtsApiError(status, {
+    message: apiError.message,
+    failureKind: apiError.failureKind,
+  }).quotaKind || 'OTHER';
+}
+
+export function shouldTryAnotherTtsKey(error: unknown): boolean {
+  const kind = classifyUnknownTtsError(error);
+  return kind !== 'NON_RETRYABLE';
+}
+
+function getDefaultStorage(): TtsCoordinatorStorage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function getKeySetHash(keys: string[]): string {
+  return keys.map(fingerprintKey).sort().join('.');
+}
+
+export class TtsApiCoordinator {
+  private readonly storage: TtsCoordinatorStorage | null;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private onEvent?: (event: string, details: Record<string, unknown>) => void;
+  private networkProbe?: (signal?: AbortSignal) => Promise<boolean>;
+  private store: TtsQuotaStore | null = null;
+  private readonly laneWaiters: Array<{
+    model: string;
+    priority: GeminiRequestPriority;
+    sequence: number;
+    wake: () => void;
+  }> = [];
+  private waiterSequence = 0;
+
+  constructor(options: TtsCoordinatorOptions = {}) {
+    this.storage = options.storage === undefined ? getDefaultStorage() : options.storage;
+    this.now = options.now || (() => Date.now());
+    this.sleep = options.sleep || sleepWithAbort;
+    this.onEvent = options.onEvent;
+    this.networkProbe = options.networkProbe;
+  }
+
+  setEventHandler(handler?: (event: string, details: Record<string, unknown>) => void): void {
+    this.onEvent = handler;
+  }
+
+  setNetworkProbe(probe?: (signal?: AbortSignal) => Promise<boolean>): void {
+    this.networkProbe = probe;
+  }
+
+  private getStore(): TtsQuotaStore {
+    if (this.store) return this.store;
+    if (!this.storage) {
+      this.store = { channels: {}, roundRobinIndex: 0, lastDispatchAt: {} };
+      return this.store;
+    }
+    try {
+      const raw = this.storage.getItem(TTS_QUOTA_STORAGE_KEY);
+      let parsed = raw ? (JSON.parse(raw) as Partial<TtsQuotaStore>) : null;
+      if (!parsed) {
+        for (const legacyKey of LEGACY_QUOTA_STORAGE_KEYS) {
+          const legacyRaw = this.storage.getItem(legacyKey);
+          if (legacyRaw) {
+            parsed = JSON.parse(legacyRaw) as Partial<TtsQuotaStore>;
+            break;
+          }
+        }
+      }
+      parsed = parsed || {};
+      const channels: Record<string, TtsChannelState> = {};
+      if (parsed.channels && typeof parsed.channels === 'object') {
+        for (const [channelKey, entry] of Object.entries(parsed.channels)) {
+          if (!entry || typeof entry !== 'object') continue;
+          const legacy = entry as TtsChannelState & {
+            timestamps?: number[];
+            tokens?: Array<{ at: number; count: number }>;
+          };
+          const events = Array.isArray(legacy.events)
+            ? legacy.events
+                .filter((item) => item && Number.isFinite(item.ts) && Number.isFinite(item.tokens))
+                .map((item) => ({ ts: item.ts, tokens: item.tokens }))
+            : [];
+          if (events.length === 0) {
+            const tokenEvents = Array.isArray(legacy.tokens) ? legacy.tokens : [];
+            for (const item of tokenEvents) {
+              if (item && Number.isFinite(item.at) && Number.isFinite(item.count)) {
+                events.push({ ts: item.at, tokens: item.count });
+              }
+            }
+            const tokenTimestamps = new Set(events.map((item) => item.ts));
+            for (const timestamp of Array.isArray(legacy.timestamps) ? legacy.timestamps : []) {
+              if (Number.isFinite(timestamp) && !tokenTimestamps.has(timestamp)) {
+                events.push({ ts: timestamp, tokens: 0 });
+              }
+            }
+            events.sort((a, b) => a.ts - b.ts);
+          }
+          channels[channelKey] = {
+            events,
+            inFlight: 0,
+            lastUsedAt: Number.isFinite(legacy.lastUsedAt) ? legacy.lastUsedAt : 0,
+            cooldownUntil: Number.isFinite(legacy.cooldownUntil) ? legacy.cooldownUntil : 0,
+            rpdBlockedDate: typeof legacy.rpdBlockedDate === 'string' ? legacy.rpdBlockedDate : '',
+            rpdBlockedUntil: Number.isFinite(legacy.rpdBlockedUntil) ? legacy.rpdBlockedUntil : 0,
+          };
+        }
+      }
+      const modelRpdBlocks: Record<string, TtsModelRpdBlock> = {};
+      if (parsed.modelRpdBlocks && typeof parsed.modelRpdBlocks === 'object') {
+        for (const [model, block] of Object.entries(parsed.modelRpdBlocks)) {
+          if (
+            block &&
+            typeof block.keySetHash === 'string' &&
+            typeof block.rpdBlockedDate === 'string' &&
+            Number.isFinite(block.rpdBlockedUntil)
+          ) {
+            modelRpdBlocks[model] = block;
+          }
+        }
+      }
+      this.store = {
+        channels,
+        roundRobinIndex: Number.isInteger(parsed.roundRobinIndex) ? parsed.roundRobinIndex! : 0,
+        lastDispatchAt: parsed.lastDispatchAt && typeof parsed.lastDispatchAt === 'object'
+          ? parsed.lastDispatchAt
+          : {},
+        modelRpdBlocks,
+      };
+    } catch {
+      this.store = { channels: {}, roundRobinIndex: 0, lastDispatchAt: {} };
+    }
+    for (const legacyKey of LEGACY_QUOTA_STORAGE_KEYS) {
+      try {
+        this.storage.removeItem?.(legacyKey);
+      } catch {}
+    }
+    return this.store;
+  }
+
+  private saveStore(): void {
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(TTS_QUOTA_STORAGE_KEY, JSON.stringify(this.getStore()));
+    } catch {}
+  }
+
+  private waitForLaneChange(
+    model: string,
+    signal?: AbortSignal,
+    priority: GeminiRequestPriority = 'normal',
+  ): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+    }
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>;
+      let waiter: { model: string; priority: GeminiRequestPriority; sequence: number; wake: () => void };
+      const cleanup = () => {
+        clearTimeout(timer);
+        const index = this.laneWaiters.indexOf(waiter);
+        if (index >= 0) this.laneWaiters.splice(index, 1);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onLaneChange = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+      };
+      waiter = { model, priority, sequence: this.waiterSequence++, wake: onLaneChange };
+      this.laneWaiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(onLaneChange, 1_000);
+    });
+  }
+
+  private releaseKeyLane(key: string, model: string): void {
+    const channelKey = `${fingerprintKey(key)}:${model}`;
+    const state = this.getStore().channels[channelKey];
+    if (state) {
+      state.inFlight = Math.max(0, state.inFlight - 1);
+      this.saveStore();
+    }
+    const priorityOrder: GeminiRequestPriority[] = ['playback', 'interactive', 'prefetch', 'normal', 'background'];
+    const next = this.laneWaiters.filter((waiter) => waiter.model === model).sort((a, b) =>
+      priorityOrder.indexOf(a.priority) - priorityOrder.indexOf(b.priority) || a.sequence - b.sequence,
+    )[0];
+    next?.wake();
+  }
+
+  getChannelState(key: string, model: string, at = this.now()): TtsChannelState {
+    const store = this.getStore();
+    const channelKey = `${fingerprintKey(key)}:${model}`;
+    const limits = getModelLimits(model);
+    let state = store.channels[channelKey];
+    let changed = false;
+
+    if (!state) {
+      state = {
+        events: [],
+        inFlight: 0,
+        lastUsedAt: 0,
+        cooldownUntil: 0,
+        rpdBlockedDate: '',
+        rpdBlockedUntil: 0,
+      };
+      store.channels[channelKey] = state;
+      changed = true;
+    }
+
+    const nextEvents = state.events.filter((event) => at - event.ts < limits.windowMs);
+    if (nextEvents.length !== state.events.length) {
+      state.events = nextEvents;
+      changed = true;
+    }
+
+    // Tự động mở lại key/model khi qua thời điểm reset ngày (00:00 America/Los_Angeles)
+    if (state.rpdBlockedDate || state.rpdBlockedUntil > 0) {
+      const currentPacificDate = getPacificDateKey(at);
+      const resetReached =
+        (state.rpdBlockedUntil > 0 && at >= state.rpdBlockedUntil) ||
+        (state.rpdBlockedDate !== '' && state.rpdBlockedDate !== currentPacificDate);
+      if (resetReached) {
+        state.rpdBlockedDate = '';
+        state.rpdBlockedUntil = 0;
+        state.cooldownUntil = 0;
+        changed = true;
+        this.onEvent?.('quota.rpd.reset-reopened', {
+          model,
+          keyHash: fingerprintKey(key),
+          pacificDate: currentPacificDate,
+        });
+      } else if (state.rpdBlockedDate === currentPacificDate && state.rpdBlockedUntil <= 0) {
+        state.rpdBlockedUntil = getNextPacificResetAt(at);
+        changed = true;
+      }
+    }
+    if (changed) this.saveStore();
+    return state;
+  }
+
+  isChannelRpdBlocked(key: string, model: string, at = this.now()): boolean {
+    const state = this.getChannelState(key, model, at);
+    return state.rpdBlockedUntil > at;
+  }
+
+  isChannelCoolingDown(key: string, model: string, at = this.now()): boolean {
+    const state = this.getChannelState(key, model, at);
+    return this.isChannelRpdBlocked(key, model, at) || state.cooldownUntil > at;
+  }
+
+  getKeyPoolAvailability(
+    keys: string[],
+    model: string,
+    estimatedTokens: number,
+    at = this.now(),
+  ): TtsKeyPoolAvailability {
+    const uniqueKeys = [...new Set(keys)];
+    const modelLimits = getModelLimits(model);
+    if (this.isModelRpdBlocked(model, uniqueKeys, at)) {
+      const block = this.getStore().modelRpdBlocks?.[model];
+      return {
+        totalKeys: uniqueKeys.length,
+        eligibleKeysCount: 0,
+        availableKeysCount: 0,
+        rpdBlockedKeysCount: uniqueKeys.length,
+        cooldownKeysCount: 0,
+        inFlightKeysCount: 0,
+        rateLimitedKeysCount: 0,
+        rpdBlockedUntil: block?.rpdBlockedUntil ?? null,
+      };
+    }
+
+    const availability: TtsKeyPoolAvailability = {
+      totalKeys: uniqueKeys.length,
+      eligibleKeysCount: 0,
+      availableKeysCount: 0,
+      rpdBlockedKeysCount: 0,
+      cooldownKeysCount: 0,
+      inFlightKeysCount: 0,
+      rateLimitedKeysCount: 0,
+      rpdBlockedUntil: null,
+    };
+
+    for (const key of uniqueKeys) {
+      const state = this.getChannelState(key, model, at);
+      if (this.isChannelRpdBlocked(key, model, at)) {
+        availability.rpdBlockedKeysCount += 1;
+        if (state.rpdBlockedUntil > at) {
+          availability.rpdBlockedUntil = availability.rpdBlockedUntil === null
+            ? state.rpdBlockedUntil
+            : Math.min(availability.rpdBlockedUntil, state.rpdBlockedUntil);
+        }
+        continue;
+      }
+
+      if (state.cooldownUntil > at) {
+        availability.cooldownKeysCount += 1;
+        continue;
+      }
+      const rpmUsed = state.events.length;
+      const tpmUsed = state.events.reduce((sum, event) => sum + event.tokens, 0);
+      if (
+        estimatedTokens > modelLimits.tpmLimit ||
+        rpmUsed >= modelLimits.rpmLimit ||
+        tpmUsed + estimatedTokens > modelLimits.tpmLimit
+      ) {
+        availability.rateLimitedKeysCount += 1;
+        continue;
+      }
+      availability.eligibleKeysCount += 1;
+      if (state.inFlight > 0) {
+        availability.inFlightKeysCount += 1;
+        continue;
+      }
+      if (this.getChannelReadyAt(key, model, estimatedTokens, at) > at) {
+        availability.rateLimitedKeysCount += 1;
+        continue;
+      }
+      availability.availableKeysCount += 1;
+    }
+
+    return availability;
+  }
+
+  getActiveRequestCount(model?: string): number {
+    const channels = Object.entries(this.getStore().channels);
+    return channels.reduce((total, [channel, state]) =>
+      total + ((!model || channel.endsWith(`:${model}`)) ? state.inFlight : 0), 0);
+  }
+
+  isModelRpdBlocked(model: string, keys: string[], at = this.now()): boolean {
+    const uniqueKeys = [...new Set(keys)];
+    if (!uniqueKeys.length) return false;
+    const store = this.getStore();
+    const block = store.modelRpdBlocks?.[model];
+    if (!block || block.keySetHash !== getKeySetHash(uniqueKeys)) return false;
+
+    if (
+      block.rpdBlockedUntil <= at ||
+      block.rpdBlockedDate !== getPacificDateKey(at)
+    ) {
+      delete store.modelRpdBlocks?.[model];
+      this.saveStore();
+      return false;
+    }
+    return true;
+  }
+
+  private updateModelRpdBlock(model: string, keys: string[], at: number, requestId?: string): void {
+    const uniqueKeys = [...new Set(keys)];
+    if (!uniqueKeys.length) return;
+    const store = this.getStore();
+    const allBlocked = uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, at));
+    if (!allBlocked) return;
+
+    const states = uniqueKeys.map((key) => this.getChannelState(key, model, at));
+    const rpdBlockedUntil = Math.min(...states.map((state) => state.rpdBlockedUntil).filter((value) => value > at));
+    if (!Number.isFinite(rpdBlockedUntil)) return;
+    store.modelRpdBlocks = store.modelRpdBlocks || {};
+    store.modelRpdBlocks[model] = {
+      keySetHash: getKeySetHash(uniqueKeys),
+      rpdBlockedDate: getPacificDateKey(at),
+      rpdBlockedUntil,
+    };
+    this.saveStore();
+    this.onEvent?.('quota.model.rpd-pool-blocked', {
+      requestId,
+      model,
+      totalKeys: uniqueKeys.length,
+      availableKeysCount: 0,
+      rpdBlockedUntil,
+    });
+  }
+
+  setChannelCooldown(key: string, model: string, durationMs: number, at = this.now()): void {
+    const state = this.getChannelState(key, model, at);
+    state.cooldownUntil = Math.max(state.cooldownUntil, at + Math.max(0, durationMs));
+    this.saveStore();
+  }
+
+  clearChannelCooldown(key: string, model: string, at = this.now()): void {
+    const state = this.getChannelState(key, model, at);
+    if (this.isChannelRpdBlocked(key, model, at)) return;
+    state.cooldownUntil = 0;
+    this.saveStore();
+  }
+
+  nextRoundRobinIndex(keyCount: number): number {
+    const store = this.getStore();
+    const index = keyCount ? store.roundRobinIndex % keyCount : 0;
+    store.roundRobinIndex = keyCount ? (index + 1) % keyCount : 0;
+    this.saveStore();
+    return index;
+  }
+
+  private getChannelReadyAt(
+    key: string,
+    model: string,
+    effectiveTokens: number,
+    at: number,
+  ): number {
+    const state = this.getChannelState(key, model, at);
+    const limits = getModelLimits(model);
+    let readyAt = Math.max(at, state.cooldownUntil);
+
+    if (state.events.length >= limits.rpmLimit) {
+      readyAt = Math.max(readyAt, state.events[0].ts + limits.windowMs);
+    }
+    if (state.events.length > 0 && state.lastUsedAt > 0) {
+      readyAt = Math.max(readyAt, state.lastUsedAt + limits.minIntervalMs);
+    }
+
+    const usedTokens = state.events.reduce((sum, entry) => sum + entry.tokens, 0);
+    if (usedTokens > 0 && usedTokens + effectiveTokens > limits.tpmLimit) {
+      const sorted = [...state.events].sort((a, b) => a.ts - b.ts);
+      let remaining = usedTokens;
+      for (const entry of sorted) {
+        remaining -= entry.tokens;
+        if (remaining === 0 || remaining + effectiveTokens <= limits.tpmLimit) {
+          readyAt = Math.max(readyAt, entry.ts + limits.windowMs);
+          break;
+        }
+      }
+    }
+    return readyAt;
+  }
+
+  private getNextUnlockAt(
+    keys: string[],
+    model: string,
+    estimatedTokens: number,
+    at: number,
+  ): number | null {
+    const unlockTimes = keys
+      .filter((key) => !this.isChannelRpdBlocked(key, model, at))
+      .map((key) => this.getChannelReadyAt(key, model, estimatedTokens, at))
+      .filter((readyAt) => readyAt > at);
+    return unlockTimes.length > 0 ? Math.min(...unlockTimes) : null;
+  }
+
+  selectAvailableKey(
+    keys: string[],
+    model: string,
+    excluded: Set<string>,
+    estimatedTokens: number,
+    at = this.now(),
+  ): string | null {
+    if (!keys.length) return null;
+    const limits = getModelLimits(model);
+    const effectiveTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
+    let bestKey: string | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    let bestLastUsedAt = Number.POSITIVE_INFINITY;
+    for (const key of keys) {
+      if (excluded.has(key)) continue;
+      if (this.isChannelRpdBlocked(key, model, at)) continue;
+
+      const state = this.getChannelState(key, model, at);
+      if (state.inFlight > 0) continue;
+      if (this.getChannelReadyAt(key, model, effectiveTokens, at) > at) continue;
+
+      const rpmUsed = state.events.length;
+      const tpmUsed = state.events.reduce((sum, event) => sum + event.tokens, 0);
+      const loadScore =
+        rpmUsed * 1_000 +
+        state.inFlight * 250 +
+        tpmUsed / 1_000;
+      const candidateLastUsedAt = Math.max(0, state.lastUsedAt || 0);
+      if (
+        loadScore < bestScore ||
+        (loadScore === bestScore && candidateLastUsedAt < bestLastUsedAt)
+      ) {
+        bestScore = loadScore;
+        bestLastUsedAt = candidateLastUsedAt;
+        bestKey = key;
+      }
+    }
+    return bestKey;
+  }
+
+  reserveRpmTpm(key: string, model: string, estimatedTokens: number, at = this.now()): TtsChannelState {
+    const state = this.getChannelState(key, model, at);
+    const limits = getModelLimits(model);
+    const effectiveTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
+
+    state.events.push({ ts: at, tokens: effectiveTokens });
+    state.lastUsedAt = at;
+    this.saveStore();
+    return state;
+  }
+
+  recordQuotaFailure(
+    key: string,
+    model: string,
+    error: unknown,
+    at = this.now(),
+    requestId?: string,
+  ): TtsQuotaKind {
+    const state = this.getChannelState(key, model, at);
+    const apiError = error as TtsClassifiedApiError;
+    const kind = classifyUnknownTtsError(error);
+
+    if (kind === 'RPD') {
+      state.rpdBlockedDate = getPacificDateKey(at);
+      state.rpdBlockedUntil = apiError.retryAfterMs && apiError.retryAfterMs > 0
+        ? at + apiError.retryAfterMs
+        : getNextPacificResetAt(at);
+      this.onEvent?.('quota.key.rpd-blocked', {
+        requestId,
+        model,
+        keyHash: fingerprintKey(key),
+        rpdBlockedDate: state.rpdBlockedDate,
+        rpdBlockedUntil: state.rpdBlockedUntil,
+      });
+    } else if (kind === 'AUTH') {
+      state.cooldownUntil = Math.max(state.cooldownUntil, at + 15 * 60_000);
+    } else if (kind === 'RPM' || kind === 'TPM') {
+      const cooldown = apiError.retryAfterMs && apiError.retryAfterMs > 0
+        ? Math.min(60_000, Math.max(20_000, apiError.retryAfterMs + 1_000))
+        : 35_000;
+      state.cooldownUntil = Math.max(state.cooldownUntil, at + cooldown);
+    } else if (kind === 'TRANSIENT' || kind === 'OTHER') {
+      state.cooldownUntil = Math.max(state.cooldownUntil, at + 10_000);
+    }
+    this.saveStore();
+    this.onEvent?.('quota.key.updated-after-failure', {
+      requestId,
+      model,
+      keyHash: fingerprintKey(key),
+      quotaKind: kind,
+      rpdBlockedDate: state.rpdBlockedDate || null,
+      rpdBlockedUntil: state.rpdBlockedUntil || null,
+      cooldownUntil: state.cooldownUntil || null,
+      cooldownRemainingMs: Math.max(0, state.cooldownUntil - at),
+    });
+    return kind;
+  }
+
+  getQuotaSummary(keys: string[], model: string, at = this.now()): Array<Record<string, unknown>> {
+    return keys.map((key) => {
+      const state = this.getChannelState(key, model, at);
+      return {
+        keyHash: fingerprintKey(key),
+        rpmUsed: state.events.length,
+        tpmUsed: state.events.reduce((sum, entry) => sum + entry.tokens, 0),
+        inFlight: state.inFlight,
+        lastUsedAt: state.lastUsedAt || null,
+        rpdBlocked: this.isChannelRpdBlocked(key, model, at),
+        cooldownRemainingMs: Math.max(0, state.cooldownUntil - at),
+        rpdBlockedUntil: state.rpdBlockedUntil || null,
+      };
+    });
+  }
+
+  getPoolExhaustionMessage(keys: string[], models: string[], at = this.now()): string {
+    if (!keys.length || !models.length) return '';
+
+    const rpdBlocks: number[] = [];
+    let allRpdBlocked = true;
+    for (const model of models) {
+      if (this.isModelRpdBlocked(model, keys, at)) {
+        const block = this.getStore().modelRpdBlocks?.[model];
+        if (block?.rpdBlockedUntil) rpdBlocks.push(block.rpdBlockedUntil);
+        continue;
+      }
+      for (const key of keys) {
+        const state = this.getChannelState(key, model, at);
+        if (this.isChannelRpdBlocked(key, model, at)) {
+          if (state.rpdBlockedUntil > at) rpdBlocks.push(state.rpdBlockedUntil);
+        } else {
+          allRpdBlocked = false;
+        }
+      }
+    }
+
+    if (allRpdBlocked) {
+      const earliestResetAt = rpdBlocks.length > 0 ? Math.min(...rpdBlocks) : getNextPacificResetAt(at);
+      const resetLabel = formatResetTimeLabel(earliestResetAt);
+      return `Đã hết hạn mức ngày cho toàn bộ API Key trên các model đang dùng. Hệ thống sẽ tự mở lại sau thời điểm reset tiếp theo (${resetLabel}).`;
+    }
+
+    const activeCooldowns = models.flatMap((model) =>
+      keys
+        .filter((key) => !this.isChannelRpdBlocked(key, model, at))
+        .map((key) => this.getChannelState(key, model, at).cooldownUntil)
+        .filter((until) => until > at),
+    );
+    if (activeCooldowns.length > 0) {
+      const earliestCooldown = Math.min(...activeCooldowns);
+      const seconds = Math.ceil((earliestCooldown - at) / 1000);
+      return `Tất cả API Key đang tạm nghỉ theo giới hạn RPM/TPM. Thử lại sau khoảng ${seconds} giây.`;
+    }
+
+    return '';
+  }
+
+  async executeAcrossModels<T>(params: {
+    keys: string[] | (() => string[]);
+    models: string[];
+    estimatedTokens: number;
+    signal?: AbortSignal;
+    requestId?: string;
+    priority?: GeminiRequestPriority;
+    excludeKeys?: string[];
+    onKeySelected?: (key: string, model: string) => void;
+    paceDispatches?: boolean;
+    execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
+  }): Promise<{ result: T; model: string; key: string }> {
+    const { keys, models, estimatedTokens, signal, requestId, execute } = params;
+    const resolveKeys = () => [...new Set(typeof params.keys === 'function' ? params.keys() : params.keys)];
+    let uniqueKeys = resolveKeys();
+    const priority = params.priority || 'normal';
+    const excludedKeys = new Set(params.excludeKeys || []);
+    let lastError: unknown;
+    let shouldTryFallback = false;
+
+    for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
+      const model = models[modelIndex];
+      uniqueKeys = resolveKeys();
+      const limits = getModelLimits(model);
+      if (uniqueKeys.length === 0) {
+        throw new Error('Chưa thiết lập Gemini API Key trên máy chủ hoặc trong phần Cài đặt.');
+      }
+      if (estimatedTokens > limits.tpmLimit) {
+        throw new Error(`Đầu vào vượt giới hạn ${limits.tpmLimit} token/phút của ${model}.`);
+      }
+      const effectiveTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
+      const permanentlyExcluded = new Set<string>();
+      const roundFailed = new Set<string>();
+      let attemptCount = 0;
+      let isFailoverRetry = false;
+      const modelWaitDeadline = this.now() + limits.windowMs + 45_000;
+      shouldTryFallback = false;
+
+      if (this.isModelRpdBlocked(model, uniqueKeys)) {
+        const block = this.getStore().modelRpdBlocks?.[model];
+        this.onEvent?.('quota.model.rpd-pool-blocked', {
+          requestId,
+          model,
+          totalKeys: uniqueKeys.length,
+          availableKeysCount: 0,
+          rpdBlockedUntil: block?.rpdBlockedUntil ?? null,
+          cached: true,
+        });
+        shouldTryFallback = true;
+        continue;
+      }
+      const initialAvailability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens);
+
+      if (modelIndex > 0) {
+        this.onEvent?.('model.fallback.start', {
+          requestId,
+          model,
+          previousModel: models[modelIndex - 1],
+          reason: 'primary-model-rpd-or-unavailable',
+          totalKeys: uniqueKeys.length,
+          availableKeysCount: initialAvailability.availableKeysCount,
+          activeConcurrency: this.getActiveRequestCount(model),
+        });
+      } else {
+        this.onEvent?.('model.primary.start', {
+          requestId,
+          model,
+          totalKeys: uniqueKeys.length,
+          availableKeysCount: initialAvailability.availableKeysCount,
+          activeConcurrency: this.getActiveRequestCount(model),
+        });
+      }
+
+      while (true) {
+        if (signal?.aborted) {
+          throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+        }
+
+        uniqueKeys = resolveKeys();
+        if (uniqueKeys.length === 0) {
+          throw new Error('Chưa thiết lập Gemini API Key trên máy chủ hoặc trong phần Cài đặt.');
+        }
+        const now = this.now();
+        const eligibleKeys = uniqueKeys.filter(
+          (key) =>
+            !excludedKeys.has(key) &&
+            !permanentlyExcluded.has(key) &&
+            !this.isChannelRpdBlocked(key, model, now),
+        );
+
+        if (eligibleKeys.length === 0) {
+          this.updateModelRpdBlock(model, uniqueKeys, now, requestId);
+          const allRpdBlocked = uniqueKeys.length > 0 &&
+            uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, now));
+          this.onEvent?.('quota.no-key-available', {
+            requestId,
+            model,
+            reason: allRpdBlocked ? 'all-keys-rpd-blocked' : 'all-keys-excluded',
+            totalKeys: uniqueKeys.length,
+            availableKeysCount: 0,
+            keyStates: this.getQuotaSummary(uniqueKeys, model, now),
+          });
+          shouldTryFallback = allRpdBlocked;
+          break;
+        }
+
+        const excludedForSelection = new Set<string>([...permanentlyExcluded, ...roundFailed]);
+        const availability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens, now);
+        const key = this.selectAvailableKey(
+          uniqueKeys,
+          model,
+          new Set([...excludedForSelection, ...excludedKeys]),
+          effectiveTokens,
+          now,
+        );
+
+        const effectiveMaxInFlight = Math.max(
+          1,
+          Math.min(limits.maxInFlight, eligibleKeys.length),
+        );
+
+        if (!key) {
+          if (this.getActiveRequestCount(model) >= effectiveMaxInFlight) {
+            await this.waitForLaneChange(model, signal, priority);
+            continue;
+          }
+
+          if (eligibleKeys.some((candidate) => this.getChannelState(candidate, model, now).inFlight > 0)) {
+            await this.waitForLaneChange(model, signal, priority);
+            continue;
+          }
+
+          const waitingCandidates = eligibleKeys.filter((candidate) => !roundFailed.has(candidate));
+          if (this.getActiveRequestCount(model) > 0 && waitingCandidates.length === 0) {
+            await this.waitForLaneChange(model, signal, priority);
+            continue;
+          }
+          const nextUnlockAt = this.getNextUnlockAt(
+            waitingCandidates,
+            model,
+            effectiveTokens,
+            now,
+          );
+          if (nextUnlockAt && nextUnlockAt <= modelWaitDeadline) {
+            const waitMs = Math.max(50, nextUnlockAt - now + 50);
+            this.onEvent?.('quota.waiting-rpm-tpm', {
+              requestId,
+              model,
+              waitMs,
+              remainingMs: nextUnlockAt - now,
+              totalKeys: uniqueKeys.length,
+              availableKeysCount: availability.availableKeysCount,
+            });
+            await this.sleep(waitMs, signal);
+            continue;
+          }
+
+          this.onEvent?.('quota.no-key-available', {
+            requestId,
+            model,
+            totalKeys: uniqueKeys.length,
+            availableKeysCount: availability.availableKeysCount,
+            keyStates: this.getQuotaSummary(uniqueKeys, model, now),
+          });
+          break;
+        }
+
+        if (this.getActiveRequestCount(model) >= effectiveMaxInFlight) {
+          await this.waitForLaneChange(model, signal, priority);
+          continue;
+        }
+
+        const minGapMs = params.paceDispatches === false || isFailoverRetry
+          ? 0
+          : calculateGeminiMinGapMs(model, availability.eligibleKeysCount);
+        const lastDispatchAt = this.getStore().lastDispatchAt?.[model] || 0;
+        const waitToPace = Math.max(0, minGapMs - (now - lastDispatchAt));
+        if (waitToPace > 0) {
+          this.onEvent?.('dispatch.waiting-for-pace', {
+            requestId,
+            model,
+            waitMs: waitToPace,
+            minGapMs,
+            totalKeys: uniqueKeys.length,
+            availableKeysCount: availability.eligibleKeysCount,
+          });
+          await this.sleep(waitToPace, signal);
+          continue;
+        }
+
+        attemptCount += 1;
+        isFailoverRetry = false;
+        const keyFingerprint = fingerprintKey(key);
+        const reservedState = this.reserveRpmTpm(key, model, effectiveTokens, now);
+        reservedState.inFlight += 1;
+        const store = this.getStore();
+        store.lastDispatchAt = store.lastDispatchAt || {};
+        store.lastDispatchAt[model] = now;
+        this.saveStore();
+        this.onEvent?.('api.request.selected', {
+          requestId,
+          model,
+          keyHash: keyFingerprint,
+          totalKeys: uniqueKeys.length,
+          availableKeysCount: availability.eligibleKeysCount,
+          rpmUsed: reservedState.events.length,
+          tpmUsed: reservedState.events.reduce((sum, event) => sum + event.tokens, 0),
+          minGapMs,
+          activeConcurrency: this.getActiveRequestCount(model),
+        });
+        let deferredLaneRelease: Promise<unknown> | null = null;
+
+        try {
+          params.onKeySelected?.(key, model);
+          const result = await execute(key, model, attemptCount, reservedState);
+          return { result, model, key };
+        } catch (error) {
+          if (signal?.aborted || isAbortLikeError(error)) {
+            const pendingRequest = (error as { laneReleasePromise?: unknown })?.laneReleasePromise;
+            if (pendingRequest instanceof Promise) deferredLaneRelease = pendingRequest;
+            throw error;
+          }
+          lastError = error;
+          const failureKind = this.recordQuotaFailure(key, model, error, this.now(), requestId);
+          if (failureKind === 'RPD') {
+            permanentlyExcluded.add(key);
+            this.updateModelRpdBlock(model, uniqueKeys, this.now(), requestId);
+          }
+          if (failureKind === 'NON_RETRYABLE') {
+            throw error;
+          }
+          if (failureKind === 'MODEL_NOT_FOUND') {
+            shouldTryFallback = true;
+            break;
+          }
+          if (failureKind === 'AUTH') {
+            permanentlyExcluded.add(key);
+          } else if (failureKind !== 'RPD' && failureKind !== 'RPM' && failureKind !== 'TPM') {
+            roundFailed.add(key);
+          }
+          if (
+            failureKind === 'TRANSIENT' &&
+            /network|failed to fetch|socket|connection|dns|econn|offline|internet/i.test(
+              error instanceof Error ? error.message : String(error),
+            ) &&
+            this.networkProbe
+          ) {
+            try {
+              const isOnline = await this.networkProbe(signal);
+              this.onEvent?.('network.probe.completed', { requestId, model, isOnline });
+            } catch (probeError) {
+              this.onEvent?.('network.probe.failed', {
+                requestId,
+                model,
+                error: probeError instanceof Error ? probeError.message : String(probeError),
+              });
+            }
+          }
+          this.onEvent?.('api.request.failover', {
+            requestId,
+            model,
+            keyHash: fingerprintKey(key),
+            failedKeyHash: fingerprintKey(key),
+            failureKind,
+            rpdBlockedUntil: this.getChannelState(key, model, this.now()).rpdBlockedUntil || null,
+            nextKeyAttempt: attemptCount + 1,
+            totalKeys: uniqueKeys.length,
+            availableKeysCount: this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens).availableKeysCount,
+          });
+          isFailoverRetry = true;
+        } finally {
+          if (deferredLaneRelease) {
+            void deferredLaneRelease.then(
+              () => this.releaseKeyLane(key, model),
+              () => this.releaseKeyLane(key, model),
+            );
+          } else {
+            this.releaseKeyLane(key, model);
+          }
+        }
+
+        if (shouldTryFallback) break;
+      }
+
+      if (!shouldTryFallback) break;
+    }
+
+    const poolMessage = this.getPoolExhaustionMessage(uniqueKeys, models, this.now());
+    if (poolMessage) {
+      const allModelsRpdBlocked = uniqueKeys.length > 0 && models.every((model) =>
+        uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model)),
+      );
+      const blockedUntil = allModelsRpdBlocked
+        ? Math.min(...models.flatMap((model) =>
+            uniqueKeys.map((key) => this.getChannelState(key, model).rpdBlockedUntil),
+          ).filter((until) => until > this.now()))
+        : Math.min(...models.flatMap((model) =>
+            uniqueKeys
+              .filter((key) => !this.isChannelRpdBlocked(key, model))
+              .map((key) => this.getChannelState(key, model).cooldownUntil),
+          ).filter((until) => until > this.now()));
+      const kind: TtsQuotaKind = allModelsRpdBlocked ? 'RPD' : 'RPM';
+      const error = new Error(poolMessage) as TtsClassifiedApiError;
+      error.status = 429;
+      error.quotaKind = kind;
+      error.failureKind = kind;
+      if (Number.isFinite(blockedUntil)) {
+        error.retryAfterMs = Math.max(0, blockedUntil - this.now());
+      }
+      throw error;
+    }
+    if (lastError instanceof Error) throw lastError;
+    throw new Error('Không thể gọi Gemini API.');
+  }
+
+  async executeOnKey<T>(params: {
+    key: string;
+    model: string;
+    estimatedTokens: number;
+    signal?: AbortSignal;
+    requestId?: string;
+    priority?: GeminiRequestPriority;
+    paceDispatches?: boolean;
+    execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
+  }): Promise<T> {
+    const { result } = await this.executeAcrossModels({
+      keys: [params.key],
+      models: [params.model],
+      estimatedTokens: params.estimatedTokens,
+      signal: params.signal,
+      requestId: params.requestId,
+      priority: params.priority,
+      paceDispatches: params.paceDispatches,
+      execute: params.execute,
+    });
+    return result;
+  }
+}
+
+export const geminiApiCoordinator = new TtsApiCoordinator();
+
+function formatResetTimeLabel(timestamp: number): string {
+  try {
+    return new Intl.DateTimeFormat('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+    }).format(timestamp);
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}

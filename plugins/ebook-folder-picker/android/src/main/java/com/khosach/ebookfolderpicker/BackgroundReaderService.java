@@ -1,0 +1,1709 @@
+package com.khosach.ebookfolderpicker;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.database.Cursor;
+import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.MediaPlayer;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.DocumentsContract;
+import android.util.Log;
+import androidx.annotation.Nullable;
+import androidx.documentfile.provider.DocumentFile;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class BackgroundReaderService extends Service {
+    private static final String TAG = "BackgroundReaderService";
+    private static final String CHANNEL_ID = "khosach_reader_playback";
+    private static final int NOTIFICATION_ID = 4108;
+
+    public static final String ACTION_PLAY = "com.khosach.ebookfolderpicker.ACTION_PLAY";
+    public static final String ACTION_PAUSE = "com.khosach.ebookfolderpicker.ACTION_PAUSE";
+    public static final String ACTION_PREVIOUS = "com.khosach.ebookfolderpicker.ACTION_PREVIOUS";
+    public static final String ACTION_NEXT = "com.khosach.ebookfolderpicker.ACTION_NEXT";
+    public static final String ACTION_STOP = "com.khosach.ebookfolderpicker.ACTION_STOP";
+
+    public static final class OfflineQueueItem {
+        public final int index;
+        public final String filePath;
+        public final String subtitle;
+        public final long durationMs;
+
+        public OfflineQueueItem(int index, String filePath, String subtitle, long durationMs) {
+            this.index = index;
+            this.filePath = filePath != null ? filePath : "";
+            this.subtitle = subtitle != null ? subtitle : "";
+            this.durationMs = Math.max(0L, durationMs);
+        }
+    }
+
+    public static final class PlaybackSnapshot {
+        public final String state;
+        public final String playbackId;
+        public final String queueSessionId;
+        public final int chunkIndex;
+        public final double currentTimeSec;
+        public final double durationSec;
+        public final boolean queueFinished;
+        public final boolean stoppedByUser;
+
+        public PlaybackSnapshot(
+            String state,
+            String playbackId,
+            String queueSessionId,
+            int chunkIndex,
+            double currentTimeSec,
+            double durationSec,
+            boolean queueFinished,
+            boolean stoppedByUser
+        ) {
+            this.state = state != null ? state : "idle";
+            this.playbackId = playbackId != null ? playbackId : "";
+            this.queueSessionId = queueSessionId != null ? queueSessionId : "";
+            this.chunkIndex = chunkIndex;
+            this.currentTimeSec = Math.max(0.0, currentTimeSec);
+            this.durationSec = Math.max(0.0, durationSec);
+            this.queueFinished = queueFinished;
+            this.stoppedByUser = stoppedByUser;
+        }
+    }
+
+    public interface Listener {
+        void onPlaybackProgress(String playbackId, double currentTimeSec, double durationSec);
+        void onPlaybackEnded(String playbackId);
+        void onPlaybackError(String playbackId, String message);
+        void onMediaAction(String action);
+        void onQueueChunkStarted(
+            String queueSessionId,
+            String playbackId,
+            int chunkIndex,
+            String subtitle,
+            double durationSec
+        );
+        void onQueueNeedChunk(
+            String queueSessionId,
+            String playbackId,
+            int chunkIndex,
+            String subtitle,
+            String reason
+        );
+        void onQueueFinished(String queueSessionId, int lastChunkIndex);
+        void onQueuedAudioStarted(String playbackId, String afterPlaybackId, String subtitle);
+    }
+
+    private static volatile BackgroundReaderService instance;
+    private static volatile Listener listener;
+    private static volatile PlaybackSnapshot lastSnapshot = new PlaybackSnapshot(
+        "idle",
+        "",
+        "",
+        -1,
+        0.0,
+        0.0,
+        false,
+        false
+    );
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicLong queueEpoch = new AtomicLong(0);
+    private final Object safMapLock = new Object();
+
+    private MediaPlayer mediaPlayer;
+    private MediaSession mediaSession;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private boolean hasAudioFocus = false;
+    private boolean pausedByTransientAudioFocus = false;
+    private boolean foregroundStarted = false;
+
+    private String currentPlaybackId = "";
+    private String currentFilePath = "";
+    private String currentTitle = "Kho sách";
+    private String currentSubtitle = "Đang đọc sách";
+    private String currentState = "idle"; // idle | loading | playing | paused
+    private long lastDurationMs = 0L;
+    private boolean queueFinishedFlag = false;
+    private boolean stoppedByUserFlag = false;
+
+    // Single-chunk pre-queued audio (for online TTS pre-fetch)
+    private String singleQueuedPlaybackId = "";
+    private String singleQueuedAfterPlaybackId = "";
+    private String singleQueuedFilePath = "";
+    private String singleQueuedTitle = "";
+    private String singleQueuedSubtitle = "";
+
+    // Native offline audiobook queue
+    private String queueSessionId = "";
+    private String queueFolderUri = "";
+    private String queueBookDir = "";
+    private final List<OfflineQueueItem> queueItems = new ArrayList<>();
+    private int queueCurrentIndex = -1;
+    private int stagedQueueIndex = -1;
+    private String stagedQueueFilePath = "";
+    private int stagingTargetIndex = -1;
+
+    // SAF folder lookup cache (guarded by safMapLock)
+    private String safCachedFolderUri = "";
+    private String safCachedBookDir = "";
+    private Map<String, Uri> safFileUris = Collections.emptyMap();
+
+    private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if ("playing".equals(currentState)) {
+                pausedByTransientAudioFocus = true;
+                pauseInternal(true, false);
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            pausedByTransientAudioFocus = false;
+            hasAudioFocus = false;
+            if ("playing".equals(currentState)) {
+                pauseInternal(true, true);
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            if (mediaPlayer != null) {
+                try {
+                    mediaPlayer.setVolume(0.35f, 0.35f);
+                } catch (Exception ignored) {
+                }
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            if (mediaPlayer != null) {
+                try {
+                    mediaPlayer.setVolume(1.0f, 1.0f);
+                } catch (Exception ignored) {
+                }
+            }
+            if (pausedByTransientAudioFocus && "paused".equals(currentState)) {
+                pausedByTransientAudioFocus = false;
+                resumeInternal(true);
+            }
+        }
+    };
+
+    private final Runnable progressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            MediaPlayer player = mediaPlayer;
+            if (player != null && "playing".equals(currentState)) {
+                try {
+                    if (player.isPlaying()) {
+                        int posMs = Math.max(0, player.getCurrentPosition());
+                        int durMs = Math.max(0, player.getDuration());
+                        if (durMs > 0) {
+                            lastDurationMs = durMs;
+                        }
+                        publishSnapshotOnMain();
+                        Listener activeListener = listener;
+                        if (activeListener != null && !currentPlaybackId.isEmpty()) {
+                            activeListener.onPlaybackProgress(
+                                currentPlaybackId,
+                                posMs / 1000.0,
+                                (durMs > 0 ? durMs : lastDurationMs) / 1000.0
+                            );
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                mainHandler.postDelayed(this, 900);
+            }
+        }
+    };
+
+    public static void setListener(@Nullable Listener nextListener) {
+        listener = nextListener;
+    }
+
+    @Nullable
+    public static BackgroundReaderService getInstance() {
+        return instance;
+    }
+
+    public static PlaybackSnapshot readLatestPlaybackSnapshot() {
+        BackgroundReaderService service = instance;
+        if (service != null) {
+            return service.captureLiveSnapshot();
+        }
+        return lastSnapshot;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        createNotificationChannel();
+        initMediaSession();
+        initWakeLocks();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_PLAY.equals(action)) {
+            handleNativePlayAction();
+        } else if (ACTION_PAUSE.equals(action)) {
+            if ("playing".equals(currentState)) {
+                pausedByTransientAudioFocus = false;
+                pauseInternal(true, true);
+            } else {
+                notifyMediaAction("pause");
+            }
+        } else if (ACTION_PREVIOUS.equals(action)) {
+            handleNativeSkipAction(-1);
+        } else if (ACTION_NEXT.equals(action)) {
+            handleNativeSkipAction(1);
+        } else if (ACTION_STOP.equals(action)) {
+            stoppedByUserFlag = true;
+            queueFinishedFlag = false;
+            notifyMediaAction("stop");
+            stopPlaybackAndService(true);
+        } else {
+            ensureForeground();
+        }
+        return START_NOT_STICKY;
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        queueEpoch.incrementAndGet();
+        mainHandler.removeCallbacks(progressRunnable);
+        releasePlayerAndTempFile();
+        clearSingleQueuedFile();
+        clearStagedQueueFile();
+        ioExecutor.shutdownNow();
+        abandonAudioFocus();
+        releaseWakeLocks();
+        if (mediaSession != null) {
+            try {
+                mediaSession.setActive(false);
+                mediaSession.release();
+            } catch (Exception ignored) {
+            }
+            mediaSession = null;
+        }
+        foregroundStarted = false;
+        publishSnapshotOnMain();
+        if (instance == this) {
+            instance = null;
+        }
+        super.onDestroy();
+    }
+
+    public PlaybackSnapshot captureLiveSnapshot() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            publishSnapshotOnMain();
+            return lastSnapshot;
+        }
+        final AtomicReference<PlaybackSnapshot> ref = new AtomicReference<>(lastSnapshot);
+        final CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                publishSnapshotOnMain();
+                ref.set(lastSnapshot);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(450, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        return ref.get();
+    }
+
+    private void publishSnapshotOnMain() {
+        long posMs = 0L;
+        MediaPlayer player = mediaPlayer;
+        if (player != null) {
+            try {
+                posMs = Math.max(0L, player.getCurrentPosition());
+                int durMs = player.getDuration();
+                if (durMs > 0) {
+                    lastDurationMs = durMs;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        lastSnapshot = new PlaybackSnapshot(
+            currentState,
+            currentPlaybackId,
+            queueSessionId,
+            queueCurrentIndex,
+            posMs / 1000.0,
+            lastDurationMs / 1000.0,
+            queueFinishedFlag,
+            stoppedByUserFlag
+        );
+    }
+
+    public void updateSessionState(String title, String subtitle, String state) {
+        mainHandler.post(() -> {
+            if (title != null && !title.trim().isEmpty()) {
+                currentTitle = title.trim();
+            }
+            if (subtitle != null && !subtitle.trim().isEmpty()) {
+                currentSubtitle = subtitle.trim();
+            }
+            if (state != null && !state.trim().isEmpty()) {
+                currentState = state.trim();
+            }
+            if ("loading".equals(currentState) || "playing".equals(currentState)) {
+                acquireWakeLocks();
+            } else {
+                releaseWakeLocks();
+            }
+            ensureForeground();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+        });
+    }
+
+    public void playFile(String playbackId, String filePath, String title, String subtitle) {
+        playFile(playbackId, filePath, title, subtitle, 0);
+    }
+
+    public void playFile(String playbackId, String filePath, String title, String subtitle, int startTimeMs) {
+        mainHandler.post(() -> {
+            if (
+                playbackId != null &&
+                !playbackId.isEmpty() &&
+                playbackId.equals(currentPlaybackId) &&
+                ("playing".equals(currentState) || "loading".equals(currentState)) &&
+                mediaPlayer != null
+            ) {
+                if (title != null && !title.trim().isEmpty()) {
+                    currentTitle = title.trim();
+                }
+                if (subtitle != null && !subtitle.trim().isEmpty()) {
+                    currentSubtitle = subtitle.trim();
+                }
+                deleteTempAudioFileIfOwned(filePath);
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                return;
+            }
+            clearOfflineQueueState();
+            clearSingleQueuedFile();
+            playFileInternal(playbackId, filePath, title, subtitle, startTimeMs, 0L);
+        });
+    }
+
+    public void queueNextFile(
+        String playbackId,
+        String afterPlaybackId,
+        String filePath,
+        String title,
+        String subtitle
+    ) {
+        mainHandler.post(() -> {
+            if (
+                !isOfflineQueueActive() &&
+                playbackId != null &&
+                !playbackId.isEmpty() &&
+                afterPlaybackId != null &&
+                afterPlaybackId.equals(currentPlaybackId) &&
+                ("playing".equals(currentState) || "paused".equals(currentState) || "loading".equals(currentState))
+            ) {
+                if (!singleQueuedFilePath.isEmpty() && !singleQueuedFilePath.equals(filePath)) {
+                    deleteTempAudioFileIfOwned(singleQueuedFilePath);
+                }
+                singleQueuedPlaybackId = playbackId;
+                singleQueuedAfterPlaybackId = afterPlaybackId;
+                singleQueuedFilePath = filePath != null ? filePath : "";
+                singleQueuedTitle = title != null && !title.trim().isEmpty() ? title.trim() : currentTitle;
+                singleQueuedSubtitle = subtitle != null && !subtitle.trim().isEmpty() ? subtitle.trim() : currentSubtitle;
+            } else {
+                deleteTempAudioFileIfOwned(filePath);
+            }
+        });
+    }
+
+    public void startOfflineQueue(
+        String sessionId,
+        String folderUri,
+        String bookDir,
+        String title,
+        int startChunkIndex,
+        int startTimeMs,
+        List<OfflineQueueItem> items,
+        String initialPlaybackId
+    ) {
+        mainHandler.post(() -> {
+            final long epoch = queueEpoch.incrementAndGet();
+            clearSingleQueuedFile();
+            clearStagedQueueFile();
+            releasePlayerAndTempFile();
+
+            queueSessionId = sessionId != null ? sessionId : UUID.randomUUID().toString();
+            queueFolderUri = folderUri != null ? folderUri : "";
+            queueBookDir = bookDir != null ? bookDir : "";
+            queueItems.clear();
+            if (items != null) {
+                queueItems.addAll(items);
+            }
+            queueFinishedFlag = false;
+            stoppedByUserFlag = false;
+            pausedByTransientAudioFocus = false;
+
+            if (title != null && !title.trim().isEmpty()) {
+                currentTitle = title.trim();
+            }
+
+            if (queueItems.isEmpty() || startChunkIndex < 0 || startChunkIndex >= queueItems.size()) {
+                String endedSessionId = queueSessionId;
+                clearOfflineQueueState();
+                currentState = "idle";
+                queueFinishedFlag = true;
+                releaseWakeLocks();
+                abandonAudioFocus();
+                updateMediaSessionMetadataAndState();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null) {
+                    activeListener.onQueueFinished(endedSessionId, Math.max(0, startChunkIndex - 1));
+                }
+                return;
+            }
+
+            queueCurrentIndex = startChunkIndex;
+            currentPlaybackId = initialPlaybackId != null && !initialPlaybackId.isEmpty()
+                ? initialPlaybackId
+                : UUID.randomUUID().toString();
+            currentState = "loading";
+            ensureForeground();
+            acquireWakeLocks();
+
+            loadAndPlayQueueIndex(startChunkIndex, startTimeMs, epoch, currentPlaybackId, false);
+        });
+    }
+
+    public void updateOfflineQueueItems(String sessionId, List<OfflineQueueItem> items) {
+        mainHandler.post(() -> {
+            if (sessionId == null || !sessionId.equals(queueSessionId) || items == null) {
+                return;
+            }
+            queueItems.clear();
+            queueItems.addAll(items);
+            if ("playing".equals(currentState) && queueCurrentIndex >= 0) {
+                prestageNextOfflineChunk(queueCurrentIndex + 1, queueEpoch.get());
+            }
+        });
+    }
+
+    public void skipOfflineQueueTo(
+        String sessionId,
+        int targetIndex,
+        int startTimeMs,
+        String requestedPlaybackId
+    ) {
+        mainHandler.post(() -> {
+            if (sessionId == null || !sessionId.equals(queueSessionId)) {
+                return;
+            }
+            final long epoch = queueEpoch.incrementAndGet();
+            releasePlayerAndTempFile();
+            if (targetIndex < 0 || targetIndex >= queueItems.size()) {
+                clearOfflineQueueState();
+                currentState = "idle";
+                queueFinishedFlag = targetIndex >= queueItems.size();
+                releaseWakeLocks();
+                abandonAudioFocus();
+                updateMediaSessionMetadataAndState();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null && queueFinishedFlag) {
+                    activeListener.onQueueFinished(sessionId, Math.max(0, queueItems.size() - 1));
+                }
+                return;
+            }
+            queueCurrentIndex = targetIndex;
+            queueFinishedFlag = false;
+            stoppedByUserFlag = false;
+            pausedByTransientAudioFocus = false;
+            String nextPlaybackId = requestedPlaybackId != null && !requestedPlaybackId.isEmpty()
+                ? requestedPlaybackId
+                : UUID.randomUUID().toString();
+            currentPlaybackId = nextPlaybackId;
+            currentState = "loading";
+            ensureForeground();
+            acquireWakeLocks();
+            loadAndPlayQueueIndex(targetIndex, startTimeMs, epoch, nextPlaybackId, true);
+        });
+    }
+
+    private boolean isOfflineQueueActive() {
+        return !queueSessionId.isEmpty() && !queueItems.isEmpty();
+    }
+
+    private void loadAndPlayQueueIndex(
+        int targetIndex,
+        int startTimeMs,
+        long epoch,
+        String playbackId,
+        boolean emitQueueChunkStarted
+    ) {
+        if (queueEpoch.get() != epoch || targetIndex < 0 || targetIndex >= queueItems.size()) {
+            return;
+        }
+        OfflineQueueItem item = queueItems.get(targetIndex);
+        String resolvedSubtitle = !item.subtitle.isEmpty()
+            ? item.subtitle
+            : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
+
+        currentSubtitle = resolvedSubtitle;
+        lastDurationMs = item.durationMs;
+        currentPlaybackId = playbackId;
+
+        if (item.filePath.isEmpty()) {
+            currentState = "loading";
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+            Listener activeListener = listener;
+            if (activeListener != null) {
+                activeListener.onQueueNeedChunk(
+                    queueSessionId,
+                    playbackId,
+                    item.index,
+                    resolvedSubtitle,
+                    "pending-chunk"
+                );
+            }
+            return;
+        }
+
+        // Fast path: check pre-staged file prepared while previous chunk was playing
+        if (
+            stagedQueueIndex == targetIndex &&
+            !stagedQueueFilePath.isEmpty() &&
+            new File(stagedQueueFilePath).exists()
+        ) {
+            String readyPath = stagedQueueFilePath;
+            stagedQueueIndex = -1;
+            stagedQueueFilePath = "";
+            stagingTargetIndex = -1;
+            startQueueItemPlayback(
+                item,
+                readyPath,
+                playbackId,
+                startTimeMs,
+                epoch,
+                emitQueueChunkStarted
+            );
+            return;
+        }
+
+        currentState = "loading";
+        updateMediaSessionMetadataAndState();
+        updateNotification();
+        publishSnapshotOnMain();
+
+        final String reqSessionId = queueSessionId;
+        final String reqFolderUri = queueFolderUri;
+        final String reqBookDir = queueBookDir;
+        ioExecutor.execute(() -> {
+            File tempFile = null;
+            try {
+                if (queueEpoch.get() != epoch) return;
+                Uri fileUri = resolveSafAudioFileUri(reqFolderUri, reqBookDir, item.filePath);
+                if (fileUri == null) {
+                    mainHandler.post(() -> {
+                        if (queueEpoch.get() != epoch || !reqSessionId.equals(queueSessionId)) return;
+                        currentState = "loading";
+                        updateMediaSessionMetadataAndState();
+                        updateNotification();
+                        publishSnapshotOnMain();
+                        Listener activeListener = listener;
+                        if (activeListener != null) {
+                            activeListener.onQueueNeedChunk(
+                                reqSessionId,
+                                playbackId,
+                                item.index,
+                                resolvedSubtitle,
+                                "saf-file-missing"
+                            );
+                        }
+                    });
+                    return;
+                }
+                tempFile = copyUriToCacheTempFile(fileUri, item.filePath);
+                if (queueEpoch.get() != epoch) {
+                    deleteFileQuietly(tempFile);
+                    return;
+                }
+                final File finalTempFile = tempFile;
+                mainHandler.post(() -> {
+                    if (queueEpoch.get() != epoch || !reqSessionId.equals(queueSessionId)) {
+                        deleteFileQuietly(finalTempFile);
+                        return;
+                    }
+                    startQueueItemPlayback(
+                        item,
+                        finalTempFile.getAbsolutePath(),
+                        playbackId,
+                        startTimeMs,
+                        epoch,
+                        emitQueueChunkStarted
+                    );
+                });
+            } catch (Exception error) {
+                deleteFileQuietly(tempFile);
+                Log.w(TAG, "Failed to load offline SAF chunk " + item.filePath, error);
+                mainHandler.post(() -> {
+                    if (queueEpoch.get() != epoch || !reqSessionId.equals(queueSessionId)) return;
+                    currentState = "loading";
+                    updateMediaSessionMetadataAndState();
+                    updateNotification();
+                    publishSnapshotOnMain();
+                    Listener activeListener = listener;
+                    if (activeListener != null) {
+                        activeListener.onQueueNeedChunk(
+                            reqSessionId,
+                            playbackId,
+                            item.index,
+                            resolvedSubtitle,
+                            error.getMessage() != null ? error.getMessage() : "saf-read-error"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    private void startQueueItemPlayback(
+        OfflineQueueItem item,
+        String tempFilePath,
+        String playbackId,
+        int startTimeMs,
+        long epoch,
+        boolean emitQueueChunkStarted
+    ) {
+        if (queueEpoch.get() != epoch) {
+            deleteTempAudioFileIfOwned(tempFilePath);
+            return;
+        }
+        String resolvedSubtitle = !item.subtitle.isEmpty()
+            ? item.subtitle
+            : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
+        playFileInternal(playbackId, tempFilePath, currentTitle, resolvedSubtitle, startTimeMs, item.durationMs);
+        if (emitQueueChunkStarted) {
+            Listener activeListener = listener;
+            if (activeListener != null) {
+                activeListener.onQueueChunkStarted(
+                    queueSessionId,
+                    playbackId,
+                    item.index,
+                    resolvedSubtitle,
+                    item.durationMs / 1000.0
+                );
+            }
+        }
+        prestageNextOfflineChunk(queueCurrentIndex + 1, epoch);
+    }
+
+    private void prestageNextOfflineChunk(int nextIndex, long epoch) {
+        if (queueEpoch.get() != epoch || nextIndex < 0 || nextIndex >= queueItems.size()) {
+            return;
+        }
+        OfflineQueueItem nextItem = queueItems.get(nextIndex);
+        if (nextItem.filePath.isEmpty()) {
+            return;
+        }
+        if (
+            stagedQueueIndex == nextIndex &&
+            !stagedQueueFilePath.isEmpty() &&
+            new File(stagedQueueFilePath).exists()
+        ) {
+            return;
+        }
+        if (stagingTargetIndex == nextIndex) {
+            return;
+        }
+        clearStagedQueueFile();
+        stagingTargetIndex = nextIndex;
+        final String reqFolderUri = queueFolderUri;
+        final String reqBookDir = queueBookDir;
+        ioExecutor.execute(() -> {
+            File tempFile = null;
+            try {
+                if (queueEpoch.get() != epoch) return;
+                Uri fileUri = resolveSafAudioFileUri(reqFolderUri, reqBookDir, nextItem.filePath);
+                if (fileUri == null) return;
+                tempFile = copyUriToCacheTempFile(fileUri, nextItem.filePath);
+                if (queueEpoch.get() != epoch) {
+                    deleteFileQuietly(tempFile);
+                    return;
+                }
+                final File finalTempFile = tempFile;
+                mainHandler.post(() -> {
+                    if (
+                        queueEpoch.get() != epoch ||
+                        nextIndex != queueCurrentIndex + 1 ||
+                        !isOfflineQueueActive()
+                    ) {
+                        deleteFileQuietly(finalTempFile);
+                        if (stagingTargetIndex == nextIndex) {
+                            stagingTargetIndex = -1;
+                        }
+                        return;
+                    }
+                    clearStagedQueueFile();
+                    stagedQueueIndex = nextIndex;
+                    stagedQueueFilePath = finalTempFile.getAbsolutePath();
+                    stagingTargetIndex = -1;
+                });
+            } catch (Exception ignored) {
+                deleteFileQuietly(tempFile);
+                mainHandler.post(() -> {
+                    if (stagingTargetIndex == nextIndex) {
+                        stagingTargetIndex = -1;
+                    }
+                });
+            }
+        });
+    }
+
+    private void playFileInternal(
+        String playbackId,
+        String filePath,
+        String title,
+        String subtitle,
+        int startTimeMs,
+        long knownDurationMs
+    ) {
+        if (title != null && !title.trim().isEmpty()) {
+            currentTitle = title.trim();
+        }
+        if (subtitle != null && !subtitle.trim().isEmpty()) {
+            currentSubtitle = subtitle.trim();
+        }
+        pausedByTransientAudioFocus = false;
+        stoppedByUserFlag = false;
+        queueFinishedFlag = false;
+        currentState = "loading";
+        ensureForeground();
+        acquireWakeLocks();
+
+        releasePlayerAndTempFile();
+        currentPlaybackId = playbackId != null ? playbackId : "";
+        currentFilePath = filePath != null ? filePath : "";
+        lastDurationMs = Math.max(0L, knownDurationMs);
+        publishSnapshotOnMain();
+
+        try {
+            requestAudioFocus();
+            MediaPlayer player = new MediaPlayer();
+            player.setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            );
+            player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+            player.setDataSource(currentFilePath);
+            player.setOnPreparedListener(prepared -> {
+                if (mediaPlayer != prepared) {
+                    try {
+                        prepared.release();
+                    } catch (Exception ignored) {
+                    }
+                    return;
+                }
+                int durationMs = Math.max(0, prepared.getDuration());
+                if (durationMs > 0) {
+                    lastDurationMs = durationMs;
+                }
+                if (startTimeMs > 0 && (durationMs <= 0 || startTimeMs < durationMs - 250)) {
+                    try {
+                        prepared.seekTo(startTimeMs);
+                    } catch (Exception ignored) {
+                    }
+                }
+                currentState = "playing";
+                acquireWakeLocks();
+                prepared.start();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null && !currentPlaybackId.isEmpty()) {
+                    activeListener.onPlaybackProgress(
+                        currentPlaybackId,
+                        Math.max(0, startTimeMs) / 1000.0,
+                        lastDurationMs / 1000.0
+                    );
+                }
+                mainHandler.removeCallbacks(progressRunnable);
+                mainHandler.post(progressRunnable);
+            });
+            player.setOnCompletionListener(completed -> {
+                if (mediaPlayer != completed) return;
+                mainHandler.removeCallbacks(progressRunnable);
+                String finishedId = currentPlaybackId;
+                releasePlayerAndTempFile();
+                handlePlaybackCompletedOnMain(finishedId);
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                if (mediaPlayer != mp) return true;
+                mainHandler.removeCallbacks(progressRunnable);
+                String failedId = currentPlaybackId;
+                releasePlayerAndTempFile();
+                if (isOfflineQueueActive() && queueCurrentIndex >= 0 && queueCurrentIndex < queueItems.size()) {
+                    currentState = "loading";
+                    updateMediaSessionMetadataAndState();
+                    updateNotification();
+                    publishSnapshotOnMain();
+                    Listener activeListener = listener;
+                    if (activeListener != null) {
+                        activeListener.onQueueNeedChunk(
+                            queueSessionId,
+                            failedId,
+                            queueCurrentIndex,
+                            currentSubtitle,
+                            "media-player-error-" + what + "-" + extra
+                        );
+                    }
+                    return true;
+                }
+                currentState = "paused";
+                releaseWakeLocks();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null && !failedId.isEmpty()) {
+                    activeListener.onPlaybackError(
+                        failedId,
+                        "Lỗi phát âm thanh nền (" + what + "/" + extra + ")."
+                    );
+                }
+                return true;
+            });
+            mediaPlayer = player;
+            player.prepareAsync();
+        } catch (Exception error) {
+            Log.e(TAG, "Failed to start native reader playback", error);
+            String failedId = currentPlaybackId;
+            releasePlayerAndTempFile();
+            if (isOfflineQueueActive() && queueCurrentIndex >= 0 && queueCurrentIndex < queueItems.size()) {
+                currentState = "loading";
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null) {
+                    activeListener.onQueueNeedChunk(
+                        queueSessionId,
+                        failedId,
+                        queueCurrentIndex,
+                        currentSubtitle,
+                        error.getMessage() != null ? error.getMessage() : "media-prepare-error"
+                    );
+                }
+                return;
+            }
+            currentState = "paused";
+            releaseWakeLocks();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+            Listener activeListener = listener;
+            if (activeListener != null && !failedId.isEmpty()) {
+                activeListener.onPlaybackError(
+                    failedId,
+                    error.getMessage() != null ? error.getMessage() : "Không thể phát âm thanh."
+                );
+            }
+        }
+    }
+
+    private void handlePlaybackCompletedOnMain(String finishedId) {
+        if (isOfflineQueueActive()) {
+            int nextIndex = queueCurrentIndex + 1;
+            if (nextIndex >= 0 && nextIndex < queueItems.size()) {
+                queueCurrentIndex = nextIndex;
+                String nextPlaybackId = UUID.randomUUID().toString();
+                acquireWakeLocks();
+                loadAndPlayQueueIndex(nextIndex, 0, queueEpoch.get(), nextPlaybackId, true);
+                return;
+            }
+            String endedSessionId = queueSessionId;
+            int lastIndex = Math.max(0, queueItems.size() - 1);
+            clearOfflineQueueState();
+            currentState = "idle";
+            currentPlaybackId = "";
+            queueFinishedFlag = true;
+            stoppedByUserFlag = false;
+            abandonAudioFocus();
+            releaseWakeLocks();
+            updateMediaSessionMetadataAndState();
+            publishSnapshotOnMain();
+            Listener activeListener = listener;
+            if (activeListener != null) {
+                activeListener.onQueueFinished(endedSessionId, lastIndex);
+            }
+            stopForegroundAndSelf();
+            return;
+        }
+
+        if (
+            !singleQueuedFilePath.isEmpty() &&
+            !singleQueuedPlaybackId.isEmpty() &&
+            (singleQueuedAfterPlaybackId.isEmpty() || singleQueuedAfterPlaybackId.equals(finishedId)) &&
+            new File(singleQueuedFilePath).exists()
+        ) {
+            String nextId = singleQueuedPlaybackId;
+            String nextPath = singleQueuedFilePath;
+            String nextTitle = singleQueuedTitle;
+            String nextSubtitle = singleQueuedSubtitle;
+            singleQueuedPlaybackId = "";
+            singleQueuedAfterPlaybackId = "";
+            singleQueuedFilePath = "";
+            singleQueuedTitle = "";
+            singleQueuedSubtitle = "";
+
+            Listener activeListener = listener;
+            if (activeListener != null && !finishedId.isEmpty()) {
+                activeListener.onPlaybackEnded(finishedId);
+                activeListener.onQueuedAudioStarted(nextId, finishedId, nextSubtitle);
+            }
+            playFileInternal(nextId, nextPath, nextTitle, nextSubtitle, 0, 0L);
+            return;
+        }
+
+        currentState = "loading";
+        updateMediaSessionMetadataAndState();
+        updateNotification();
+        publishSnapshotOnMain();
+        Listener activeListener = listener;
+        if (activeListener != null && !finishedId.isEmpty()) {
+            activeListener.onPlaybackEnded(finishedId);
+        }
+    }
+
+    public void pausePlayback() {
+        mainHandler.post(() -> {
+            pausedByTransientAudioFocus = false;
+            pauseInternal(false, true);
+        });
+    }
+
+    public void resumePlayback() {
+        mainHandler.post(() -> resumeInternal(false));
+    }
+
+    public void seekPlayback(@Nullable String playbackId, int timeMs) {
+        mainHandler.post(() -> {
+            MediaPlayer player = mediaPlayer;
+            if (player == null) return;
+            if (playbackId != null && !playbackId.isEmpty() && !playbackId.equals(currentPlaybackId)) {
+                return;
+            }
+            try {
+                int durationMs = Math.max(0, player.getDuration());
+                if (durationMs > 0) {
+                    lastDurationMs = durationMs;
+                }
+                int clampedMs = Math.max(0, timeMs);
+                if (durationMs > 250) {
+                    clampedMs = Math.min(clampedMs, durationMs - 200);
+                }
+                player.seekTo(clampedMs);
+                updateMediaSessionMetadataAndState();
+                publishSnapshotOnMain();
+                Listener activeListener = listener;
+                if (activeListener != null && !currentPlaybackId.isEmpty()) {
+                    activeListener.onPlaybackProgress(
+                        currentPlaybackId,
+                        clampedMs / 1000.0,
+                        (durationMs > 0 ? durationMs : lastDurationMs) / 1000.0
+                    );
+                }
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to seek native playback", error);
+            }
+        });
+    }
+
+    public void stopPlaybackAndService() {
+        stopPlaybackAndService(false);
+    }
+
+    private void stopPlaybackAndService(boolean stoppedByUser) {
+        mainHandler.post(() -> {
+            queueEpoch.incrementAndGet();
+            mainHandler.removeCallbacks(progressRunnable);
+            clearOfflineQueueState();
+            clearSingleQueuedFile();
+            clearStagedQueueFile();
+            currentState = "idle";
+            currentPlaybackId = "";
+            pausedByTransientAudioFocus = false;
+            queueFinishedFlag = false;
+            stoppedByUserFlag = stoppedByUser;
+            releasePlayerAndTempFile();
+            abandonAudioFocus();
+            releaseWakeLocks();
+            updateMediaSessionMetadataAndState();
+            publishSnapshotOnMain();
+            stopForegroundAndSelf();
+        });
+    }
+
+    private void stopForegroundAndSelf() {
+        foregroundStarted = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+        stopSelf();
+    }
+
+    private void handleNativePlayAction() {
+        if (mediaPlayer != null && "paused".equals(currentState)) {
+            resumeInternal(true);
+            return;
+        }
+        if (mediaPlayer == null && isOfflineQueueActive() && queueCurrentIndex >= 0 && queueCurrentIndex < queueItems.size()) {
+            OfflineQueueItem item = queueItems.get(queueCurrentIndex);
+            if (!item.filePath.isEmpty()) {
+                final long epoch = queueEpoch.incrementAndGet();
+                String nextPlaybackId = UUID.randomUUID().toString();
+                loadAndPlayQueueIndex(queueCurrentIndex, 0, epoch, nextPlaybackId, true);
+                notifyMediaAction("play");
+                return;
+            }
+        }
+        notifyMediaAction("play");
+    }
+
+    private void handleNativeSkipAction(int direction) {
+        if (isOfflineQueueActive() && !queueItems.isEmpty()) {
+            int nextIndex = queueCurrentIndex + direction;
+            if (nextIndex >= 0 && nextIndex < queueItems.size()) {
+                final long epoch = queueEpoch.incrementAndGet();
+                releasePlayerAndTempFile();
+                queueCurrentIndex = nextIndex;
+                String nextPlaybackId = UUID.randomUUID().toString();
+                currentPlaybackId = nextPlaybackId;
+                currentState = "loading";
+                acquireWakeLocks();
+                loadAndPlayQueueIndex(nextIndex, 0, epoch, nextPlaybackId, true);
+                return;
+            }
+        }
+        notifyMediaAction(direction > 0 ? "next" : "previous");
+    }
+
+    private void pauseInternal(boolean notifyJs, boolean clearTransientFlag) {
+        if (clearTransientFlag) {
+            pausedByTransientAudioFocus = false;
+        }
+        mainHandler.removeCallbacks(progressRunnable);
+        if (mediaPlayer != null) {
+            try {
+                if (mediaPlayer.isPlaying()) {
+                    mediaPlayer.pause();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        currentState = "paused";
+        releaseWakeLocks();
+        updateMediaSessionMetadataAndState();
+        updateNotification();
+        publishSnapshotOnMain();
+        if (notifyJs) {
+            notifyMediaAction("pause");
+        }
+    }
+
+    private void resumeInternal(boolean notifyJs) {
+        pausedByTransientAudioFocus = false;
+        if (mediaPlayer != null) {
+            try {
+                requestAudioFocus();
+                acquireWakeLocks();
+                mediaPlayer.start();
+                currentState = "playing";
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                mainHandler.removeCallbacks(progressRunnable);
+                mainHandler.post(progressRunnable);
+            } catch (Exception error) {
+                Log.e(TAG, "Failed to resume native playback", error);
+            }
+        }
+        if (notifyJs) {
+            notifyMediaAction("play");
+        }
+    }
+
+    private void notifyMediaAction(String action) {
+        Listener activeListener = listener;
+        if (activeListener != null) {
+            activeListener.onMediaAction(action);
+        }
+    }
+
+    private void clearOfflineQueueState() {
+        queueSessionId = "";
+        queueFolderUri = "";
+        queueBookDir = "";
+        queueItems.clear();
+        queueCurrentIndex = -1;
+        clearStagedQueueFile();
+    }
+
+    private void clearStagedQueueFile() {
+        if (!stagedQueueFilePath.isEmpty()) {
+            deleteTempAudioFileIfOwned(stagedQueueFilePath);
+            stagedQueueFilePath = "";
+        }
+        stagedQueueIndex = -1;
+        stagingTargetIndex = -1;
+    }
+
+    private void clearSingleQueuedFile() {
+        if (!singleQueuedFilePath.isEmpty()) {
+            deleteTempAudioFileIfOwned(singleQueuedFilePath);
+            singleQueuedFilePath = "";
+        }
+        singleQueuedPlaybackId = "";
+        singleQueuedAfterPlaybackId = "";
+        singleQueuedTitle = "";
+        singleQueuedSubtitle = "";
+    }
+
+    @Nullable
+    private Uri resolveSafAudioFileUri(String folderUriStr, String bookDir, String fileName) {
+        if (
+            folderUriStr == null ||
+            folderUriStr.isEmpty() ||
+            bookDir == null ||
+            bookDir.isEmpty() ||
+            fileName == null ||
+            fileName.isEmpty()
+        ) {
+            return null;
+        }
+        synchronized (safMapLock) {
+            if (folderUriStr.equals(safCachedFolderUri) && bookDir.equals(safCachedBookDir)) {
+                Uri cached = safFileUris.get(fileName);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+            Map<String, Uri> refreshed = queryAudioBookFolderUris(folderUriStr, bookDir);
+            safCachedFolderUri = folderUriStr;
+            safCachedBookDir = bookDir;
+            safFileUris = refreshed;
+            return refreshed.get(fileName);
+        }
+    }
+
+    private Map<String, Uri> queryAudioBookFolderUris(String folderUriStr, String bookDir) {
+        Map<String, Uri> map = new HashMap<>();
+        try {
+            Uri treeUri = Uri.parse(folderUriStr);
+            String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+            String audioRootId = findChildDirectoryId(treeUri, rootDocId, "AudioBook");
+            String bookDirId = audioRootId != null ? findChildDirectoryId(treeUri, audioRootId, bookDir) : null;
+            if (bookDirId != null) {
+                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, bookDirId);
+                String[] projection = {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                };
+                try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
+                    if (cursor != null) {
+                        int docIdIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                        int nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                        int mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                        while (cursor.moveToNext()) {
+                            String name = cursor.getString(nameIdx);
+                            String mime = cursor.getString(mimeIdx);
+                            String docId = cursor.getString(docIdIdx);
+                            if (
+                                name != null &&
+                                docId != null &&
+                                !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)
+                            ) {
+                                map.put(name, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                            }
+                        }
+                    }
+                }
+            }
+            if (!map.isEmpty()) {
+                return map;
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "DocumentsContract query failed for AudioBook folder, trying DocumentFile fallback", error);
+        }
+
+        try {
+            DocumentFile root = DocumentFile.fromTreeUri(getApplicationContext(), Uri.parse(folderUriStr));
+            DocumentFile audioRoot = root != null ? root.findFile("AudioBook") : null;
+            DocumentFile bookFolder = audioRoot != null && audioRoot.isDirectory() ? audioRoot.findFile(bookDir) : null;
+            if (bookFolder != null && bookFolder.isDirectory()) {
+                DocumentFile[] files = bookFolder.listFiles();
+                if (files != null) {
+                    for (DocumentFile f : files) {
+                        if (f.isFile() && f.getName() != null) {
+                            map.put(f.getName(), f.getUri());
+                        }
+                    }
+                }
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "DocumentFile fallback failed for AudioBook folder", error);
+        }
+        return map;
+    }
+
+    @Nullable
+    private String findChildDirectoryId(Uri treeUri, String parentDocId, String targetName) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
+            if (cursor == null) return null;
+            int docIdIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            while (cursor.moveToNext()) {
+                if (
+                    targetName.equals(cursor.getString(nameIdx)) &&
+                    DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(mimeIdx))
+                ) {
+                    return cursor.getString(docIdIdx);
+                }
+            }
+        }
+        return null;
+    }
+
+    private File copyUriToCacheTempFile(Uri fileUri, String fileName) throws Exception {
+        String extension = ".m4a";
+        int dotIdx = fileName != null ? fileName.lastIndexOf('.') : -1;
+        if (dotIdx >= 0) {
+            String ext = fileName.substring(dotIdx).toLowerCase();
+            if (ext.matches("\\.[a-z0-9]{1,8}")) {
+                extension = ext;
+            }
+        }
+        File tempFile = File.createTempFile("khosach-tts-", extension, getCacheDir());
+        try (
+            InputStream input = getContentResolver().openInputStream(fileUri);
+            FileOutputStream output = new FileOutputStream(tempFile)
+        ) {
+            if (input == null) {
+                throw new IllegalStateException("Cannot open SAF AudioBook chunk stream: " + fileName);
+            }
+            byte[] buffer = new byte[32 * 1024];
+            int bytesRead;
+            while ((bytesRead = input.read(buffer)) != -1) {
+                output.write(buffer, 0, bytesRead);
+            }
+            output.flush();
+            return tempFile;
+        } catch (Exception error) {
+            deleteFileQuietly(tempFile);
+            throw error;
+        }
+    }
+
+    private static void deleteTempAudioFileIfOwned(@Nullable String filePath) {
+        if (filePath == null || filePath.isEmpty()) return;
+        try {
+            File file = new File(filePath);
+            if (file.exists() && file.getName().startsWith("khosach-tts-")) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void deleteFileQuietly(@Nullable File file) {
+        if (file == null) return;
+        try {
+            if (file.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                file.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void initMediaSession() {
+        mediaSession = new MediaSession(this, "KhoSachReaderSession");
+        mediaSession.setCallback(new MediaSession.Callback() {
+            @Override
+            public void onPlay() {
+                handleNativePlayAction();
+            }
+
+            @Override
+            public void onPause() {
+                if ("playing".equals(currentState)) {
+                    pausedByTransientAudioFocus = false;
+                    pauseInternal(true, true);
+                } else {
+                    notifyMediaAction("pause");
+                }
+            }
+
+            @Override
+            public void onSkipToNext() {
+                handleNativeSkipAction(1);
+            }
+
+            @Override
+            public void onSkipToPrevious() {
+                handleNativeSkipAction(-1);
+            }
+
+            @Override
+            public void onStop() {
+                stoppedByUserFlag = true;
+                queueFinishedFlag = false;
+                notifyMediaAction("stop");
+                stopPlaybackAndService(true);
+            }
+        });
+        mediaSession.setActive(true);
+        updateMediaSessionMetadataAndState();
+    }
+
+    private void updateMediaSessionMetadataAndState() {
+        if (mediaSession == null) return;
+        long posMs = 0L;
+        if (mediaPlayer != null) {
+            try {
+                posMs = Math.max(0, mediaPlayer.getCurrentPosition());
+            } catch (Exception ignored) {
+            }
+        }
+
+        int playbackStateCode = PlaybackState.STATE_PAUSED;
+        if ("playing".equals(currentState)) {
+            playbackStateCode = PlaybackState.STATE_PLAYING;
+        } else if ("loading".equals(currentState)) {
+            playbackStateCode = PlaybackState.STATE_BUFFERING;
+        } else if ("idle".equals(currentState)) {
+            playbackStateCode = PlaybackState.STATE_STOPPED;
+        }
+
+        long actions = PlaybackState.ACTION_PLAY
+            | PlaybackState.ACTION_PAUSE
+            | PlaybackState.ACTION_PLAY_PAUSE
+            | PlaybackState.ACTION_SKIP_TO_NEXT
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+            | PlaybackState.ACTION_STOP;
+
+        PlaybackState state = new PlaybackState.Builder()
+            .setActions(actions)
+            .setState(playbackStateCode, posMs, "playing".equals(currentState) ? 1.0f : 0f)
+            .build();
+        mediaSession.setPlaybackState(state);
+
+        MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentSubtitle)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "Kho sách");
+        if (lastDurationMs > 0) {
+            metadata.putLong(MediaMetadata.METADATA_KEY_DURATION, lastDurationMs);
+        }
+        mediaSession.setMetadata(metadata.build());
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null) return;
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "Trình đọc sách nền",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            channel.setDescription("Điều khiển phát đọc sách khi tắt màn hình hoặc chạy nền");
+            channel.setShowBadge(false);
+            manager.createNotificationChannel(channel);
+        }
+    }
+
+    private void ensureForeground() {
+        Notification notification = buildNotification();
+        if (!foregroundStarted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                );
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            foregroundStarted = true;
+        } else {
+            updateNotification();
+        }
+    }
+
+    private void updateNotification() {
+        if (!foregroundStarted) return;
+        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager != null) {
+            manager.notify(NOTIFICATION_ID, buildNotification());
+        }
+    }
+
+    private Notification buildNotification() {
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? new Notification.Builder(this, CHANNEL_ID)
+            : new Notification.Builder(this);
+
+        int smallIcon = getApplicationInfo().icon != 0
+            ? getApplicationInfo().icon
+            : android.R.drawable.ic_media_play;
+
+        boolean isActive = "playing".equals(currentState) || "loading".equals(currentState);
+
+        PendingIntent prevIntent = createActionIntent(ACTION_PREVIOUS, 1);
+        PendingIntent playPauseIntent = createActionIntent(isActive ? ACTION_PAUSE : ACTION_PLAY, 2);
+        PendingIntent nextIntent = createActionIntent(ACTION_NEXT, 3);
+        PendingIntent stopIntent = createActionIntent(ACTION_STOP, 4);
+
+        PendingIntent contentIntent = null;
+        Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if (launchIntent != null) {
+            launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            contentIntent = PendingIntent.getActivity(
+                this,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+        }
+
+        builder
+            .setSmallIcon(smallIcon)
+            .setContentTitle(currentTitle)
+            .setContentText(currentSubtitle)
+            .setOngoing(isActive)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC);
+
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            builder.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                "Trước",
+                prevIntent
+            ).build());
+            builder.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(
+                    this,
+                    isActive ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play
+                ),
+                isActive ? "Tạm dừng" : "Đọc tiếp",
+                playPauseIntent
+            ).build());
+            builder.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_next),
+                "Sau",
+                nextIntent
+            ).build());
+            builder.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "Dừng",
+                stopIntent
+            ).build());
+        }
+
+        if (mediaSession != null) {
+            Notification.MediaStyle style = new Notification.MediaStyle()
+                .setMediaSession(mediaSession.getSessionToken())
+                .setShowActionsInCompactView(0, 1, 2);
+            builder.setStyle(style);
+        }
+
+        return builder.build();
+    }
+
+    private PendingIntent createActionIntent(String action, int requestCode) {
+        Intent intent = new Intent(this, BackgroundReaderService.class);
+        intent.setAction(action);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getService(this, requestCode, intent, flags);
+    }
+
+    private void releasePlayerAndTempFile() {
+        if (mediaPlayer != null) {
+            try {
+                if (mediaPlayer.isPlaying()) {
+                    mediaPlayer.stop();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                mediaPlayer.reset();
+            } catch (Exception ignored) {
+            }
+            try {
+                mediaPlayer.release();
+            } catch (Exception ignored) {
+            }
+            mediaPlayer = null;
+        }
+        if (!currentFilePath.isEmpty()) {
+            deleteTempAudioFileIfOwned(currentFilePath);
+            currentFilePath = "";
+        }
+    }
+
+    private void requestAudioFocus() {
+        if (audioManager == null || hasAudioFocus) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AudioAttributes attributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build();
+            int result = audioManager.requestAudioFocus(audioFocusRequest);
+            hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } else {
+            @SuppressWarnings("deprecation")
+            int result = audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            );
+            hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null || !hasAudioFocus) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        } else {
+            @SuppressWarnings("deprecation")
+            int ignored = audioManager.abandonAudioFocus(audioFocusChangeListener);
+        }
+        hasAudioFocus = false;
+    }
+
+    private void initWakeLocks() {
+        try {
+            PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (powerManager != null) {
+                wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KhoSach:ReaderAudioWakeLock");
+                wakeLock.setReferenceCounted(false);
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "Unable to initialize PowerManager wake lock", error);
+        }
+        try {
+            WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifiManager != null) {
+                int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wifiManager.createWifiLock(mode, "KhoSach:ReaderWifiLock");
+                wifiLock.setReferenceCounted(false);
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "Unable to initialize WifiLock", error);
+        }
+    }
+
+    private void acquireWakeLocks() {
+        try {
+            if (wakeLock != null) {
+                wakeLock.acquire(30 * 60 * 1000L);
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "Could not acquire wakeLock", error);
+        }
+        try {
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseWakeLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+}

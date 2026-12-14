@@ -1,0 +1,786 @@
+import { log } from '../utils/logger';
+import { Capacitor } from '@capacitor/core';
+import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+
+export type AudioBookCompressionMode = 'light' | 'medium' | 'max';
+
+export interface AudioBookCompressionPreset {
+  id: AudioBookCompressionMode;
+  label: string;
+  codec: 'opus';
+  container: 'ogg';
+  mimeType: 'audio/ogg';
+  opusBitrateKbps: number;
+  aacFallbackBitrateKbps: number;
+  estimatedMbPerHour: string;
+}
+
+export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, AudioBookCompressionPreset> = {
+  light: {
+    id: 'light',
+    label: 'Nhẹ',
+    codec: 'opus',
+    container: 'ogg',
+    mimeType: 'audio/ogg',
+    opusBitrateKbps: 48,
+    aacFallbackBitrateKbps: 64,
+    estimatedMbPerHour: '~21 MB/giờ',
+  },
+  medium: {
+    id: 'medium',
+    label: 'Vừa',
+    codec: 'opus',
+    container: 'ogg',
+    mimeType: 'audio/ogg',
+    opusBitrateKbps: 32,
+    aacFallbackBitrateKbps: 48,
+    estimatedMbPerHour: '~14 MB/giờ',
+  },
+  max: {
+    id: 'max',
+    label: 'Tối đa',
+    codec: 'opus',
+    container: 'ogg',
+    mimeType: 'audio/ogg',
+    opusBitrateKbps: 24,
+    aacFallbackBitrateKbps: 32,
+    estimatedMbPerHour: '~11 MB/giờ',
+  },
+};
+
+export const DEFAULT_AUDIOBOOK_COMPRESSION_MODE: AudioBookCompressionMode = 'medium';
+
+const COMPRESSION_MODE_STORAGE_KEY = 'khosach_audiobook_compression_mode_v1';
+
+export function normalizeAudioBookCompressionMode(raw: unknown): AudioBookCompressionMode {
+  if (raw === 'light' || raw === 'medium' || raw === 'max') {
+    return raw;
+  }
+  return DEFAULT_AUDIOBOOK_COMPRESSION_MODE;
+}
+
+export function getAudioBookCompressionPreset(
+  mode?: AudioBookCompressionMode | null,
+): AudioBookCompressionPreset {
+  return AUDIOBOOK_COMPRESSION_PRESETS[normalizeAudioBookCompressionMode(mode)];
+}
+
+export function loadAudioBookCompressionMode(): AudioBookCompressionMode {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return DEFAULT_AUDIOBOOK_COMPRESSION_MODE;
+    }
+    return normalizeAudioBookCompressionMode(localStorage.getItem(COMPRESSION_MODE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_AUDIOBOOK_COMPRESSION_MODE;
+  }
+}
+
+export function saveAudioBookCompressionMode(mode: AudioBookCompressionMode): AudioBookCompressionMode {
+  const normalized = normalizeAudioBookCompressionMode(mode);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(COMPRESSION_MODE_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // ignore storage write failures
+  }
+  return normalized;
+}
+
+export interface AudioBookAudioFormat {
+  container: 'ogg' | 'm4a' | 'wav' | string;
+  mimeType: string;
+  codec: string;
+  channels: number;
+  sampleRate: number;
+  bitrateKbps: number;
+}
+
+export interface PackagedAudioChunk {
+  blob: Blob;
+  base64: string;
+  mimeType: string;
+  extension: string;
+  durationMs: number;
+  sizeBytes: number;
+  audioFormat: AudioBookAudioFormat;
+  fallbackReason?: string;
+}
+
+export interface AudioCompressor {
+  readonly name: string;
+  compress(input: {
+    wavBytes: Uint8Array;
+    sampleRate: number;
+    durationMs: number;
+    targetBitrateKbps: number;
+    targetCodec?: 'opus' | 'aac';
+    fallbackBitrateKbps?: number;
+    signal?: AbortSignal;
+  }): Promise<PackagedAudioChunk | null>;
+}
+
+export const AUDIOBOOK_SPEECH_PROFILE = {
+  channels: 1 as const,
+  sampleRate: 24_000,
+  bitrateKbps: AUDIOBOOK_COMPRESSION_PRESETS[DEFAULT_AUDIOBOOK_COMPRESSION_MODE].opusBitrateKbps,
+  preferredContainer: 'ogg' as const,
+  fallbackContainer: 'm4a' as const,
+};
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(base64, 'base64'));
+  }
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Đã hủy nén âm thanh.', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Đã hủy nén âm thanh.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+export function parseAudioMimeParams(mimeType: string): {
+  isRawL16: boolean;
+  sampleRate: number;
+  channels: number;
+} {
+  const lower = (mimeType || '').toLowerCase();
+  const rateMatch = lower.match(/rate=(\d+)/);
+  const channelsMatch = lower.match(/channels=(\d+)/);
+  return {
+    isRawL16: lower.includes('audio/l16') || lower.includes('audio/pcm'),
+    sampleRate: rateMatch ? Math.max(8000, Number(rateMatch[1])) : AUDIOBOOK_SPEECH_PROFILE.sampleRate,
+    channels: channelsMatch ? Math.max(1, Number(channelsMatch[1])) : 1,
+  };
+}
+
+function readAscii(bytes: Uint8Array, offset: number, length: number): string {
+  let out = '';
+  for (let i = 0; i < length && offset + i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[offset + i]);
+  }
+  return out;
+}
+
+export function readMp4DurationMs(bytes: Uint8Array, fallbackBitrateKbps = 48): number {
+  if (bytes.byteLength < 16) return 0;
+  try {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0;
+    while (offset + 8 <= bytes.byteLength) {
+      let boxSize = view.getUint32(offset, false);
+      const boxType = readAscii(bytes, offset + 4, 4);
+      let headerSize = 8;
+      if (boxSize === 1) {
+        if (offset + 16 > bytes.byteLength) break;
+        const high = view.getUint32(offset + 8, false);
+        const low = view.getUint32(offset + 12, false);
+        boxSize = high * 2 ** 32 + low;
+        headerSize = 16;
+      } else if (boxSize === 0) {
+        boxSize = bytes.byteLength - offset;
+      }
+
+      if (boxType === 'moov') {
+        const moovEnd = Math.min(bytes.byteLength, offset + boxSize);
+        let subOffset = offset + headerSize;
+        while (subOffset + 8 <= moovEnd) {
+          const subSize = view.getUint32(subOffset, false);
+          const subType = readAscii(bytes, subOffset + 4, 4);
+          if (subType === 'mvhd') {
+            const version = view.getUint8(subOffset + 8);
+            let timescale = 0;
+            let duration = 0;
+            if (version === 0) {
+              timescale = view.getUint32(subOffset + 12 + 8, false);
+              duration = view.getUint32(subOffset + 12 + 12, false);
+            } else if (version === 1) {
+              timescale = view.getUint32(subOffset + 12 + 16, false);
+              const durHigh = view.getUint32(subOffset + 12 + 20, false);
+              const durLow = view.getUint32(subOffset + 12 + 24, false);
+              duration = durHigh * 2 ** 32 + durLow;
+            }
+            if (timescale > 0 && duration > 0) {
+              return Math.round((duration * 1000) / timescale);
+            }
+          }
+          if (subSize <= 8) break;
+          subOffset += subSize;
+        }
+        break;
+      }
+
+      if (boxSize <= 8) break;
+      offset += boxSize;
+    }
+  } catch {
+    // fallback below
+  }
+
+  const kbps = Math.max(16, fallbackBitrateKbps || 48);
+  return Math.max(500, Math.round((bytes.byteLength * 8 * 1000) / (kbps * 1000)));
+}
+
+export function readOggOpusDurationMs(bytes: Uint8Array, fallbackBitrateKbps = 32): number {
+  if (bytes.byteLength < 28) return 0;
+  try {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let preSkip = 0;
+    if (readAscii(bytes, 0, 4) === 'OggS' && bytes.byteLength >= 47) {
+      const segCount = bytes[26];
+      const headerPayloadStart = 27 + segCount;
+      if (
+        headerPayloadStart + 12 <= bytes.byteLength &&
+        readAscii(bytes, headerPayloadStart, 8) === 'OpusHead'
+      ) {
+        preSkip = view.getUint16(headerPayloadStart + 10, true);
+      }
+    }
+
+    for (let pos = bytes.byteLength - 27; pos >= 0; pos -= 1) {
+      if (
+        bytes[pos] === 0x4f &&
+        bytes[pos + 1] === 0x67 &&
+        bytes[pos + 2] === 0x67 &&
+        bytes[pos + 3] === 0x53 &&
+        bytes[pos + 4] === 0x00
+      ) {
+        const low = view.getUint32(pos + 6, true);
+        const high = view.getUint32(pos + 10, true);
+        if (high !== 0xffffffff || low !== 0xffffffff) {
+          const granulePos = high * 2 ** 32 + low;
+          const netSamples48k = Math.max(0, granulePos - preSkip);
+          if (netSamples48k > 0) {
+            return Math.round((netSamples48k * 1000) / 48_000);
+          }
+        }
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  const kbps = Math.max(16, fallbackBitrateKbps || AUDIOBOOK_SPEECH_PROFILE.bitrateKbps);
+  return Math.max(500, Math.round((bytes.byteLength * 8 * 1000) / (kbps * 1000)));
+}
+
+export function createMonoWavBytesFromPcm16(
+  pcmBytes: Uint8Array,
+  sampleRate: number,
+  channels = 1,
+): { wavBytes: Uint8Array; sampleRate: number; durationMs: number } {
+  const safeRate = Math.max(8000, Math.round(sampleRate || AUDIOBOOK_SPEECH_PROFILE.sampleRate));
+  const safeChannels = Math.max(1, Math.round(channels || 1));
+
+  let monoPcm: Uint8Array;
+  if (safeChannels === 1) {
+    const aligned = pcmBytes.byteLength & ~1;
+    monoPcm = pcmBytes.subarray(0, aligned);
+  } else {
+    const frameBytes = safeChannels * 2;
+    const frameCount = Math.floor(pcmBytes.byteLength / frameBytes);
+    monoPcm = new Uint8Array(frameCount * 2);
+    const srcView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, frameCount * frameBytes);
+    const dstView = new DataView(monoPcm.buffer);
+    for (let frame = 0; frame < frameCount; frame += 1) {
+      let sum = 0;
+      for (let ch = 0; ch < safeChannels; ch += 1) {
+        sum += srcView.getInt16(frame * frameBytes + ch * 2, true);
+      }
+      const avg = Math.max(-32768, Math.min(32767, Math.round(sum / safeChannels)));
+      dstView.setInt16(frame * 2, avg, true);
+    }
+  }
+
+  const dataLen = monoPcm.byteLength;
+  const wavBytes = new Uint8Array(44 + dataLen);
+  const view = new DataView(wavBytes.buffer);
+
+  // RIFF header
+  wavBytes.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
+  view.setUint32(4, 36 + dataLen, true);
+  wavBytes.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
+  // fmt chunk
+  wavBytes.set([0x66, 0x6d, 0x74, 0x20], 12); // "fmt "
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format = 1
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, safeRate, true);
+  view.setUint32(28, safeRate * 2, true); // byte rate = sampleRate * 1 * 2
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  // data chunk
+  wavBytes.set([0x64, 0x61, 0x74, 0x61], 36); // "data"
+  view.setUint32(40, dataLen, true);
+  wavBytes.set(monoPcm, 44);
+
+  const sampleCount = dataLen / 2;
+  const durationMs = Math.max(0, Math.round((sampleCount * 1000) / safeRate));
+  return { wavBytes, sampleRate: safeRate, durationMs };
+}
+
+export function normalizeWavBytesToCompactMono(
+  bytes: Uint8Array,
+  mimeType = 'audio/wav',
+): {
+  isPcmWav: boolean;
+  isWavContainer: boolean;
+  wavBytes: Uint8Array;
+  sampleRate: number;
+  channels: number;
+  durationMs: number;
+} {
+  const mimeInfo = parseAudioMimeParams(mimeType);
+  const isRiffWav =
+    bytes.byteLength >= 44 &&
+    readAscii(bytes, 0, 4) === 'RIFF' &&
+    readAscii(bytes, 8, 4) === 'WAVE';
+  if (mimeInfo.isRawL16 || (!isRiffWav && /audio\/wav/i.test(mimeType))) {
+    const normalized = createMonoWavBytesFromPcm16(bytes, mimeInfo.sampleRate, mimeInfo.channels);
+    return { isPcmWav: true, isWavContainer: true, channels: 1, ...normalized };
+  }
+
+  if (!isRiffWav) {
+    const isOgg =
+      (bytes.byteLength >= 4 && readAscii(bytes, 0, 4) === 'OggS') ||
+      /audio\/(ogg|opus)/i.test(mimeType);
+    const isMp4 =
+      (bytes.byteLength >= 8 && readAscii(bytes, 4, 4) === 'ftyp') ||
+      /audio\/(mp4|m4a|aac)/i.test(mimeType);
+    const durationMs = isOgg
+      ? readOggOpusDurationMs(bytes, AUDIOBOOK_SPEECH_PROFILE.bitrateKbps)
+      : isMp4
+        ? readMp4DurationMs(bytes, 48)
+        : 0;
+    return {
+      isPcmWav: false,
+      isWavContainer: false,
+      wavBytes: bytes,
+      sampleRate: mimeInfo.sampleRate,
+      channels: mimeInfo.channels,
+      durationMs,
+    };
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 12;
+  let audioFormat = 1;
+  let channels = 1;
+  let sampleRate = mimeInfo.sampleRate;
+  let bitsPerSample = 16;
+  let dataOffset = 44;
+  let dataLength = Math.max(0, bytes.byteLength - 44);
+  let foundData = false;
+
+  while (pos + 8 <= bytes.byteLength) {
+    const chunkId = readAscii(bytes, pos, 4);
+    const chunkSize = view.getUint32(pos + 4, true);
+    if (chunkId === 'fmt ' && chunkSize >= 16 && pos + 8 + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(pos + 8, true);
+      channels = Math.max(1, view.getUint16(pos + 10, true));
+      sampleRate = Math.max(8000, view.getUint32(pos + 12, true));
+      bitsPerSample = view.getUint16(pos + 22, true);
+    } else if (chunkId === 'data') {
+      dataOffset = pos + 8;
+      dataLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - dataOffset));
+      foundData = true;
+      break;
+    }
+    const paddedSize = chunkSize + (chunkSize % 2);
+    const nextPos = pos + 8 + paddedSize;
+    if (!Number.isFinite(nextPos) || nextPos <= pos) {
+      break;
+    }
+    pos = nextPos;
+  }
+
+  if (audioFormat !== 1 || bitsPerSample !== 16 || !foundData) {
+    return {
+      isPcmWav: false,
+      isWavContainer: true,
+      wavBytes: bytes,
+      sampleRate,
+      channels,
+      durationMs: 0,
+    };
+  }
+
+  if (
+    channels === 1 &&
+    dataOffset === 44 &&
+    dataLength === bytes.byteLength - 44 &&
+    (dataLength & 1) === 0
+  ) {
+    const durationMs = Math.max(0, Math.round(((dataLength / 2) * 1000) / sampleRate));
+    return {
+      isPcmWav: true,
+      isWavContainer: true,
+      channels: 1,
+      wavBytes: bytes,
+      sampleRate,
+      durationMs,
+    };
+  }
+
+  const pcmSlice = bytes.subarray(dataOffset, dataOffset + dataLength);
+  const normalized = createMonoWavBytesFromPcm16(pcmSlice, sampleRate, channels);
+  return { isPcmWav: true, isWavContainer: true, channels: 1, ...normalized };
+}
+
+class AndroidAudioCompressor implements AudioCompressor {
+  readonly name = 'android-mediacodec-audio';
+
+  private buildPackagedChunk(
+    res: {
+      compressed: boolean;
+      base64?: string;
+      mimeType?: string;
+      extension?: string;
+      durationMs?: number;
+      sampleRate?: number;
+      bitrateKbps?: number;
+      reason?: string;
+    },
+    codec: 'opus' | 'aac',
+    fallbackSampleRate: number,
+    fallbackBitrateKbps: number,
+    fallbackDurationMs: number,
+  ): PackagedAudioChunk {
+    if (!res.compressed || !res.base64) {
+      throw new Error(res.reason || `Android MediaCodec không trả về dữ liệu ${codec.toUpperCase()}.`);
+    }
+    const expectedExt = codec === 'opus' ? 'ogg' : 'm4a';
+    if ((res.extension || '').toLowerCase() !== expectedExt) {
+      throw new Error(`Định dạng đầu ra ${codec.toUpperCase()} không hợp lệ: ${res.extension || 'không xác định'}.`);
+    }
+    const bytes = base64ToUint8Array(res.base64);
+    if (codec === 'opus') {
+      if (bytes.byteLength < 28 || readAscii(bytes, 0, 4) !== 'OggS') {
+        throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp Ogg Opus hợp lệ.');
+      }
+    } else if (bytes.byteLength < 16 || readAscii(bytes, 4, 4) !== 'ftyp') {
+      throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp MP4/M4A hợp lệ.');
+    }
+
+    const mimeType = res.mimeType || (codec === 'opus' ? 'audio/ogg' : 'audio/mp4');
+    const sampleRate = res.sampleRate || fallbackSampleRate;
+    const bitrateKbps = res.bitrateKbps || fallbackBitrateKbps;
+    const durationMs = res.durationMs && res.durationMs > 0 ? res.durationMs : fallbackDurationMs;
+
+    return {
+      blob: new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mimeType }),
+      base64: res.base64,
+      mimeType,
+      extension: expectedExt,
+      durationMs,
+      sizeBytes: bytes.byteLength,
+      audioFormat: {
+        container: expectedExt,
+        mimeType,
+        codec: codec === 'opus' ? 'opus' : 'aac-lc',
+        channels: 1,
+        sampleRate,
+        bitrateKbps,
+      },
+    };
+  }
+
+  async compress(input: {
+    wavBytes: Uint8Array;
+    sampleRate: number;
+    durationMs: number;
+    targetBitrateKbps: number;
+    targetCodec?: 'opus' | 'aac';
+    fallbackBitrateKbps?: number;
+    signal?: AbortSignal;
+  }): Promise<PackagedAudioChunk | null> {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+      return null;
+    }
+    if (input.signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+
+    const wavBase64 = uint8ArrayToBase64(input.wavBytes);
+    const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
+
+    if (preferOpus) {
+      const opusRequestId = `opus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const onOpusAbort = () => {
+        void EbookFolderPicker.cancelAudioCompression({ requestId: opusRequestId }).catch((error) => {
+          log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén Opus:', error);
+        });
+      };
+      input.signal?.addEventListener('abort', onOpusAbort, { once: true });
+      try {
+        const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToOpus({
+          requestId: opusRequestId,
+          base64: wavBase64,
+          mimeType: 'audio/wav',
+          sampleRate: input.sampleRate,
+          channels: 1,
+          bitrateKbps: input.targetBitrateKbps,
+        }), input.signal);
+        if (input.signal?.aborted) {
+          throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+        }
+        return this.buildPackagedChunk(
+          res,
+          'opus',
+          input.sampleRate,
+          input.targetBitrateKbps,
+          input.durationMs,
+        );
+      } catch (opusError) {
+        if (input.signal?.aborted || (opusError instanceof Error && opusError.name === 'AbortError')) {
+          throw opusError;
+        }
+        log.warn('[AudioPackager] Opus không khả dụng hoặc nén lỗi, chuyển sang AAC-LC dự phòng:', opusError);
+      } finally {
+        input.signal?.removeEventListener('abort', onOpusAbort);
+      }
+    }
+
+    if (input.signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+
+    const aacBitrateKbps = preferOpus
+      ? (input.fallbackBitrateKbps ?? Math.min(64, Math.max(32, Math.round(input.targetBitrateKbps * 1.5))))
+      : input.targetBitrateKbps;
+    const aacRequestId = `aac-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const onAacAbort = () => {
+      void EbookFolderPicker.cancelAudioCompression({ requestId: aacRequestId }).catch((error) => {
+        log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén AAC:', error);
+      });
+    };
+    input.signal?.addEventListener('abort', onAacAbort, { once: true });
+    try {
+      const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToM4a({
+        requestId: aacRequestId,
+        base64: wavBase64,
+        mimeType: 'audio/wav',
+        sampleRate: input.sampleRate,
+        channels: 1,
+        bitrateKbps: aacBitrateKbps,
+      }), input.signal);
+      if (input.signal?.aborted) {
+        throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+      }
+      return this.buildPackagedChunk(
+        res,
+        'aac',
+        input.sampleRate,
+        aacBitrateKbps,
+        input.durationMs,
+      );
+    } finally {
+      input.signal?.removeEventListener('abort', onAacAbort);
+    }
+  }
+}
+
+function extensionFromMimeType(mimeType: string): string {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
+  if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'm4a';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  return 'wav';
+}
+
+const packagedBlobCache = new WeakMap<Blob, Map<string, PackagedAudioChunk>>();
+
+export class AudioPackager {
+  constructor(
+    private readonly compressor: AudioCompressor | null = new AndroidAudioCompressor(),
+  ) {}
+
+  async packageBlob(
+    sourceBlob: Blob,
+    options?: {
+      targetBitrateKbps?: number;
+      targetCodec?: 'opus' | 'aac';
+      fallbackBitrateKbps?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<PackagedAudioChunk> {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+    const targetCodec = options?.targetCodec ?? 'opus';
+    const bitrateKbps = options?.targetBitrateKbps ?? AUDIOBOOK_SPEECH_PROFILE.bitrateKbps;
+    const cacheKey = `${targetCodec}:${bitrateKbps}`;
+    const isDefaultOrNoCompressor =
+      !this.compressor ||
+      this.compressor.name === 'android-mediacodec-audio' ||
+      this.compressor.name === 'android-mediacodec-aac';
+    if (isDefaultOrNoCompressor) {
+      const cachedPackaged = packagedBlobCache.get(sourceBlob)?.get(cacheKey);
+      if (cachedPackaged) {
+        return cachedPackaged;
+      }
+    }
+    const isAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    const rawBuffer = await sourceBlob.arrayBuffer();
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+    const rawBytes = new Uint8Array(rawBuffer);
+    const normalized = normalizeWavBytesToCompactMono(rawBytes, sourceBlob.type || 'audio/wav');
+    if (normalized.isPcmWav && normalized.durationMs <= 0) {
+      throw new Error('Dữ liệu PCM không chứa mẫu audio hợp lệ.');
+    }
+
+    const shouldTryCompressor =
+      isAndroid ||
+      Boolean(
+        this.compressor &&
+        this.compressor.name !== 'android-mediacodec-audio' &&
+        this.compressor.name !== 'android-mediacodec-aac',
+      );
+    let fallbackReason: string | undefined;
+    if (normalized.isPcmWav && shouldTryCompressor) {
+      try {
+        if (!this.compressor) {
+          throw new Error('Thiếu bộ nén MediaCodec trên Android.');
+        }
+        const compressed = await this.compressor.compress({
+          wavBytes: normalized.wavBytes,
+          sampleRate: normalized.sampleRate,
+          durationMs: normalized.durationMs,
+          targetBitrateKbps: bitrateKbps,
+          targetCodec,
+          fallbackBitrateKbps: options?.fallbackBitrateKbps,
+          signal: options?.signal,
+        });
+        if (compressed) {
+          const cacheMap = packagedBlobCache.get(compressed.blob) || new Map<string, PackagedAudioChunk>();
+          cacheMap.set(cacheKey, compressed);
+          packagedBlobCache.set(compressed.blob, cacheMap);
+          return compressed;
+        }
+        throw new Error('Bộ nén âm thanh không trả về dữ liệu đầu ra.');
+      } catch (error) {
+        if (options?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+          throw error;
+        }
+        fallbackReason = error instanceof Error ? error.message : String(error);
+        if (isAndroid) {
+          log.error('[AudioPackager] Nén Opus/AAC thất bại; dùng WAV dự phòng:', error);
+        }
+      }
+    }
+
+    const sourceExt = extensionFromMimeType(sourceBlob.type);
+    if (isAndroid && !normalized.isPcmWav && !normalized.isWavContainer && sourceExt !== 'm4a' && sourceExt !== 'ogg') {
+      throw new Error(
+        'Định dạng audio hiện tại không phải PCM/WAV, OGG hoặc M4A; không thể tạo tệp dự phòng an toàn.',
+      );
+    }
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+
+    if (normalized.isPcmWav) {
+      const wavBase64 = uint8ArrayToBase64(normalized.wavBytes);
+      const effectiveBitrateKbps = Math.round((normalized.sampleRate * 16) / 1000);
+      return {
+        blob: new Blob(
+          [normalized.wavBytes.buffer.slice(normalized.wavBytes.byteOffset, normalized.wavBytes.byteOffset + normalized.wavBytes.byteLength) as ArrayBuffer],
+          { type: 'audio/wav' },
+        ),
+        base64: wavBase64,
+        mimeType: 'audio/wav',
+        extension: 'wav',
+        durationMs: normalized.durationMs,
+        sizeBytes: normalized.wavBytes.byteLength,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        audioFormat: {
+          container: 'wav',
+          mimeType: 'audio/wav',
+          codec: normalized.isPcmWav ? 'pcm-s16le' : 'source',
+          channels: normalized.channels,
+          sampleRate: normalized.sampleRate,
+          bitrateKbps: effectiveBitrateKbps,
+        },
+      };
+    }
+
+    const extension = sourceExt;
+    const mimeType = sourceBlob.type || (extension === 'ogg' ? 'audio/ogg' : 'audio/wav');
+    const base64 = uint8ArrayToBase64(rawBytes);
+    const effectiveDurationMs =
+      normalized.durationMs > 0
+        ? normalized.durationMs
+        : extension === 'ogg'
+          ? readOggOpusDurationMs(rawBytes, bitrateKbps)
+          : extension === 'm4a'
+            ? readMp4DurationMs(rawBytes, bitrateKbps)
+            : 0;
+    const packagedResult: PackagedAudioChunk = {
+      blob: sourceBlob,
+      base64,
+      mimeType,
+      extension,
+      durationMs: effectiveDurationMs,
+      sizeBytes: rawBytes.byteLength,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      audioFormat: {
+        container: extension,
+        mimeType,
+        codec: extension === 'ogg' ? 'opus' : extension === 'm4a' ? 'aac-lc' : 'source',
+        channels: normalized.channels,
+        sampleRate: normalized.sampleRate,
+        bitrateKbps,
+      },
+    };
+    if (isDefaultOrNoCompressor) {
+      const cacheMap = packagedBlobCache.get(sourceBlob) || new Map<string, PackagedAudioChunk>();
+      cacheMap.set(cacheKey, packagedResult);
+      packagedBlobCache.set(sourceBlob, cacheMap);
+    }
+    return packagedResult;
+  }
+}
+
+export const defaultAudioPackager = new AudioPackager();

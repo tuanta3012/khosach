@@ -1,0 +1,1386 @@
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { getEffectiveGeminiKeys, getGeminiApiBaseUrl, isServerKeyToken } from './geminiService';
+import { chunkReaderText } from './readerTextChunker';
+import {
+  DIALOGUE_MODEL,
+  FALLBACK_TTS_MODEL,
+  ORDERED_TTS_MODELS,
+  PRIMARY_TTS_MODEL,
+  classifyTtsApiError,
+  geminiApiCoordinator,
+  fingerprintKey,
+  type GeminiRequestPriority,
+} from './readerTtsCoordinator';
+import { normalizeForSpeech } from './textSanitizer';
+import { AUDIOBOOK_SPEECH_PROFILE, defaultAudioPackager } from './audioPackager';
+import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
+import { log } from '../utils/logger';
+import {
+  DEFAULT_TTS_VOICE_PRESET,
+  getTtsVoicePreset,
+  TTS_VOICE_PRESETS,
+} from '../config/ttsVoicePresets';
+
+const SETTINGS_STORAGE_KEY = 'khosach_reader_tts_settings_v1';
+const AUDIO_DB_NAME = 'khosach-reader-audio';
+const AUDIO_STORE_NAME = 'audio';
+const AUDIO_CACHE_TTL_MS = 3650 * 24 * 60 * 60 * 1000; // Permanent cache
+
+const ttsCoordinator = geminiApiCoordinator;
+ttsCoordinator.setEventHandler((event, details) => {
+  if (typeof details.requestId === 'string') log.tts(event, details);
+});
+
+export { chunkReaderText };
+
+export type ReaderTtsRegion = 'north' | 'south';
+export type ReaderTtsGender = 'male' | 'female';
+
+export interface ReaderTtsSettings {
+  mode: 'single' | 'dialogue';
+  region: ReaderTtsRegion;
+  presetId: string;
+  presetManuallySelected: boolean;
+  stylePrompt: string;
+  singleVoice: string;
+  characterVoice: string;
+  stylePreset: string;
+  narratorVoice: string;
+  character1Voice: string;
+  character2Voice: string;
+  style: string;
+}
+
+export interface ReaderDialogueSegment {
+  speaker: 'Narrator' | 'Character1' | 'Character2';
+  text: string;
+}
+
+export interface ReaderTtsVoice {
+  id: string;
+  name: string;
+  gender: ReaderTtsGender;
+  tone: string;
+  bestFor: string;
+  description: string;
+}
+
+export interface ReaderTtsGenre {
+  id: string;
+  name: string;
+  shortLabel: string;
+  iconName: string;
+  description: string;
+  style: string;
+  recommendedMaleVoice: string;
+  recommendedFemaleVoice: string;
+}
+
+export const READER_TTS_VOICES: readonly ReaderTtsVoice[] = [
+  // --- Giọng Đọc Truyện Đêm Khuya (Xếp trên cùng) ---
+  {
+    id: 'Enceladus',
+    name: 'Enceladus',
+    gender: 'male',
+    tone: 'Trầm nhẹ, nhiều hơi, thủ thỉ điềm đạm',
+    bestFor: 'Đọc truyện đêm khuya, phát thanh VOV',
+    description: 'Trầm nhẹ, nhiều hơi · Thủ thỉ điềm đạm cho ban đêm',
+  },
+  {
+    id: 'Charon',
+    name: 'Charon',
+    gender: 'male',
+    tone: 'Trầm ấm, điềm đạm, thủ thỉ',
+    bestFor: 'Đọc truyện đêm khuya, hồi ký, tự sự',
+    description: 'Trầm ấm, điềm đạm · Đọc truyện đêm khuya, hồi ký, tự sự',
+  },
+  {
+    id: 'Vindemiatrix',
+    name: 'Vindemiatrix',
+    gender: 'female',
+    tone: 'Dịu êm, trầm ấm, thư thái',
+    bestFor: 'Đọc truyện đêm khuya, phát thanh VOV',
+    description: 'Dịu êm, trầm ấm · Kiểu phát thanh đêm thư thái',
+  },
+  // --- Giọng Nam (Miền Bắc) ---
+  {
+    id: 'Algenib',
+    name: 'Algenib',
+    gender: 'male',
+    tone: 'Trầm khàn, sâu, giàu kịch tính',
+    bestFor: 'Lịch sử, kiếm hiệp, sử thi',
+    description: 'Trầm sâu, nội lực · Lịch sử, kiếm hiệp, sử thi',
+  },
+  {
+    id: 'Puck',
+    name: 'Puck',
+    gender: 'male',
+    tone: 'Tươi tắn, linh hoạt, gần gũi',
+    bestFor: 'Phiêu lưu, đời thường, truyện ngắn',
+    description: 'Tươi tắn, linh hoạt · Phiêu lưu, đời thường, truyện ngắn',
+  },
+  {
+    id: 'Orus',
+    name: 'Orus',
+    gender: 'male',
+    tone: 'Đĩnh đạc, rõ ràng, rành mạch',
+    bestFor: 'Kiến thức, khảo cứu, kinh doanh',
+    description: 'Đĩnh đạc, rõ ràng · Kiến thức, khảo cứu, kinh doanh',
+  },
+  {
+    id: 'Fenrir',
+    name: 'Fenrir',
+    gender: 'male',
+    tone: 'Mạnh mẽ, kịch tính, dứt khoát',
+    bestFor: 'Hành động, trinh thám gay cấn',
+    description: 'Mạnh mẽ, kịch tính · Hành động, trinh thám gay cấn',
+  },
+  // --- Giọng Nữ (Miền Bắc) ---
+  {
+    id: 'Sulafat',
+    name: 'Sulafat',
+    gender: 'female',
+    tone: 'Ấm áp, giàu cảm xúc, truyền cảm',
+    bestFor: 'Tiểu thuyết, tình cảm, tâm lý',
+    description: 'Ấm áp, truyền cảm · Tiểu thuyết, tình cảm, tâm lý',
+  },
+  {
+    id: 'Kore',
+    name: 'Kore',
+    gender: 'female',
+    tone: 'Rõ ràng, mạch lạc, đĩnh đạc',
+    bestFor: 'Kiến thức, kỹ năng, tài liệu khoa học',
+    description: 'Rõ ràng, mạch lạc · Kiến thức, kỹ năng, khoa học',
+  },
+  {
+    id: 'Aoede',
+    name: 'Aoede',
+    gender: 'female',
+    tone: 'Nhẹ nhàng, thanh thoát, sâu lắng',
+    bestFor: 'Hồi ký, du ký, truyện ngắn',
+    description: 'Nhẹ nhàng, thanh thoát · Hồi ký, du ký, truyện ngắn',
+  },
+  {
+    id: 'Zephyr',
+    name: 'Zephyr',
+    gender: 'female',
+    tone: 'Trong trẻo, tươi sáng, linh hoạt',
+    bestFor: 'Thiếu nhi, hài hước, giải trí',
+    description: 'Trong trẻo, tươi sáng · Thiếu nhi, hài hước, giải trí',
+  },
+  {
+    id: 'Achernar',
+    name: 'Achernar',
+    gender: 'female',
+    tone: 'Dịu dàng, ấm áp, truyền cảm',
+    bestFor: 'Tiểu thuyết, văn học, tự sự',
+    description: 'Dịu, ấm · Tiểu thuyết và văn học',
+  },
+  {
+    id: 'Algieba',
+    name: 'Algieba',
+    gender: 'male',
+    tone: 'Trầm, mượt mà, giàu chiều sâu',
+    bestFor: 'Văn học, hồi ký, truyện dài',
+    description: 'Nam trầm, mượt · Văn học và hồi ký',
+  },
+  {
+    id: 'Gacrux',
+    name: 'Gacrux',
+    gender: 'female',
+    tone: 'Chững chạc, rõ ràng, điềm đạm',
+    bestFor: 'Lịch sử, tri thức, hồi ký',
+    description: 'Nữ chững chạc · Lịch sử và tri thức',
+  },
+  {
+    id: 'Rasalgethi',
+    name: 'Rasalgethi',
+    gender: 'male',
+    tone: 'Đĩnh đạc, ổn định, rành mạch',
+    bestFor: 'Lịch sử, kiến thức, thuyết minh',
+    description: 'Đĩnh đạc, rõ chữ · Sách tri thức',
+  },
+  {
+    id: 'Callirrhoe',
+    name: 'Callirrhoe',
+    gender: 'female',
+    tone: 'Tự nhiên, gần gũi, thân thiện',
+    bestFor: 'Kỹ năng sống, kinh doanh',
+    description: 'Nữ tự nhiên, thân thiện · Kỹ năng sống',
+  },
+  {
+    id: 'Achird',
+    name: 'Achird',
+    gender: 'male',
+    tone: 'Thân thiện, ấm áp, gần gũi',
+    bestFor: 'Kỹ năng sống, kinh doanh',
+    description: 'Nam thân thiện, ấm · Kinh doanh',
+  },
+  {
+    id: 'Leda',
+    name: 'Leda',
+    gender: 'female',
+    tone: 'Trẻ trung, tươi sáng, sinh động',
+    bestFor: 'Thiếu nhi, tản văn vui tươi',
+    description: 'Nữ trẻ trung, tươi sáng · Thiếu nhi',
+  },
+  {
+    id: 'Autonoe',
+    name: 'Autonoe',
+    gender: 'female',
+    tone: 'Tươi sáng, biểu cảm, sinh động',
+    bestFor: 'Thiếu nhi, truyện vui',
+    description: 'Nữ sinh động, biểu cảm · Truyện vui',
+  },
+] as const;
+
+export const READER_TTS_GENRES: readonly ReaderTtsGenre[] = [
+  {
+    id: 'night',
+    name: 'Kể chuyện đêm khuya',
+    shortLabel: 'Đêm khuya',
+    iconName: 'Moon',
+    description: 'Trầm ấm, dịu êm, chậm rãi, thủ thỉ, sâu lắng, thư thái ngủ ngon',
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Vindemiatrix',
+  },
+  {
+    id: 'novel',
+    name: 'Tiểu thuyết & Tình cảm',
+    shortLabel: 'Tiểu thuyết',
+    iconName: 'BookOpen',
+    description: 'Truyền cảm, ấm áp, nhịp điệu cảm xúc, uyển chuyển theo mạch truyện',
+    style: 'Phong cách đọc tiểu thuyết truyền cảm, ấm áp, nhịp điệu giàu cảm xúc, nhấn nhá uyển chuyển theo diễn biến tâm lý nhân vật.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Sulafat',
+  },
+  {
+    id: 'detective',
+    name: 'Trinh thám & Kịch tính',
+    shortLabel: 'Trinh thám',
+    iconName: 'Sparkles',
+    description: 'Trầm ổn, hồi hộp, lôi cuốn, nhấn nhá tình tiết gay cấn ly kỳ',
+    style: 'Phong cách đọc truyện trinh thám trầm ổn, hồi hộp, gay cấn, lôi cuốn, nhấn nhá nhịp điệu dồn dập ở các khúc quanh kịch tính.',
+    recommendedMaleVoice: 'Algenib',
+    recommendedFemaleVoice: 'Kore',
+  },
+  {
+    id: 'knowledge',
+    name: 'Kiến thức & Khảo cứu',
+    shortLabel: 'Kiến thức',
+    iconName: 'Sparkles',
+    description: 'Rõ ràng, đĩnh đạc, rành mạch, điềm đạm, dễ tiếp thu kiến thức',
+    style: 'Phong cách đọc sách kiến thức và khảo cứu rõ ràng, đĩnh đạc, phát âm chuẩn xác từng thuật ngữ, nhịp vừa phải, dễ tiếp thu.',
+    recommendedMaleVoice: 'Orus',
+    recommendedFemaleVoice: 'Kore',
+  },
+  {
+    id: 'adventure',
+    name: 'Phiêu lưu & Đời thường',
+    shortLabel: 'Phiêu lưu',
+    iconName: 'Sparkles',
+    description: 'Tươi tắn, linh hoạt, sôi nổi, tự nhiên, sinh động và gần gũi',
+    style: 'Phong cách đọc truyện phiêu lưu và đời thường tươi tắn, linh hoạt, sôi nổi, mang lại cảm giác sinh động và giàu năng lượng.',
+    recommendedMaleVoice: 'Puck',
+    recommendedFemaleVoice: 'Zephyr',
+  },
+  {
+    id: 'natural',
+    name: 'Tự nhiên chuẩn mực',
+    shortLabel: 'Tự nhiên',
+    iconName: 'Sparkles',
+    description: 'Cân bằng, chuẩn thanh điệu tiếng Việt, rõ lời và tròn vành rõ chữ',
+    style: 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.',
+    recommendedMaleVoice: 'Charon',
+    recommendedFemaleVoice: 'Sulafat',
+  },
+] as const;
+
+export const READER_TTS_PRESETS = [
+  {
+    id: 'night-male',
+    name: 'Nam trầm ấm — Phong cách kể chuyện đêm khuya',
+    voice: 'Charon',
+    gender: 'male' as const,
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
+  },
+  {
+    id: 'night-female',
+    name: 'Nữ dịu êm — Phong cách kể chuyện đêm khuya',
+    voice: 'Vindemiatrix',
+    gender: 'female' as const,
+    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
+  },
+] as const;
+
+export const READER_TTS_STYLE_PRESETS = [
+  {
+    id: 'night-vov',
+    label: 'Đêm khuya VOV',
+    detail: 'Miền Bắc truyền cảm',
+    style: 'warm, expressive Northern Vietnamese late-night radio storytelling voice, unhurried pace, gentle emotional depth, intimate and soothing tone, natural pauses between sentences',
+  },
+  {
+    id: 'gentle',
+    label: 'Dịu êm',
+    detail: 'Nhẹ nhàng, thư thái',
+    style: 'gentle, soft Vietnamese narration, calm and soothing delivery, smooth pacing, warm tone, natural pauses',
+  },
+  {
+    id: 'reflective',
+    label: 'Tự sự',
+    detail: 'Thân mật, sâu lắng',
+    style: 'intimate Vietnamese storytelling, reflective and sincere tone, measured pace, subtle emotional expression, natural pauses',
+  },
+  {
+    id: 'dramatic',
+    label: 'Kịch tính',
+    detail: 'Nhấn nhá cao trào',
+    style: 'dramatic Vietnamese storytelling, expressive emotional shifts, clear character intent, dynamic pacing, natural pauses',
+  },
+] as const;
+
+export const READER_TTS_DEFAULT_STYLE = READER_TTS_STYLE_PRESETS[0].style;
+
+const DEFAULT_SETTINGS: ReaderTtsSettings = {
+  mode: 'single',
+  region: 'north',
+  presetId: DEFAULT_TTS_VOICE_PRESET.id,
+  presetManuallySelected: false,
+  stylePrompt: DEFAULT_TTS_VOICE_PRESET.stylePrompt,
+  singleVoice: DEFAULT_TTS_VOICE_PRESET.singleVoice,
+  characterVoice: DEFAULT_TTS_VOICE_PRESET.characterVoices[0],
+  stylePreset: 'night-vov',
+  narratorVoice: DEFAULT_TTS_VOICE_PRESET.narratorVoice,
+  character1Voice: DEFAULT_TTS_VOICE_PRESET.characterVoices[0],
+  character2Voice: DEFAULT_TTS_VOICE_PRESET.characterVoices[1],
+  style: READER_TTS_DEFAULT_STYLE,
+};
+
+interface ApiResponse {
+  ok: boolean;
+  status: number;
+  headers?: Record<string, string>;
+  data: unknown;
+}
+
+interface CachedAudio {
+  key: string;
+  blob: Blob;
+  createdAt: number;
+  bookIds?: string[];
+  compressionAttempted?: boolean;
+  compressionError?: string;
+}
+
+interface ReaderAudioResult {
+  blob: Blob;
+  model: string;
+  cached: boolean;
+}
+
+let audioDatabasePromise: Promise<IDBDatabase> | null = null;
+
+export function loadReaderTtsSettings(): ReaderTtsSettings {
+  try {
+    const stored = JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) || '{}') as Partial<ReaderTtsSettings>;
+    const readVoice = (voice: unknown, fallback: string) =>
+      typeof voice === 'string' && READER_TTS_VOICES.some((option) => option.id === voice)
+        ? voice
+        : fallback;
+    const storedPresetId = TTS_VOICE_PRESETS.some((preset) => preset.id === stored.presetId)
+      ? stored.presetId
+      : '';
+    const voicePreset = getTtsVoicePreset(storedPresetId);
+    const singleVoice = readVoice(stored.singleVoice || stored.narratorVoice, DEFAULT_SETTINGS.singleVoice);
+    const narratorVoice = readVoice(stored.narratorVoice || stored.singleVoice, DEFAULT_SETTINGS.narratorVoice);
+    const character1Voice = readVoice(
+      stored.character1Voice || stored.characterVoice,
+      voicePreset.characterVoices[0],
+    );
+    const character2Voice = readVoice(stored.character2Voice, voicePreset.characterVoices[1]);
+    const characterVoice = character1Voice;
+    const selectedPreset = READER_TTS_STYLE_PRESETS.find((preset) => preset.id === stored.stylePreset) ||
+      READER_TTS_STYLE_PRESETS.find((preset) => preset.style === stored.style) ||
+      READER_TTS_STYLE_PRESETS.find((preset) => {
+        const legacyStyle = (stored.style || '').toLocaleLowerCase();
+        return (preset.id === 'night-vov' && legacyStyle.includes('đêm khuya')) ||
+          (preset.id === 'dramatic' && legacyStyle.includes('trinh thám')) ||
+          (preset.id === 'reflective' &&
+            (legacyStyle.includes('tiểu thuyết') || legacyStyle.includes('phiêu lưu'))) ||
+          (preset.id === 'gentle' &&
+            (legacyStyle.includes('tự nhiên') || legacyStyle.includes('kiến thức')));
+      }) ||
+      READER_TTS_STYLE_PRESETS[0];
+    return {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      mode: stored.mode === 'dialogue' ? 'dialogue' : 'single',
+      region: 'north',
+      presetId: storedPresetId,
+      presetManuallySelected: stored.presetManuallySelected === true,
+      stylePrompt: typeof stored.stylePrompt === 'string' && stored.stylePrompt.trim()
+        ? stored.stylePrompt
+        : voicePreset.stylePrompt,
+      singleVoice,
+      narratorVoice,
+      characterVoice,
+      character1Voice,
+      character2Voice,
+      stylePreset: selectedPreset.id,
+      style: selectedPreset.style,
+    };
+  } catch (error) {
+    log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
+  try {
+    const savedSettings = {
+      mode: settings.mode,
+      singleVoice: settings.singleVoice,
+      narratorVoice: settings.narratorVoice,
+      characterVoice: settings.characterVoice,
+      character1Voice: settings.character1Voice,
+      character2Voice: settings.character2Voice,
+      stylePreset: settings.stylePreset,
+      presetId: settings.presetId,
+      presetManuallySelected: settings.presetManuallySelected,
+      stylePrompt: settings.stylePrompt,
+      region: 'north' as const,
+      style: settings.style,
+    };
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
+  } catch (error) {
+    log.error('[Reader TTS] Không thể lưu cấu hình giọng đọc:', error);
+    throw new Error('Không thể lưu cấu hình AI đọc sách trên thiết bị.');
+  }
+}
+
+export function splitReaderText(text: string): string[] {
+  return chunkReaderText(normalizeForSpeech(text)).map((chunk) => chunk.text);
+}
+
+export async function segmentReaderDialogue(
+  text: string,
+  signal?: AbortSignal,
+  parentRequestId?: string,
+  priority: GeminiRequestPriority = 'playback',
+): Promise<ReaderDialogueSegment[]> {
+  const keys = getEffectiveGeminiKeys();
+  if (!keys.length) {
+    log.tts('dialogue.segment.failure', { reason: 'no-api-keys', model: DIALOGUE_MODEL });
+    throw new Error('Chưa cấu hình Gemini API Key.');
+  }
+  const startedAt = Date.now();
+  const requestId = parentRequestId || createRequestId();
+  log.tts('dialogue.segment.start', {
+    requestId,
+    model: DIALOGUE_MODEL,
+    textCharacters: text.length,
+    totalKeys: keys.length,
+  });
+  const prompt = [
+    'Chia đoạn văn sau thành các lượt dẫn chuyện và lời thoại.',
+    'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker (Narrator, Character 1 hoặc Character 2) và text.',
+    'Giữ nguyên nội dung, thứ tự và ngôn ngữ. Chỉ gán Character cho câu thoại có dấu hiệu lời nói.',
+    'Không thêm lời dẫn, không bỏ sót văn bản.',
+    text,
+  ].join('\n\n');
+
+  try {
+    const { result } = await ttsCoordinator.executeAcrossModels({
+      keys: getEffectiveGeminiKeys,
+      models: [DIALOGUE_MODEL],
+      estimatedTokens: estimateTokens(prompt),
+      signal,
+      requestId,
+      priority,
+      execute: async (key, model, attempt) => {
+        const keyHash = fingerprintKey(key);
+        log.tts('dialogue.segment.attempt', {
+          requestId,
+          attempt,
+          keyHash,
+        });
+        try {
+          const response = await postReaderApi('/api/gemini/tts/segment', {
+            model,
+            prompt,
+            text,
+            generationConfig: { responseMimeType: 'application/json' },
+          }, key, signal);
+          const segments = extractDialogueSegments(response.data);
+          if (!segments.length) throw new Error('Gemini không trả về các lượt thoại.');
+          log.tts('dialogue.segment.success', {
+            requestId,
+            keyHash,
+            segmentCount: segments.length,
+            durationMs: Date.now() - startedAt,
+          });
+          return segments;
+        } catch (error) {
+          if (!signal?.aborted) {
+            log.tts('dialogue.segment.failure', {
+              requestId,
+              keyHash,
+              attempt,
+              status: (error as { status?: number }).status,
+              quotaKind: (error as { quotaKind?: string }).quotaKind,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          throw error;
+        }
+      },
+    });
+    return result;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw asReaderError(error, 'Không thể phân vai lời thoại bằng Gemini.');
+  }
+}
+
+export async function generateReaderTtsAudio(
+  rawText: string,
+  settings: ReaderTtsSettings,
+  signal?: AbortSignal,
+  options: {
+    priority?: GeminiRequestPriority;
+    bookId?: string;
+    onModelSelected?: (model: string) => void;
+  } = {},
+): Promise<ReaderAudioResult> {
+  const priority = options.priority || 'playback';
+  const text = normalizeForSpeech(rawText);
+  const requestId = createRequestId();
+  log.tts('audio.request.start', {
+    requestId,
+    textCharacters: text.length,
+    mode: settings.mode,
+    narratorVoice: settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice,
+    characterVoices: settings.mode === 'dialogue'
+      ? [settings.character1Voice, settings.character2Voice]
+      : undefined,
+  });
+  if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  const segments = settings.mode === 'dialogue'
+    ? await segmentReaderDialogue(text, signal, requestId, priority)
+    : [{ speaker: 'Narrator' as const, text }];
+  return generateAudioForSegments(
+    segments,
+    settings,
+    text,
+    signal,
+    true,
+    requestId,
+    priority,
+    options.bookId,
+    options.onModelSelected,
+  );
+}
+
+export async function synthesizeReaderAudio(
+  segments: ReaderDialogueSegment[],
+  settings: ReaderTtsSettings,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const text = segments.map((segment) => segment.text).join('\n');
+  return (await generateAudioForSegments(segments, settings, text, signal, true, createRequestId())).blob;
+}
+
+export function resolveReaderTtsDialogue(
+  segments: ReaderDialogueSegment[],
+  settings: ReaderTtsSettings,
+  fallbackText = '',
+): { segments: ReaderDialogueSegment[]; settings: ReaderTtsSettings } {
+  const validSegments = segments.filter((segment) => segment.text.trim());
+  if (settings.mode !== 'dialogue') {
+    return {
+      segments: validSegments.length ? validSegments : [{ speaker: 'Narrator', text: fallbackText }],
+      settings,
+    };
+  }
+
+  const speakers = Array.from(new Set(validSegments.map((segment) => segment.speaker)));
+  const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
+    if (speaker === 'Character1') return settings.character1Voice;
+    if (speaker === 'Character2') return settings.character2Voice;
+    return settings.narratorVoice;
+  };
+  const distinctVoices = new Set(speakers.map(voiceFor));
+  if (speakers.length >= 2 && speakers.length <= 10 && distinctVoices.size >= 2 && distinctVoices.size <= 10) {
+    return { segments: validSegments, settings };
+  }
+
+  return {
+    segments: validSegments.length ? validSegments : [{ speaker: 'Narrator', text: fallbackText }],
+    settings: { ...settings, mode: 'single', singleVoice: settings.narratorVoice },
+  };
+}
+
+async function generateAudioForSegments(
+  segments: ReaderDialogueSegment[],
+  settings: ReaderTtsSettings,
+  sourceText: string,
+  signal?: AbortSignal,
+  checkCache = true,
+  requestId = createRequestId(),
+  priority: GeminiRequestPriority = 'playback',
+  bookId?: string,
+  onModelSelected?: (model: string) => void,
+): Promise<ReaderAudioResult> {
+  const resolvedDialogue = resolveReaderTtsDialogue(segments, settings, sourceText);
+  segments = resolvedDialogue.segments;
+  settings = resolvedDialogue.settings;
+  const text = sourceText.trim();
+  if (!text) throw new Error('Không có nội dung văn bản để đọc.');
+  const startedAt = Date.now();
+  const models: string[] = [...ORDERED_TTS_MODELS];
+  const cacheKeys = await Promise.all(models.map((model) => createReaderTtsAudioCacheKey(text, settings, model)));
+  const keys = getEffectiveGeminiKeys();
+  if (checkCache) {
+    for (let index = 0; index < models.length; index += 1) {
+      if (
+        index > 0 &&
+        keys.length > 0 &&
+        !models.slice(0, index).every((prevModel) => keys.every((key) => ttsCoordinator.isChannelRpdBlocked(key, prevModel)))
+      ) {
+        continue;
+      }
+      const cached = await readCachedAudio(cacheKeys[index], requestId, models[index], signal, bookId);
+      log.tts('audio.cache.lookup', {
+        requestId,
+        model: models[index],
+        cacheKeyPrefix: cacheKeys[index].slice(0, 10),
+        hit: Boolean(cached),
+      });
+      if (cached) {
+        log.tts('audio.request.cache-hit', {
+          requestId,
+          model: models[index],
+          audioBytes: cached.size,
+          durationMs: Date.now() - startedAt,
+        });
+        onModelSelected?.(models[index]);
+        return { blob: cached, model: models[index], cached: true };
+      }
+    }
+  }
+  if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+
+  if (!keys.length) {
+    log.tts('audio.request.failure', {
+      requestId,
+      reason: 'no-api-keys',
+      durationMs: Date.now() - startedAt,
+    });
+    throw new Error('Chưa cấu hình Gemini API Key.');
+  }
+  log.tts('audio.request.dispatch', {
+    requestId,
+    textCharacters: text.length,
+    segmentCount: segments.length,
+    totalKeys: keys.length,
+    mode: settings.mode,
+  });
+  const payload = buildTtsPayload(segments, settings);
+  const effectiveStyle = buildEffectiveTtsStyle(settings);
+  const estimatedTokens = estimateTokens(text, effectiveStyle, segments.length);
+
+  try {
+    const { result: rawResult, model } = await ttsCoordinator.executeAcrossModels({
+      keys: getEffectiveGeminiKeys,
+      models,
+      estimatedTokens,
+      signal,
+      requestId,
+      priority,
+      onKeySelected: (_key, selectedModel) => {
+        onModelSelected?.(selectedModel);
+      },
+      execute: async (key, selectedModel, attempt, state) => {
+        const keyHash = fingerprintKey(key);
+        const apiStartedAt = Date.now();
+        const currentKeys = getEffectiveGeminiKeys();
+        const poolAvailability = ttsCoordinator.getKeyPoolAvailability(currentKeys, selectedModel, estimatedTokens);
+        log.tts('api.request.start', {
+          requestId,
+          model: selectedModel,
+          transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
+          keyHash,
+          totalKeys: poolAvailability.totalKeys,
+          availableKeysCount: poolAvailability.eligibleKeysCount,
+          activeConcurrency: ttsCoordinator.getActiveRequestCount(selectedModel),
+          rpdBlockedUntil: state.rpdBlockedUntil || null,
+          attempt,
+          textCharacters: text.length,
+          estimatedTokens,
+          rpmUsed: state.events.length,
+          tpmUsed: state.events.reduce((total, event) => total + event.tokens, 0),
+          inFlight: state.inFlight,
+          lastUsedAt: state.lastUsedAt,
+        });
+        try {
+          const response = await postReaderApi('/api/gemini/tts', {
+            model: selectedModel,
+            content: payload.content,
+            speechConfig: payload.speechConfig,
+          }, key, signal);
+          const audio = responseToAudioBlob(response.data);
+          log.tts('api.request.success', {
+            requestId,
+            model: selectedModel,
+            keyHash,
+            status: response.status,
+            audioBytes: audio.size,
+            audioMimeType: audio.type,
+            durationMs: Date.now() - apiStartedAt,
+          });
+          return { blob: audio, status: response.status };
+        } catch (error) {
+          if (signal?.aborted || (error as Error)?.name === 'AbortError') {
+            log.tts('api.request.aborted', {
+              requestId,
+              model: selectedModel,
+              keyHash,
+              durationMs: Date.now() - apiStartedAt,
+            });
+            throw error;
+          }
+          log.tts('api.request.failure', {
+            requestId,
+            model: selectedModel,
+            keyHash,
+            status: (error as { status?: number }).status,
+            retryAfterMs: (error as { retryAfterMs?: number }).retryAfterMs,
+            quotaKind: (error as { quotaKind?: string }).quotaKind,
+            durationMs: Date.now() - apiStartedAt,
+            message: error instanceof Error ? error.message : String(error),
+          });
+          throw error;
+        }
+      },
+    });
+    if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+    const cacheResult = await compressAudioCacheBlob(rawResult.blob, requestId, model, signal);
+    const modelIndex = models.indexOf(model);
+    if (modelIndex >= 0) {
+      void writeCachedAudio(cacheKeys[modelIndex], cacheResult.blob, Date.now(), {
+        compressionAttempted: cacheResult.compressionAttempted,
+        compressionError: cacheResult.compressionError,
+      }, bookId).then((saved) => {
+        if (!saved) return;
+        log.tts('audio.cache.write', {
+          requestId,
+          model,
+          cacheKeyPrefix: cacheKeys[modelIndex].slice(0, 10),
+          audioBytes: cacheResult.blob.size,
+          audioMimeType: cacheResult.blob.type,
+          ...(cacheResult.compressionError ? { compressionError: cacheResult.compressionError } : {}),
+        });
+      });
+    }
+    return { blob: cacheResult.blob, model, cached: false };
+  } catch (error) {
+    if (!signal?.aborted) {
+      log.tts('audio.request.failure', {
+        requestId,
+        durationMs: Date.now() - startedAt,
+        message: error instanceof Error ? error.message : 'unknown-error',
+      });
+    }
+    throw asReaderError(error, 'Không thể tạo âm thanh đọc sách.');
+  }
+}
+
+export function buildEffectiveTtsStyle(settings: ReaderTtsSettings, voiceId?: string): string {
+  const targetVoiceId = voiceId || (settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice);
+  const voice = READER_TTS_VOICES.find((item) => item.id === targetVoiceId);
+  const toneDesc = voice ? `${voice.tone}, phù hợp thể loại ${voice.bestFor}` : 'truyền cảm, ấm áp';
+  const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
+  return `${stylePrompt} Âm sắc ${toneDesc}, phát âm tròn vành rõ chữ, giữ thanh điệu chuẩn xác.`;
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function buildTtsPayload(
+  segments: ReaderDialogueSegment[],
+  settings: ReaderTtsSettings,
+): { content: Array<Record<string, unknown>>; speechConfig: Array<Record<string, string>> | Record<string, unknown> } {
+  const resolvedDialogue = resolveReaderTtsDialogue(segments, settings);
+  segments = resolvedDialogue.segments;
+  settings = resolvedDialogue.settings;
+  const multiSpeaker = settings.mode === 'dialogue';
+  const speakers = Array.from(new Set(segments.map((segment) => segment.speaker)));
+  const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
+    if (speaker === 'Character1') return settings.character1Voice;
+    if (speaker === 'Character2') return settings.character2Voice;
+    return settings.narratorVoice;
+  };
+  const toApiSpeaker = (speaker: ReaderDialogueSegment['speaker']) =>
+    speaker === 'Character1' ? 'Character 1' : speaker === 'Character2' ? 'Character 2' : 'Narrator';
+  const content = segments.map((segment) => {
+    const speakerVoice = multiSpeaker ? voiceFor(segment.speaker) : settings.singleVoice;
+    const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice);
+    return {
+      type: 'text',
+      text: segment.text,
+      annotations: [{
+        type: 'speech_metadata',
+        style: effectiveStyle,
+        ...(multiSpeaker ? { speaker: toApiSpeaker(segment.speaker) } : {}),
+      }],
+    };
+  });
+  const speechConfig = multiSpeaker
+    ? {
+        speakers: speakers.map((speaker) => ({
+          speaker: toApiSpeaker(speaker),
+          voice: voiceFor(speaker),
+        })),
+      }
+    : [{ voice: settings.singleVoice }];
+  return { content, speechConfig };
+}
+
+function extractDialogueSegments(data: unknown): ReaderDialogueSegment[] {
+  const response = data as {
+    segments?: unknown;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const candidateText = response?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('');
+  const raw = response?.segments ?? (candidateText ? parseJson(candidateText)?.segments : undefined);
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const value = item as { speaker?: unknown; text?: unknown };
+    if (typeof value.text !== 'string' || !value.text.trim()) return [];
+    const speaker = value.speaker === 'Character1' || value.speaker === 'Character 1'
+      ? 'Character1'
+      : value.speaker === 'Character2' || value.speaker === 'Character 2'
+        ? 'Character2'
+        : 'Narrator';
+    return [{ speaker, text: value.text.trim() }];
+  });
+}
+
+function responseToAudioBlob(data: unknown): Blob {
+  const response = data as {
+    audioData?: unknown;
+    audioMimeType?: unknown;
+    output_audio?: { data?: unknown; mime_type?: unknown };
+    outputs?: Array<{ type?: string; data?: unknown; mime_type?: unknown }>;
+    candidates?: Array<{ content?: { parts?: Array<Record<string, unknown>> } }>;
+    steps?: Array<{ content?: Array<{ type?: string; data?: unknown; mime_type?: unknown }> }>;
+  };
+  if (typeof response?.audioData === 'string') {
+    return base64ToBlob(response.audioData, typeof response.audioMimeType === 'string'
+      ? response.audioMimeType
+      : 'audio/wav');
+  }
+  const parts = response?.candidates?.[0]?.content?.parts || [];
+  const inlineData = parts.map((part) => part.inlineData || part.inline_data)
+    .find((item) => item && typeof item === 'object') as { data?: unknown; mimeType?: unknown; mime_type?: unknown } | undefined;
+  if (typeof inlineData?.data === 'string') {
+    return base64ToBlob(inlineData.data, String(inlineData.mimeType || inlineData.mime_type || 'audio/wav'));
+  }
+  const outputAudio = response?.outputs
+    ?.find((item) => item?.type === 'audio' && typeof item.data === 'string');
+  const stepAudio = response?.steps
+    ?.flatMap((step) => step.content || [])
+    .find((item) => item.type === 'audio' && typeof item.data === 'string');
+  const audioData = response?.output_audio?.data || outputAudio?.data || stepAudio?.data;
+  const audioMimeType = response?.output_audio?.mime_type || outputAudio?.mime_type || stepAudio?.mime_type || 'audio/wav';
+  if (typeof audioData === 'string') {
+    return base64ToBlob(audioData, String(audioMimeType));
+  }
+  throw new Error('Gemini TTS không trả về dữ liệu âm thanh.');
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return new Blob([bytes], { type: mimeType });
+}
+
+function resolveServerKeySlot(key: string): number {
+  const match = key.match(/^__SERVER_KEY_(\d+)__$/);
+  const parsed = match ? Number(match[1]) : 0;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+async function postReaderApi(
+  path: string,
+  body: Record<string, unknown>,
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<ApiResponse> {
+  if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  const serverKey = isServerKeyToken(apiKey);
+  const apiBase = getGeminiApiBaseUrl();
+  const isSegmentPath = path.endsWith('/segment');
+  const requestTimeoutMs = isSegmentPath ? 120_000 : 240_000;
+  beginNetworkTransfer();
+  recordNetworkActivity();
+  try {
+    if (Capacitor.isNativePlatform() && (!serverKey && !apiBase)) {
+      const url = isSegmentPath
+        ? `https://generativelanguage.googleapis.com/v1beta/models/${String(body.model)}:generateContent`
+        : 'https://generativelanguage.googleapis.com/v1beta/interactions';
+      const response = await awaitWithAbortSignal(CapacitorHttp.post({
+        url,
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        data: isSegmentPath
+          ? { contents: [{ parts: [{ text: String(body.prompt) }] }], generationConfig: body.generationConfig }
+          : {
+              model: body.model,
+              input: [{ type: 'user_input', content: body.content }],
+              response_format: { type: 'audio' },
+              generation_config: { speech_config: body.speechConfig },
+            },
+        connectTimeout: 20_000,
+        readTimeout: requestTimeoutMs,
+      }), signal);
+      if (response.status > 0) recordNetworkActivity();
+      if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+      const responseData = typeof response.data === 'string' ? parseJson(response.data) || response.data : response.data;
+      if (response.status < 200 || response.status >= 300) {
+        throw classifyTtsApiError(response.status, responseData, response.headers as Record<string, string> | undefined);
+      }
+      return { ok: true, status: response.status, headers: response.headers as Record<string, string>, data: responseData };
+    }
+
+    if (Capacitor.isNativePlatform()) {
+      if (!apiBase) {
+        throw new Error('Không thể dùng Gemini Key máy chủ trên Android khi chưa cấu hình VITE_API_BASE_URL.');
+      }
+      const requestBody = { ...body };
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (serverKey) requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
+      else if (apiKey.trim()) headers['x-gemini-api-key'] = apiKey.trim();
+      const response = await awaitWithAbortSignal(CapacitorHttp.post({
+        url: `${apiBase}${path}`,
+        headers,
+        data: requestBody,
+        connectTimeout: 20_000,
+        readTimeout: requestTimeoutMs,
+      }), signal);
+      if (response.status > 0) recordNetworkActivity();
+      if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+      const data = typeof response.data === 'string' ? parseJson(response.data) || response.data : response.data;
+      if (response.status < 200 || response.status >= 300) {
+        throw classifyTtsApiError(response.status, data, response.headers as Record<string, string> | undefined);
+      }
+      return { ok: true, status: response.status, headers: response.headers as Record<string, string>, data };
+    }
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), requestTimeoutMs);
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const requestBody = { ...body };
+    if (serverKey) {
+      requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
+    } else if (apiKey.trim()) {
+      headers['x-gemini-api-key'] = apiKey.trim();
+    }
+    try {
+      const response = await fetch(`${apiBase}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+      if (response.status > 0) recordNetworkActivity();
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw classifyTtsApiError(response.status, data, Object.fromEntries(response.headers.entries()));
+      }
+      return { ok: true, status: response.status, headers: Object.fromEntries(response.headers.entries()), data };
+    } catch (error) {
+      if (signal?.aborted || controller.signal.aborted) {
+        throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
+    }
+  } finally {
+    endNetworkTransfer();
+  }
+}
+
+function estimateTokens(text: string, style = '', segmentCount = 1): number {
+  const normalizedSegments = Math.max(1, segmentCount);
+  const textTokens = Math.ceil(text.length / 2.7);
+  const styleTokens = Math.ceil(style.length / 3);
+  const segmentOverhead = (normalizedSegments - 1) * 15;
+  return textTokens + styleTokens + segmentOverhead + 350;
+}
+
+export function estimateReaderTtsTokens(text: string, settings: ReaderTtsSettings): number {
+  const normalizedText = normalizeForSpeech(text);
+  return estimateTokens(normalizedText, buildEffectiveTtsStyle(settings));
+}
+
+export async function createReaderTtsAudioCacheKey(
+  text: string,
+  settings: ReaderTtsSettings,
+  model: string,
+): Promise<string> {
+  const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
+  const stylePromptHash = await hashText(stylePrompt);
+  const source = JSON.stringify({
+    text: text.replace(/\s+/g, ' ').trim(),
+    presetId: settings.presetId || DEFAULT_TTS_VOICE_PRESET.id,
+    voiceName: settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice,
+    voiceNames: {
+      narrator: settings.narratorVoice,
+      character1: settings.character1Voice,
+      character2: settings.character2Voice,
+    },
+    mode: settings.mode,
+    region: settings.region,
+    singleVoice: settings.singleVoice,
+    narratorVoice: settings.narratorVoice,
+    character1Voice: settings.character1Voice,
+    character2Voice: settings.character2Voice,
+    stylePromptHash,
+    model,
+  });
+  return hashText(source);
+}
+
+async function hashText(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+  }
+  const laneReleasePromise = promise.then(() => undefined, () => undefined);
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      cleanup();
+      const error = new Error('Đã hủy yêu cầu đọc sách.');
+      error.name = 'AbortError';
+      (error as Error & { laneReleasePromise: Promise<void> }).laneReleasePromise = laneReleasePromise;
+      reject(error);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+async function readCachedAudio(
+  key: string,
+  requestId: string,
+  model: string,
+  signal?: AbortSignal,
+  bookId?: string,
+): Promise<Blob | null> {
+  if (signal?.aborted) {
+    throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  }
+  try {
+    const database = await awaitWithAbortSignal(getAudioDatabase(), signal);
+    if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+    return await new Promise((resolve, reject) => {
+      const request = database.transaction(AUDIO_STORE_NAME, 'readonly')
+        .objectStore(AUDIO_STORE_NAME).get(key);
+      request.onsuccess = () => {
+        if (signal?.aborted) {
+          reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+          return;
+        }
+        const record = request.result as CachedAudio | undefined;
+        if (!record) {
+          resolve(null);
+          return;
+        }
+        if (!Number.isFinite(record.createdAt) || record.createdAt <= Date.now() - AUDIO_CACHE_TTL_MS) {
+          const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
+          transaction.objectStore(AUDIO_STORE_NAME).delete(key);
+          transaction.oncomplete = () => resolve(null);
+          transaction.onerror = () => reject(transaction.error || new Error('Không xóa được cache âm thanh hết hạn.'));
+          transaction.onabort = () => reject(transaction.error || new Error('Không xóa được cache âm thanh hết hạn.'));
+          return;
+        }
+        if (!record.blob) {
+          resolve(null);
+          return;
+        }
+        void (async () => {
+          if (bookId) await addCachedAudioBookOwner(database, key, bookId);
+          if (record.compressionAttempted || /audio\/(mp4|aac)/i.test(record.blob.type)) {
+            return record.blob;
+          }
+          const migrated = await compressAudioCacheBlob(record.blob, requestId, model, signal);
+          if (migrated.blob !== record.blob || migrated.compressionAttempted) {
+            const saved = await writeCachedAudio(key, migrated.blob, record.createdAt, {
+              compressionAttempted: migrated.compressionAttempted,
+              compressionError: migrated.compressionError,
+            }, bookId);
+            if (saved && migrated.blob !== record.blob) {
+              log.tts('audio.cache.migrated', {
+                requestId,
+                model,
+                cacheKeyPrefix: key.slice(0, 10),
+                audioBytesBefore: record.blob.size,
+                audioBytesAfter: migrated.blob.size,
+              });
+            }
+          }
+          return migrated.blob;
+        })().then(resolve, reject);
+      };
+      request.onerror = () => reject(request.error || new Error('Không đọc được cache âm thanh.'));
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    log.warn('[Reader TTS] Không thể đọc cache audio:', error);
+    log.tts('audio.cache.read-failure', {
+      cacheKeyPrefix: key.slice(0, 10),
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+async function writeCachedAudio(
+  key: string,
+  blob: Blob,
+  createdAt = Date.now(),
+  compressionMeta?: { compressionAttempted?: boolean; compressionError?: string },
+  bookId?: string,
+): Promise<boolean> {
+  try {
+    const database = await getAudioDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(AUDIO_STORE_NAME);
+      const getRequest = store.get(key);
+      getRequest.onsuccess = () => {
+        const existing = getRequest.result as CachedAudio | undefined;
+        const existingBookIds = Array.isArray(existing?.bookIds)
+          ? existing.bookIds.filter((ownerId): ownerId is string => typeof ownerId === 'string')
+          : [];
+        const bookIds = new Set(existingBookIds);
+        if (bookId) bookIds.add(bookId);
+        const record: CachedAudio = {
+          key,
+          blob,
+          createdAt,
+          ...(bookIds.size > 0 ? { bookIds: [...bookIds] } : {}),
+          ...(compressionMeta?.compressionAttempted ? { compressionAttempted: true } : {}),
+          ...(compressionMeta?.compressionError ? { compressionError: compressionMeta.compressionError } : {}),
+        };
+        store.put(record);
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Không ghi được cache âm thanh.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Không ghi được cache âm thanh.'));
+    });
+    return true;
+  } catch (error) {
+    log.warn('[Reader TTS] Không thể lưu cache audio:', error);
+    log.tts('audio.cache.write-failure', {
+      cacheKeyPrefix: key.slice(0, 10),
+      audioBytes: blob.size,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+async function addCachedAudioBookOwner(
+  database: IDBDatabase,
+  key: string,
+  bookId: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(AUDIO_STORE_NAME);
+    const request = store.get(key);
+    request.onsuccess = () => {
+      const record = request.result as CachedAudio | undefined;
+      if (!record) return;
+      const bookIds = Array.isArray(record.bookIds)
+        ? record.bookIds.filter((ownerId): ownerId is string => typeof ownerId === 'string')
+        : [];
+      if (bookIds.includes(bookId)) return;
+      store.put({ ...record, bookIds: [...bookIds, bookId] });
+    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('Không gắn được cache với ebook.'));
+    transaction.onabort = () => reject(transaction.error || new Error('Không gắn được cache với ebook.'));
+  });
+}
+
+export async function deleteReaderTtsCacheForBooks(bookIds: string[]): Promise<void> {
+  const deletedBookIds = new Set(bookIds.filter(Boolean));
+  if (deletedBookIds.size === 0) return;
+  const database = await getAudioDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(AUDIO_STORE_NAME);
+    const request = store.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      const record = cursor.value as CachedAudio;
+      const ownerBookIds = Array.isArray(record.bookIds)
+        ? record.bookIds.filter((bookId): bookId is string => typeof bookId === 'string')
+        : [];
+      if (ownerBookIds.some((bookId) => deletedBookIds.has(bookId))) {
+        const remainingBookIds = ownerBookIds.filter((bookId) => !deletedBookIds.has(bookId));
+        if (remainingBookIds.length > 0) {
+          cursor.update({ ...record, bookIds: remainingBookIds });
+        } else {
+          cursor.delete();
+        }
+      }
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error || new Error('Không thể quét cache TTS của sách đã xóa.'));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('Không thể dọn cache TTS của sách đã xóa.'));
+    transaction.onabort = () => reject(transaction.error || new Error('Không thể dọn cache TTS của sách đã xóa.'));
+  });
+}
+
+function getAudioDatabase(): Promise<IDBDatabase> {
+  if (audioDatabasePromise) return audioDatabasePromise;
+  audioDatabasePromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(AUDIO_DB_NAME, 2);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(AUDIO_STORE_NAME)) {
+        const store = database.createObjectStore(AUDIO_STORE_NAME, { keyPath: 'key' });
+        store.createIndex('createdAt', 'createdAt');
+      } else {
+        const store = request.transaction?.objectStore(AUDIO_STORE_NAME);
+        if (store && !store.indexNames.contains('createdAt')) {
+          store.createIndex('createdAt', 'createdAt');
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const database = request.result;
+      void pruneExpiredCachedAudio(database).then(
+        () => resolve(database),
+        (error: unknown) => {
+          log.tts('audio.cache.cleanup-failure', {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          resolve(database);
+        },
+      );
+    };
+    request.onerror = () => reject(request.error || new Error('Không mở được cache audio.'));
+  });
+  return audioDatabasePromise;
+}
+
+async function pruneExpiredCachedAudio(database: IDBDatabase): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
+    const cutoff = Date.now() - AUDIO_CACHE_TTL_MS;
+    const request = transaction.objectStore(AUDIO_STORE_NAME)
+      .index('createdAt')
+      .openKeyCursor(IDBKeyRange.upperBound(cutoff));
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      transaction.objectStore(AUDIO_STORE_NAME).delete(cursor.primaryKey);
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error || new Error('Không quét được cache âm thanh hết hạn.'));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('Không dọn được cache âm thanh hết hạn.'));
+    transaction.onabort = () => reject(transaction.error || new Error('Không dọn được cache âm thanh hết hạn.'));
+  });
+}
+
+async function compressAudioCacheBlob(
+  blob: Blob,
+  requestId: string,
+  model: string,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; compressionAttempted: boolean; compressionError?: string }> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+    return { blob, compressionAttempted: false };
+  }
+  if (/audio\/(mp4|aac)/i.test(blob.type)) {
+    return { blob, compressionAttempted: true };
+  }
+
+  try {
+    const packaged = await defaultAudioPackager.packageBlob(blob, {
+      targetBitrateKbps: AUDIOBOOK_SPEECH_PROFILE.bitrateKbps,
+      signal,
+    });
+    return {
+      blob: packaged.blob,
+      compressionAttempted: true,
+      ...(packaged.fallbackReason ? { compressionError: packaged.fallbackReason } : {}),
+    };
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    log.tts('audio.cache.compress-failure', {
+      requestId,
+      model,
+      audioBytes: blob.size,
+      message,
+    });
+    return { blob, compressionAttempted: true, compressionError: message };
+  }
+}
+
+function parseJson(value: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(value) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function createRequestId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function asReaderError(error: unknown, fallback: string): Error {
+  if (error instanceof Error) return error;
+  return new Error(fallback);
+}

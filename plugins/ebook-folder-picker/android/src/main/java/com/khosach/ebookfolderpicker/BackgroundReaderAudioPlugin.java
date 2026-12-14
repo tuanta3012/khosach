@@ -1,0 +1,600 @@
+package com.khosach.ebookfolderpicker;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Base64;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import org.json.JSONObject;
+
+@CapacitorPlugin(
+    name = "BackgroundReaderAudio",
+    permissions = {
+        @Permission(
+            strings = { Manifest.permission.POST_NOTIFICATIONS },
+            alias = "notifications"
+        )
+    }
+)
+public class BackgroundReaderAudioPlugin extends Plugin {
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicLong playbackGeneration = new AtomicLong(0);
+    private volatile boolean notificationPromptAttempted = false;
+
+    @Override
+    public void load() {
+        super.load();
+        BackgroundReaderService.setListener(new BackgroundReaderService.Listener() {
+            @Override
+            public void onPlaybackProgress(String playbackId, double currentTimeSec, double durationSec) {
+                JSObject payload = new JSObject();
+                payload.put("playbackId", playbackId);
+                payload.put("currentTime", currentTimeSec);
+                payload.put("duration", durationSec);
+                notifyListeners("playbackProgress", payload);
+            }
+
+            @Override
+            public void onPlaybackEnded(String playbackId) {
+                JSObject payload = new JSObject();
+                payload.put("playbackId", playbackId);
+                notifyListeners("playbackEnded", payload);
+            }
+
+            @Override
+            public void onPlaybackError(String playbackId, String message) {
+                JSObject payload = new JSObject();
+                payload.put("playbackId", playbackId);
+                payload.put("message", message);
+                notifyListeners("playbackError", payload);
+            }
+
+            @Override
+            public void onMediaAction(String action) {
+                JSObject payload = new JSObject();
+                payload.put("action", action);
+                notifyListeners("mediaAction", payload);
+            }
+
+            @Override
+            public void onQueueChunkStarted(
+                String queueSessionId,
+                String playbackId,
+                int chunkIndex,
+                String subtitle,
+                double durationSec
+            ) {
+                JSObject payload = new JSObject();
+                payload.put("queueSessionId", queueSessionId);
+                payload.put("playbackId", playbackId);
+                payload.put("chunkIndex", chunkIndex);
+                payload.put("subtitle", subtitle);
+                payload.put("duration", durationSec);
+                notifyListeners("queueChunkStarted", payload);
+            }
+
+            @Override
+            public void onQueueNeedChunk(
+                String queueSessionId,
+                String playbackId,
+                int chunkIndex,
+                String subtitle,
+                String reason
+            ) {
+                JSObject payload = new JSObject();
+                payload.put("queueSessionId", queueSessionId);
+                payload.put("playbackId", playbackId);
+                payload.put("chunkIndex", chunkIndex);
+                payload.put("subtitle", subtitle);
+                payload.put("reason", reason != null ? reason : "");
+                notifyListeners("queueNeedChunk", payload);
+            }
+
+            @Override
+            public void onQueueFinished(String queueSessionId, int lastChunkIndex) {
+                JSObject payload = new JSObject();
+                payload.put("queueSessionId", queueSessionId);
+                payload.put("lastChunkIndex", lastChunkIndex);
+                notifyListeners("queueFinished", payload);
+            }
+
+            @Override
+            public void onQueuedAudioStarted(String playbackId, String afterPlaybackId, String subtitle) {
+                JSObject payload = new JSObject();
+                payload.put("playbackId", playbackId);
+                payload.put("afterPlaybackId", afterPlaybackId);
+                payload.put("subtitle", subtitle);
+                notifyListeners("queuedAudioStarted", payload);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void startSession(PluginCall call) {
+        String title = call.getString("title", "Kho sách");
+        String subtitle = call.getString("subtitle", "Đang chuẩn bị trình đọc sách");
+        String state = call.getString("state", "loading");
+        requestNotificationPermissionIfNeeded();
+        ensureServiceStarted();
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.updateSessionState(title, subtitle, state);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void updateMetadata(PluginCall call) {
+        String title = call.getString("title");
+        String subtitle = call.getString("subtitle");
+        String state = call.getString("state");
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.updateSessionState(title, subtitle, state);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void playAudio(PluginCall call) {
+        String requestedPlaybackId = call.getString("playbackId");
+        String base64Audio = call.getString("base64");
+        String mimeType = call.getString("mimeType", "audio/wav");
+        String title = call.getString("title", "Kho sách");
+        String subtitle = call.getString("subtitle", "Đang phát");
+        Double startTimeSecObj = call.getDouble("startTimeSec", 0.0);
+        int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
+            ? (int) Math.round(startTimeSecObj * 1000.0)
+            : 0;
+        if (base64Audio == null || base64Audio.isEmpty()) {
+            call.reject("Thiếu dữ liệu âm thanh.");
+            return;
+        }
+
+        requestNotificationPermissionIfNeeded();
+        ensureServiceStarted();
+        final long requestGen = playbackGeneration.incrementAndGet();
+        final String playbackId = requestedPlaybackId != null && !requestedPlaybackId.trim().isEmpty()
+            ? requestedPlaybackId.trim()
+            : UUID.randomUUID().toString();
+
+        executor.execute(() -> {
+            File tempFile = null;
+            try {
+                if (playbackGeneration.get() != requestGen) {
+                    call.reject("Đã hủy phát đoạn âm thanh cũ.");
+                    return;
+                }
+                byte[] audioBytes = Base64.decode(base64Audio, Base64.DEFAULT);
+                String extension = extensionForMimeType(mimeType);
+                tempFile = File.createTempFile("khosach-tts-", extension, getContext().getCacheDir());
+                try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                    out.write(audioBytes);
+                    out.flush();
+                }
+
+                if (playbackGeneration.get() != requestGen) {
+                    deleteFileQuietly(tempFile);
+                    call.reject("Đã hủy phát đoạn âm thanh cũ.");
+                    return;
+                }
+
+                BackgroundReaderService service = waitForServiceInstance();
+                if (service == null) {
+                    throw new IllegalStateException("Không thể khởi động trình phát nền.");
+                }
+                if (playbackGeneration.get() != requestGen) {
+                    deleteFileQuietly(tempFile);
+                    call.reject("Đã hủy phát đoạn âm thanh cũ.");
+                    return;
+                }
+                service.playFile(playbackId, tempFile.getAbsolutePath(), title, subtitle, startTimeMs);
+
+                JSObject result = new JSObject();
+                result.put("playbackId", playbackId);
+                call.resolve(result);
+            } catch (Exception error) {
+                deleteFileQuietly(tempFile);
+                call.reject("Không thể phát âm thanh nền.", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void queueNextAudio(PluginCall call) {
+        String playbackId = call.getString("playbackId");
+        String afterPlaybackId = call.getString("afterPlaybackId");
+        String base64Audio = call.getString("base64");
+        String mimeType = call.getString("mimeType", "audio/wav");
+        String title = call.getString("title", "Kho sách");
+        String subtitle = call.getString("subtitle", "Đang phát");
+
+        if (
+            playbackId == null ||
+            playbackId.trim().isEmpty() ||
+            afterPlaybackId == null ||
+            afterPlaybackId.trim().isEmpty() ||
+            base64Audio == null ||
+            base64Audio.isEmpty()
+        ) {
+            JSObject res = new JSObject();
+            res.put("queued", false);
+            call.resolve(res);
+            return;
+        }
+
+        final long expectedGen = playbackGeneration.get();
+        executor.execute(() -> {
+            File tempFile = null;
+            try {
+                if (playbackGeneration.get() != expectedGen) {
+                    JSObject res = new JSObject();
+                    res.put("queued", false);
+                    call.resolve(res);
+                    return;
+                }
+                BackgroundReaderService service = BackgroundReaderService.getInstance();
+                if (service == null) {
+                    JSObject res = new JSObject();
+                    res.put("queued", false);
+                    call.resolve(res);
+                    return;
+                }
+                byte[] audioBytes = Base64.decode(base64Audio, Base64.DEFAULT);
+                String extension = extensionForMimeType(mimeType);
+                tempFile = File.createTempFile("khosach-tts-", extension, getContext().getCacheDir());
+                try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                    out.write(audioBytes);
+                    out.flush();
+                }
+
+                if (playbackGeneration.get() != expectedGen) {
+                    deleteFileQuietly(tempFile);
+                    JSObject res = new JSObject();
+                    res.put("queued", false);
+                    call.resolve(res);
+                    return;
+                }
+
+                service.queueNextFile(
+                    playbackId.trim(),
+                    afterPlaybackId.trim(),
+                    tempFile.getAbsolutePath(),
+                    title,
+                    subtitle
+                );
+
+                JSObject res = new JSObject();
+                res.put("queued", true);
+                call.resolve(res);
+            } catch (Exception error) {
+                deleteFileQuietly(tempFile);
+                JSObject res = new JSObject();
+                res.put("queued", false);
+                call.resolve(res);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void playOfflineQueue(PluginCall call) {
+        String requestedSessionId = call.getString("queueSessionId");
+        String requestedInitialPlaybackId = call.getString("initialPlaybackId");
+        String folderUri = call.getString("folderUri", "");
+        String bookDir = call.getString("bookDir", "");
+        String title = call.getString("title", "Kho sách");
+        Integer startChunkIndexObj = call.getInt("startChunkIndex", 0);
+        int startChunkIndex = startChunkIndexObj != null ? startChunkIndexObj : 0;
+        Double startTimeSecObj = call.getDouble("startTimeSec", 0.0);
+        int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
+            ? (int) Math.round(startTimeSecObj * 1000.0)
+            : 0;
+        JSArray rawItems = call.getArray("items");
+
+        if (folderUri == null || folderUri.isEmpty() || bookDir == null || bookDir.isEmpty() || rawItems == null) {
+            call.reject("Thiếu thông tin danh sách phát AudioBook offline.");
+            return;
+        }
+
+        final String queueSessionId = requestedSessionId != null && !requestedSessionId.trim().isEmpty()
+            ? requestedSessionId.trim()
+            : UUID.randomUUID().toString();
+        final String initialPlaybackId = requestedInitialPlaybackId != null && !requestedInitialPlaybackId.trim().isEmpty()
+            ? requestedInitialPlaybackId.trim()
+            : UUID.randomUUID().toString();
+        final List<BackgroundReaderService.OfflineQueueItem> parsedItems = parseOfflineQueueItems(rawItems);
+
+        requestNotificationPermissionIfNeeded();
+        ensureServiceStarted();
+        final long requestGen = playbackGeneration.incrementAndGet();
+
+        executor.execute(() -> {
+            try {
+                if (playbackGeneration.get() != requestGen) {
+                    call.reject("Đã hủy hàng đợi AudioBook cũ.");
+                    return;
+                }
+                BackgroundReaderService service = waitForServiceInstance();
+                if (service == null) {
+                    throw new IllegalStateException("Không thể khởi động trình phát nền.");
+                }
+                if (playbackGeneration.get() != requestGen) {
+                    call.reject("Đã hủy hàng đợi AudioBook cũ.");
+                    return;
+                }
+                service.startOfflineQueue(
+                    queueSessionId,
+                    folderUri,
+                    bookDir,
+                    title,
+                    startChunkIndex,
+                    startTimeMs,
+                    parsedItems,
+                    initialPlaybackId
+                );
+
+                JSObject result = new JSObject();
+                result.put("queueSessionId", queueSessionId);
+                result.put("playbackId", initialPlaybackId);
+                result.put("chunkIndex", startChunkIndex);
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("Không thể phát hàng đợi AudioBook offline.", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void updateOfflineQueue(PluginCall call) {
+        String queueSessionId = call.getString("queueSessionId");
+        JSArray rawItems = call.getArray("items");
+        if (queueSessionId == null || queueSessionId.trim().isEmpty() || rawItems == null) {
+            JSObject result = new JSObject();
+            result.put("updated", false);
+            call.resolve(result);
+            return;
+        }
+
+        final String sessionId = queueSessionId.trim();
+        final List<BackgroundReaderService.OfflineQueueItem> parsedItems = parseOfflineQueueItems(rawItems);
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.updateOfflineQueueItems(sessionId, parsedItems);
+        }
+        JSObject result = new JSObject();
+        result.put("updated", service != null);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void skipOfflineQueueTo(PluginCall call) {
+        String queueSessionId = call.getString("queueSessionId");
+        Integer targetIndexObj = call.getInt("chunkIndex", 0);
+        int targetIndex = targetIndexObj != null ? targetIndexObj : 0;
+        Double startTimeSecObj = call.getDouble("startTimeSec", 0.0);
+        int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
+            ? (int) Math.round(startTimeSecObj * 1000.0)
+            : 0;
+
+        if (queueSessionId == null || queueSessionId.trim().isEmpty()) {
+            call.reject("Thiếu mã phiên hàng đợi offline.");
+            return;
+        }
+
+        final String sessionId = queueSessionId.trim();
+        final String requestedPlaybackId = UUID.randomUUID().toString();
+        requestNotificationPermissionIfNeeded();
+        ensureServiceStarted();
+        final long requestGen = playbackGeneration.incrementAndGet();
+
+        executor.execute(() -> {
+            try {
+                if (playbackGeneration.get() != requestGen) {
+                    call.reject("Đã hủy thao tác chuyển đoạn.");
+                    return;
+                }
+                BackgroundReaderService service = waitForServiceInstance();
+                if (service == null) {
+                    throw new IllegalStateException("Không thể khởi động trình phát nền.");
+                }
+                if (playbackGeneration.get() != requestGen) {
+                    call.reject("Đã hủy thao tác chuyển đoạn.");
+                    return;
+                }
+                service.skipOfflineQueueTo(sessionId, targetIndex, startTimeMs, requestedPlaybackId);
+                JSObject result = new JSObject();
+                result.put("queueSessionId", sessionId);
+                result.put("playbackId", requestedPlaybackId);
+                result.put("chunkIndex", targetIndex);
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("Không thể chuyển đoạn trong hàng đợi offline.", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getPlaybackState(PluginCall call) {
+        executor.execute(() -> {
+            BackgroundReaderService.PlaybackSnapshot snapshot = BackgroundReaderService.readLatestPlaybackSnapshot();
+            JSObject result = new JSObject();
+            result.put("state", snapshot.state);
+            result.put("playbackId", snapshot.playbackId);
+            result.put("queueSessionId", snapshot.queueSessionId);
+            result.put("chunkIndex", snapshot.chunkIndex);
+            result.put("currentTime", snapshot.currentTimeSec);
+            result.put("duration", snapshot.durationSec);
+            result.put("queueFinished", snapshot.queueFinished);
+            result.put("stoppedByUser", snapshot.stoppedByUser);
+            call.resolve(result);
+        });
+    }
+
+    @PluginMethod
+    public void pauseAudio(PluginCall call) {
+        playbackGeneration.incrementAndGet();
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.pausePlayback();
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void resumeAudio(PluginCall call) {
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.resumePlayback();
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void seekTo(PluginCall call) {
+        String playbackId = call.getString("playbackId");
+        Double timeSecObj = call.getDouble("timeSec", 0.0);
+        int timeMs = timeSecObj != null && timeSecObj > 0
+            ? (int) Math.round(timeSecObj * 1000.0)
+            : 0;
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.seekPlayback(playbackId, timeMs);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopSession(PluginCall call) {
+        playbackGeneration.incrementAndGet();
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.stopPlaybackAndService();
+        } else {
+            Context context = getContext();
+            context.stopService(new Intent(context, BackgroundReaderService.class));
+        }
+        call.resolve();
+    }
+
+    @PermissionCallback
+    private void notificationsPermsCallback(PluginCall call) {
+        if (call != null && getPermissionState("notifications") == PermissionState.GRANTED) {
+            BackgroundReaderService service = BackgroundReaderService.getInstance();
+            if (service != null) {
+                service.updateSessionState(null, null, null);
+            }
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (notificationPromptAttempted) return;
+        notificationPromptAttempted = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                try {
+                    if (getActivity() != null) {
+                        getActivity().runOnUiThread(() -> {
+                            try {
+                                getActivity().requestPermissions(
+                                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                                    4109
+                                );
+                            } catch (Exception ignored) {
+                            }
+                        });
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void ensureServiceStarted() {
+        Context context = getContext();
+        Intent intent = new Intent(context, BackgroundReaderService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(context, intent);
+        } else {
+            context.startService(intent);
+        }
+    }
+
+    private BackgroundReaderService waitForServiceInstance() {
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        for (int attempt = 0; service == null && attempt < 40; attempt++) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            service = BackgroundReaderService.getInstance();
+        }
+        return service;
+    }
+
+    private static List<BackgroundReaderService.OfflineQueueItem> parseOfflineQueueItems(JSArray rawItems) {
+        List<BackgroundReaderService.OfflineQueueItem> parsed = new ArrayList<>();
+        if (rawItems == null) {
+            return parsed;
+        }
+        for (int i = 0; i < rawItems.length(); i++) {
+            JSONObject obj = rawItems.optJSONObject(i);
+            if (obj == null) continue;
+            int index = obj.optInt("index", i);
+            String filePath = obj.optString("filePath", "");
+            String subtitle = obj.optString("subtitle", "");
+            long durationMs = obj.optLong("durationMs", 0L);
+            parsed.add(new BackgroundReaderService.OfflineQueueItem(index, filePath, subtitle, durationMs));
+        }
+        return parsed;
+    }
+
+    private static void deleteFileQuietly(File file) {
+        if (file != null && file.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+        }
+    }
+
+    private static String extensionForMimeType(String mimeType) {
+        if (mimeType == null) return ".wav";
+        String lower = mimeType.toLowerCase();
+        if (lower.contains("mpeg") || lower.contains("mp3")) return ".mp3";
+        if (lower.contains("ogg")) return ".ogg";
+        if (lower.contains("aac") || lower.contains("mp4") || lower.contains("m4a")) return ".m4a";
+        if (lower.contains("flac")) return ".flac";
+        return ".wav";
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        BackgroundReaderService.setListener(null);
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.stopPlaybackAndService();
+        }
+        executor.shutdownNow();
+        super.handleOnDestroy();
+    }
+}

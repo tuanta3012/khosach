@@ -1,0 +1,1284 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AUDIOBOOK_COMPRESSION_PRESETS,
+  AUDIOBOOK_SPEECH_PROFILE,
+  AudioPackager,
+  base64ToUint8Array,
+  createMonoWavBytesFromPcm16,
+  getAudioBookCompressionPreset,
+  loadAudioBookCompressionMode,
+  normalizeWavBytesToCompactMono,
+  readOggOpusDurationMs,
+  saveAudioBookCompressionMode,
+  uint8ArrayToBase64,
+  type AudioCompressor,
+} from './audioPackager';
+import {
+  AUDIOBOOK_MANIFEST_FILE,
+  AUDIOBOOK_SCRIPTS_FILE,
+  buildBlueprintFromExtractedChapters,
+  deleteAudioBookPackageData,
+  estimateRemainingDownloadMs,
+  extractChunkTextHintAtFraction,
+  findNormalizedExcerptMatchOffset,
+  formatAudioBookChunkFileName,
+  formatEtaVietnamese,
+  getAudioBookAvailability,
+  inspectAudioBookPackage,
+  mapSpineOffsetToManifestChunk,
+  mapViewportAnchorToManifestChunk,
+  readOfflineAudioChunk,
+  runAudioBookDownload,
+  toAudioBookVoiceConfig,
+  isVoiceConfigEqual,
+  updateMovingAvgDurationMs,
+  voiceConfigToReaderTtsSettings,
+  type AudioBookManifest,
+  type AudioBookVoiceConfig,
+  type AudioBookDownloadProgressSnapshot,
+} from './audioBookService';
+import { sanitizeAudioBookFolderName, type AudioBookStorageBackend } from './audioBookStorage';
+import type { ExtractedEpubChapter } from './epubContentExtractor';
+
+class MemoryAudioBookStorage implements AudioBookStorageBackend {
+  readonly files = new Map<string, { type: 'text' | 'binary'; content: string; mimeType: string }>();
+
+  private key(folderUri: string | undefined, bookDir: string, fileName: string): string {
+    return `${folderUri || 'local'}::${bookDir}::${fileName}`;
+  }
+
+  async readTextFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<string | null> {
+    const rec = this.files.get(this.key(folderUri, bookDir, fileName));
+    return rec && rec.type === 'text' ? rec.content : null;
+  }
+
+  async writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void> {
+    this.files.set(this.key(folderUri, bookDir, fileName), {
+      type: 'text',
+      content: text,
+      mimeType: 'application/json',
+    });
+  }
+
+  async readBinaryFile(
+    folderUri: string | undefined,
+    bookDir: string,
+    fileName: string,
+  ): Promise<{ blob: Blob; mimeType: string } | null> {
+    const rec = this.files.get(this.key(folderUri, bookDir, fileName));
+    if (!rec || rec.type !== 'binary') return null;
+    const bytes = base64ToUint8Array(rec.content);
+    const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    return {
+      blob: new Blob([buffer], { type: rec.mimeType }),
+      mimeType: rec.mimeType,
+    };
+  }
+
+  async writeBinaryFile(
+    folderUri: string | undefined,
+    bookDir: string,
+    fileName: string,
+    base64: string,
+    mimeType: string,
+  ): Promise<void> {
+    this.files.set(this.key(folderUri, bookDir, fileName), {
+      type: 'binary',
+      content: base64,
+      mimeType,
+    });
+  }
+
+  async deleteFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<void> {
+    this.files.delete(this.key(folderUri, bookDir, fileName));
+  }
+
+  async deletePackage(folderUri: string | undefined, bookDir: string): Promise<void> {
+    const prefix = `${folderUri || 'local'}::${bookDir}::`;
+    for (const k of [...this.files.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.files.delete(k);
+      }
+    }
+  }
+}
+
+function makeStereoWavBlob(sampleCount: number, sampleRate = 24_000): Blob {
+  // Build valid 16-bit stereo RIFF/WAV (L=+1000, R=+3000 -> mono average=+2000)
+  const pcmBytesLen = sampleCount * 4;
+  const wav = new Uint8Array(44 + pcmBytesLen);
+  const view = new DataView(wav.buffer);
+  wav.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  view.setUint32(4, 36 + pcmBytesLen, true);
+  wav.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+  wav.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 2, true); // stereo
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 4, true);
+  view.setUint16(32, 4, true);
+  view.setUint16(34, 16, true);
+  wav.set([0x64, 0x61, 0x74, 0x61], 36); // data
+  view.setUint32(40, pcmBytesLen, true);
+  for (let i = 0; i < sampleCount; i += 1) {
+    view.setInt16(44 + i * 4, 1000, true);
+    view.setInt16(44 + i * 4 + 2, 3000, true);
+  }
+  return new Blob([wav], { type: 'audio/wav' });
+}
+
+const DEFAULT_VOICE_CONFIG: AudioBookVoiceConfig = {
+  mode: 'single',
+  singleVoice: 'Charon',
+  narratorVoice: 'Charon',
+  characterVoice: 'Sulafat',
+  stylePreset: 'night-vov',
+};
+
+test('preserves preset style and all dialogue voices in offline voice configuration', () => {
+  const settings = {
+    mode: 'dialogue' as const,
+    region: 'north' as const,
+    presetId: 'literature',
+    presetManuallySelected: true,
+    stylePrompt: 'Giọng Hà Nội miền Bắc chuẩn, văn học.',
+    singleVoice: 'Achernar',
+    narratorVoice: 'Charon',
+    characterVoice: 'Aoede',
+    character1Voice: 'Aoede',
+    character2Voice: 'Algieba',
+    stylePreset: 'reflective',
+    style: 'legacy style',
+  };
+  const config = toAudioBookVoiceConfig(settings);
+  const restored = voiceConfigToReaderTtsSettings(config);
+
+  assert.equal(restored.presetId, settings.presetId);
+  assert.equal(restored.stylePrompt, settings.stylePrompt);
+  assert.equal(restored.character1Voice, settings.character1Voice);
+  assert.equal(restored.character2Voice, settings.character2Voice);
+  assert.equal(restored.narratorVoice, settings.narratorVoice);
+});
+
+function makeSampleChapters(): ExtractedEpubChapter[] {
+  return [
+    {
+      chapterIndex: 0,
+      spineIndex: 2,
+      href: 'Text/ch1.xhtml',
+      locator: 'epubcfi(/6/6!/4/2)',
+      title: 'Chương 1: Khởi hành',
+      text:
+        'Buổi sáng hôm ấy sương mù phủ kín bến sông Hồng, tiếng mái chèo khua nhẹ mặt nước yên tĩnh. ' +
+        'Nhân vật chính bước xuống thuyền gỗ nhỏ mang theo chiếc va li da sờn cũ cùng cuốn sổ tay ghi chép hành trình dài suốt ba năm qua. '.repeat(8),
+      wordCount: 280,
+    },
+    {
+      chapterIndex: 1,
+      spineIndex: 3,
+      href: 'Text/ch2.xhtml',
+      locator: 'epubcfi(/6/8!/4/2)',
+      title: 'Chương 2: Thị trấn sương mù',
+      text:
+        'Con đường đất đỏ uốn lượn qua những đồi chè xanh ngát dẫn vào thị trấn nhỏ nằm khuất sau dãy núi đá vôi cao vút. ' +
+        'Người dân nơi đây vẫn giữ thói quen nhóm bếp củi từ tờ mờ sáng để hong khô từng mẻ lá thuốc hái vội chiều hôm trước. '.repeat(8),
+      wordCount: 300,
+    },
+  ];
+}
+
+test('sanitizeAudioBookFolderName strips unsafe characters and distinguishes book IDs', () => {
+  const dirA = sanitizeAudioBookFolderName('Đất Rừng Phương Nam: Bản Đặc Biệt / Tập 1?', 'book-1');
+  const dirB = sanitizeAudioBookFolderName('Đất Rừng Phương Nam: Bản Đặc Biệt / Tập 1?', 'book-2');
+
+  assert.ok(!/[<>:"/\\|?*]/.test(dirA));
+  assert.ok(dirA.startsWith('Đất_Rừng_Phương_Nam'));
+  assert.notEqual(dirA, dirB);
+  assert.equal(sanitizeAudioBookFolderName('...   ///   ...', 'id-9').startsWith('AudioBook_'), true);
+});
+
+test('AudioPackager downmixes stereo WAV to compact mono and supports AAC compressor with fallback', async () => {
+  // 24,000 samples @ 24kHz = exactly 1000ms
+  const stereoBlob = makeStereoWavBlob(24_000, 24_000);
+  const rawBytes = new Uint8Array(await stereoBlob.arrayBuffer());
+  const normalized = normalizeWavBytesToCompactMono(rawBytes, 'audio/wav');
+
+  assert.equal(normalized.isPcmWav, true);
+  assert.equal(normalized.sampleRate, 24_000);
+  assert.equal(normalized.durationMs, 1000);
+
+  const wavView = new DataView(normalized.wavBytes.buffer);
+  assert.equal(wavView.getUint16(22, true), 1); // mono channel
+  assert.equal(wavView.getInt16(44, true), 2000); // average of 1000 and 3000
+
+  // Raw L16 PCM stream handling
+  const pcmRaw = new Uint8Array(48_000); // 24000 mono samples = 1000ms
+  const pcmWrapped = createMonoWavBytesFromPcm16(pcmRaw, 24_000, 1);
+  assert.equal(pcmWrapped.durationMs, 1000);
+  assert.equal(pcmWrapped.wavBytes.byteLength, 44 + 48_000);
+  const rawPcmWav = normalizeWavBytesToCompactMono(pcmRaw, 'audio/wav');
+  assert.equal(rawPcmWav.isPcmWav, true);
+  assert.equal(rawPcmWav.durationMs, 1000);
+
+  // Compressor produces .m4a package
+  const mockAacCompressor: AudioCompressor = {
+    name: 'mock-aac',
+    async compress(input) {
+      const encoded = new Uint8Array([0x00, 0x01, 0x02, 0x03]);
+      return {
+        blob: new Blob([encoded], { type: 'audio/mp4' }),
+        base64: uint8ArrayToBase64(encoded),
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        durationMs: input.durationMs,
+        sizeBytes: encoded.byteLength,
+        audioFormat: {
+          container: 'm4a',
+          mimeType: 'audio/mp4',
+          codec: 'aac-lc',
+          channels: 1,
+          sampleRate: input.sampleRate,
+          bitrateKbps: input.targetBitrateKbps,
+        },
+      };
+    },
+  };
+
+  const aacPackager = new AudioPackager(mockAacCompressor);
+  const compressedChunk = await aacPackager.packageBlob(stereoBlob);
+  assert.equal(compressedChunk.extension, 'm4a');
+  assert.equal(compressedChunk.mimeType, 'audio/mp4');
+  assert.equal(compressedChunk.durationMs, 1000);
+  assert.equal(compressedChunk.audioFormat.bitrateKbps, AUDIOBOOK_SPEECH_PROFILE.bitrateKbps);
+
+  // Failing compressor safely falls back to compact mono WAV
+  const failingCompressor: AudioCompressor = {
+    name: 'failing',
+    async compress() {
+      throw new Error('codec unavailable');
+    },
+  };
+  const fallbackPackager = new AudioPackager(failingCompressor);
+  const fallbackChunk = await fallbackPackager.packageBlob(stereoBlob);
+  assert.equal(fallbackChunk.extension, 'wav');
+  assert.equal(fallbackChunk.mimeType, 'audio/wav');
+  assert.equal(fallbackChunk.audioFormat.channels, 1);
+  assert.equal(fallbackChunk.durationMs, 1000);
+});
+
+test('AudioPackager propagates cancellation instead of saving a fallback WAV', async () => {
+  const controller = new AbortController();
+  let markCompressionStarted: () => void = () => undefined;
+  const compressionStarted = new Promise<void>((resolve) => {
+    markCompressionStarted = resolve;
+  });
+  const packager = new AudioPackager({
+    name: 'abortable-aac',
+    compress: async ({ signal }) =>
+      new Promise((_resolve, reject) => {
+        markCompressionStarted();
+        signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('Aborted', 'AbortError')),
+          { once: true },
+        );
+      }),
+  });
+  const packaging = packager.packageBlob(makeStereoWavBlob(12_000, 24_000), {
+    signal: controller.signal,
+  });
+  await compressionStarted;
+  controller.abort();
+
+  await assert.rejects(
+    packaging,
+    (error: unknown) => error instanceof DOMException && error.name === 'AbortError',
+  );
+});
+
+test('buildBlueprintFromExtractedChapters & mapSpineOffsetToManifestChunk align chapter anchors and intra-chunk offsets', () => {
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-42',
+    bookTitle: 'Hành Trình Sông Hồng',
+    sourceFilePath: 'Sách hay/hanh-trinh.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+  });
+
+  assert.ok(blueprint.manifest.totalChunks >= 2);
+  assert.equal(blueprint.manifest.totalChunks, blueprint.scripts.length);
+  assert.equal(blueprint.manifest.completedChunks, 0);
+  assert.equal(getAudioBookAvailability(blueprint.manifest), 'none');
+
+  // Front-matter spine (0 or 1) should snap cleanly to first content chunk (spineIndex=2)
+  const frontSnap = mapSpineOffsetToManifestChunk(blueprint.manifest, 0, 0);
+  assert.ok(frontSnap);
+  assert.equal(frontSnap.chunk.spineIndex, 2);
+  assert.equal(frontSnap.intraChunkFraction, 0);
+
+  // Midpoint inside first chunk calculates exact intra-chunk fraction
+  const first = blueprint.manifest.chunks[0];
+  const midpoint = Math.floor((first.charStart + first.charEnd) / 2);
+  const midMapped = mapSpineOffsetToManifestChunk(blueprint.manifest, first.spineIndex, midpoint);
+  assert.ok(midMapped);
+  assert.equal(midMapped.chunk.index, first.index);
+  assert.ok(midMapped.intraChunkFraction > 0.3 && midMapped.intraChunkFraction < 0.7);
+});
+
+test('runAudioBookDownload supports Pause, partial inspection, Resume, offline reads, and Delete', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const chapters = makeSampleChapters();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-resume-test',
+    bookTitle: 'Thử Nghiệm AudioBook',
+    sourceFilePath: 'thunghiem.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters,
+  });
+
+  // Save initial pending manifest + scripts as if starting fresh download from extracted blueprint
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  // Add a failing/mono WAV packager
+  const packager = new AudioPackager(null);
+  const synthCalls: number[] = [];
+
+  // Phase 1: Download 1st chunk then abort (simulate user pressing Tạm dừng during chunk 2)
+  const abort1 = new AbortController();
+  let callIndex = 0;
+  await assert.rejects(
+    runAudioBookDownload({
+      folderUri: 'tree://root',
+      bookId: blueprint.manifest.bookId,
+      bookTitle: blueprint.manifest.bookTitle,
+      sourceFilePath: blueprint.manifest.sourceFilePath,
+      bookDir: blueprint.manifest.bookDir,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      existingManifest: blueprint.manifest,
+      signal: abort1.signal,
+      onProgress: () => undefined,
+      storage,
+      packager,
+      synthesizeChunk: async () => {
+        const current = callIndex;
+        callIndex += 1;
+        synthCalls.push(current);
+        if (current === 1) {
+          abort1.abort();
+          throw new DOMException('Paused', 'AbortError');
+        }
+        return {
+          blob: makeStereoWavBlob(12_000, 24_000), // 500ms chunk
+          model: 'mock-tts',
+          cached: false,
+        };
+      },
+    }),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+  );
+
+  // Inspect package after Pause -> must be partial with chunk 0 done and remaining pending
+  const afterPause = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+  assert.equal(afterPause.status, 'partial');
+  assert.ok(afterPause.manifest);
+  assert.equal(afterPause.manifest.completedChunks, 1);
+  assert.equal(afterPause.manifest.chunks[0].status, 'done');
+  assert.equal(afterPause.manifest.chunks[1].status, 'pending');
+
+  // Offline read works for chunk 0 and returns null for pending chunk 1
+  const chunk0Audio = await readOfflineAudioChunk('tree://root', afterPause.manifest, 0, storage);
+  const chunk1Audio = await readOfflineAudioChunk('tree://root', afterPause.manifest, 1, storage);
+  assert.ok(chunk0Audio);
+  assert.equal(chunk1Audio, null);
+
+  // Phase 2: Resume -> must NOT re-synthesize chunk 0, only remaining chunks
+  const resumedSynthIndices: number[] = [];
+  const abort2 = new AbortController();
+  const completedManifest: AudioBookManifest = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: afterPause.manifest,
+    signal: abort2.signal,
+    onProgress: () => undefined,
+    storage,
+    packager,
+    synthesizeChunk: async (text) => {
+      const idx = blueprint.scripts.indexOf(text);
+      resumedSynthIndices.push(idx);
+      return {
+        blob: makeStereoWavBlob(12_000, 24_000),
+        model: 'mock-tts',
+        cached: false,
+      };
+    },
+  });
+
+  assert.equal(resumedSynthIndices.includes(0), false);
+  assert.equal(completedManifest.completedChunks, completedManifest.totalChunks);
+  assert.equal(getAudioBookAvailability(completedManifest), 'complete');
+
+  const afterComplete = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+  assert.equal(afterComplete.status, 'complete');
+
+  // Phase 3: Delete AudioBook package -> cleanly removed
+  await deleteAudioBookPackageData('tree://root', blueprint.manifest.bookDir, storage);
+  const afterDelete = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+  assert.equal(afterDelete.status, 'none');
+  assert.equal(afterDelete.manifest, null);
+});
+
+test('runAudioBookDownload interrupts active compression on pause and preserves the pending manifest', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-compression-pause',
+    bookTitle: 'Tạm dừng khi nén',
+    sourceFilePath: 'tam-dung.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+  });
+  await storage.writeTextFile(
+    'tree://root',
+    blueprint.manifest.bookDir,
+    AUDIOBOOK_MANIFEST_FILE,
+    JSON.stringify(blueprint.manifest),
+  );
+  await storage.writeTextFile(
+    'tree://root',
+    blueprint.manifest.bookDir,
+    AUDIOBOOK_SCRIPTS_FILE,
+    JSON.stringify(blueprint.scripts),
+  );
+
+  let markCompressionStarted: () => void = () => undefined;
+  const compressionStarted = new Promise<void>((resolve) => {
+    markCompressionStarted = resolve;
+  });
+  const packager = new AudioPackager({
+    name: 'abortable-aac',
+    compress: async ({ signal }) => new Promise((_resolve, reject) => {
+      markCompressionStarted();
+      signal?.addEventListener(
+        'abort',
+        () => reject(new DOMException('Aborted', 'AbortError')),
+        { once: true },
+      );
+    }),
+  });
+  const controller = new AbortController();
+  const states: string[] = [];
+  const download = runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: blueprint.manifest,
+    signal: controller.signal,
+    onProgress: (snapshot) => states.push(snapshot.state),
+    storage,
+    packager,
+    synthesizeChunk: async () => ({
+      blob: makeStereoWavBlob(12_000, 24_000),
+      model: 'mock-tts',
+      cached: false,
+    }),
+  });
+
+  await compressionStarted;
+  controller.abort();
+  await assert.rejects(
+    download,
+    (error: unknown) => error instanceof DOMException && error.name === 'AbortError',
+  );
+
+  assert.ok(states.includes('pausing'));
+  assert.ok(states.includes('paused'));
+  const saved = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+  assert.equal(saved.status, 'none');
+  assert.equal(saved.manifest?.chunks[0].status, 'pending');
+});
+
+test('runAudioBookDownload migrates completed WAV chunks to M4A and persists the new path', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-wav-migration',
+    bookTitle: 'Nén bù WAV',
+    sourceFilePath: 'migration.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+  });
+  const wavName = 'chunk_000.wav';
+  const m4aName = 'chunk_000.m4a';
+  const wavBase64 = uint8ArrayToBase64(new Uint8Array(await makeStereoWavBlob(240, 24_000).arrayBuffer()));
+  await storage.writeBinaryFile('tree://root', blueprint.manifest.bookDir, wavName, wavBase64, 'audio/wav');
+
+  const manifest: AudioBookManifest = {
+    ...blueprint.manifest,
+    chunks: blueprint.manifest.chunks.map((chunk, index) => {
+      const filePath = index === 0 ? wavName : formatAudioBookChunkFileName(index, 'm4a');
+      if (index > 0) {
+        storage.files.set(`tree://root::${blueprint.manifest.bookDir}::${filePath}`, {
+          type: 'binary',
+          content: uint8ArrayToBase64(new Uint8Array([0x00, index])),
+          mimeType: 'audio/mp4',
+        });
+      }
+      return { ...chunk, status: 'done', filePath };
+    }),
+  };
+  await storage.writeTextFile('tree://root', manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(manifest));
+  await storage.writeTextFile('tree://root', manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  const compressor: AudioCompressor = {
+    name: 'migration-aac',
+    async compress(input) {
+      const bytes = new Uint8Array([0x4d, 0x34, 0x41]);
+      return {
+        blob: new Blob([bytes], { type: 'audio/mp4' }),
+        base64: uint8ArrayToBase64(bytes),
+        mimeType: 'audio/mp4',
+        extension: 'm4a',
+        durationMs: input.durationMs,
+        sizeBytes: bytes.byteLength,
+        audioFormat: {
+          container: 'm4a',
+          mimeType: 'audio/mp4',
+          codec: 'aac-lc',
+          channels: 1,
+          sampleRate: input.sampleRate,
+          bitrateKbps: input.targetBitrateKbps,
+        },
+      };
+    },
+  };
+  const migrated = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: manifest.bookId,
+    bookTitle: manifest.bookTitle,
+    sourceFilePath: manifest.sourceFilePath,
+    bookDir: manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: manifest,
+    signal: new AbortController().signal,
+    onProgress: () => undefined,
+    storage,
+    packager: new AudioPackager(compressor),
+    synthesizeChunk: async () => {
+      throw new Error('All chunks are already downloaded.');
+    },
+  });
+
+  assert.equal(migrated.chunks[0].filePath, m4aName);
+  assert.equal(migrated.chunks[0].status, 'done');
+  assert.equal(migrated.audioFormat.container, 'm4a');
+  assert.equal(storage.files.has(`tree://root::${manifest.bookDir}::${wavName}`), false);
+  assert.equal(
+    (await storage.readBinaryFile('tree://root', manifest.bookDir, m4aName))?.mimeType,
+    'audio/mp4',
+  );
+});
+
+test('runAudioBookDownload respects dispatcher concurrency and records the model for each chunk', async () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const keys = ['key-a', 'key-b', 'key-c', 'key-d', 'key-e', 'key-f'];
+  const values = new Map<string, string>([['gemini_api_keys_v1', JSON.stringify(keys)]]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    },
+  });
+
+  try {
+    const storage = new MemoryAudioBookStorage();
+    const longChapter: ExtractedEpubChapter = {
+      ...makeSampleChapters()[0],
+      text: 'Đây là câu văn thử nghiệm. '.repeat(1_200),
+    };
+    const blueprint = buildBlueprintFromExtractedChapters({
+      bookId: 'book-parallel-workers',
+      bookTitle: 'Tải song song',
+      sourceFilePath: 'parallel.epub',
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      chapters: [
+        longChapter,
+        { ...longChapter, title: 'Chương 2', href: 'ch2.xhtml' },
+      ],
+    });
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+    let activeWorkers = 0;
+    let maxActiveWorkers = 0;
+    const cacheOwnerIds = new Set<string | undefined>();
+    const completed = await runAudioBookDownload({
+      folderUri: 'tree://root',
+      bookId: blueprint.manifest.bookId,
+      bookTitle: blueprint.manifest.bookTitle,
+      sourceFilePath: blueprint.manifest.sourceFilePath,
+      bookDir: blueprint.manifest.bookDir,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      existingManifest: blueprint.manifest,
+      signal: new AbortController().signal,
+      onProgress: () => undefined,
+      storage,
+      packager: new AudioPackager(null),
+      synthesizeChunk: async (_text, _settings, _signal, options) => {
+        activeWorkers += 1;
+        maxActiveWorkers = Math.max(maxActiveWorkers, activeWorkers);
+        cacheOwnerIds.add(options?.bookId);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        activeWorkers -= 1;
+        return { blob: makeStereoWavBlob(240, 24_000), model: 'test-model', cached: false };
+      },
+    });
+
+    assert.ok(blueprint.manifest.totalChunks > 4);
+    assert.equal(maxActiveWorkers, 4);
+    assert.deepEqual([...cacheOwnerIds], [blueprint.manifest.bookId]);
+    assert.equal(completed.completedChunks, completed.totalChunks);
+    assert.ok(completed.chunks.every((chunk) => chunk.modelUsed === 'test-model'));
+  } finally {
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
+});
+
+test('ETA helpers compute moving average and Vietnamese formatting cleanly', () => {
+  const avg1 = updateMovingAvgDurationMs(0, 0, 4000);
+  assert.equal(avg1, 4000);
+  const avg2 = updateMovingAvgDurationMs(avg1, 1, 6000);
+  assert.equal(avg2, 5000);
+
+  const etaMs = estimateRemainingDownloadMs(
+    {
+      completedChunks: 2,
+      totalChunks: 12,
+      avgChunkDurationMs: 6000,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+    },
+    2,
+  );
+  assert.equal(etaMs, 60_000);
+  assert.equal(formatEtaVietnamese(45_000), 'Còn ~45 giây');
+  assert.equal(formatEtaVietnamese(125_000), 'Còn ~2 phút');
+  assert.equal(formatEtaVietnamese(3_900_000), 'Còn ~1 giờ 5 phút');
+  assert.equal(formatEtaVietnamese(0), '');
+});
+
+test('AudioPackager preserves fallbackReason on codec error and skips copying already-mono PCM WAVs', async () => {
+  const monoPcm = new Uint8Array(48_000);
+  const { wavBytes } = createMonoWavBytesFromPcm16(monoPcm, 24_000, 1);
+  const normalized = normalizeWavBytesToCompactMono(wavBytes, 'audio/wav');
+  assert.equal(normalized.wavBytes, wavBytes);
+  assert.equal(normalized.durationMs, 1000);
+
+  const packager = new AudioPackager({
+    name: 'timeout-simulator',
+    async compress() {
+      throw new Error('IllegalStateException: aac-encoder-timeout');
+    },
+  });
+  const monoBuffer = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength) as ArrayBuffer;
+  const packaged = await packager.packageBlob(new Blob([monoBuffer], { type: 'audio/wav' }));
+  assert.equal(packaged.extension, 'wav');
+  assert.equal(packaged.fallbackReason, 'IllegalStateException: aac-encoder-timeout');
+});
+
+test('runAudioBookDownload marks WAV fallback chunks so Resume never re-compresses failed chunks endlessly', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-no-retry-loop',
+    bookTitle: 'Không lặp lại nén lỗi',
+    sourceFilePath: 'no-loop.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+  });
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  const wavBase64 = uint8ArrayToBase64(new Uint8Array(await makeStereoWavBlob(240, 24_000).arrayBuffer()));
+  await storage.writeBinaryFile('tree://root', blueprint.manifest.bookDir, 'chunk_000.wav', wavBase64, 'audio/wav');
+  const initialManifest: AudioBookManifest = {
+    ...blueprint.manifest,
+    chunks: blueprint.manifest.chunks.map((chunk, idx) =>
+      idx === 0 ? { ...chunk, status: 'done', filePath: 'chunk_000.wav' } : chunk,
+    ),
+  };
+  await storage.writeTextFile('tree://root', initialManifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(initialManifest));
+
+  let compressAttempts = 0;
+  const failingPackager = new AudioPackager({
+    name: 'failing-aac',
+    async compress() {
+      compressAttempts += 1;
+      throw new Error('IllegalStateException: aac-encoder-timeout');
+    },
+  });
+
+  // Pause right on chunk 1 after chunk 0 migration falls back to WAV
+  const controller1 = new AbortController();
+  await assert.rejects(
+    runAudioBookDownload({
+      folderUri: 'tree://root',
+      bookId: initialManifest.bookId,
+      bookTitle: initialManifest.bookTitle,
+      sourceFilePath: initialManifest.sourceFilePath,
+      bookDir: initialManifest.bookDir,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      existingManifest: initialManifest,
+      signal: controller1.signal,
+      onProgress: () => undefined,
+      storage,
+      packager: failingPackager,
+      synthesizeChunk: async () => {
+        controller1.abort();
+        throw new DOMException('Paused', 'AbortError');
+      },
+    }),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+  );
+  assert.equal(compressAttempts, 1);
+
+  const afterPause = await inspectAudioBookPackage('tree://root', initialManifest.bookDir, storage);
+  assert.ok(afterPause.manifest);
+  assert.equal(
+    afterPause.manifest.chunks[0].compressionFallbackReason,
+    'IllegalStateException: aac-encoder-timeout',
+  );
+
+  // Resume: chunk 0 already recorded compressionFallbackReason, so compressor is NOT called again for chunk 0!
+  compressAttempts = 0;
+  const completed = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: initialManifest.bookId,
+    bookTitle: initialManifest.bookTitle,
+    sourceFilePath: initialManifest.sourceFilePath,
+    bookDir: initialManifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: afterPause.manifest,
+    signal: new AbortController().signal,
+    onProgress: () => undefined,
+    storage,
+    packager: failingPackager,
+    synthesizeChunk: async () => ({
+      blob: makeStereoWavBlob(240, 24_000),
+      model: 'mock-tts',
+      cached: false,
+    }),
+  });
+  // Only remaining pending chunks (totalChunks - 1) triggered compression
+  assert.equal(compressAttempts, completed.totalChunks - 1);
+  assert.equal(completed.completedChunks, completed.totalChunks);
+});
+
+test('runAudioBookDownload settles pause immediately without stale downloading events or redundant manifest writes', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-fast-pause',
+    bookTitle: 'Dừng tức thì',
+    sourceFilePath: 'fast-pause.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+  });
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  let manifestWritesAfterStart = 0;
+  const origWriteText = storage.writeTextFile.bind(storage);
+  storage.writeTextFile = async (folderUri, bookDir, fileName, text) => {
+    if (fileName === AUDIOBOOK_MANIFEST_FILE) manifestWritesAfterStart += 1;
+    return origWriteText(folderUri, bookDir, fileName, text);
+  };
+
+  const controller = new AbortController();
+  const observedStates: string[] = [];
+  let markSynthWaiting!: () => void;
+  const synthWaiting = new Promise<void>((resolve) => {
+    markSynthWaiting = resolve;
+  });
+
+  const downloadPromise = runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: blueprint.manifest,
+    signal: controller.signal,
+    onProgress: (snapshot) => observedStates.push(snapshot.state),
+    storage,
+    packager: new AudioPackager(null),
+    synthesizeChunk: async (_text, _settings, signal) =>
+      new Promise((_resolve, reject) => {
+        markSynthWaiting();
+        signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('Paused', 'AbortError')),
+          { once: true },
+        );
+      }),
+  });
+
+  await synthWaiting;
+  const startedAt = Date.now();
+  controller.abort();
+  await assert.rejects(
+    downloadPromise,
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+  );
+  const pauseLatencyMs = Date.now() - startedAt;
+
+  assert.ok(pauseLatencyMs < 100);
+  const pausingIndex = observedStates.indexOf('pausing');
+  const pausedIndex = observedStates.indexOf('paused');
+  assert.ok(pausingIndex >= 0);
+  assert.ok(pausedIndex > pausingIndex);
+  assert.equal(observedStates.slice(pausingIndex).includes('downloading'), false);
+  assert.equal(manifestWritesAfterStart, 0);
+});
+
+test('mapViewportAnchorToManifestChunk matches Vietnamese visible excerpts despite punctuation/footnote DOM drift', () => {
+  const places = ['bến sông Hồng', 'đồi chè Mộc Châu', 'cảng Hải Phòng', 'phố cổ Hội An', 'thung lũng Đà Lạt'];
+  const actions = ['gỡ dây neo thuyền gỗ', 'mở cuốn sổ tay cũ', 'pha ấm trà sen nóng', 'soi đèn pin qua cửa sổ', 'đọc lại bức thư tay'];
+  const times = ['rạng sáng', 'giữa trưa nắng', 'chiều muộn', 'đêm khuya tĩnh mịch', 'chập choạng tối'];
+  const longText = Array.from({ length: 65 }, (_, idx) => {
+    const place = places[idx % places.length];
+    const action = actions[(idx * 2) % actions.length];
+    const time = times[(idx * 3) % times.length];
+    return `Chương bốn mục ${idx + 1}: Vào lúc ${time} tại vùng ${place} năm ${1950 + idx}, nhân vật Minh ${action} rồi bước tiếp ${idx * 17 + 11} thước dọc bờ đá. `;
+  }).join(' ');
+
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-excerpt-sync',
+    bookTitle: 'Kiểm Thử Đồng Bộ Trang',
+    sourceFilePath: 'sync.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 4,
+        href: 'Text/ch4.xhtml',
+        locator: 'epubcfi(/6/10!/4/2)',
+        title: 'Chương 4: Bến đò ngang',
+        text: longText,
+        wordCount: longText.split(/\s+/).length,
+      },
+    ],
+  });
+
+  assert.ok(blueprint.manifest.chunks.length >= 2);
+  const targetChunk = blueprint.manifest.chunks[blueprint.manifest.chunks.length - 1];
+  const targetScript = blueprint.scripts[targetChunk.index];
+  const rawSlice = targetScript.slice(Math.floor(targetScript.length * 0.45), Math.floor(targetScript.length * 0.45) + 120);
+  const domVisibleExcerpt = `[1] ${rawSlice.replace(/,/g, '; —').replace(/\s+/g, ' \u00AD ').trim()}`;
+
+  // Even when charOffset / textLength from raw iframe DOM is significantly skewed, excerpt match pins exact chunk & fraction
+  const mapped = mapViewportAnchorToManifestChunk(
+    blueprint.manifest,
+    {
+      spineIndex: 4,
+      charOffset: 100,
+      textLength: Math.round(longText.length * 1.4),
+      visibleExcerpt: domVisibleExcerpt,
+    },
+    blueprint.scripts,
+  );
+
+  assert.ok(mapped);
+  assert.equal(mapped.matchedBy, 'text');
+  assert.equal(mapped.chunk.index, targetChunk.index);
+  assert.ok(mapped.intraChunkFraction > 0.3 && mapped.intraChunkFraction < 0.65);
+
+  // Reverse direction: extract hint at fraction inside script and match back against noisy text
+  const hint = extractChunkTextHintAtFraction(targetScript, 0.5);
+  assert.ok(hint.length >= 16);
+  const reverseMatchedOffset = findNormalizedExcerptMatchOffset(
+    `Phần tiêu đề phụ [ghi chú 1]. ${targetScript}`,
+    hint,
+    Math.floor(targetScript.length * 0.5),
+  );
+  assert.ok(reverseMatchedOffset !== null && reverseMatchedOffset > 20);
+});
+
+test('mapViewportAnchorToManifestChunk scales proportional DOM textLength drift and clamps tail offsets', () => {
+  const chapterText = 'Câu chuyện mùa hạ bên bờ sông lộng gió thổi qua hàng phi lao xanh rì rào. '.repeat(90);
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-scale-sync',
+    bookTitle: 'Tỷ Lệ Văn Bản',
+    sourceFilePath: 'scale.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 2,
+        href: 'Text/ch1.xhtml',
+        locator: 'epubcfi(/6/6!/4/2)',
+        title: 'Chương 1',
+        text: chapterText,
+        wordCount: chapterText.split(/\s+/).length,
+      },
+    ],
+  });
+
+  const lastChunk = blueprint.manifest.chunks[blueprint.manifest.chunks.length - 1];
+  const simulatedDomLength = Math.round((lastChunk.chapterTextLength || chapterText.length) * 1.25);
+
+  // Mid-last-chunk without excerpt -> scales cleanly via textLength
+  const scaledMidOffset = Math.round(((lastChunk.charStart + lastChunk.charEnd) / 2) * 1.25);
+  const mappedScaled = mapViewportAnchorToManifestChunk(blueprint.manifest, {
+    spineIndex: 2,
+    charOffset: scaledMidOffset,
+    textLength: simulatedDomLength,
+  });
+  assert.ok(mappedScaled);
+  assert.equal(mappedScaled.matchedBy, 'offset');
+  assert.equal(mappedScaled.chunk.index, lastChunk.index);
+  assert.ok(mappedScaled.intraChunkFraction > 0.35 && mappedScaled.intraChunkFraction < 0.7);
+
+  // Beyond charEnd -> clamps tailFraction instead of jumping back to 0
+  const mappedTail = mapViewportAnchorToManifestChunk(blueprint.manifest, {
+    spineIndex: 2,
+    charOffset: Math.round(lastChunk.charEnd * 1.25) + 40,
+    textLength: simulatedDomLength,
+  });
+  assert.ok(mappedTail);
+  assert.equal(mappedTail.chunk.index, lastChunk.index);
+  assert.ok(mappedTail.intraChunkFraction > 0.8 && mappedTail.intraChunkFraction <= 0.92);
+});
+
+test('runAudioBookDownload schedules manifest saves asynchronously without stalling workers', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const longText = Array.from(
+    { length: 220 },
+    (_, i) => `Câu thử nghiệm số ${i + 1} để kiểm tra ghi manifest không chặn luồng tải.`,
+  ).join(' ');
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-async-manifest',
+    bookTitle: 'Không nghẽn manifest',
+    sourceFilePath: 'async-manifest.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 1,
+        href: 'ch1.xhtml',
+        locator: 'epubcfi(/6/4!/4/2)',
+        title: 'Chương 1',
+        text: longText,
+        wordCount: longText.split(/\s+/).length,
+      },
+      {
+        chapterIndex: 1,
+        spineIndex: 2,
+        href: 'ch2.xhtml',
+        locator: 'epubcfi(/6/6!/4/2)',
+        title: 'Chương 2',
+        text: longText,
+        wordCount: longText.split(/\s+/).length,
+      },
+    ],
+  });
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  const origWriteText = storage.writeTextFile.bind(storage);
+  let manifestWriteCount = 0;
+  let releaseSlowManifest!: () => void;
+  let markFirstManifestWriteStarted!: () => void;
+  const firstManifestWriteStarted = new Promise<void>((resolve) => {
+    markFirstManifestWriteStarted = resolve;
+  });
+
+  storage.writeTextFile = async (folderUri, bookDir, fileName, text) => {
+    if (fileName === AUDIOBOOK_MANIFEST_FILE) {
+      manifestWriteCount += 1;
+      if (manifestWriteCount === 1) {
+        markFirstManifestWriteStarted();
+        await new Promise<void>((resolve) => {
+          releaseSlowManifest = resolve;
+        });
+      }
+    }
+    return origWriteText(folderUri, bookDir, fileName, text);
+  };
+
+  let synthCallCount = 0;
+  let markSecondChunkStarted!: () => void;
+  const secondChunkStarted = new Promise<void>((resolve) => {
+    markSecondChunkStarted = resolve;
+  });
+
+  const downloadPromise = runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: blueprint.manifest,
+    signal: new AbortController().signal,
+    onProgress: () => undefined,
+    storage,
+    packager: new AudioPackager(null),
+    maxConcurrency: 1,
+    synthesizeChunk: async () => {
+      synthCallCount += 1;
+      if (synthCallCount === 2) {
+        markSecondChunkStarted();
+      }
+      return { blob: makeStereoWavBlob(120, 24_000), model: 'test-model', cached: false };
+    },
+  });
+
+  // Worker must move to chunk #2 while chunk #1's manifest write is still paused
+  await firstManifestWriteStarted;
+  await secondChunkStarted;
+  assert.ok(synthCallCount >= 2);
+
+  releaseSlowManifest();
+  const completed = await downloadPromise;
+  assert.equal(completed.completedChunks, completed.totalChunks);
+  const inspected = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+  assert.equal(inspected.manifest?.completedChunks, completed.totalChunks);
+});
+
+test('compression presets map Light/Medium/Max modes, persist preference, and parse Ogg Opus duration', () => {
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.light.opusBitrateKbps, 48);
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.medium.opusBitrateKbps, 32);
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.max.opusBitrateKbps, 24);
+  assert.equal(getAudioBookCompressionPreset(undefined).id, 'medium');
+
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+    },
+  });
+  try {
+    assert.equal(loadAudioBookCompressionMode(), 'medium');
+    saveAudioBookCompressionMode('max');
+    assert.equal(loadAudioBookCompressionMode(), 'max');
+    saveAudioBookCompressionMode('light');
+    assert.equal(loadAudioBookCompressionMode(), 'light');
+  } finally {
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
+
+  // Construct minimal Ogg Opus stream with OpusHead preSkip=312 and final OggS page granulePos = 48000*2 + 312 -> 2000ms
+  const oggBytes = new Uint8Array(96);
+  const view = new DataView(oggBytes.buffer);
+  oggBytes.set([0x4f, 0x67, 0x67, 0x53], 0); // OggS header page
+  oggBytes[26] = 1; // 1 segment
+  oggBytes[27] = 19;
+  oggBytes.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 28); // OpusHead
+  view.setUint16(28 + 10, 312, true);
+  // Final OggS page at offset 56
+  oggBytes.set([0x4f, 0x67, 0x67, 0x53, 0x00], 56);
+  view.setUint32(56 + 6, 48_000 * 2 + 312, true);
+  view.setUint32(56 + 10, 0, true);
+  assert.equal(readOggOpusDurationMs(oggBytes, 32), 2000);
+});
+
+test('runAudioBookDownload threads chosen Opus compression preset into packaging and manifest format', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-opus-preset',
+    bookTitle: 'Kiểm thử nén Opus',
+    sourceFilePath: 'opus.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: makeSampleChapters(),
+    compressionMode: 'max',
+  });
+  assert.equal(blueprint.manifest.audioFormat.container, 'ogg');
+  assert.equal(blueprint.manifest.audioFormat.codec, 'opus');
+  assert.equal(blueprint.manifest.audioFormat.bitrateKbps, 24);
+
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  const seenTargets: Array<{ codec?: string; bitrate: number; fallback?: number }> = [];
+  const mockOpusCompressor: AudioCompressor = {
+    name: 'mock-opus',
+    async compress(input) {
+      seenTargets.push({
+        codec: input.targetCodec,
+        bitrate: input.targetBitrateKbps,
+        fallback: input.fallbackBitrateKbps,
+      });
+      const oggHeader = new Uint8Array(32);
+      oggHeader.set([0x4f, 0x67, 0x67, 0x53], 0);
+      return {
+        blob: new Blob([oggHeader], { type: 'audio/ogg' }),
+        base64: uint8ArrayToBase64(oggHeader),
+        mimeType: 'audio/ogg',
+        extension: 'ogg',
+        durationMs: input.durationMs,
+        sizeBytes: oggHeader.byteLength,
+        audioFormat: {
+          container: 'ogg',
+          mimeType: 'audio/ogg',
+          codec: 'opus',
+          channels: 1,
+          sampleRate: input.sampleRate,
+          bitrateKbps: input.targetBitrateKbps,
+        },
+      };
+    },
+  };
+
+  const completed = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    compressionMode: 'max',
+    existingManifest: blueprint.manifest,
+    signal: new AbortController().signal,
+    onProgress: () => undefined,
+    storage,
+    packager: new AudioPackager(mockOpusCompressor),
+    synthesizeChunk: async () => ({
+      blob: makeStereoWavBlob(12_000, 24_000),
+      model: 'mock-tts',
+      cached: false,
+    }),
+  });
+
+  assert.ok(seenTargets.length > 0);
+  assert.ok(seenTargets.every((entry) => entry.codec === 'opus' && entry.bitrate === 24 && entry.fallback === 32));
+  assert.equal(completed.audioFormat.container, 'ogg');
+  assert.equal(completed.audioFormat.codec, 'opus');
+  assert.equal(completed.audioFormat.bitrateKbps, 24);
+  assert.ok(completed.chunks.every((chunk) => chunk.filePath.endsWith('.ogg')));
+});
+
+test('isVoiceConfigEqual compares voice configurations accurately', () => {
+  const base: AudioBookVoiceConfig = {
+    mode: 'single',
+    singleVoice: 'Charon',
+    narratorVoice: 'Charon',
+    characterVoice: 'Sulafat',
+    stylePreset: 'default',
+    presetId: 'default',
+  };
+
+  assert.equal(isVoiceConfigEqual(base, { ...base }), true);
+  assert.equal(isVoiceConfigEqual(base, { ...base, singleVoice: 'Kore' }), false);
+  assert.equal(isVoiceConfigEqual(base, { ...base, narratorVoice: 'Puck' }), false);
+  assert.equal(isVoiceConfigEqual(base, { ...base, characterVoice: 'Fenrir' }), false);
+  assert.equal(isVoiceConfigEqual(base, { ...base, mode: 'dialogue' }), false);
+  assert.equal(isVoiceConfigEqual(base, { ...base, stylePreset: 'night-vov' }), false);
+  assert.equal(isVoiceConfigEqual(base, { ...base, presetId: 'literature' }), false);
+});
+
+test('runAudioBookDownload dynamically syncs updated voiceConfig and emits currentModel', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'test-sync-voice',
+    bookTitle: 'Test Voice Sync',
+    sourceFilePath: '/books/sync.epub',
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 0,
+        href: 'ch1.xhtml',
+        locator: 'epubcfi(/6/2)',
+        title: 'Ch 1',
+        text: 'Đoạn một.',
+        wordCount: 2,
+      },
+      {
+        chapterIndex: 1,
+        spineIndex: 1,
+        href: 'ch2.xhtml',
+        locator: 'epubcfi(/6/4)',
+        title: 'Ch 2',
+        text: 'Đoạn hai.',
+        wordCount: 2,
+      },
+    ],
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+  });
+
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  let liveVoice: AudioBookVoiceConfig = { ...DEFAULT_VOICE_CONFIG };
+  const modelsSeenInSnapshots: string[] = [];
+  const syntheticVoicesUsed: string[] = [];
+
+  const completed = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: liveVoice,
+    getVoiceConfig: () => liveVoice,
+    existingManifest: blueprint.manifest,
+    signal: new AbortController().signal,
+    onProgress: (snapshot: AudioBookDownloadProgressSnapshot) => {
+      if (snapshot.currentModel) {
+        modelsSeenInSnapshots.push(snapshot.currentModel);
+      }
+    },
+    storage,
+    synthesizeChunk: async (text, settings, _signal, options) => {
+      syntheticVoicesUsed.push(settings.singleVoice);
+      const usedModel = 'gemini-3.8-flash-lite-tts';
+      if (options?.onModelSelected) {
+        options.onModelSelected(usedModel);
+      }
+      // After first chunk, user updates voice in settings
+      if (text.includes('một')) {
+        liveVoice = {
+          ...DEFAULT_VOICE_CONFIG,
+          singleVoice: 'Kore',
+          stylePreset: 'calm',
+        };
+      }
+      return {
+        blob: makeStereoWavBlob(10_000, 24_000),
+        model: usedModel,
+        cached: false,
+      };
+    },
+  });
+
+  // Second chunk should have synthesized with the newly selected voice
+  assert.deepEqual(syntheticVoicesUsed, ['Charon', 'Kore']);
+  // Manifest should have updated its voiceConfig to the new one
+  assert.equal(completed.voiceConfig.singleVoice, 'Kore');
+  assert.equal(completed.voiceConfig.stylePreset, 'calm');
+  // Snapshot reported the active TTS model
+  assert.ok(modelsSeenInSnapshots.includes('gemini-3.8-flash-lite-tts'));
+});
+
+
+
+
+
