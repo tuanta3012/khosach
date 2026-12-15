@@ -787,6 +787,13 @@ export function exactBookIdentityKey(book: Pick<BookRecord, 'title' | 'author'>)
   return `${title}:::${author}`;
 }
 
+export function isAiNormalizedPair(
+  book: BookRecord,
+  pairedBook: BookRecord | undefined,
+): boolean {
+  return Boolean(pairedBook && (book.is_ai_normalized || pairedBook.is_ai_normalized));
+}
+
 function getMatchingAiFields(
   merged: BookRecord,
   sources: readonly BookRecord[],
@@ -987,7 +994,7 @@ export function groupDuplicateBooks(books: BookRecord[]): DuplicateGroup[] {
 
     if (dupBooks.length > 1) {
       visited.add(book.id);
-      // Prefer an AI-normalized record for the default keep selection, then rank by richness.
+      // Prefer a caller-defined keep rule, then AI normalization, then richness.
       dupBooks.sort((a, b) => {
         if (Boolean(a.is_ai_normalized) !== Boolean(b.is_ai_normalized)) {
           return a.is_ai_normalized ? -1 : 1;
@@ -1046,7 +1053,8 @@ export function isPairIgnored(
 export async function groupDuplicateBooksAsync(
   books: BookRecord[],
   onProgress?: (percent: number, current: number, total: number) => void,
-  ignoredPairSignatures?: Set<string> | string[]
+  ignoredPairSignatures?: Set<string> | string[],
+  compareKeepPreference?: (left: BookRecord, right: BookRecord) => number,
 ): Promise<DuplicateGroup[]> {
   const groups: DuplicateGroup[] = [];
   const visited = new Set<string>();
@@ -1119,6 +1127,8 @@ export async function groupDuplicateBooksAsync(
       visited.add(book.id);
       // Prefer an AI-normalized record for the default keep selection, then rank by richness.
       dupBooks.sort((a, b) => {
+        const preferred = compareKeepPreference?.(a, b) || 0;
+        if (preferred) return preferred;
         if (Boolean(a.is_ai_normalized) !== Boolean(b.is_ai_normalized)) {
           return a.is_ai_normalized ? -1 : 1;
         }

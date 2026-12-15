@@ -8,3 +8,30 @@ coverage/
 !.env.example
 .gemini-rpd-state.json*
 public/assets/
+
+# Gradle caches
+.gradle/
+**/.gradle/
+
+# Android generated files
+android/local.properties
+android/.cxx/
+android/app/.cxx/
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/app/src/main/assets/capacitor-cordova-android-plugins/
+
+# Android build/install artifacts
+*.apk
+*.aab
+*.apks
+*.idsig
+
+# IDE and tool caches
+.idea/
+.vscode/
+*.iml
+.cache/
+*.tsbuildinfo
+.eslintcache

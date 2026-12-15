@@ -481,7 +481,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }).then(() => {
           log.info(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
         }).catch(reportSaveError);
-      }, 700);
+      }, 250);
     };
 
     const persistLocation = (nextLocation: ReaderLocation) => {
@@ -609,6 +609,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           throw new Error('Chưa có quyền truy cập thư mục ebook. Hãy chọn lại thư mục trong Cài đặt.');
         }
 
+        const progressPromise = traceStage(
+          'progress.load',
+          () => loadReaderProgress(fileKey),
+          10000,
+          'Quá thời gian đọc vị trí đã lưu.',
+        ).catch((error: unknown) => {
+          log.warn(`[Reader][${attemptId}] phase=progress.load fallback=first-page`, error);
+          if (!cancelled) setSaveError('Không tải được vị trí cũ; tiếp tục từ đầu.');
+          return null;
+        });
+
         updateLoadingStage('Đang sao chép tệp từ thư mục…');
         const cachePromise = Promise.resolve().then(() => EbookFolderPicker.cacheEbook({
           uri: folderUri,
@@ -730,16 +741,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         updateLoadingStage('Đang khôi phục vị trí đọc…');
-        const progressPromise = traceStage(
-          'progress.load',
-          () => loadReaderProgress(fileKey),
-          10000,
-          'Quá thời gian đọc vị trí đã lưu.',
-        ).catch((error: unknown) => {
-          log.warn(`[Reader][${attemptId}] phase=progress.load fallback=first-page`, error);
-          if (!cancelled) setSaveError('Không tải được vị trí cũ; tiếp tục từ đầu.');
-          return null;
-        });
         const contentElement = contentRef.current;
         const canvas = canvasRef.current;
         if (cancelled) return;
@@ -4479,7 +4480,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={() => void startAudioBookDownload(activeManifest?.voiceConfig)}
+                        onClick={() => void startAudioBookDownload()}
                         className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#0284C7] px-4 text-sm font-bold text-white hover:bg-sky-700 active:scale-[0.98] transition-transform"
                       >
                         <Download className="h-4 w-4" />

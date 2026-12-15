@@ -22,9 +22,9 @@ export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, Aud
     codec: 'opus',
     container: 'ogg',
     mimeType: 'audio/ogg',
-    opusBitrateKbps: 48,
-    aacFallbackBitrateKbps: 64,
-    estimatedMbPerHour: '~21 MB/giờ',
+    opusBitrateKbps: 32,
+    aacFallbackBitrateKbps: 48,
+    estimatedMbPerHour: '~14 MB/giờ',
   },
   medium: {
     id: 'medium',
@@ -32,9 +32,9 @@ export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, Aud
     codec: 'opus',
     container: 'ogg',
     mimeType: 'audio/ogg',
-    opusBitrateKbps: 32,
-    aacFallbackBitrateKbps: 48,
-    estimatedMbPerHour: '~14 MB/giờ',
+    opusBitrateKbps: 24,
+    aacFallbackBitrateKbps: 32,
+    estimatedMbPerHour: '~11 MB/giờ',
   },
   max: {
     id: 'max',
@@ -42,9 +42,9 @@ export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, Aud
     codec: 'opus',
     container: 'ogg',
     mimeType: 'audio/ogg',
-    opusBitrateKbps: 24,
-    aacFallbackBitrateKbps: 32,
-    estimatedMbPerHour: '~11 MB/giờ',
+    opusBitrateKbps: 16,
+    aacFallbackBitrateKbps: 24,
+    estimatedMbPerHour: '~7 MB/giờ',
   },
 };
 

@@ -3326,13 +3326,17 @@ export default function App() {
       completed: number;
       total: number;
     }) => void,
-    options?: { ignoredDuplicatePairsToAdd?: string[] },
+    options?: {
+      ignoredDuplicatePairsToAdd?: string[];
+      deletePairedRecords?: boolean;
+    },
   ): Promise<{ deletedIds: string[]; failures: BookDeleteFailure[]; syncError?: string }> => {
     if (currentUser?.userRole === 'VIEWER') {
       throw new Error('Bạn đang ở chế độ CHỈ XEM, không có quyền xóa sách hàng loạt.');
     }
     const currentEbooks = ebookBooksRef.current;
     const currentPapers = loadLocalBooks();
+    const deletePairedRecords = options?.deletePairedRecords !== false;
     const currentEbookFilePaths = ebookFilePathsByBookId;
     const ebookIds = new Set(currentEbooks.map((ebook) => ebook.id));
     const paperIds = new Set(currentPapers.map((book) => book.id));
@@ -3342,7 +3346,11 @@ export default function App() {
       currentEbooks
         .filter((ebook) =>
           requestedIds.has(ebook.id) ||
-          Boolean(ebook.pairedBookId && requestedPaperIds.includes(ebook.pairedBookId)),
+          Boolean(
+            deletePairedRecords &&
+            ebook.pairedBookId &&
+            requestedPaperIds.includes(ebook.pairedBookId),
+          ),
         )
         .map((ebook) => ebook.id),
     );
@@ -3356,7 +3364,7 @@ export default function App() {
       }));
     const selection = loadLocalEbookSelection();
     const paperDeleteCandidates = new Set(requestedPaperIds);
-    for (const ebook of ebooksToDelete) {
+    for (const ebook of deletePairedRecords ? ebooksToDelete : []) {
       if (ebook.pairedBookId && paperIds.has(ebook.pairedBookId)) {
         paperDeleteCandidates.add(ebook.pairedBookId);
       }

@@ -22,6 +22,11 @@ export interface EbookRecord extends BookRecord {
   format: 'epub';
   pairedBookId?: string;
   lastOpenedAt?: number;
+  lastLocator?: string;
+  lastProgress?: number;
+  lastTtsLocator?: string;
+  lastTtsOffset?: number;
+  lastReaderUpdatedAt?: number;
   fileAvailable: boolean;
   fileModifiedAt?: number;
   metadataWritebackStatus?: 'pending' | 'synced' | 'error';

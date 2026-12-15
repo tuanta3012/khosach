@@ -1,4 +1,6 @@
 import { log } from './logger';
+import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
+
 export interface ReaderProgress {
   fileKey: string;
   format: string;
@@ -10,6 +12,41 @@ export interface ReaderProgress {
     locator: string;
     offset: number;
   };
+}
+
+function updateLibraryJsonProgress(fileKey: string, updates: {
+  lastOpenedAt?: number;
+  locator?: string;
+  progress?: number;
+  tts?: { locator: string; offset: number };
+  updatedAt?: number;
+}): void {
+  try {
+    const parsedKey = JSON.parse(fileKey);
+    if (Array.isArray(parsedKey) && parsedKey.length === 2) {
+      const [folderUri, filePath] = parsedKey;
+      if (typeof folderUri === 'string' && typeof filePath === 'string') {
+        void loadEbookLibrary(folderUri).then(async (library) => {
+          const bookIndex = library.books.findIndex((b) => b.filePath === filePath);
+          if (bookIndex >= 0) {
+            const book = library.books[bookIndex];
+            library.books[bookIndex] = {
+              ...book,
+              ...(updates.lastOpenedAt !== undefined ? { lastOpenedAt: updates.lastOpenedAt } : {}),
+              ...(updates.locator !== undefined ? { lastLocator: updates.locator } : {}),
+              ...(updates.progress !== undefined ? { lastProgress: updates.progress } : {}),
+              ...(updates.tts ? {
+                lastTtsLocator: updates.tts.locator,
+                lastTtsOffset: updates.tts.offset,
+              } : {}),
+              ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
+            };
+            await saveEbookLibrary(folderUri, library.books, library.blockedFiles, library.ignoredDuplicatePairs);
+          }
+        }).catch(() => undefined);
+      }
+    }
+  } catch {}
 }
 
 const DATABASE_NAME = 'khosach-reader';
@@ -183,6 +220,7 @@ export async function recordReaderOpened(
     };
     transaction.oncomplete = () => {
       notifyReaderRecentUpdated();
+      updateLibraryJsonProgress(fileKey, { lastOpenedAt: openedAt });
       resolve();
     };
     transaction.onerror = () => {
@@ -217,6 +255,13 @@ export async function saveReaderProgress(progress: ReaderProgress): Promise<void
     };
     transaction.oncomplete = () => {
       log.info(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
+      updateLibraryJsonProgress(progress.fileKey, {
+        locator: progress.locator,
+        progress: progress.progress,
+        tts: progress.tts,
+        updatedAt: progress.updatedAt,
+        lastOpenedAt: progress.lastOpenedAt,
+      });
       resolve();
     };
     transaction.onerror = () => {

@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
-import { deduplicateExactBooks, getBookPairSignatures } from '../utils/fuzzyMatcher';
+import {
+  deduplicateExactBooks,
+  getBookPairSignatures,
+  isAiNormalizedPair,
+} from '../utils/fuzzyMatcher';
 import { groupDuplicateBooksAsync } from '../utils/fuzzyMatcher';
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
@@ -414,6 +418,38 @@ test('duplicate groups put an AI-normalized record first for the default keep se
 
   assert.equal(groups.length, 1);
   assert.equal(groups[0].books[0].id, normalized.id);
+});
+
+test('duplicate groups prioritize a paired AI record over an unpaired record', async () => {
+  const paired = ebook({
+    id: 'ebook-paired',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    pairedBookId: 'paper-paired',
+  });
+  const unpaired = ebook({
+    id: 'ebook-unpaired',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    is_ai_normalized: true,
+  });
+
+  const groups = await groupDuplicateBooksAsync(
+    [unpaired, paired],
+    undefined,
+    undefined,
+    (left, right) => {
+      const leftIsPairedAi = left.id === paired.id;
+      const rightIsPairedAi = right.id === paired.id;
+      if (leftIsPairedAi !== rightIsPairedAi) return leftIsPairedAi ? -1 : 1;
+      return 0;
+    },
+  );
+
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].books[0].id, paired.id);
+  assert.equal(isAiNormalizedPair(paired, paper()), true);
+  assert.equal(isAiNormalizedPair(paired, paper({ is_ai_normalized: false })), false);
 });
 
 test('metadata writeback requires all six fields, including a cover result', () => {

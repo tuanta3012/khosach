@@ -1057,9 +1057,9 @@ test('runAudioBookDownload schedules manifest saves asynchronously without stall
 });
 
 test('compression presets map Light/Medium/Max modes, persist preference, and parse Ogg Opus duration', () => {
-  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.light.opusBitrateKbps, 48);
-  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.medium.opusBitrateKbps, 32);
-  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.max.opusBitrateKbps, 24);
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.light.opusBitrateKbps, 32);
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.medium.opusBitrateKbps, 24);
+  assert.equal(AUDIOBOOK_COMPRESSION_PRESETS.max.opusBitrateKbps, 16);
   assert.equal(getAudioBookCompressionPreset(undefined).id, 'medium');
 
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
@@ -1113,7 +1113,7 @@ test('runAudioBookDownload threads chosen Opus compression preset into packaging
   });
   assert.equal(blueprint.manifest.audioFormat.container, 'ogg');
   assert.equal(blueprint.manifest.audioFormat.codec, 'opus');
-  assert.equal(blueprint.manifest.audioFormat.bitrateKbps, 24);
+  assert.equal(blueprint.manifest.audioFormat.bitrateKbps, 16);
 
   await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
   await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
@@ -1169,10 +1169,10 @@ test('runAudioBookDownload threads chosen Opus compression preset into packaging
   });
 
   assert.ok(seenTargets.length > 0);
-  assert.ok(seenTargets.every((entry) => entry.codec === 'opus' && entry.bitrate === 24 && entry.fallback === 32));
+  assert.ok(seenTargets.every((entry) => entry.codec === 'opus' && entry.bitrate === 16 && entry.fallback === 24));
   assert.equal(completed.audioFormat.container, 'ogg');
   assert.equal(completed.audioFormat.codec, 'opus');
-  assert.equal(completed.audioFormat.bitrateKbps, 24);
+  assert.equal(completed.audioFormat.bitrateKbps, 16);
   assert.ok(completed.chunks.every((chunk) => chunk.filePath.endsWith('.ogg')));
 });
 

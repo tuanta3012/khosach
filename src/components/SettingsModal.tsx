@@ -59,6 +59,7 @@ import {
   groupDuplicateBooksAsync,
   DuplicateGroup,
   getBookPairSignatures,
+  isAiNormalizedPair,
   isMeaningfulChange,
 } from '../utils/fuzzyMatcher';
 import {
@@ -150,7 +151,10 @@ interface SettingsModalProps {
       completed: number;
       total: number;
     }) => void,
-    options?: { ignoredDuplicatePairsToAdd?: string[] },
+    options?: {
+      ignoredDuplicatePairsToAdd?: string[];
+      deletePairedRecords?: boolean;
+    },
   ) => Promise<{ deletedIds: string[]; failures: BookDeleteFailure[]; syncError?: string }>;
   isAutoNormalizing?: boolean;
   appMode?: 'offline' | 'online';
@@ -234,6 +238,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // States cho xử lý trùng lặp chọn lọc thủ công
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[] | null>(null);
   const [selectedKeepIds, setSelectedKeepIds] = useState<Record<string, string[]>>({});
+
+  const isAiNormalizedPairedRecord = useCallback((book: BookRecord): boolean => {
+    const pairedBook = maintenanceTarget === 'ebook'
+      ? ('pairedBookId' in book && book.pairedBookId
+          ? paperBooks.find((paper) => paper.id === book.pairedBookId)
+          : undefined)
+      : ebookBooks.find((ebook) => ebook.pairedBookId === book.id);
+    return isAiNormalizedPair(book, pairedBook);
+  }, [maintenanceTarget, paperBooks, ebookBooks]);
+
+  const compareDuplicateKeepPreference = useCallback(
+    (left: BookRecord, right: BookRecord): number => {
+      const leftIsPairedAi = isAiNormalizedPairedRecord(left);
+      const rightIsPairedAi = isAiNormalizedPairedRecord(right);
+      if (leftIsPairedAi !== rightIsPairedAi) {
+        return leftIsPairedAi ? -1 : 1;
+      }
+      return 0;
+    },
+    [isAiNormalizedPairedRecord],
+  );
 
   // States cho duyệt đề xuất thay đổi Tên sách & Tác giả sau khi chạy xong hoặc bấm tạm dừng
   const [reviewProposals, setReviewProposals] = useState<TitleAuthorProposal[] | null>(null);
@@ -1294,7 +1319,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           setDedupProgress({ percent, current, total });
           setDedupScannedCount(current);
         },
-        ignoredPairs
+        ignoredPairs,
+        compareDuplicateKeepPreference,
       );
       setDedupScannedCount(books.length);
       if (groups.length > 0) {
@@ -1564,9 +1590,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         deletionResult = await onBatchDeleteBooks(
           deleteIdsList,
           undefined,
-          ignoredEbookPairsToAdd.length > 0
-            ? { ignoredDuplicatePairsToAdd: ignoredEbookPairsToAdd }
-            : undefined,
+          {
+            ignoredDuplicatePairsToAdd: ignoredEbookPairsToAdd,
+            deletePairedRecords: false,
+          },
         );
       } else {
         setIsSaving(true);

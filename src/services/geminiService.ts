@@ -473,8 +473,6 @@ function clearKeyErrorState(key: string): void {
     DIALOGUE_MODEL,
     'gemini-3.8-flash-tts',
     'gemini-3.8-flash-lite-tts',
-    'gemini-3.1-flash-tts',
-    'gemini-2.5-flash-tts',
   ]) {
     geminiApiCoordinator.clearChannelCooldown(clean, model);
   }
