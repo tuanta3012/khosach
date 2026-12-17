@@ -30,6 +30,7 @@ import {
   buildPdfExportInputFromTranslatedEpub,
   parseEpubFile,
   reassembleAndPackageEpub,
+  needsEpubReparse,
 } from './epubService';
 import { runParallelEpubTranslation } from './epubTranslatorService';
 import { DIGITAL_PDF_PARSER_VERSION } from './pdfParserVersion';
@@ -499,13 +500,20 @@ export async function addFilesToQueue(
         } else {
           const jobId = buildEpubJobId(file.name, file.size, file.lastModified);
           const alreadyInQueue = workingJobs.find((j) => j.jobId === jobId);
-          if (alreadyInQueue) {
+          const existingDb = alreadyInQueue || await getEpubJobById(jobId);
+          const needsReparse = existingDb
+            ? needsEpubReparse(
+                existingDb.parsedData?.parserVersion,
+                existingDb.completedChunkIds?.length || 0,
+                existingDb.status,
+              )
+            : false;
+          if (alreadyInQueue && !needsReparse) {
             restoredCount += 1;
             continue;
           }
 
-          const existingDb = await getEpubJobById(jobId);
-          if (existingDb) {
+          if (existingDb && !needsReparse) {
             const isDone =
               existingDb.status === 'completed' || isJobCompleted(existingDb);
             const restored: EpubTranslationJob = {
@@ -549,14 +557,17 @@ export async function addFilesToQueue(
             completedChunkIds: [],
             failedChunkIds: [],
             status: 'idle',
-            queueOrder: getNextQueueOrder(workingJobs),
-            createdAt: now,
+            queueOrder: existingDb?.queueOrder ?? getNextQueueOrder(workingJobs),
+            createdAt: existingDb?.createdAt ?? now,
             elapsedMs: 0,
             updatedAt: now,
           };
 
           await saveEpubJob(newJob);
-          workingJobs = sortJobsByQueueOrder([...workingJobs, newJob]);
+          workingJobs = sortJobsByQueueOrder([
+            ...workingJobs.filter((job) => job.jobId !== jobId),
+            newJob,
+          ]);
           setState({ jobs: workingJobs });
           addedCount += 1;
         }

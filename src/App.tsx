@@ -130,6 +130,7 @@ import {
 } from './utils/normalizationProgress';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
 import { isMeaningfulChange } from './utils/fuzzyMatcher';
+import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
 import {
   loadPendingTitleAuthorProposalsForCollection,
   PENDING_REVIEWS_CHANGED_EVENT,
@@ -2413,7 +2414,11 @@ export default function App() {
     if (pending.length === 0) return;
 
     const runAutoNormalize = async () => {
-      if (autoNormalizeRunningRef.current) return;
+      if (
+        autoNormalizeRunningRef.current ||
+        ebookAutoNormalizeRunningRef.current ||
+        isBatchTaskActiveRef.current
+      ) return;
       const abortController = new AbortController();
       autoNormalizeAbortControllerRef.current = abortController;
       autoNormalizeRunningRef.current = true;
@@ -2664,10 +2669,13 @@ export default function App() {
       }
     };
 
-    const timer = setTimeout(() => {
-      void runAutoNormalize();
-    }, 1800);
-    return () => clearTimeout(timer);
+    return scheduleWhenIdle(
+      () =>
+        autoNormalizeRunningRef.current ||
+        ebookAutoNormalizeRunningRef.current ||
+        isBatchTaskActiveRef.current,
+      () => { void runAutoNormalize(); },
+    );
   }, [books, ebookBooks, settings.autoNormalizePaperEnabled, settings.normalizeFields, isAutoNormalizing, isLoading, settings.categoriesList, showToast]);
 
   useEffect(() => {
@@ -2681,7 +2689,6 @@ export default function App() {
       ebookAutoNormalizeRunningRef.current ||
       autoNormalizeRunningRef.current ||
       isAutoNormalizing ||
-      isBatchTaskActiveRef.current ||
       isLoading ||
       currentUserRef.current?.userRole === 'VIEWER'
     ) return;
@@ -2705,17 +2712,19 @@ export default function App() {
     });
     if (pending.length === 0) return;
 
-    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      timer = null;
+    const startAutoNormalize = () => {
+      if (
+        ebookAutoNormalizeRunningRef.current ||
+        autoNormalizeRunningRef.current ||
+        isBatchTaskActiveRef.current
+      ) return;
+      const abortController = new AbortController();
+      ebookAutoNormalizeAbortControllerRef.current = abortController;
+      ebookAutoNormalizeRunningRef.current = true;
       isBatchTaskActiveRef.current = true;
+      ebookAutoNormalizeStopRef.current = false;
+      setIsAutoNormalizing(true);
       void (async () => {
-        if (ebookAutoNormalizeRunningRef.current || isBatchTaskActiveRef.current) return;
-        const abortController = new AbortController();
-        ebookAutoNormalizeAbortControllerRef.current = abortController;
-        ebookAutoNormalizeRunningRef.current = true;
-        ebookAutoNormalizeStopRef.current = false;
-        isBatchTaskActiveRef.current = true;
-        setIsAutoNormalizing(true);
         const autoStartedAt = Date.now();
         const ebookGeneration = ebookLibraryGenerationRef.current;
         let hasUpdatedBooks = false;
@@ -2961,11 +2970,15 @@ export default function App() {
           }
         }
       })();
-    }, 1800);
-
-    return () => {
-      if (timer !== null) clearTimeout(timer);
     };
+
+    return scheduleWhenIdle(
+      () =>
+        ebookAutoNormalizeRunningRef.current ||
+        autoNormalizeRunningRef.current ||
+        isBatchTaskActiveRef.current,
+      startAutoNormalize,
+    );
   }, [
     ebookBooks,
     books,

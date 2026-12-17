@@ -587,9 +587,9 @@ export function chunkReaderTextForOnline(
   while (start < text.length && /\s/.test(text[start])) start += 1;
   if (start >= text.length) return [];
 
-  const minWordEnd = findWordBoundary(text, start, 160).end;
-  const targetWordEnd = findWordBoundary(text, start, 250).end;
-  const maxWordEnd = findWordBoundary(text, start, 300).end;
+  const minWordEnd = findWordBoundary(text, start, 300).end;
+  const targetWordEnd = findWordBoundary(text, start, 450).end;
+  const maxWordEnd = findWordBoundary(text, start, 500).end;
   let end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
     requireParagraphEnd: true,
     requireBalancedQuotes: true,

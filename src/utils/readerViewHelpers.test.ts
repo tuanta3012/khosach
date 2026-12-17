@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatAudioTime,
+  getNativePlaybackSnapshotOutcome,
   hasExceededDragThreshold,
   READER_SCROLL_DRAG_THRESHOLD_PX,
 } from './readerViewHelpers';
@@ -31,4 +32,11 @@ test('formatAudioTime formats non-negative finite durations cleanly', () => {
   assert.equal(formatAudioTime(65), '1:05');
   assert.equal(formatAudioTime(-5), '0:00');
   assert.equal(formatAudioTime(Number.NaN), '0:00');
+});
+
+test('pre-queued playback treats loading as pending, not already finished', () => {
+  assert.equal(getNativePlaybackSnapshotOutcome('idle'), 'ended');
+  assert.equal(getNativePlaybackSnapshotOutcome('loading'), 'waiting');
+  assert.equal(getNativePlaybackSnapshotOutcome('playing'), 'active');
+  assert.equal(getNativePlaybackSnapshotOutcome('paused'), 'active');
 });

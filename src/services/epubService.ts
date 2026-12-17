@@ -15,6 +15,33 @@ import {
 
 export const EPUB_TRANSLATION_CHUNK_MIN_WORDS = 1_200;
 export const EPUB_TRANSLATION_CHUNK_MAX_WORDS = 1_800;
+export const EPUB_TRANSLATION_PARSER_VERSION = 2;
+
+const CJK_CHARACTER_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
+function countEpubChunkUnits(text: string): number {
+  const cleaned = text.trim();
+  if (!cleaned) return 0;
+  const cjkCharacters = cleaned.match(CJK_CHARACTER_REGEX)?.length || 0;
+  if (cjkCharacters === 0) {
+    return cleaned.split(/\s+/u).filter(Boolean).length;
+  }
+  const otherTokens = cleaned
+    .replace(CJK_CHARACTER_REGEX, ' ')
+    .split(/\s+/u)
+    .filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
+  return cjkCharacters + otherTokens;
+}
+
+export function needsEpubReparse(
+  parserVersion: number | undefined,
+  completedChunkCount: number,
+  status: string,
+): boolean {
+  return parserVersion !== undefined
+    ? parserVersion < EPUB_TRANSLATION_PARSER_VERSION && completedChunkCount === 0 && status !== 'completed'
+    : completedChunkCount === 0 && status !== 'completed';
+}
 
 const SKIP_TAGS = new Set([
   'SCRIPT',
@@ -536,7 +563,8 @@ export function buildEpubChunks(segments: EpubTranslatableSegment[]): EpubTransl
   };
 
   for (const seg of segments) {
-    const wordCount = seg.tokenText.trim().split(/\s+/u).filter(Boolean).length;
+    // CJK text usually has no spaces between words, so count its characters as chunk units.
+    const wordCount = countEpubChunkUnits(seg.tokenText);
     if (
       currentIds.length > 0 &&
       currentWords + wordCount > EPUB_TRANSLATION_CHUNK_MAX_WORDS
@@ -736,6 +764,7 @@ export async function parseEpubFile(arrayBuffer: ArrayBuffer): Promise<ParsedEpu
   const chunks = buildEpubChunks(segments);
 
   return {
+    parserVersion: EPUB_TRANSLATION_PARSER_VERSION,
     opfPath,
     opfDir,
     ncxPath,

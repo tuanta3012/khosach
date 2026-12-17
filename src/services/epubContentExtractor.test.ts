@@ -391,10 +391,12 @@ test('TextChunker caps the final partial chunk and maintains full chunk word bou
   assert.ok(chunks.every((chunk) => countVietnameseWords(chunk.text) <= READER_CHUNK_MAX_WORDS));
 });
 
-test('online listening limits the first fresh-session chunk to 300 Vietnamese words', () => {
+test('online listening targets 450 and caps the first fresh-session chunk at 500 Vietnamese words', () => {
   const text = Array.from({ length: 500 }, () => 'Một câu ngắn hoàn chỉnh.').join(' ');
   const chunks = chunkReaderTextForOnline(text);
+  const firstChunkWords = countVietnameseWords(chunks[0].text);
   assert.ok(chunks.length >= 2);
-  assert.ok(countVietnameseWords(chunks[0].text) <= 300);
+  assert.ok(firstChunkWords >= 440);
+  assert.ok(firstChunkWords <= 500);
   assert.ok(countVietnameseWords(chunks[1].text) <= READER_CHUNK_MAX_WORDS);
 });

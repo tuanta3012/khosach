@@ -92,6 +92,7 @@ import { recordNetworkActivity } from '../services/networkService';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
   formatAudioTime,
+  getNativePlaybackSnapshotOutcome,
   getReaderErrorMessage,
   hasExceededDragThreshold,
 } from '../utils/readerViewHelpers';
@@ -244,6 +245,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const playbackProgressSyncAtRef = useRef(0);
   const lastSyncedOffsetRef = useRef(-1);
   const lastProgressSaveAtRef = useRef(0);
+  const currentChunkDownloadRef = useRef(false);
+  const pauseAfterCurrentChunkDownloadRef = useRef(false);
+  const allowTtsPrefetchRef = useRef(true);
   const toggleTtsPlaybackRef = useRef<() => Promise<void>>(async () => undefined);
   const moveTtsChunkRef = useRef<(direction: -1 | 1) => Promise<void>>(async () => undefined);
   const cancelTtsSessionRef = useRef<(clearCursor: boolean, status: TtsPlayerStatus, message: string) => void>(() => undefined);
@@ -321,7 +325,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
-  const [ttsChunkDownloadProgress, setTtsChunkDownloadProgress] = useState<{
+  const [ttsNextChunkProgress, setTtsNextChunkProgress] = useState<{
     label: string;
     percent: number;
   } | null>(null);
@@ -446,6 +450,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     speechAbortRef.current?.abort();
     speechAbortRef.current = null;
+    currentChunkDownloadRef.current = false;
+    pauseAfterCurrentChunkDownloadRef.current = false;
+    allowTtsPrefetchRef.current = false;
     pausedAudioStaleRef.current = false;
     preloadedOfflineChunkRef.current = null;
     clearTtsAudio();
@@ -463,7 +470,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setTtsChunkLabel('');
     }
     ttsChunkProgressIdRef.current += 1;
-    setTtsChunkDownloadProgress(null);
+    setTtsNextChunkProgress(null);
     updateTtsPlayerState(status, message);
   };
 
@@ -1210,7 +1217,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const getAudioKey = (chunk: PreparedReaderChunk) =>
     `${chunk.unitId}:${chunk.startOffset}:${JSON.stringify(getEffectiveTtsSettings(ttsSettings))}`;
 
-  const trackTtsChunkDownload = <T,>(promise: Promise<T>, text: string, label: string): Promise<T> => {
+  const trackTtsChunkDownload = <T,>(
+    promise: Promise<T>,
+    text: string,
+    label: string,
+    showAsNextChunk = false,
+  ): Promise<T> => {
     const progressId = ++ttsChunkProgressIdRef.current;
     const startedAt = Date.now();
     const expectedDurationMs = Math.max(
@@ -1218,7 +1230,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       Math.min(180_000, Math.round(text.length * (ttsChunkMsPerCharacterRef.current || 12))),
     );
     const publishProgress = (percent: number, forceNotification = false) => {
-      setTtsChunkDownloadProgress({ label, percent });
+      if (showAsNextChunk) setTtsNextChunkProgress({ label, percent });
       const now = Date.now();
       if (
         !isNativeBackgroundAudio ||
@@ -1267,7 +1279,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       })
       .catch((error: unknown) => {
         if (ttsChunkProgressIdRef.current === progressId) {
-          setTtsChunkDownloadProgress(null);
+          if (showAsNextChunk) setTtsNextChunkProgress(null);
         }
         throw error;
       })
@@ -1285,10 +1297,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     preQueuedBase64?: string;
   } => {
     const key = getAudioKey(chunk);
-    if (prefetchedAudioRef.current?.key === key) {
-      const prefetched = prefetchedAudioRef.current;
+    const prefetched = prefetchedAudioRef.current;
+    if (prefetched?.key === key) {
       prefetchedAudioRef.current = null;
+      setTtsNextChunkProgress(null);
       return prefetched;
+    }
+    if (prefetched) {
+      prefetchedAudioRef.current = null;
+      setTtsNextChunkProgress(null);
     }
     return {
       promise: trackTtsChunkDownload(
@@ -1634,20 +1651,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 return;
               }
               if (liveState && liveState.playbackId === activePlaybackId) {
-                if (liveState.state === 'loading') {
-                  // Pre-queued audio already played and finished while WebView was frozen.
+                const snapshotOutcome = getNativePlaybackSnapshotOutcome(liveState.state);
+                if (snapshotOutcome === 'ended') {
                   finishResolve();
                   return;
                 }
-                if (liveState.state === 'playing' || liveState.state === 'paused') {
+                if (snapshotOutcome === 'active') {
                   if (activeNativePlaybackRef.current?.playbackId === activePlaybackId) {
-                    activeNativePlaybackRef.current.sawPlaying = true;
+                    activeNativePlaybackRef.current.sawPlaying = liveState.state === 'playing';
                   }
                   if (liveState.state === 'paused') {
                     updateTtsPlayerState('paused', 'Đã tạm dừng.');
                   }
                   return;
                 }
+                return;
               }
             }
 
@@ -2252,13 +2270,44 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         await saveTtsPosition(chunk);
         const chunkAudioEntry = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex);
-        const audio = await chunkAudioEntry.promise;
+        currentChunkDownloadRef.current = true;
+        let audio: Awaited<typeof chunkAudioEntry.promise>;
+        try {
+          audio = await chunkAudioEntry.promise;
+        } finally {
+          currentChunkDownloadRef.current = false;
+        }
         if (controller.signal.aborted) return;
+        if (pauseAfterCurrentChunkDownloadRef.current) {
+          pauseAfterCurrentChunkDownloadRef.current = false;
+          allowTtsPrefetchRef.current = false;
+          prefetchedAudioRef.current = {
+            key: getAudioKey(chunk),
+            promise: Promise.resolve(audio),
+          };
+          setTtsNextChunkProgress(null);
+          nativePlaybackIdRef.current = null;
+          pausedAudioStaleRef.current = false;
+          if (speechAbortRef.current === controller) speechAbortRef.current = null;
+          updateTtsPlayerState('paused', 'Đã hoàn tất tải đoạn hiện tại. Đã tạm dừng.');
+          if (isNativeBackgroundAudio) {
+            void BackgroundReaderAudio.updateMetadata({
+              title: bookTitle,
+              subtitle: `${label} · Đã tải, đang tạm dừng`,
+              state: 'paused',
+            }).catch(() => undefined);
+          }
+          log.tts('playlist.pause.after-current-download', {
+            sourceId: unit.source.id,
+            chunkIndex: cursor.chunkIndex,
+          });
+          return;
+        }
 
         const currentPlaybackId = chunkAudioEntry.preAssignedPlaybackId || createPlaybackUuid();
 
         const nextChunkPromise = getAdjacentChunk(cursor, 1).then((next) => {
-          if (!next || controller.signal.aborted) return next;
+          if (!next || controller.signal.aborted || !allowTtsPrefetchRef.current) return next;
           const key = getAudioKey(next.chunk);
           const nextUnit = ttsUnitsRef.current[next.cursor.unitIndex];
           const nextLabel = nextUnit
@@ -2277,6 +2326,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ),
             next.chunk.text,
             nextLabel,
+            true,
           );
           const prefetchEntry: NonNullable<typeof prefetchedAudioRef.current> = { key, promise };
           prefetchedAudioRef.current = prefetchEntry;
@@ -2335,7 +2385,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (controller.signal.aborted) return;
         const next = await nextChunkPromise;
         if (!next) {
-          setTtsChunkDownloadProgress(null);
+          setTtsNextChunkProgress(null);
           playbackProgressRef.current = null;
           setPlaybackProgress(null);
           if (isNativeBackgroundAudio) {
@@ -2471,6 +2521,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       hasSavedTtsPosition: Boolean(ttsPositionRef.current),
       shouldReanchorFromViewport,
     });
+    allowTtsPrefetchRef.current = true;
+    pauseAfterCurrentChunkDownloadRef.current = false;
     const controller = new AbortController();
     speechAbortRef.current = controller;
     updateTtsPlayerState('loading', 'Đang chuẩn bị nội dung…');
@@ -2690,6 +2742,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const toggleTtsPlayback = async () => {
     if (ttsPlayerStatusRef.current === 'playing') {
       log.tts('player.pause.request', { format });
+      allowTtsPrefetchRef.current = false;
       if (isNativeBackgroundAudio) {
         await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
       } else {
@@ -2699,9 +2752,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
     if (ttsPlayerStatusRef.current === 'loading') {
+      if (currentChunkDownloadRef.current && speechAbortRef.current && !speechAbortRef.current.signal.aborted) {
+        log.tts('player.pause-after-current-download.request', { format });
+        allowTtsPrefetchRef.current = false;
+        pauseAfterCurrentChunkDownloadRef.current = true;
+        pausedAudioStaleRef.current = false;
+        updateTtsPlayerState('loading', 'Đang hoàn tất chunk đang tải trước khi tạm dừng…');
+        return;
+      }
       log.tts('player.pause-during-load.request', { format });
       speechAbortRef.current?.abort();
       speechAbortRef.current = null;
+      pauseAfterCurrentChunkDownloadRef.current = false;
+      allowTtsPrefetchRef.current = false;
       prefetchedAudioRef.current = null;
       pausedAudioStaleRef.current = true;
       clearTtsAudio();
@@ -2718,6 +2781,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       (isNativeBackgroundAudio ? nativePlaybackIdRef.current !== null : speechAudioRef.current !== null)
     ) {
       log.tts('player.resume.request', { format });
+      allowTtsPrefetchRef.current = true;
       userScrollSuppressFollowUntilRef.current = 0;
       try {
         if (isNativeBackgroundAudio) {
@@ -3815,12 +3879,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         {formatAudioTime(playbackProgress.currentTime)} / {formatAudioTime(playbackProgress.duration)}
                       </p>
                     )}
-                    {ttsChunkDownloadProgress && (
-                      <p className="truncate text-[10px] font-medium tabular-nums text-sky-700">
-                        {ttsChunkDownloadProgress.percent < 100 ? 'Đang tải' : 'Sẵn sàng'}{' '}
-                        {ttsChunkDownloadProgress.label} · ~{ttsChunkDownloadProgress.percent}%
-                      </p>
-                    )}
                   </div>
                   <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
                 </button>
@@ -3918,6 +3976,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             : 'Bắt đầu từ vị trí sách đang mở'
                       )}
                     </p>
+                    {ttsNextChunkProgress && (
+                      <p className="truncate text-[10px] font-semibold tabular-nums text-sky-700">
+                        Kế tiếp {ttsNextChunkProgress.label} ·{' '}
+                        {ttsNextChunkProgress.percent < 100
+                          ? `${ttsNextChunkProgress.percent}%`
+                          : 'Sẵn sàng'}
+                      </p>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -3974,29 +4040,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </button>
                   )}
                 </div>
-                {ttsChunkDownloadProgress && (
-                  <div className="mt-2 rounded-lg bg-sky-50 px-2.5 py-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-sky-800">
-                      <span className="truncate">
-                        {ttsChunkDownloadProgress.percent < 100 ? 'Đang tải' : 'Sẵn sàng'} {ttsChunkDownloadProgress.label}
-                      </span>
-                      <span className="shrink-0 tabular-nums">~{ttsChunkDownloadProgress.percent}%</span>
-                    </div>
-                    <div
-                      className="mt-1 h-1 w-full overflow-hidden rounded-full bg-sky-200"
-                      role="progressbar"
-                      aria-label={`Tiến độ tải ${ttsChunkDownloadProgress.label}`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={ttsChunkDownloadProgress.percent}
-                    >
-                      <div
-                        className="h-full rounded-full bg-sky-600 transition-[width] duration-500"
-                        style={{ width: `${ttsChunkDownloadProgress.percent}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
                 {playbackProgress && playbackProgress.duration > 0 && (() => {
                   const displayedAudioSec = Math.min(
                     Math.round(playbackProgress.duration),

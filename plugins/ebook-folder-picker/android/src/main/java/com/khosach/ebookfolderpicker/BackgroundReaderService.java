@@ -1015,7 +1015,7 @@ public class BackgroundReaderService extends Service {
             return;
         }
 
-        currentState = "loading";
+        currentState = "idle";
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();

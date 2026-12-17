@@ -19,6 +19,16 @@ export function formatAudioTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+export type NativePlaybackSnapshotOutcome = 'ended' | 'active' | 'waiting';
+
+export function getNativePlaybackSnapshotOutcome(
+  state: 'idle' | 'loading' | 'playing' | 'paused',
+): NativePlaybackSnapshotOutcome {
+  if (state === 'idle') return 'ended';
+  if (state === 'playing' || state === 'paused') return 'active';
+  return 'waiting';
+}
+
 export const READER_SCROLL_DRAG_THRESHOLD_PX = 8;
 
 export function hasExceededDragThreshold(

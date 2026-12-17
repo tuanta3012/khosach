@@ -360,6 +360,7 @@ export interface EpubTranslationChunk {
 }
 
 export interface ParsedEpubData {
+  parserVersion?: number;
   opfPath: string;
   opfDir: string;
   ncxPath?: string;
