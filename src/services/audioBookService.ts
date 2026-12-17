@@ -15,6 +15,7 @@ import {
 } from './audioBookStorage';
 import type { AudioBookPackageScan } from '@khosach/ebook-folder-picker';
 import {
+  CopyrightRetryFailedError,
   READER_TTS_STYLE_PRESETS,
   generateReaderTtsAudio,
   type ReaderTtsSettings,
@@ -144,6 +145,7 @@ export interface AudioBookDownloadProgressSnapshot {
   message: string;
   manifest: AudioBookManifest | null;
   currentModel?: string;
+  abortReason?: 'copyright_blocked' | 'paused' | 'error';
 }
 
 export interface AudioBookBlueprint {
@@ -1130,6 +1132,7 @@ export async function runAudioBookDownload(
       currentChunkIndex: number,
       message: string,
       model?: string,
+      abortReason?: AudioBookDownloadProgressSnapshot['abortReason'],
     ) => {
       if (model) {
         currentActiveModel = model;
@@ -1164,6 +1167,7 @@ export async function runAudioBookDownload(
         message,
         manifest: { ...manifest!, chunks: [...manifest!.chunks] },
         currentModel: currentActiveModel,
+        ...(abortReason ? { abortReason } : {}),
       });
     };
 
@@ -1392,13 +1396,20 @@ export async function runAudioBookDownload(
             if (!firstWorkerError) firstWorkerError = error;
             return;
           }
-          if (isCopyrightRecitationError(error)) {
-            firstWorkerError = error;
+          if (error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error)) {
+            if (!firstWorkerError) {
+              firstWorkerError = error;
+            }
+            activeChunkIndices.clear();
+            activeChunkStartedAt.clear();
             log.tts('audiobook.queue.aborted', {
+              isCopyrightRetry: true,
               abortReason: 'copyright_blocked',
+              bookId: manifest!.bookId,
               chunkIndex,
               completedChunks: manifest!.completedChunks,
               totalChunks: manifest!.totalChunks,
+              model: (error as { model?: string })?.model || currentActiveModel,
             });
             workersController.abort();
             return;
@@ -1441,6 +1452,8 @@ export async function runAudioBookDownload(
         'paused',
         currentChunkIndex(),
         `Đã tạm dừng (${manifest.completedChunks}/${manifest.totalChunks} đoạn).`,
+        undefined,
+        'paused',
       );
       throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
     }
@@ -1449,8 +1462,17 @@ export async function runAudioBookDownload(
         await saveAudioBookManifest(params.folderUri, manifest, storage);
         hasUnsavedManifestChanges = false;
       }
+      const isCopyrightAbort =
+        firstWorkerError instanceof CopyrightRetryFailedError ||
+        isCopyrightRecitationError(firstWorkerError);
       const errMsg = firstWorkerError instanceof Error ? firstWorkerError.message : 'Lỗi tải đoạn audio.';
-      emitSnapshot('error', currentChunkIndex(), errMsg);
+      emitSnapshot(
+        'error',
+        currentChunkIndex(),
+        errMsg,
+        undefined,
+        isCopyrightAbort ? 'copyright_blocked' : 'error',
+      );
       throw firstWorkerError;
     }
 

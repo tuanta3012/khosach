@@ -47,183 +47,6 @@ test('does not enforce any local RPD counter across 15+ requests when RPM/TPM ar
     },
   });
 
-  test('scales request workers for N=1, N=3, and N=8 key pools', () => {
-    assert.deepEqual(
-      [1, 3, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
-      [1, 2, 4],
-    );
-    assert.deepEqual(
-      [1, 3, 8].map((count) => getModelWorkerCount(DIALOGUE_MODEL, count)),
-      [1, 3, 5],
-    );
-  });
-
-  test('distributes eight concurrent requests over eight keys and releases every in-flight slot', async () => {
-    let now = Date.parse('2026-12-10T10:00:00Z');
-    const coordinator = new TtsApiCoordinator({
-      storage: new MemoryStorage(),
-      now: () => now,
-      sleep: async (ms) => { now += ms; },
-      random: () => 0,
-    });
-    const keys = Array.from({ length: 8 }, (_, index) => `pool-key-${index + 1}`);
-    const startedKeys: string[] = [];
-    const releases: Array<() => void> = [];
-    const requests = keys.map(() => coordinator.executeAcrossModels({
-      keys,
-      models: [PRIMARY_TTS_MODEL],
-      estimatedTokens: 1_000,
-      execute: async (key) => {
-        startedKeys.push(key);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return key;
-      },
-    }));
-    for (let attempt = 0; attempt < 100 && startedKeys.length < keys.length; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    assert.equal(startedKeys.length, keys.length);
-    assert.equal(new Set(startedKeys).size, keys.length);
-    assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 1));
-    releases.forEach((release) => release());
-    await Promise.all(requests);
-    assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 0));
-  });
-
-  test('cools a 503 for 25 seconds but does not penalize copyright or aborted requests', async () => {
-    const now = Date.parse('2026-12-10T10:00:00Z');
-    const events: Array<{ name: string; details: Record<string, unknown> }> = [];
-    const coordinator = new TtsApiCoordinator({
-      storage: new MemoryStorage(),
-      now: () => now,
-      onEvent: (name, details) => events.push({ name, details }),
-    });
-    assert.equal(
-      classifyTtsApiError(503, { error: 'Daily request quota temporarily unavailable' }).quotaKind,
-      'TRANSIENT',
-    );
-    coordinator.reportKeyFailure(
-      'key-503',
-      PRIMARY_TTS_MODEL,
-      classifyTtsApiError(503, { error: 'Service unavailable' }),
-      now,
-    );
-    assert.equal(coordinator.getChannelState('key-503', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 25_000);
-
-    const copyrightError = classifyTtsApiError(400, { error: 'Copyrighted content recitation' });
-    assert.equal(isCopyrightRecitationError(copyrightError), true);
-    assert.equal(copyrightError.quotaKind, 'NON_RETRYABLE');
-    coordinator.reportKeyFailure('key-copyright', PRIMARY_TTS_MODEL, copyrightError, now);
-    assert.equal(coordinator.getChannelState('key-copyright', PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
-    const copyrightFailureEvent = events.find((event) =>
-      event.name === 'quota.key.updated-after-failure' &&
-      event.details.quotaKind === 'NON_RETRYABLE',
-    );
-    assert.equal(copyrightFailureEvent?.details.cooldownRemainingMs, 0);
-
-    const malformedPayload = classifyTtsApiError(400, { error: 'Invalid JSON payload' });
-    const recitationBlockReason = classifyTtsApiError(400, { promptFeedback: { blockReason: 'RECITATION' } });
-    const non400CopyrightMention = classifyTtsApiError(503, { error: 'Copyright service unavailable' });
-    const dnsFailure = classifyTtsApiError(0, { error: 'DNS lookup failed' });
-    assert.equal(isCopyrightRecitationError(malformedPayload), false);
-    assert.equal(isCopyrightRecitationError(recitationBlockReason), true);
-    assert.equal(isCopyrightRecitationError(non400CopyrightMention), false);
-    assert.equal(malformedPayload.quotaKind, 'NON_RETRYABLE');
-    assert.equal(recitationBlockReason.quotaKind, 'NON_RETRYABLE');
-    assert.equal(non400CopyrightMention.quotaKind, 'TRANSIENT');
-    assert.equal(dnsFailure.quotaKind, 'TRANSIENT');
-
-    const controller = new AbortController();
-    await assert.rejects(coordinator.executeAcrossModels({
-      keys: ['key-aborted-health'],
-      models: [PRIMARY_TTS_MODEL],
-      estimatedTokens: 1_000,
-      signal: controller.signal,
-      execute: async () => {
-        controller.abort();
-        throw new DOMException('Aborted', 'AbortError');
-      },
-    }));
-    const abortedState = coordinator.getChannelState('key-aborted-health', PRIMARY_TTS_MODEL, now);
-    assert.equal(abortedState.inFlight, 0);
-    assert.equal(abortedState.cooldownUntil, 0);
-    assert.equal(abortedState.rpdBlockedUntil, 0);
-  });
-
-  test('stops at a copyright rejection without retrying another key or TTS model', async () => {
-    const now = Date.parse('2026-12-10T10:00:00Z');
-    const coordinator = new TtsApiCoordinator({
-      storage: new MemoryStorage(),
-      now: () => now,
-    });
-    let attempts = 0;
-    await assert.rejects(coordinator.executeAcrossModels({
-      keys: ['copyright-key', 'unused-key'],
-      models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
-      estimatedTokens: 1_000,
-      execute: async () => {
-        attempts += 1;
-        throw classifyTtsApiError(400, { error: 'Copyright recitation blocked' });
-      },
-    }));
-    assert.equal(attempts, 1);
-    const state = coordinator.getChannelState('copyright-key', PRIMARY_TTS_MODEL, now);
-    assert.equal(state.inFlight, 0);
-    assert.equal(state.cooldownUntil, 0);
-    assert.equal(state.rpdBlockedUntil, 0);
-  });
-
-  test('limits temporary 429 cooldowns to the reported retry window or one minute', () => {
-    const now = Date.parse('2026-12-10T10:00:00Z');
-    const coordinator = new TtsApiCoordinator({ storage: new MemoryStorage(), now: () => now });
-    coordinator.reportKeyFailure(
-      'key-retry-after',
-      PRIMARY_TTS_MODEL,
-      classifyTtsApiError(429, { error: 'Rate limit exceeded' }, { 'retry-after': '5' }),
-      now,
-    );
-    assert.equal(coordinator.getChannelState('key-retry-after', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 5_000);
-
-    coordinator.reportKeyFailure(
-      'key-default-cooldown',
-      PRIMARY_TTS_MODEL,
-      classifyTtsApiError(429, { error: 'Rate limit exceeded', failureKind: 'RPM' }),
-      now,
-    );
-    assert.equal(coordinator.getChannelState('key-default-cooldown', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 60_000);
-  });
-
-  test('skips all eight RPD-exhausted primary keys and immediately uses fallback', async () => {
-    let now = Date.parse('2026-12-10T10:00:00Z');
-    const coordinator = new TtsApiCoordinator({
-      storage: new MemoryStorage(),
-      now: () => now,
-      sleep: async (ms) => { now += ms; },
-    });
-    const keys = Array.from({ length: 8 }, (_, index) => `key-${index + 1}`);
-    for (const key of keys) {
-      coordinator.reportKeyFailure(
-        key,
-        PRIMARY_TTS_MODEL,
-        classifyTtsApiError(429, { error: 'Requests per day quota exceeded', failureKind: 'RPD' }),
-        now,
-      );
-    }
-    const calls: Array<{ key: string; model: string }> = [];
-    const result = await coordinator.executeAcrossModels({
-      keys,
-      models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
-      estimatedTokens: 1_000,
-      execute: async (key, model) => {
-        calls.push({ key, model });
-        return model;
-      },
-    });
-    assert.equal(result.model, FALLBACK_TTS_MODEL);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].model, FALLBACK_TTS_MODEL);
-  });
-
   const calls: Array<{ key: string; model: string }> = [];
   for (let i = 0; i < 15; i += 1) {
     const res = await coordinator.executeAcrossModels({
@@ -241,6 +64,183 @@ test('does not enforce any local RPD counter across 15+ requests when RPM/TPM ar
 
   assert.equal(calls.length, 15);
   assert.equal(coordinator.isChannelRpdBlocked('key-alpha', PRIMARY_TTS_MODEL, now), false);
+});
+
+test('scales request workers for N=1, N=3, and N=8 key pools', () => {
+  assert.deepEqual(
+    [1, 3, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
+    [1, 2, 4],
+  );
+  assert.deepEqual(
+    [1, 3, 8].map((count) => getModelWorkerCount(DIALOGUE_MODEL, count)),
+    [1, 3, 5],
+  );
+});
+
+test('distributes eight concurrent requests over eight keys and releases every in-flight slot', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    random: () => 0,
+  });
+  const keys = Array.from({ length: 8 }, (_, index) => `pool-key-${index + 1}`);
+  const startedKeys: string[] = [];
+  const releases: Array<() => void> = [];
+  const requests = keys.map(() => coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL],
+    estimatedTokens: 1_000,
+    execute: async (key) => {
+      startedKeys.push(key);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return key;
+    },
+  }));
+  for (let attempt = 0; attempt < 100 && startedKeys.length < keys.length; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(startedKeys.length, keys.length);
+  assert.equal(new Set(startedKeys).size, keys.length);
+  assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 1));
+  releases.forEach((release) => release());
+  await Promise.all(requests);
+  assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 0));
+});
+
+test('cools a 503 for 25 seconds but does not penalize copyright or aborted requests', async () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  const events: Array<{ name: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    onEvent: (name, details) => events.push({ name, details }),
+  });
+  assert.equal(
+    classifyTtsApiError(503, { error: 'Daily request quota temporarily unavailable' }).quotaKind,
+    'TRANSIENT',
+  );
+  coordinator.reportKeyFailure(
+    'key-503',
+    PRIMARY_TTS_MODEL,
+    classifyTtsApiError(503, { error: 'Service unavailable' }),
+    now,
+  );
+  assert.equal(coordinator.getChannelState('key-503', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 25_000);
+
+  const copyrightError = classifyTtsApiError(400, { error: 'Copyrighted content recitation' });
+  assert.equal(isCopyrightRecitationError(copyrightError), true);
+  assert.equal(copyrightError.quotaKind, 'NON_RETRYABLE');
+  coordinator.reportKeyFailure('key-copyright', PRIMARY_TTS_MODEL, copyrightError, now);
+  assert.equal(coordinator.getChannelState('key-copyright', PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
+  const copyrightFailureEvent = events.find((event) =>
+    event.name === 'quota.key.updated-after-failure' &&
+    event.details.quotaKind === 'NON_RETRYABLE',
+  );
+  assert.equal(copyrightFailureEvent?.details.cooldownRemainingMs, 0);
+
+  const malformedPayload = classifyTtsApiError(400, { error: 'Invalid JSON payload' });
+  const recitationBlockReason = classifyTtsApiError(400, { promptFeedback: { blockReason: 'RECITATION' } });
+  const non400CopyrightMention = classifyTtsApiError(503, { error: 'Copyright service unavailable' });
+  const dnsFailure = classifyTtsApiError(0, { error: 'DNS lookup failed' });
+  assert.equal(isCopyrightRecitationError(malformedPayload), false);
+  assert.equal(isCopyrightRecitationError(recitationBlockReason), true);
+  assert.equal(isCopyrightRecitationError(non400CopyrightMention), false);
+  assert.equal(malformedPayload.quotaKind, 'NON_RETRYABLE');
+  assert.equal(recitationBlockReason.quotaKind, 'NON_RETRYABLE');
+  assert.equal(non400CopyrightMention.quotaKind, 'TRANSIENT');
+  assert.equal(dnsFailure.quotaKind, 'TRANSIENT');
+
+  const controller = new AbortController();
+  await assert.rejects(coordinator.executeAcrossModels({
+    keys: ['key-aborted-health'],
+    models: [PRIMARY_TTS_MODEL],
+    estimatedTokens: 1_000,
+    signal: controller.signal,
+    execute: async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    },
+  }));
+  const abortedState = coordinator.getChannelState('key-aborted-health', PRIMARY_TTS_MODEL, now);
+  assert.equal(abortedState.inFlight, 0);
+  assert.equal(abortedState.cooldownUntil, 0);
+  assert.equal(abortedState.rpdBlockedUntil, 0);
+});
+
+test('stops at a copyright rejection without retrying another key or TTS model', async () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+  });
+  let attempts = 0;
+  await assert.rejects(coordinator.executeAcrossModels({
+    keys: ['copyright-key', 'unused-key'],
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    execute: async () => {
+      attempts += 1;
+      throw classifyTtsApiError(400, { error: 'Copyright recitation blocked' });
+    },
+  }));
+  assert.equal(attempts, 1);
+  const state = coordinator.getChannelState('copyright-key', PRIMARY_TTS_MODEL, now);
+  assert.equal(state.inFlight, 0);
+  assert.equal(state.cooldownUntil, 0);
+  assert.equal(state.rpdBlockedUntil, 0);
+});
+
+test('limits temporary 429 cooldowns to the reported retry window or one minute', () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({ storage: new MemoryStorage(), now: () => now });
+  coordinator.reportKeyFailure(
+    'key-retry-after',
+    PRIMARY_TTS_MODEL,
+    classifyTtsApiError(429, { error: 'Rate limit exceeded' }, { 'retry-after': '5' }),
+    now,
+  );
+  assert.equal(coordinator.getChannelState('key-retry-after', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 5_000);
+
+  coordinator.reportKeyFailure(
+    'key-default-cooldown',
+    PRIMARY_TTS_MODEL,
+    classifyTtsApiError(429, { error: 'Rate limit exceeded', failureKind: 'RPM' }),
+    now,
+  );
+  assert.equal(coordinator.getChannelState('key-default-cooldown', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 60_000);
+});
+
+test('skips all eight RPD-exhausted primary keys and immediately uses fallback', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+  });
+  const keys = Array.from({ length: 8 }, (_, index) => `key-${index + 1}`);
+  for (const key of keys) {
+    coordinator.reportKeyFailure(
+      key,
+      PRIMARY_TTS_MODEL,
+      classifyTtsApiError(429, { error: 'Requests per day quota exceeded', failureKind: 'RPD' }),
+      now,
+    );
+  }
+  const calls: Array<{ key: string; model: string }> = [];
+  const result = await coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    execute: async (key, model) => {
+      calls.push({ key, model });
+      return model;
+    },
+  });
+  assert.equal(result.model, FALLBACK_TTS_MODEL);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, FALLBACK_TTS_MODEL);
 });
 
 test('enforces RPM (3) and TPM (10,000) sliding windows by rotating keys or waiting without premature fallback', async () => {
@@ -953,6 +953,41 @@ test('falls back from 3.8 flash to 3.8 flash lite on RPD errors', async () => {
     FALLBACK_TTS_MODEL,
   ]);
 });
+
+test('detects nested cause/response 400 copyright/recitation without applying cooldown or key penalty', () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+  });
+
+  const wrappedCauseError = Object.assign(new Error('TTS generation wrapped failure'), {
+    status: 400,
+    cause: {
+      response: {
+        status: 400,
+        error: { message: 'Generation stopped due to RECITATION policy violation' },
+      },
+    },
+  });
+  const nestedResponseError = Object.assign(new Error('Bad Request'), {
+    status: 400,
+    response: { data: { error: 'Copyright material detected' } },
+  });
+  const plainBadPayload400 = Object.assign(new Error('Invalid speechConfig speaker name'), {
+    status: 400,
+  });
+
+  assert.equal(isCopyrightRecitationError(wrappedCauseError), true);
+  assert.equal(isCopyrightRecitationError(nestedResponseError), true);
+  assert.equal(isCopyrightRecitationError(plainBadPayload400), false);
+
+  coordinator.recordQuotaFailure('key-nested-400', PRIMARY_TTS_MODEL, wrappedCauseError, now);
+  const state = coordinator.getChannelState('key-nested-400', PRIMARY_TTS_MODEL, now);
+  assert.equal(state.cooldownUntil, 0);
+  assert.equal(state.rpdBlockedUntil, 0);
+});
+
 
 
 

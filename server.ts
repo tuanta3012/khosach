@@ -250,7 +250,7 @@ function classifyGeminiError(err: unknown): FailureKind {
   if (/is not found for api version|not supported for generatecontent|models\/[^"'\s]+ is not found|\b404\b|not_found/.test(errMsg)) {
     return 'MODEL_NOT_FOUND';
   }
-  if (/gemini_non_retryable|safety|recitation|blocked by|prompt was blocked|invalid_argument|\b400\b/.test(errMsg)) {
+  if (/gemini_non_retryable|safety|recitation|copyright|blocked by|prompt was blocked|invalid_argument|\b400\b/.test(errMsg)) {
     return 'NON_RETRYABLE';
   }
   if (/429|resource_exhausted|rate.?limit|too many requests|quota exceeded/.test(errMsg)) {
@@ -260,6 +260,13 @@ function classifyGeminiError(err: unknown): FailureKind {
     return 'TRANSIENT';
   }
   return 'OTHER';
+}
+
+function isServerCopyrightRecitationError(err: unknown): boolean {
+  const apiError = err as { status?: unknown; copyrightRecitation?: unknown } | null;
+  if (apiError?.copyrightRecitation === true) return true;
+  const errMsg = getErrorText(err);
+  return /copyright|recitation/i.test(errMsg) && (apiError?.status === 400 || /\b400\b/.test(errMsg));
 }
 
 function sanitizeModelConfig(rawConfig: unknown): Record<string, unknown> | undefined {
@@ -282,6 +289,9 @@ function sanitizeModelConfig(rawConfig: unknown): Record<string, unknown> | unde
   }
   if (typeof input.seed === 'number' && Number.isFinite(input.seed)) {
     safe.seed = input.seed;
+  }
+  if (typeof input.temperature === 'number' && Number.isFinite(input.temperature)) {
+    safe.temperature = Math.min(2, Math.max(0, input.temperature));
   }
   if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
     safe.maxOutputTokens = input.maxOutputTokens;
@@ -478,7 +488,15 @@ async function startServer() {
     } catch (error: unknown) {
       if (upstreamController.signal.aborted) return;
       const kind = classifyGeminiError(error);
-      const status = kind === 'AUTH' ? 401 : kind === 'RPM' || kind === 'TPM' || kind === 'RPD' ? 429 : 502;
+      const status =
+        kind === 'AUTH'
+          ? 401
+          : kind === 'RPM' || kind === 'TPM' || kind === 'RPD'
+            ? 429
+            : kind === 'NON_RETRYABLE'
+              ? 400
+              : 502;
+      const copyrightRecitation = status === 400 && isServerCopyrightRecitationError(error);
       const retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs;
       if (status === 429 && retryAfterMs) {
         res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1_000)));
@@ -486,6 +504,7 @@ async function startServer() {
       res.status(status).json({
         error: error instanceof Error ? error.message : 'Không thể phân tích lượt thoại.',
         failureKind: kind,
+        ...(copyrightRecitation ? { copyrightRecitation: true } : {}),
         ...(retryAfterMs ? { retryAfterMs } : {}),
       });
     } finally {
@@ -654,7 +673,15 @@ async function startServer() {
     } catch (error: unknown) {
       if (upstreamController.signal.aborted) return;
       const kind = classifyGeminiError(error);
-      const status = kind === 'AUTH' ? 401 : kind === 'RPM' || kind === 'TPM' || kind === 'RPD' ? 429 : 502;
+      const status =
+        kind === 'AUTH'
+          ? 401
+          : kind === 'RPM' || kind === 'TPM' || kind === 'RPD'
+            ? 429
+            : kind === 'NON_RETRYABLE'
+              ? 400
+              : 502;
+      const copyrightRecitation = status === 400 && isServerCopyrightRecitationError(error);
       if (status === 429 && (kind === 'RPM' || kind === 'TPM')) {
         const retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs ||
           extractRetryDelayMs(error instanceof Error ? error.message : '');
@@ -663,6 +690,7 @@ async function startServer() {
       res.status(status).json({
         error: error instanceof Error ? error.message : 'Không thể tạo giọng đọc Gemini TTS.',
         failureKind: kind,
+        ...(copyrightRecitation ? { copyrightRecitation: true } : {}),
       });
     } finally {
       clearTimeout(upstreamTimeout);
@@ -748,20 +776,24 @@ async function startServer() {
       const candidate = response?.candidates?.[0];
       const finishReason = candidate?.finishReason;
       if (finishReason && finishReason !== 'STOP' && finishReason !== 'MAX_TOKENS') {
-        res.status(422).json({
+        const isRecitation = String(finishReason).toUpperCase() === 'RECITATION';
+        res.status(isRecitation ? 400 : 422).json({
           error: formatBlockedMessage(finishReason, false),
           failureKind: 'NON_RETRYABLE',
           contentBlockedReason: String(finishReason),
+          ...(isRecitation ? { copyrightRecitation: true } : {}),
         });
         return;
       }
 
       const blockReason = response?.promptFeedback?.blockReason;
       if (blockReason) {
-        res.status(422).json({
+        const isRecitation = String(blockReason).toUpperCase() === 'RECITATION';
+        res.status(isRecitation ? 400 : 422).json({
           error: formatBlockedMessage(blockReason, true),
           failureKind: 'NON_RETRYABLE',
           contentBlockedReason: String(blockReason),
+          ...(isRecitation ? { copyrightRecitation: true } : {}),
         });
         return;
       }

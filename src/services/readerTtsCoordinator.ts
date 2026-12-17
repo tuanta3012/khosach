@@ -100,11 +100,37 @@ export interface TtsClassifiedApiError extends Error {
   copyrightRecitation?: boolean;
 }
 
-export function isCopyrightRecitationError(error: unknown): error is TtsClassifiedApiError {
+export function isCopyrightRecitationError(
+  error: unknown,
+  inheritedStatus?: number,
+): error is TtsClassifiedApiError {
   if (!error || typeof error !== 'object') return false;
-  const apiError = error as TtsClassifiedApiError;
-  return apiError.status === 400 &&
-    (apiError.copyrightRecitation === true || /copyright|recitation/i.test(apiError.message || ''));
+  const apiError = error as TtsClassifiedApiError & {
+    response?: { status?: number };
+    cause?: unknown;
+  };
+  const effectiveStatus =
+    typeof apiError.status === 'number'
+      ? apiError.status
+      : typeof apiError.response?.status === 'number'
+        ? apiError.response.status
+        : inheritedStatus;
+  if (effectiveStatus !== 400) return false;
+  if (apiError.copyrightRecitation === true) return true;
+  if (/copyright|recitation/i.test(apiError.message || '')) return true;
+  if (apiError.response) {
+    try {
+      if (/copyright|recitation/i.test(JSON.stringify(apiError.response))) {
+        return true;
+      }
+    } catch {
+      // ignore unserializable response
+    }
+  }
+  if (apiError.cause && apiError.cause !== error) {
+    return isCopyrightRecitationError(apiError.cause, effectiveStatus);
+  }
+  return false;
 }
 
 export interface TtsCoordinatorStorage {

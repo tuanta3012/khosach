@@ -70,6 +70,7 @@ function schedulePrune(): void {
     flushLogsToStorage();
     schedulePrune();
   }, Math.max(1_000, nextExpiry - Date.now()));
+  (pruneTimer as { unref?: () => void } | null)?.unref?.();
 }
 
 function ensureBufferLoaded() {
@@ -125,6 +126,7 @@ function scheduleFlush(): void {
     flushTimer = null;
     flushLogsToStorage();
   }, FLUSH_DEBOUNCE_MS);
+  (flushTimer as { unref?: () => void } | null)?.unref?.();
 }
 
 function sanitizeLogText(value: string): string {

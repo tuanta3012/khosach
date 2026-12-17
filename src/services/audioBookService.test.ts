@@ -42,7 +42,7 @@ import {
 } from './audioBookService';
 import { sanitizeAudioBookFolderName, type AudioBookStorageBackend } from './audioBookStorage';
 import type { ExtractedEpubChapter } from './epubContentExtractor';
-import { clearStoredLogs } from '../utils/logger';
+import { clearStoredLogs, getStoredLogsText } from '../utils/logger';
 import type { EbookRecord } from '../types';
 
 class MemoryAudioBookStorage implements AudioBookStorageBackend {
@@ -774,6 +774,7 @@ test('runAudioBookDownload aborts sibling workers immediately on a copyright rej
     const copyrightError = Object.assign(new Error('Copyright recitation blocked'), { status: 400 });
     let synthCalls = 0;
     let siblingSignalAborted = false;
+    const snapshots: AudioBookDownloadProgressSnapshot[] = [];
     let markBothWorkersStarted!: () => void;
     const bothWorkersStarted = new Promise<void>((resolve) => {
       markBothWorkersStarted = resolve;
@@ -787,7 +788,9 @@ test('runAudioBookDownload aborts sibling workers immediately on a copyright rej
       voiceConfig: DEFAULT_VOICE_CONFIG,
       existingManifest: blueprint.manifest,
       signal: new AbortController().signal,
-      onProgress: () => undefined,
+      onProgress: (snapshot) => {
+        snapshots.push(snapshot);
+      },
       storage,
       packager: new AudioPackager(null),
       maxConcurrency: 2,
@@ -815,6 +818,11 @@ test('runAudioBookDownload aborts sibling workers immediately on a copyright rej
     await assert.rejects(download, (error: unknown) => error === copyrightError);
     assert.equal(synthCalls, 2);
     assert.equal(siblingSignalAborted, true);
+    const abortSnapshot = snapshots.find((s) => s.state === 'error');
+    assert.equal(abortSnapshot?.abortReason, 'copyright_blocked');
+    const logsText = getStoredLogsText();
+    assert.match(logsText, /audiobook\.queue\.aborted/);
+    assert.match(logsText, /"abortReason":"copyright_blocked"/);
   } finally {
     clearStoredLogs();
     if (previousStorage) {

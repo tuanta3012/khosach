@@ -6,11 +6,14 @@ import {
   FALLBACK_TTS_MODEL,
   ORDERED_TTS_MODELS,
   PRIMARY_TTS_MODEL,
+  TtsApiCoordinator,
   classifyTtsApiError,
   geminiApiCoordinator,
   fingerprintKey,
   isCopyrightRecitationError,
   type GeminiRequestPriority,
+  type TtsClassifiedApiError,
+  type TtsQuotaKind,
 } from './readerTtsCoordinator';
 import { normalizeForSpeech } from './textSanitizer';
 import { defaultAudioPackager } from './audioPackager';
@@ -383,11 +386,213 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   style: READER_TTS_DEFAULT_STYLE,
 };
 
-interface ApiResponse {
+export const COPYRIGHT_REWRITE_TEMPERATURE = 0.75;
+export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
+
+export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
+  'Bạn là biên tập viên chuẩn hóa văn bản tiếng Việt chuyên dụng cho hệ thống đọc thành tiếng (Text-to-Speech).',
+  'Nhiệm vụ của bạn là diễn đạt lại đoạn văn bản đầu vào theo văn phong tự nhiên, dễ nghe khi đọc thành tiếng, sao cho khác biệt về mặt cấu trúc câu và cách dùng từ so với bản gốc nhưng vẫn bảo toàn trọn vẹn 100% nội dung.',
+  '',
+  'QUY TẮC BẮT BUỘC:',
+  '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu và thứ tự diễn biến. Không tóm tắt, không lược bỏ bất kỳ câu hay chi tiết nào.',
+  '2. Thay đổi cấu trúc diễn đạt:',
+  '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép dài thành các câu ngắn gọn mạch lạc, hoặc nối các ý liền mạch).',
+  '   - Thay thế từ vựng và từ nối phổ thông bằng các từ đồng nghĩa tiếng Việt tự nhiên, giàu tính khẩu ngữ/kể chuyện để tăng độ trôi chảy khi đọc thành tiếng.',
+  '   - Chuyển đổi các chữ số, ngày tháng, đơn vị đo lường sang dạng chữ đọc tiếng Việt tự nhiên (ví dụ: "1945" -> "năm một nghìn chín trăm bốn mươi lăm", "20%" -> "hai mươi phần trăm").',
+  '3. Giữ nguyên lời thoại và sắc thái nhân vật: Với các câu thoại trực tiếp, giữ đúng nội dung trao đổi và tính cách nhân vật, chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu cho tự nhiên.',
+  '4. Định dạng đầu ra sạch cho TTS:',
+  '   - Chỉ trả về duy nhất phần văn bản tiếng Việt đã biên tập.',
+  '   - Không thêm lời mở đầu, lời giải thích, tiêu đề, ghi chú, dấu ngoặc vuông hay ký tự định dạng thừa.',
+  '   - Không sử dụng ký tự ẩn hoặc ký tự đặc biệt làm ngắt âm tiết tiếng Việt.',
+].join('\n');
+
+export function buildCopyrightRewritePrompt(chunkText: string): string {
+  return [
+    'Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây để tối ưu nhịp điệu cho giọng đọc tự động, đảm bảo giữ nguyên đầy đủ mọi chi tiết và ý nghĩa:',
+    '',
+    '"""',
+    chunkText,
+    '"""',
+  ].join('\n');
+}
+
+export type CopyrightRetryFailureReason =
+  | 'rewrite_copyright_blocked'
+  | 'rewrite_guardrail_failed'
+  | 'post_rewrite_tts_copyright_blocked';
+
+export class CopyrightRetryFailedError extends Error implements TtsClassifiedApiError {
+  readonly status = 400;
+  readonly quotaKind: TtsQuotaKind = 'NON_RETRYABLE';
+  readonly failureKind = 'NON_RETRYABLE';
+  readonly copyrightRecitation = true;
+  readonly reason: CopyrightRetryFailureReason;
+  readonly model?: string;
+
+  constructor(
+    message: string,
+    reason: CopyrightRetryFailureReason,
+    model?: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = 'CopyrightRetryFailedError';
+    this.reason = reason;
+    this.model = model;
+  }
+}
+
+export interface ApiResponse {
   ok: boolean;
   status: number;
   headers?: Record<string, string>;
   data: unknown;
+}
+
+export interface ReaderTtsRuntimeDeps {
+  coordinator?: TtsApiCoordinator;
+  getKeys?: () => string[];
+  postApi?: (
+    path: string,
+    body: Record<string, unknown>,
+    apiKey: string,
+    signal?: AbortSignal,
+  ) => Promise<ApiResponse>;
+  compressBlob?: (
+    blob: Blob,
+    requestId: string,
+    model: string,
+    signal?: AbortSignal,
+  ) => Promise<{ blob: Blob; compressionAttempted: boolean; compressionError?: string }>;
+  readCache?: (
+    key: string,
+    requestId: string,
+    model: string,
+    signal?: AbortSignal,
+    bookId?: string,
+  ) => Promise<Blob | null>;
+  writeCache?: (
+    key: string,
+    blob: Blob,
+    createdAt?: number,
+    compressionMeta?: { compressionAttempted?: boolean; compressionError?: string },
+    bookId?: string,
+    cachePurpose?: ReaderAudioCachePurpose,
+  ) => Promise<boolean>;
+}
+
+export interface RewriteGuardrailResult {
+  valid: boolean;
+  text: string;
+  reason?: 'empty_output' | 'excessive_truncation';
+  originalWordCount: number;
+  rewrittenWordCount: number;
+  ratio: number;
+}
+
+function countVietnameseWords(text: string): number {
+  const tokens = text.trim().match(/\S+/g) || [];
+  if (!tokens.length) return 0;
+  const wordTokens = tokens.filter((token) => /[\p{L}\p{N}]/u.test(token));
+  return wordTokens.length > 0 ? wordTokens.length : tokens.length;
+}
+
+export function validateRewrittenChunkText(
+  originalText: string,
+  rawOutput: string,
+): RewriteGuardrailResult {
+  const cleaned = String(rawOutput || '')
+    .trim()
+    .replace(/^"""+/g, '')
+    .replace(/"""+$/g, '')
+    .replace(/"""/g, '')
+    .trim();
+  const originalWordCount = countVietnameseWords(originalText);
+  const rewrittenWordCount = countVietnameseWords(cleaned);
+  const ratio = originalWordCount > 0 ? rewrittenWordCount / originalWordCount : 1;
+
+  if (!cleaned || rewrittenWordCount === 0) {
+    return {
+      valid: false,
+      text: '',
+      reason: 'empty_output',
+      originalWordCount,
+      rewrittenWordCount: 0,
+      ratio: 0,
+    };
+  }
+  if (
+    originalWordCount > 0 &&
+    rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
+  ) {
+    return {
+      valid: false,
+      text: cleaned,
+      reason: 'excessive_truncation',
+      originalWordCount,
+      rewrittenWordCount,
+      ratio,
+    };
+  }
+  return {
+    valid: true,
+    text: cleaned,
+    originalWordCount,
+    rewrittenWordCount,
+    ratio,
+  };
+}
+
+function extractRewrittenText(data: unknown): string {
+  const response = data as {
+    text?: unknown;
+    promptFeedback?: { blockReason?: unknown };
+    candidates?: Array<{
+      finishReason?: unknown;
+      content?: { parts?: Array<{ text?: unknown }> };
+    }>;
+  } | null;
+
+  const blockReason = response?.promptFeedback?.blockReason;
+  if (typeof blockReason === 'string' && blockReason.trim()) {
+    const upper = blockReason.trim().toUpperCase();
+    if (upper === 'RECITATION') {
+      throw classifyTtsApiError(400, {
+        error: 'Google AI từ chối biên tập vì nội dung trùng khớp tài liệu bản quyền/trích dẫn (RECITATION).',
+        failureKind: 'NON_RETRYABLE',
+        copyrightRecitation: true,
+      });
+    }
+    throw classifyTtsApiError(422, {
+      error: `Nội dung bị chặn khi biên tập (${upper}).`,
+      failureKind: 'NON_RETRYABLE',
+    });
+  }
+
+  const candidate = response?.candidates?.[0];
+  const finishReason = candidate?.finishReason;
+  if (typeof finishReason === 'string' && finishReason && finishReason !== 'STOP' && finishReason !== 'MAX_TOKENS') {
+    const upper = finishReason.trim().toUpperCase();
+    if (upper === 'RECITATION') {
+      throw classifyTtsApiError(400, {
+        error: 'Google AI từ chối biên tập vì nội dung trùng khớp tài liệu bản quyền/trích dẫn (RECITATION).',
+        failureKind: 'NON_RETRYABLE',
+        copyrightRecitation: true,
+      });
+    }
+    throw classifyTtsApiError(422, {
+      error: `Không thể biên tập văn bản (${upper}).`,
+      failureKind: 'NON_RETRYABLE',
+    });
+  }
+
+  if (typeof response?.text === 'string') {
+    return response.text;
+  }
+  const parts = candidate?.content?.parts || [];
+  return parts
+    .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+    .join('');
 }
 
 interface CachedAudio {
@@ -563,9 +768,11 @@ export async function segmentReaderDialogue(
           if (!signal?.aborted) {
             if (isCopyrightRecitationError(error)) {
               log.tts('tts.copyright_blocked', {
+                isCopyrightRetry: true,
                 requestId,
                 model: DIALOGUE_MODEL,
                 chunkIndex,
+                keyId: keyHash,
                 keyHash,
                 elapsedMs: Date.now() - startedAt,
                 retryAttempted: false,
@@ -592,6 +799,139 @@ export async function segmentReaderDialogue(
   }
 }
 
+export async function rewriteChunkForTtsCopyrightRetry(
+  chunkText: string,
+  signal?: AbortSignal,
+  options: {
+    requestId?: string;
+    chunkIndex?: number;
+    priority?: GeminiRequestPriority;
+    deps?: ReaderTtsRuntimeDeps;
+  } = {},
+): Promise<string> {
+  const cleanSource = String(chunkText || '').trim();
+  if (!cleanSource) {
+    throw new CopyrightRetryFailedError(
+      'Đoạn văn bản trống, không thể biên tập lại để đọc.',
+      'rewrite_guardrail_failed',
+      DIALOGUE_MODEL,
+    );
+  }
+  if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+
+  const coordinator = options.deps?.coordinator || ttsCoordinator;
+  const resolveKeys = options.deps?.getKeys || getEffectiveGeminiKeys;
+  const postApi = options.deps?.postApi || postReaderApi;
+  const keys = resolveKeys();
+  if (!keys.length) {
+    throw new Error('Chưa cấu hình Gemini API Key.');
+  }
+
+  const startedAt = Date.now();
+  const requestId = options.requestId || createRequestId();
+  const priority = options.priority || 'playback';
+  const prompt = buildCopyrightRewritePrompt(cleanSource);
+  const estimatedTokens = estimateTokens(prompt, COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION);
+  let selectedKeyHash = '';
+
+  log.tts('tts.copyright_rewrite.start', {
+    isCopyrightRetry: true,
+    requestId,
+    model: DIALOGUE_MODEL,
+    chunkIndex: options.chunkIndex,
+    textCharacters: cleanSource.length,
+    totalKeys: keys.length,
+  });
+
+  try {
+    const { result: rawRewritten } = await coordinator.executeAcrossModels({
+      keys: resolveKeys,
+      models: [DIALOGUE_MODEL],
+      estimatedTokens,
+      signal,
+      requestId,
+      priority,
+      execute: async (key, model) => {
+        const keyHash = fingerprintKey(key);
+        selectedKeyHash = keyHash;
+        const response = await postApi(
+          '/api/gemini/generate',
+          {
+            model,
+            contents: prompt,
+            config: {
+              systemInstruction: COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION,
+              temperature: COPYRIGHT_REWRITE_TEMPERATURE,
+            },
+          },
+          key,
+          signal,
+        );
+        return extractRewrittenText(response.data);
+      },
+    });
+
+    if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+
+    const guardrail = validateRewrittenChunkText(cleanSource, rawRewritten);
+    if (!guardrail.valid) {
+      log.tts('tts.copyright_rewrite.guardrail_failed', {
+        isCopyrightRetry: true,
+        requestId,
+        model: DIALOGUE_MODEL,
+        chunkIndex: options.chunkIndex,
+        keyId: selectedKeyHash || undefined,
+        keyHash: selectedKeyHash || undefined,
+        elapsedMs: Date.now() - startedAt,
+        reason: guardrail.reason,
+        originalWordCount: guardrail.originalWordCount,
+        rewrittenWordCount: guardrail.rewrittenWordCount,
+        ratio: Number(guardrail.ratio.toFixed(3)),
+      });
+      throw new CopyrightRetryFailedError(
+        'Văn bản biên tập lại không đạt kiểm tra chất lượng cho TTS.',
+        'rewrite_guardrail_failed',
+        DIALOGUE_MODEL,
+      );
+    }
+
+    log.tts('tts.copyright_rewrite.success', {
+      isCopyrightRetry: true,
+      requestId,
+      model: DIALOGUE_MODEL,
+      chunkIndex: options.chunkIndex,
+      keyId: selectedKeyHash || undefined,
+      keyHash: selectedKeyHash || undefined,
+      elapsedMs: Date.now() - startedAt,
+      originalWordCount: guardrail.originalWordCount,
+      rewrittenWordCount: guardrail.rewrittenWordCount,
+    });
+    return guardrail.text;
+  } catch (error) {
+    if (signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+    if (error instanceof CopyrightRetryFailedError) throw error;
+    if (isCopyrightRecitationError(error)) {
+      log.tts('tts.copyright_rewrite.blocked', {
+        isCopyrightRetry: true,
+        requestId,
+        model: DIALOGUE_MODEL,
+        chunkIndex: options.chunkIndex,
+        keyId: selectedKeyHash || undefined,
+        keyHash: selectedKeyHash || undefined,
+        elapsedMs: Date.now() - startedAt,
+        status: (error as { status?: number }).status ?? 400,
+      });
+      throw new CopyrightRetryFailedError(
+        error.message || 'Gemini 3.5 Flash Lite đã từ chối biên tập đoạn văn bản do bản quyền/trích dẫn.',
+        'rewrite_copyright_blocked',
+        DIALOGUE_MODEL,
+        { cause: error },
+      );
+    }
+    throw asReaderError(error, 'Không thể biên tập lại văn bản bằng Gemini.');
+  }
+}
+
 export async function generateReaderTtsAudio(
   rawText: string,
   settings: ReaderTtsSettings,
@@ -604,6 +944,7 @@ export async function generateReaderTtsAudio(
     requireCacheWrite?: boolean;
     cachePurpose?: ReaderAudioCachePurpose;
     chunkIndex?: number;
+    deps?: ReaderTtsRuntimeDeps;
   } = {},
 ): Promise<ReaderAudioResult> {
   const priority = options.priority || 'playback';
@@ -636,6 +977,7 @@ export async function generateReaderTtsAudio(
     options.requireCacheWrite,
     options.cachePurpose,
     options.chunkIndex,
+    options.deps,
   );
 }
 
@@ -692,7 +1034,15 @@ async function generateAudioForSegments(
   requireCacheWrite = false,
   cachePurpose: ReaderAudioCachePurpose = 'online',
   chunkIndex?: number,
+  deps?: ReaderTtsRuntimeDeps,
 ): Promise<ReaderAudioResult> {
+  const coordinator = deps?.coordinator || ttsCoordinator;
+  const resolveKeys = deps?.getKeys || getEffectiveGeminiKeys;
+  const postApi = deps?.postApi || postReaderApi;
+  const compressBlob = deps?.compressBlob || compressAudioCacheBlob;
+  const readCache = deps?.readCache || readCachedAudio;
+  const writeCache = deps?.writeCache || writeCachedAudio;
+
   const resolvedDialogue = resolveReaderTtsDialogue(segments, settings, sourceText);
   segments = resolvedDialogue.segments;
   settings = resolvedDialogue.settings;
@@ -701,17 +1051,17 @@ async function generateAudioForSegments(
   const startedAt = Date.now();
   const models: string[] = [...ORDERED_TTS_MODELS];
   const cacheKeys = await Promise.all(models.map((model) => createReaderTtsAudioCacheKey(text, settings, model, cachePurpose)));
-  const keys = getEffectiveGeminiKeys();
+  const keys = resolveKeys();
   if (checkCache) {
     for (let index = 0; index < models.length; index += 1) {
       if (
         index > 0 &&
         keys.length > 0 &&
-        !models.slice(0, index).every((prevModel) => keys.every((key) => ttsCoordinator.isChannelRpdBlocked(key, prevModel)))
+        !models.slice(0, index).every((prevModel) => keys.every((key) => coordinator.isChannelRpdBlocked(key, prevModel)))
       ) {
         continue;
       }
-      const cached = await readCachedAudio(cacheKeys[index], requestId, models[index], signal, bookId);
+      const cached = await readCache(cacheKeys[index], requestId, models[index], signal, bookId);
       log.tts('audio.cache.lookup', {
         requestId,
         model: models[index],
@@ -748,14 +1098,20 @@ async function generateAudioForSegments(
     totalKeys: keys.length,
     mode: settings.mode,
   });
-  const payload = buildTtsPayload(segments, settings);
-  const effectiveStyle = buildEffectiveTtsStyle(settings);
-  const estimatedTokens = estimateTokens(text, effectiveStyle, segments.length);
 
-  try {
-    const { result: rawResult, model } = await ttsCoordinator.executeAcrossModels({
-      keys: getEffectiveGeminiKeys,
-      models,
+  const dispatchSynthesis = async (
+    targetSegments: ReaderDialogueSegment[],
+    targetSettings: ReaderTtsSettings,
+    targetModels: string[],
+    targetSourceText: string,
+    isCopyrightRetryAttempt: boolean,
+  ): Promise<{ blob: Blob; status: number; model: string }> => {
+    const payload = buildTtsPayload(targetSegments, targetSettings);
+    const effectiveStyle = buildEffectiveTtsStyle(targetSettings);
+    const estimatedTokens = estimateTokens(targetSourceText, effectiveStyle, targetSegments.length);
+    const { result: rawResult, model } = await coordinator.executeAcrossModels({
+      keys: resolveKeys,
+      models: targetModels,
       estimatedTokens,
       signal,
       requestId,
@@ -766,8 +1122,8 @@ async function generateAudioForSegments(
       execute: async (key, selectedModel, attempt, state) => {
         const keyHash = fingerprintKey(key);
         const apiStartedAt = Date.now();
-        const currentKeys = getEffectiveGeminiKeys();
-        const poolAvailability = ttsCoordinator.getKeyPoolAvailability(currentKeys, selectedModel, estimatedTokens);
+        const currentKeys = resolveKeys();
+        const poolAvailability = coordinator.getKeyPoolAvailability(currentKeys, selectedModel, estimatedTokens);
         log.tts('api.request.start', {
           requestId,
           model: selectedModel,
@@ -776,18 +1132,19 @@ async function generateAudioForSegments(
           keyHash,
           totalKeys: poolAvailability.totalKeys,
           availableKeysCount: poolAvailability.eligibleKeysCount,
-          activeConcurrency: ttsCoordinator.getActiveRequestCount(selectedModel),
+          activeConcurrency: coordinator.getActiveRequestCount(selectedModel),
           rpdBlockedUntil: state.rpdBlockedUntil || null,
           attempt,
-          textCharacters: text.length,
+          textCharacters: targetSourceText.length,
           estimatedTokens,
           rpmUsed: state.timestamps60s.length,
           tpmUsed: state.tokens60s.reduce((total, event) => total + event.tokens, 0),
           inFlight: state.inFlight,
           lastUsedAt: state.lastUsedAt,
+          ...(isCopyrightRetryAttempt ? { isCopyrightRetry: true } : {}),
         });
         try {
-          const response = await postReaderApi('/api/gemini/tts', {
+          const response = await postApi('/api/gemini/tts', {
             model: selectedModel,
             content: payload.content,
             speechConfig: payload.speechConfig,
@@ -801,6 +1158,7 @@ async function generateAudioForSegments(
             audioBytes: audio.size,
             audioMimeType: audio.type,
             durationMs: Date.now() - apiStartedAt,
+            ...(isCopyrightRetryAttempt ? { isCopyrightRetry: true } : {}),
           });
           return { blob: audio, status: response.status };
         } catch (error) {
@@ -815,12 +1173,14 @@ async function generateAudioForSegments(
           }
           if (isCopyrightRecitationError(error)) {
             log.tts('tts.copyright_blocked', {
+              isCopyrightRetry: true,
               requestId,
               model: selectedModel,
               chunkIndex,
+              keyId: keyHash,
               keyHash,
               elapsedMs: Date.now() - apiStartedAt,
-              retryAttempted: false,
+              retryAttempted: isCopyrightRetryAttempt,
             });
           }
           log.tts('api.request.failure', {
@@ -838,16 +1198,219 @@ async function generateAudioForSegments(
         }
       },
     });
+    return { ...rawResult, model };
+  };
+
+  try {
+    let lastAttemptedModel = models[0];
+    let recoveredFromPrimaryCopyright = false;
+    let synthOutput: { blob: Blob; status: number; model: string };
+
+    const trackingExecuteModels = async (): Promise<{ blob: Blob; status: number; model: string }> => {
+      const payload = buildTtsPayload(segments, settings);
+      const effectiveStyle = buildEffectiveTtsStyle(settings);
+      const estimatedTokens = estimateTokens(text, effectiveStyle, segments.length);
+      const { result: rawResult, model } = await coordinator.executeAcrossModels({
+        keys: resolveKeys,
+        models,
+        estimatedTokens,
+        signal,
+        requestId,
+        priority,
+        onKeySelected: (_key, selectedModel) => {
+          lastAttemptedModel = selectedModel;
+          onModelSelected?.(selectedModel);
+        },
+        execute: async (key, selectedModel, attempt, state) => {
+          lastAttemptedModel = selectedModel;
+          const keyHash = fingerprintKey(key);
+          const apiStartedAt = Date.now();
+          const currentKeys = resolveKeys();
+          const poolAvailability = coordinator.getKeyPoolAvailability(currentKeys, selectedModel, estimatedTokens);
+          log.tts('api.request.start', {
+            requestId,
+            model: selectedModel,
+            chunkIndex,
+            transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
+            keyHash,
+            totalKeys: poolAvailability.totalKeys,
+            availableKeysCount: poolAvailability.eligibleKeysCount,
+            activeConcurrency: coordinator.getActiveRequestCount(selectedModel),
+            rpdBlockedUntil: state.rpdBlockedUntil || null,
+            attempt,
+            textCharacters: text.length,
+            estimatedTokens,
+            rpmUsed: state.timestamps60s.length,
+            tpmUsed: state.tokens60s.reduce((total, event) => total + event.tokens, 0),
+            inFlight: state.inFlight,
+            lastUsedAt: state.lastUsedAt,
+          });
+          try {
+            const response = await postApi('/api/gemini/tts', {
+              model: selectedModel,
+              content: payload.content,
+              speechConfig: payload.speechConfig,
+            }, key, signal);
+            const audio = responseToAudioBlob(response.data);
+            log.tts('api.request.success', {
+              requestId,
+              model: selectedModel,
+              keyHash,
+              status: response.status,
+              audioBytes: audio.size,
+              audioMimeType: audio.type,
+              durationMs: Date.now() - apiStartedAt,
+            });
+            return { blob: audio, status: response.status };
+          } catch (error) {
+            if (signal?.aborted || (error as Error)?.name === 'AbortError') {
+              log.tts('api.request.aborted', {
+                requestId,
+                model: selectedModel,
+                keyHash,
+                durationMs: Date.now() - apiStartedAt,
+              });
+              throw error;
+            }
+            if (isCopyrightRecitationError(error)) {
+              log.tts('tts.copyright_blocked', {
+                isCopyrightRetry: true,
+                requestId,
+                model: selectedModel,
+                chunkIndex,
+                keyId: keyHash,
+                keyHash,
+                elapsedMs: Date.now() - apiStartedAt,
+                retryAttempted: false,
+              });
+            }
+            log.tts('api.request.failure', {
+              requestId,
+              model: selectedModel,
+              chunkIndex,
+              keyHash,
+              status: (error as { status?: number }).status,
+              retryAfterMs: (error as { retryAfterMs?: number }).retryAfterMs,
+              quotaKind: (error as { quotaKind?: string }).quotaKind,
+              durationMs: Date.now() - apiStartedAt,
+              message: error instanceof Error ? error.message : String(error),
+            });
+            throw error;
+          }
+        },
+      });
+      return { ...rawResult, model };
+    };
+
+    try {
+      synthOutput = await trackingExecuteModels();
+    } catch (initialError) {
+      if (signal?.aborted || !isCopyrightRecitationError(initialError)) {
+        throw initialError;
+      }
+
+      let liteBlockedError: unknown = initialError;
+      let resolvedAfterCopyright: { blob: Blob; status: number; model: string } | null = null;
+
+      // Bước B1: Nếu lần đầu gọi PRIMARY_TTS_MODEL (3.8-flash-tts) bị 400 copyright/recitation -> thử 1 lần với FALLBACK_TTS_MODEL (3.8-flash-lite-tts)
+      if (lastAttemptedModel === PRIMARY_TTS_MODEL) {
+        recoveredFromPrimaryCopyright = true;
+        try {
+          resolvedAfterCopyright = await dispatchSynthesis(
+            segments,
+            settings,
+            [FALLBACK_TTS_MODEL],
+            text,
+            true,
+          );
+        } catch (fallbackError) {
+          if (signal?.aborted || !isCopyrightRecitationError(fallbackError)) {
+            throw fallbackError;
+          }
+          liteBlockedError = fallbackError;
+        }
+      } else {
+        recoveredFromPrimaryCopyright = false;
+      }
+
+      // Bước B2: Nếu vẫn dính 400 copyright/recitation (hoặc lần đầu đã là 3.8-flash-lite-tts) -> gọi 3.5-flash-lite biên tập lại rồi tổng hợp bằng 3.8-flash-lite-tts
+      if (!resolvedAfterCopyright) {
+        if (!isCopyrightRecitationError(liteBlockedError)) {
+          throw liteBlockedError;
+        }
+        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+          requestId,
+          chunkIndex,
+          priority,
+          deps,
+        });
+        const rewrittenSettings: ReaderTtsSettings =
+          settings.mode === 'dialogue'
+            ? { ...settings, mode: 'single', singleVoice: settings.narratorVoice }
+            : settings;
+        const rewrittenSegments: ReaderDialogueSegment[] = [
+          { speaker: 'Narrator', text: rewrittenText },
+        ];
+        try {
+          resolvedAfterCopyright = await dispatchSynthesis(
+            rewrittenSegments,
+            rewrittenSettings,
+            [FALLBACK_TTS_MODEL],
+            rewrittenText,
+            true,
+          );
+        } catch (postRewriteError) {
+          if (signal?.aborted || (postRewriteError as Error)?.name === 'AbortError') {
+            throw postRewriteError;
+          }
+          const status = (postRewriteError as { status?: number })?.status;
+          if (status === 400 || isCopyrightRecitationError(postRewriteError)) {
+            log.tts('tts.copyright_retry.aborted', {
+              isCopyrightRetry: true,
+              requestId,
+              model: FALLBACK_TTS_MODEL,
+              chunkIndex,
+              elapsedMs: Date.now() - startedAt,
+              abortReason: 'copyright_blocked',
+              status: status ?? 400,
+            });
+            throw new CopyrightRetryFailedError(
+              postRewriteError instanceof Error && postRewriteError.message
+                ? postRewriteError.message
+                : 'Không thể tạo âm thanh sau khi biên tập lại vì giới hạn bản quyền/trích dẫn.',
+              'post_rewrite_tts_copyright_blocked',
+              FALLBACK_TTS_MODEL,
+              { cause: postRewriteError },
+            );
+          }
+          throw postRewriteError;
+        }
+      }
+
+      synthOutput = resolvedAfterCopyright;
+    }
+
+    const model = synthOutput.model;
     if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
     const compressionStartedAt = Date.now();
-    const cacheResult = await compressAudioCacheBlob(rawResult.blob, requestId, model, signal);
+    const cacheResult = await compressBlob(synthOutput.blob, requestId, model, signal);
     const compressionDurationMs = Date.now() - compressionStartedAt;
     const modelIndex = models.indexOf(model);
     if (modelIndex >= 0) {
-      const cacheWrite = writeCachedAudio(cacheKeys[modelIndex], cacheResult.blob, Date.now(), {
-        compressionAttempted: cacheResult.compressionAttempted,
-        compressionError: cacheResult.compressionError,
-      }, bookId, cachePurpose).then((saved) => {
+      const targetCacheKeys =
+        recoveredFromPrimaryCopyright && modelIndex !== 0 && cacheKeys[0]
+          ? [cacheKeys[modelIndex], cacheKeys[0]]
+          : [cacheKeys[modelIndex]];
+
+      const cacheWrite = Promise.all(
+        targetCacheKeys.map((cacheKey) =>
+          writeCache(cacheKey, cacheResult.blob, Date.now(), {
+            compressionAttempted: cacheResult.compressionAttempted,
+            compressionError: cacheResult.compressionError,
+          }, bookId, cachePurpose),
+        ),
+      ).then((results) => {
+        const saved = results.some(Boolean);
         if (!saved) {
           if (requireCacheWrite) throw new Error('Không thể lưu cache âm thanh nghe thử.');
           return false;
@@ -862,6 +1425,7 @@ async function generateAudioForSegments(
           bitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
           compressionDurationMs,
           compressionAttempted: cacheResult.compressionAttempted,
+          ...(recoveredFromPrimaryCopyright ? { isCopyrightRetry: true, cachedPrimaryAlias: true } : {}),
           ...(cacheResult.compressionError ? { compressionError: cacheResult.compressionError } : {}),
         });
         return true;
@@ -1020,31 +1584,54 @@ async function postReaderApi(
   const serverKey = isServerKeyToken(apiKey);
   const apiBase = getGeminiApiBaseUrl();
   const isSegmentPath = path.endsWith('/segment');
-  const requestTimeoutMs = isSegmentPath ? 120_000 : 240_000;
+  const isGeneratePath = path.endsWith('/generate');
+  const isTextGenerationPath = isSegmentPath || isGeneratePath;
+  const requestTimeoutMs = isTextGenerationPath ? 120_000 : 240_000;
   beginNetworkTransfer();
   recordNetworkActivity();
   try {
     if (Capacitor.isNativePlatform() && (!serverKey && !apiBase)) {
-      const url = isSegmentPath
+      const url = isTextGenerationPath
         ? `https://generativelanguage.googleapis.com/v1beta/models/${String(body.model)}:generateContent`
         : 'https://generativelanguage.googleapis.com/v1beta/interactions';
+      let nativeData: Record<string, unknown>;
+      if (isGeneratePath) {
+        const rawConfig =
+          body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+            ? (body.config as Record<string, unknown>)
+            : {};
+        const { systemInstruction: rawSystemInstruction, ...generationConfig } = rawConfig;
+        const contentsPayload =
+          typeof body.contents === 'string'
+            ? [{ parts: [{ text: body.contents }] }]
+            : body.contents;
+        nativeData = {
+          ...(typeof rawSystemInstruction === 'string' && rawSystemInstruction.trim()
+            ? { systemInstruction: { parts: [{ text: rawSystemInstruction }] } }
+            : {}),
+          contents: contentsPayload,
+          ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+        };
+      } else if (isSegmentPath) {
+        nativeData = {
+          systemInstruction: {
+            parts: [{ text: String(body.systemInstruction) }],
+          },
+          contents: [{ parts: [{ text: String(body.prompt) }] }],
+          generationConfig: body.generationConfig,
+        };
+      } else {
+        nativeData = {
+          model: body.model,
+          input: [{ type: 'user_input', content: body.content }],
+          response_format: { type: 'audio' },
+          generation_config: { speech_config: body.speechConfig },
+        };
+      }
       const response = await awaitWithAbortSignal(CapacitorHttp.post({
         url,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        data: isSegmentPath
-          ? {
-              systemInstruction: {
-                parts: [{ text: String(body.systemInstruction) }],
-              },
-              contents: [{ parts: [{ text: String(body.prompt) }] }],
-              generationConfig: body.generationConfig,
-            }
-          : {
-              model: body.model,
-              input: [{ type: 'user_input', content: body.content }],
-              response_format: { type: 'audio' },
-              generation_config: { speech_config: body.speechConfig },
-            },
+        data: nativeData,
         connectTimeout: 20_000,
         readTimeout: requestTimeoutMs,
       }), signal);

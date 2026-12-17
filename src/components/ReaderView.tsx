@@ -54,7 +54,6 @@ import {
 import { chunkReaderTextForOnline, type ReaderTextChunk } from '../services/readerTextChunker';
 import {
   isAbortLikeError,
-  isCopyrightRecitationError,
   formatTtsModelName,
   PRIMARY_TTS_MODEL,
 } from '../services/readerTtsCoordinator';
@@ -91,10 +90,12 @@ import { log } from '../utils/logger';
 import { recordNetworkActivity } from '../services/networkService';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
+  createChunkNavigationCoordinator,
   formatAudioTime,
   getNativePlaybackSnapshotOutcome,
   getReaderErrorMessage,
   hasExceededDragThreshold,
+  isCopyrightFallbackAbort,
 } from '../utils/readerViewHelpers';
 import {
   getTtsVoicePreset,
@@ -285,6 +286,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const audioScrubTargetRef = useRef<number | null>(null);
   const audioScrubCommitIdRef = useRef(0);
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const chunkNavCoordinatorRef = useRef(createChunkNavigationCoordinator());
   const prefetchedAudioRef = useRef<{
     key: string;
     promise: ReturnType<typeof generateReaderTtsAudio>;
@@ -324,6 +326,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const voicePreviewActiveRef = useRef(false);
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
+  const [textReadingFallbackNotice, setTextReadingFallbackNotice] = useState<string | null>(null);
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
   const [ttsNextChunkProgress, setTtsNextChunkProgress] = useState<{
     label: string;
@@ -440,6 +443,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const cancelTtsSession = (clearCursor: boolean, status: TtsPlayerStatus, message: string) => {
+    chunkNavCoordinatorRef.current.invalidate();
     if (speechAbortRef.current || ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
       log.tts('player.session.cancel', {
         clearCursor,
@@ -472,6 +476,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ttsChunkProgressIdRef.current += 1;
     setTtsNextChunkProgress(null);
     updateTtsPlayerState(status, message);
+  };
+
+  const switchToTextReadingMode = (message: string, source: 'online' | 'audiobook') => {
+    chunkNavCoordinatorRef.current.invalidate();
+    cancelTtsSession(false, 'idle', message);
+    if (downloadAbortRef.current) {
+      downloadAbortRef.current.abort();
+      downloadAbortRef.current = null;
+    }
+    if (isNativeBackgroundAudio) {
+      void BackgroundReaderAudio.stopAudioBookDownloadNotification().catch(() => undefined);
+    }
+    setAudioBookSheetOpen(false);
+    setTtsSettingsOpen(false);
+    setTextReadingFallbackNotice(message);
+    log.tts('player.copyright.text-fallback', {
+      isCopyrightRetry: true,
+      source,
+      format,
+      status: 400,
+      abortReason: 'copyright_blocked',
+      message,
+    });
   };
 
   useEffect(() => {
@@ -2231,21 +2258,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         offlineChunkIndexRef.current = index + 1;
       }
     } catch (error) {
+      if (isCopyrightFallbackAbort(error)) {
+        const message =
+          'Gemini không thể tạo âm thanh cho đoạn này do giới hạn bản quyền/trích dẫn. Đã dừng phát audio và chuyển sang chế độ đọc văn bản.';
+        switchToTextReadingMode(message, 'online');
+        return;
+      }
       if (!controller.signal.aborted) {
-        const copyrightBlocked = isCopyrightRecitationError(error);
-        const message = copyrightBlocked
-          ? 'Gemini đã chặn yêu cầu tạo âm thanh cho đoạn này. Bạn vẫn có thể tiếp tục đọc nội dung sách bằng văn bản.'
-          : error instanceof Error ? error.message : 'Không thể phát AudioBook offline.';
-        if (copyrightBlocked) {
-          controller.abort();
-          prefetchedAudioRef.current = null;
-          clearTtsAudio();
-          log.tts('player.copyright.text-fallback', {
-            format,
-            status: 400,
-            message,
-          });
-        }
+        const message = error instanceof Error ? error.message : 'Không thể phát AudioBook offline.';
         log.error('[AudioBook] Lỗi phát playlist offline:', error);
         if (isNativeBackgroundAudio) {
           void BackgroundReaderAudio.stopSession().catch(() => undefined);
@@ -2390,6 +2410,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             })
             .catch((error: unknown) => {
               if (!controller.signal.aborted) {
+                if (isCopyrightFallbackAbort(error)) {
+                  allowTtsPrefetchRef.current = false;
+                  if (prefetchedAudioRef.current === prefetchEntry) {
+                    prefetchedAudioRef.current = null;
+                  }
+                  setTtsNextChunkProgress(null);
+                }
                 log.tts('playlist.prefetch.failure', {
                   sourceId: nextUnit?.source.id,
                   chunkIndex: next.cursor.chunkIndex,
@@ -2428,21 +2455,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ttsCursorRef.current = cursor;
       }
     } catch (error) {
+      if (isCopyrightFallbackAbort(error)) {
+        const message =
+          'Gemini không thể tạo âm thanh cho đoạn này do giới hạn bản quyền/trích dẫn. Đã dừng phát audio và chuyển sang chế độ đọc văn bản.';
+        switchToTextReadingMode(message, 'online');
+        return;
+      }
       if (!controller.signal.aborted) {
-        const copyrightBlocked = isCopyrightRecitationError(error);
-        const message = copyrightBlocked
-          ? 'Gemini đã chặn yêu cầu tạo âm thanh cho đoạn này. Bạn vẫn có thể tiếp tục đọc nội dung sách bằng văn bản.'
-          : error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
-        if (copyrightBlocked) {
-          controller.abort();
-          prefetchedAudioRef.current = null;
-          clearTtsAudio();
-          log.tts('player.copyright.text-fallback', {
-            format,
-            status: 400,
-            message,
-          });
-        }
+        const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
         log.error('[Reader TTS] Không thể phát playlist:', error);
         if (isNativeBackgroundAudio) {
           void BackgroundReaderAudio.stopSession().catch(() => undefined);
@@ -2525,6 +2545,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const startReadingAloud = async (options?: { forceUseManifestFromCurrentPosition?: boolean }) => {
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
+    setTextReadingFallbackNotice(null);
     userScrollSuppressFollowUntilRef.current = 0;
     const prevStatus = ttsPlayerStatusRef.current;
     const shouldReanchorFromViewport =
@@ -2613,6 +2634,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (controller.signal.aborted) return;
       void runTtsPlaylist(controller);
     } catch (error) {
+      if (isCopyrightFallbackAbort(error)) {
+        const message =
+          'Gemini không thể tạo âm thanh cho đoạn này do giới hạn bản quyền/trích dẫn. Đã dừng phát audio và chuyển sang chế độ đọc văn bản.';
+        switchToTextReadingMode(message, 'online');
+        return;
+      }
       if (!controller.signal.aborted) {
         const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
         log.tts('player.play.initialization-failure', {
@@ -2833,6 +2860,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const moveTtsChunk = async (direction: -1 | 1) => {
     const wasPlaying = ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading';
+    setTextReadingFallbackNotice(null);
     userScrollSuppressFollowUntilRef.current = 0;
     log.tts('player.chunk-navigation.request', {
       format,
@@ -2844,86 +2872,134 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     speechAbortRef.current = null;
     clearTtsAudio();
     prefetchedAudioRef.current = null;
-    pausedAudioStaleRef.current = !wasPlaying;
+    pausedAudioStaleRef.current = true;
     if (isNativeBackgroundAudio && !wasPlaying) {
       void BackgroundReaderAudio.pauseAudio().catch(() => undefined);
     }
-    try {
-      const manifest = offlineManifestRef.current;
-      if (format === 'epub' && manifest && manifest.chunks.length > 0) {
-        const nextIndex = offlineChunkIndexRef.current + direction;
-        if (nextIndex < 0 || nextIndex >= manifest.totalChunks) {
-          updateTtsPlayerState('paused', direction < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
-          return;
-        }
-        const targetChunk = manifest.chunks[nextIndex];
-        offlineChunkIndexRef.current = nextIndex;
-        pendingStartTimeSecRef.current = 0;
-        pendingStartFractionRef.current = 0;
-        const scripts = offlineScriptsRef.current;
-        const textHint = scripts?.[nextIndex]
-          ? extractChunkTextHintAtFraction(scripts[nextIndex], 0)
-          : undefined;
-        await syncOfflineChunkToEpub(targetChunk, targetChunk.charStart, true, {
-          textHint,
-          onlyIfOutOfView: false,
-        });
-        const nextLabel = `Đoạn ${targetChunk.index + 1}/${manifest.totalChunks}${targetChunk.chapterTitle ? ` · ${targetChunk.chapterTitle}` : ''}`;
-        setTtsChunkLabel(nextLabel);
-        if (targetChunk.durationMs > 0) {
-          const resetUi = {
-            currentTime: 0,
-            duration: targetChunk.durationMs / 1000,
-            chunkIndex: targetChunk.index,
-          };
-          playbackProgressRef.current = resetUi;
-          setPlaybackProgress(resetUi);
-        } else {
-          playbackProgressRef.current = null;
-          setPlaybackProgress(null);
-        }
-        updateTtsPlayerState('paused', direction < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
-        if (wasPlaying) {
-          const controller = new AbortController();
-          speechAbortRef.current = controller;
-          void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true });
-        }
-        return;
-      }
+    updateTtsPlayerState(wasPlaying ? 'loading' : 'paused', direction < 0 ? 'Đang lùi đoạn…' : 'Đang chuyển đoạn…');
 
-      if (!ttsUnitsRef.current.length) {
-        const source = await engineRef.current?.getCurrentTextUnit();
-        if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
-        const savedTts = ttsPositionRef.current;
-        const startOffset = savedTts?.locator === source.locator
-          ? Math.max(source.startOffset, savedTts.offset)
-          : source.startOffset;
-        const unit = await prepareReaderUnit(source, startOffset);
-        ttsUnitsRef.current = [unit];
-        ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
-      }
-      const target = await getAdjacentChunk(ttsCursorRef.current, direction);
-      if (!target) {
-        log.tts('player.chunk-navigation.boundary', { format, direction });
-        updateTtsPlayerState('paused', direction < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
-        return;
-      }
-      ttsCursorRef.current = target.cursor;
-      await saveTtsPosition(target.chunk);
-      const targetUnit = ttsUnitsRef.current[target.cursor.unitIndex];
-      setTtsChunkLabel(`Đoạn ${target.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
-      log.tts('player.chunk-navigation.success', {
-        format,
-        direction,
-        cursor: target.cursor,
-        locator: target.chunk.locator,
-      });
-      updateTtsPlayerState('paused', direction < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
-      if (wasPlaying) await startReadingAloud();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Không thể chuyển đoạn nghe.';
-      updateTtsPlayerState('error', message);
-    }
+    chunkNavCoordinatorRef.current.requestMove(
+      direction,
+      wasPlaying,
+      async ({ intentId, netDelta, wasPlaying: committedWasPlaying }) => {
+        const isCurrentIntent = () => chunkNavCoordinatorRef.current.isLatest(intentId);
+        if (!isCurrentIntent()) return;
+        const navDirection: -1 | 1 = netDelta < 0 ? -1 : 1;
+        try {
+          const manifest = offlineManifestRef.current;
+          if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+            const currentIndex = offlineChunkIndexRef.current;
+            const rawTargetIndex = currentIndex + netDelta;
+            if (netDelta !== 0 && ((rawTargetIndex < 0 && currentIndex === 0) || (rawTargetIndex >= manifest.totalChunks && currentIndex === manifest.totalChunks - 1))) {
+              updateTtsPlayerState('paused', navDirection < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
+              return;
+            }
+            const nextIndex = Math.max(0, Math.min(manifest.totalChunks - 1, rawTargetIndex));
+            const targetChunk = manifest.chunks[nextIndex];
+            offlineChunkIndexRef.current = nextIndex;
+            pendingStartTimeSecRef.current = 0;
+            pendingStartFractionRef.current = 0;
+            const scripts = offlineScriptsRef.current;
+            const textHint = scripts?.[nextIndex]
+              ? extractChunkTextHintAtFraction(scripts[nextIndex], 0)
+              : undefined;
+            await syncOfflineChunkToEpub(targetChunk, targetChunk.charStart, true, {
+              textHint,
+              onlyIfOutOfView: false,
+            });
+            if (!isCurrentIntent()) return;
+            const nextLabel = `Đoạn ${targetChunk.index + 1}/${manifest.totalChunks}${targetChunk.chapterTitle ? ` · ${targetChunk.chapterTitle}` : ''}`;
+            setTtsChunkLabel(nextLabel);
+            if (targetChunk.durationMs > 0) {
+              const resetUi = {
+                currentTime: 0,
+                duration: targetChunk.durationMs / 1000,
+                chunkIndex: targetChunk.index,
+              };
+              playbackProgressRef.current = resetUi;
+              setPlaybackProgress(resetUi);
+            } else {
+              playbackProgressRef.current = null;
+              setPlaybackProgress(null);
+            }
+            pausedAudioStaleRef.current = !committedWasPlaying;
+            updateTtsPlayerState('paused', navDirection < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
+            if (committedWasPlaying && isCurrentIntent()) {
+              const controller = new AbortController();
+              speechAbortRef.current = controller;
+              void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true });
+            }
+            return;
+          }
+
+          if (!ttsUnitsRef.current.length) {
+            const source = await engineRef.current?.getCurrentTextUnit();
+            if (!isCurrentIntent()) return;
+            if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
+            const savedTts = ttsPositionRef.current;
+            const startOffset = savedTts?.locator === source.locator
+              ? Math.max(source.startOffset, savedTts.offset)
+              : source.startOffset;
+            const unit = await prepareReaderUnit(source, startOffset);
+            if (!isCurrentIntent()) return;
+            ttsUnitsRef.current = [unit];
+            ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
+          }
+
+          const stepCount = Math.abs(netDelta);
+          let candidateCursor = ttsCursorRef.current;
+          const initialUnit = ttsUnitsRef.current[candidateCursor.unitIndex];
+          let target: { chunk: PreparedReaderChunk; cursor: { unitIndex: number; chunkIndex: number } } | null =
+            initialUnit?.chunks[candidateCursor.chunkIndex]
+              ? { chunk: initialUnit.chunks[candidateCursor.chunkIndex], cursor: candidateCursor }
+              : null;
+
+          if (stepCount > 0) {
+            let movedTarget: typeof target = null;
+            for (let step = 0; step < stepCount; step += 1) {
+              const nextTarget = await getAdjacentChunk(candidateCursor, navDirection);
+              if (!isCurrentIntent()) return;
+              if (!nextTarget) break;
+              movedTarget = nextTarget;
+              candidateCursor = nextTarget.cursor;
+            }
+            if (!movedTarget) {
+              log.tts('player.chunk-navigation.boundary', { format, direction: navDirection, netDelta });
+              updateTtsPlayerState('paused', navDirection < 0 ? 'Đang ở đoạn đầu.' : 'Đã đến cuối nội dung.');
+              return;
+            }
+            target = movedTarget;
+          }
+
+          if (!target) {
+            updateTtsPlayerState('paused', 'Không xác định được đoạn đọc.');
+            return;
+          }
+
+          ttsCursorRef.current = target.cursor;
+          await saveTtsPosition(target.chunk);
+          if (!isCurrentIntent()) return;
+          const targetUnit = ttsUnitsRef.current[target.cursor.unitIndex];
+          setTtsChunkLabel(`Đoạn ${target.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
+          log.tts('player.chunk-navigation.success', {
+            format,
+            direction: navDirection,
+            netDelta,
+            cursor: target.cursor,
+            locator: target.chunk.locator,
+          });
+          pausedAudioStaleRef.current = !committedWasPlaying;
+          updateTtsPlayerState('paused', navDirection < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
+          if (committedWasPlaying && isCurrentIntent()) {
+            await startReadingAloud();
+          }
+        } catch (error) {
+          if (!isCurrentIntent() || isAbortLikeError(error)) return;
+          const message = error instanceof Error ? error.message : 'Không thể chuyển đoạn nghe.';
+          updateTtsPlayerState('error', message);
+        }
+      },
+    );
   };
 
   const startVoicePreview = async (
@@ -3024,6 +3100,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (format !== 'epub' || !audioBookDir) return;
     if (downloadAbortRef.current) return;
 
+    setTextReadingFallbackNotice(null);
     stopVoicePreview('Đã dừng nghe thử để tải AudioBook.');
     const chosenVoiceConfig = voiceOverride || toAudioBookVoiceConfig(getEffectiveTtsSettings(ttsSettingsRef.current));
     const controller = new AbortController();
@@ -3157,16 +3234,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }).catch(() => undefined);
       }
     } catch (error) {
-      if (controller.signal.aborted || isAbortLikeError(error)) {
+      if (isCopyrightFallbackAbort(error)) {
+        const msg =
+          'Hàng đợi tạo Audiobook đã dừng ngay do nội dung bị chặn bản quyền/trích dẫn (400). Các đoạn đã tải vẫn được giữ an toàn; ứng dụng đã chuyển sang chế độ đọc văn bản.';
+        setAudioBookDownload((prev) => ({
+          ...prev,
+          state: 'error',
+          abortReason: 'copyright_blocked',
+          message: msg,
+        }));
+        switchToTextReadingMode(msg, 'audiobook');
+      } else if (controller.signal.aborted || isAbortLikeError(error)) {
         setAudioBookDownload((prev) => ({
           ...prev,
           state: 'paused',
           message: `Đã tạm dừng (${prev.completedChunks}/${prev.totalChunks} đoạn).`,
         }));
       } else {
-        const msg = isCopyrightRecitationError(error)
-          ? 'Gemini đã chặn yêu cầu tạo âm thanh. Hàng đợi audiobook đã dừng; bạn vẫn có thể tiếp tục đọc nội dung sách bằng văn bản.'
-          : error instanceof Error ? error.message : 'Tải AudioBook offline tạm gián đoạn.';
+        const msg = error instanceof Error ? error.message : 'Tải AudioBook offline tạm gián đoạn.';
         setAudioBookDownload((prev) => ({
           ...prev,
           state: 'error',
@@ -3547,6 +3632,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isNativeBackgroundAudio]);
 
   useEffect(() => () => {
+    chunkNavCoordinatorRef.current.dispose();
     speechAbortRef.current?.abort();
     speechAudioRef.current?.pause();
     if (speechAudioUrlRef.current) URL.revokeObjectURL(speechAudioUrlRef.current);
@@ -3786,6 +3872,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {textReadingFallbackNotice && (
+            <div
+              role="alert"
+              className={`z-20 flex shrink-0 items-start gap-2.5 border-b px-3 py-2 text-xs ${
+                theme === 'dark'
+                  ? 'border-amber-800/70 bg-amber-950/90 text-amber-100'
+                  : theme === 'sepia'
+                    ? 'border-amber-300 bg-amber-50/95 text-amber-950'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
+              }`}
+            >
+              <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div className="min-w-0 flex-1">
+                <p className="font-bold">Đã chuyển sang chế độ đọc văn bản</p>
+                <p className="mt-0.5 leading-snug opacity-90">{textReadingFallbackNotice}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTextReadingFallbackNotice(null)}
+                aria-label="Đóng thông báo chuyển chế độ đọc văn bản"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-black/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           )}
 
