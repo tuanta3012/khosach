@@ -1205,6 +1205,8 @@ export default function App() {
   const ebookAutoNormalizeAttemptsRef = useRef(new Set<string>());
   const lastWorkspaceCheckAtRef = useRef(0);
   const lastRelayPollAtRef = useRef(0);
+  const autoDiscoverInFlightRef = useRef<Promise<SpreadsheetInfo | null> | null>(null);
+  const lastSilentSyncRef = useRef<{ sheetId: string; completedAt: number }>({ sheetId: '', completedAt: 0 });
   const syncWithGoogleDriveRef = useRef<
     ((
       currentBooks: BookRecord[],
@@ -1395,9 +1397,13 @@ export default function App() {
       options?: { isBackgroundPoll?: boolean; silentWhenUnchanged?: boolean; skipSyncIfAlreadyLinked?: boolean }
     ): Promise<SpreadsheetInfo | null> => {
       if (!token || !userEmail) return null;
+      if (autoDiscoverInFlightRef.current) {
+        return autoDiscoverInFlightRef.current;
+      }
 
-      const currentLinkedId = spreadsheetInfoRef.current?.id;
-      const currentCachedRole = currentUserRef.current?.userRole;
+      const runDiscovery = (async (): Promise<SpreadsheetInfo | null> => {
+        const currentLinkedId = spreadsheetInfoRef.current?.id;
+        const currentCachedRole = currentUserRef.current?.userRole;
 
       // Khi chạy polling ngầm định kỳ hoặc khởi động lại phiên đã liên kết sẵn:
       // Chỉ kiểm tra nhẹ bản ghi relay trên Firestore để phát hiện đổi file hoặc đổi vai trò,
@@ -1557,6 +1563,11 @@ export default function App() {
       } finally {
         setIsSyncingDrive(false);
       }
+      })().finally(() => {
+        autoDiscoverInFlightRef.current = null;
+      });
+      autoDiscoverInFlightRef.current = runDiscovery;
+      return runDiscovery;
     },
     [reconcileActiveEbookPairs, showToast, triggerAutoCoverLoadAfterSync]
   );
@@ -1670,6 +1681,15 @@ export default function App() {
           if (!sheetInfo || !sheetInfo.id) {
             log.info('[Sync] Chưa có Google Sheet nào được liên kết. Bỏ qua đồng bộ Drive.');
             driveSyncOutcomeRef.current = 'skipped';
+            return currentBooks;
+          }
+
+          if (
+            isQuietCheck &&
+            lastSilentSyncRef.current.sheetId === sheetInfo.id &&
+            Date.now() - lastSilentSyncRef.current.completedAt < 15_000
+          ) {
+            driveSyncOutcomeRef.current = 'success';
             return currentBooks;
           }
 
@@ -1854,6 +1874,7 @@ export default function App() {
           }
 
           setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
+          lastSilentSyncRef.current = { sheetId: sheetInfo.id, completedAt: Date.now() };
           driveSyncOutcomeRef.current = 'success';
 
           if (hasDataSyncActivity || configUpdatedLocal) {

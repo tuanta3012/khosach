@@ -19,6 +19,17 @@ export function compareVersions(v1: string, v2: string): number {
   return 0;
 }
 
+const AUTO_UPDATE_COOLDOWN_MS = 60_000;
+let autoUpdateInFlightPromise: Promise<{
+  result: { hasUpdate: boolean; currentVersion: string; latestVersion: string };
+  latestInfo: UpdateInfo | null;
+}> | null = null;
+let lastAutoUpdateCompletedAt = 0;
+let lastAutoUpdateCache: {
+  result: { hasUpdate: boolean; currentVersion: string; latestVersion: string };
+  latestInfo: UpdateInfo | null;
+} | null = null;
+
 export function useAutoUpdate() {
   const [isChecking, setIsChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -35,75 +46,98 @@ export function useAutoUpdate() {
       };
     }
 
+    const now = Date.now();
+    if (!isManual && lastAutoUpdateCache && now - lastAutoUpdateCompletedAt < AUTO_UPDATE_COOLDOWN_MS) {
+      if (lastAutoUpdateCache.latestInfo) {
+        setUpdateInfo(lastAutoUpdateCache.latestInfo);
+      }
+      return lastAutoUpdateCache.result;
+    }
+
     setIsChecking(true);
-    let appVersion = CURRENT_APP_VERSION;
-
-    let isNative = false;
-    // Lấy version thực tế từ Capacitor App plugin nếu đang chạy trên Android
     try {
-      isNative = typeof window !== 'undefined' && !!((window as any).Capacitor?.isNativePlatform?.());
-      if (isNative) {
-        const info = await App.getInfo();
-        if (info && info.version) {
-          appVersion = info.version;
+      if (!autoUpdateInFlightPromise) {
+        const runCheck = (async () => {
+          let appVersion = CURRENT_APP_VERSION;
+
+          // Lấy version thực tế từ Capacitor App plugin nếu đang chạy trên Android
+          try {
+            const isNative = typeof window !== 'undefined' && !!((window as any).Capacitor?.isNativePlatform?.());
+            if (isNative) {
+              const info = await App.getInfo();
+              if (info && info.version) {
+                appVersion = info.version;
+              }
+            }
+          } catch (err) {
+            log.warn('[useAutoUpdate] Lấy info từ Capacitor skipped:', err);
+          }
+
+          const timestamp = Date.now();
+          // 100% Client-Side: Kiểm tra trực tiếp qua GitHub Raw version.json
+          const updateUrl = `https://raw.githubusercontent.com/tuanta3012/khosach/refs/heads/main/version.json?t=${timestamp}`;
+
+          let latestInfo: UpdateInfo | null = null;
+          let fetchSucceeded = false;
+
+          try {
+            log.info(`[useAutoUpdate] Đang kiểm tra cập nhật trực tiếp từ GitHub: ${updateUrl}`);
+            const res = await fetch(updateUrl, { cache: 'no-store' });
+
+            if (res.ok) {
+              const data = await res.json();
+              if (data && data.version) {
+                latestInfo = {
+                  version: data.version.trim(),
+                  apkUrl: data.apkUrl || `https://github.com/tuanta3012/khosach/releases/download/v${data.version}/khosach_v${data.version}.apk`,
+                  downloadUrl: data.apkUrl || `https://github.com/tuanta3012/khosach/releases/download/v${data.version}/khosach_v${data.version}.apk`,
+                  changelog: data.notes ? [data.notes] : ['Bản cập nhật tối ưu hóa hiệu năng và sửa lỗi.'],
+                  notes: data.notes,
+                };
+                fetchSucceeded = true;
+                log.info(`[useAutoUpdate] Kiểm tra thành công! Phiên bản mới nhất trên GitHub là v${latestInfo.version}`);
+              }
+            }
+          } catch (err) {
+            log.warn('[useAutoUpdate] Kiểm tra cập nhật từ GitHub thất bại:', err);
+          }
+
+          const result = latestInfo && latestInfo.version
+            ? {
+                hasUpdate: compareVersions(latestInfo.version, appVersion) > 0,
+                currentVersion: appVersion,
+                latestVersion: latestInfo.version,
+              }
+            : {
+                hasUpdate: false,
+                currentVersion: appVersion,
+                latestVersion: appVersion,
+              };
+
+          if (fetchSucceeded) {
+            lastAutoUpdateCompletedAt = Date.now();
+            lastAutoUpdateCache = { result, latestInfo };
+          }
+          return { result, latestInfo };
+        })().finally(() => {
+          autoUpdateInFlightPromise = null;
+        });
+
+        autoUpdateInFlightPromise = runCheck;
+      }
+
+      const { result, latestInfo } = await autoUpdateInFlightPromise;
+      if (latestInfo) {
+        setUpdateInfo(latestInfo);
+        const isAiStudioPreview = typeof window !== 'undefined' && window.location.hostname.includes('run.app');
+        if (result.hasUpdate && (isManual || !isAiStudioPreview)) {
+          setIsModalOpen(true);
         }
       }
-    } catch (err) {
-      log.warn('[useAutoUpdate] Lấy info từ Capacitor skipped:', err);
+      return result;
+    } finally {
+      setIsChecking(false);
     }
-
-    const timestamp = Date.now();
-    // 100% Client-Side: Kiểm tra trực tiếp qua GitHub Raw version.json
-    const updateUrl = `https://raw.githubusercontent.com/tuanta3012/khosach/refs/heads/main/version.json?t=${timestamp}`;
-
-    let latestInfo: UpdateInfo | null = null;
-
-    try {
-      log.info(`[useAutoUpdate] Đang kiểm tra cập nhật trực tiếp từ GitHub: ${updateUrl}`);
-      const res = await fetch(updateUrl, { cache: 'no-store' });
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.version) {
-          latestInfo = {
-            version: data.version.trim(),
-            apkUrl: data.apkUrl || `https://github.com/tuanta3012/khosach/releases/download/v${data.version}/khosach_v${data.version}.apk`,
-            downloadUrl: data.apkUrl || `https://github.com/tuanta3012/khosach/releases/download/v${data.version}/khosach_v${data.version}.apk`,
-            changelog: data.notes ? [data.notes] : ['Bản cập nhật tối ưu hóa hiệu năng và sửa lỗi.'],
-            notes: data.notes,
-          };
-          log.info(`[useAutoUpdate] Kiểm tra thành công! Phiên bản mới nhất trên GitHub là v${latestInfo.version}`);
-        }
-      }
-    } catch (err) {
-      log.warn('[useAutoUpdate] Kiểm tra cập nhật từ GitHub thất bại:', err);
-    }
-
-    setIsChecking(false);
-
-    if (latestInfo && latestInfo.version) {
-      const hasUpdate = compareVersions(latestInfo.version, appVersion) > 0;
-      setUpdateInfo(latestInfo);
-
-      const isAiStudioPreview = typeof window !== 'undefined' && window.location.hostname.includes('run.app');
-
-      // Tự động mở modal cập nhật nếu có phiên bản mới
-      // (chỉ bỏ qua tự động nẩy popup nếu đang dev trong iframe AI Studio preview)
-      if (hasUpdate && (isManual || !isAiStudioPreview)) {
-        setIsModalOpen(true);
-      }
-      return {
-        hasUpdate,
-        currentVersion: appVersion,
-        latestVersion: latestInfo.version,
-      };
-    }
-
-    return {
-      hasUpdate: false,
-      currentVersion: appVersion,
-      latestVersion: appVersion,
-    };
   }, []);
 
   const closeModal = useCallback(() => {

@@ -468,6 +468,30 @@ export function normalizeWavBytesToCompactMono(
 
 class AndroidAudioCompressor implements AudioCompressor {
   readonly name = 'android-mediacodec-audio';
+  private compressionQueue: Promise<void> = Promise.resolve();
+
+  private async runSerialized<T>(
+    signal: AbortSignal | undefined,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+    const previous = this.compressionQueue;
+    let releaseCurrent!: () => void;
+    this.compressionQueue = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    try {
+      await awaitWithAbortSignal(previous, signal);
+      if (signal?.aborted) {
+        throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+      }
+      return await task();
+    } finally {
+      releaseCurrent();
+    }
+  }
 
   private buildPackagedChunk(
     res: {
@@ -540,82 +564,84 @@ class AndroidAudioCompressor implements AudioCompressor {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
 
-    const wavBase64 = uint8ArrayToBase64(input.wavBytes);
-    const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
+    return this.runSerialized(input.signal, async () => {
+      const wavBase64 = uint8ArrayToBase64(input.wavBytes);
+      const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
 
-    if (preferOpus) {
-      const opusRequestId = `opus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-      const onOpusAbort = () => {
-        void EbookFolderPicker.cancelAudioCompression({ requestId: opusRequestId }).catch((error) => {
-          log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén Opus:', error);
+      if (preferOpus) {
+        const opusRequestId = `opus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        const onOpusAbort = () => {
+          void EbookFolderPicker.cancelAudioCompression({ requestId: opusRequestId }).catch((error) => {
+            log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén Opus:', error);
+          });
+        };
+        input.signal?.addEventListener('abort', onOpusAbort, { once: true });
+        try {
+          const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToOpus({
+            requestId: opusRequestId,
+            base64: wavBase64,
+            mimeType: 'audio/wav',
+            sampleRate: input.sampleRate,
+            channels: 1,
+            bitrateKbps: input.targetBitrateKbps,
+          }), input.signal);
+          if (input.signal?.aborted) {
+            throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+          }
+          return this.buildPackagedChunk(
+            res,
+            'opus',
+            input.sampleRate,
+            input.targetBitrateKbps,
+            input.durationMs,
+          );
+        } catch (opusError) {
+          if (input.signal?.aborted || (opusError instanceof Error && opusError.name === 'AbortError')) {
+            throw opusError;
+          }
+          log.warn('[AudioPackager] Opus không khả dụng hoặc nén lỗi, chuyển sang AAC-LC dự phòng:', opusError);
+        } finally {
+          input.signal?.removeEventListener('abort', onOpusAbort);
+        }
+      }
+
+      if (input.signal?.aborted) {
+        throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+      }
+
+      const aacBitrateKbps = preferOpus
+        ? (input.fallbackBitrateKbps ?? Math.min(64, Math.max(32, Math.round(input.targetBitrateKbps * 1.5))))
+        : input.targetBitrateKbps;
+      const aacRequestId = `aac-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const onAacAbort = () => {
+        void EbookFolderPicker.cancelAudioCompression({ requestId: aacRequestId }).catch((error) => {
+          log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén AAC:', error);
         });
       };
-      input.signal?.addEventListener('abort', onOpusAbort, { once: true });
+      input.signal?.addEventListener('abort', onAacAbort, { once: true });
       try {
-        const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToOpus({
-          requestId: opusRequestId,
+        const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToM4a({
+          requestId: aacRequestId,
           base64: wavBase64,
           mimeType: 'audio/wav',
           sampleRate: input.sampleRate,
           channels: 1,
-          bitrateKbps: input.targetBitrateKbps,
+          bitrateKbps: aacBitrateKbps,
         }), input.signal);
         if (input.signal?.aborted) {
           throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
         }
         return this.buildPackagedChunk(
           res,
-          'opus',
+          'aac',
           input.sampleRate,
-          input.targetBitrateKbps,
+          aacBitrateKbps,
           input.durationMs,
         );
-      } catch (opusError) {
-        if (input.signal?.aborted || (opusError instanceof Error && opusError.name === 'AbortError')) {
-          throw opusError;
-        }
-        log.warn('[AudioPackager] Opus không khả dụng hoặc nén lỗi, chuyển sang AAC-LC dự phòng:', opusError);
       } finally {
-        input.signal?.removeEventListener('abort', onOpusAbort);
+        input.signal?.removeEventListener('abort', onAacAbort);
       }
-    }
-
-    if (input.signal?.aborted) {
-      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
-    }
-
-    const aacBitrateKbps = preferOpus
-      ? (input.fallbackBitrateKbps ?? Math.min(64, Math.max(32, Math.round(input.targetBitrateKbps * 1.5))))
-      : input.targetBitrateKbps;
-    const aacRequestId = `aac-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const onAacAbort = () => {
-      void EbookFolderPicker.cancelAudioCompression({ requestId: aacRequestId }).catch((error) => {
-        log.error('[AudioPackager] Không thể gửi yêu cầu hủy nén AAC:', error);
-      });
-    };
-    input.signal?.addEventListener('abort', onAacAbort, { once: true });
-    try {
-      const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToM4a({
-        requestId: aacRequestId,
-        base64: wavBase64,
-        mimeType: 'audio/wav',
-        sampleRate: input.sampleRate,
-        channels: 1,
-        bitrateKbps: aacBitrateKbps,
-      }), input.signal);
-      if (input.signal?.aborted) {
-        throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
-      }
-      return this.buildPackagedChunk(
-        res,
-        'aac',
-        input.sampleRate,
-        aacBitrateKbps,
-        input.durationMs,
-      );
-    } finally {
-      input.signal?.removeEventListener('abort', onAacAbort);
-    }
+    });
   }
 }
 

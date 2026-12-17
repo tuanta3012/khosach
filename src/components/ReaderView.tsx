@@ -522,7 +522,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       saveTimerRef.current = window.setTimeout(() => {
         const startedAt = Date.now();
         const tts = ttsPositionRef.current;
-        log.info(`[Reader][${attemptId}] phase=progress.save event=start`);
+        log.debug(`[Reader][${attemptId}] phase=progress.save event=start`);
         void saveReaderProgress({
           fileKey,
           format,
@@ -531,7 +531,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           updatedAt: Date.now(),
           ...(tts ? { tts } : {}),
         }).then(() => {
-          log.info(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
+          log.debug(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
         }).catch(reportSaveError);
       }, 250);
     };
@@ -540,7 +540,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       latestLocationRef.current = nextLocation;
       setLocation(nextLocation);
       setSaveError('');
-      log.tts('reader.location.changed', {
+      log.ttsDebug('reader.location.changed', {
         format,
         locator: nextLocation.locator,
         progress: nextLocation.progress,

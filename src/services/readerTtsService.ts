@@ -34,7 +34,12 @@ export const READER_AUDIO_CACHE_BITRATE_KBPS = 24;
 
 const ttsCoordinator = geminiApiCoordinator;
 ttsCoordinator.setEventHandler((event, details) => {
-  if (typeof details.requestId === 'string') log.tts(event, details);
+  if (typeof details.requestId !== 'string') return;
+  if (event === 'dispatch.waiting-for-jitter' || event === 'quota.waiting-for-slot') {
+    log.ttsDebug(event, details);
+    return;
+  }
+  log.tts(event, details);
 });
 
 export { chunkReaderText };
@@ -1062,13 +1067,18 @@ async function generateAudioForSegments(
         continue;
       }
       const cached = await readCache(cacheKeys[index], requestId, models[index], signal, bookId);
-      log.tts('audio.cache.lookup', {
+      const lookupDetails = {
         requestId,
         model: models[index],
         cacheKeyPrefix: cacheKeys[index].slice(0, 10),
         cachePurpose,
         hit: Boolean(cached),
-      });
+      };
+      if (cached) {
+        log.tts('audio.cache.lookup', lookupDetails);
+      } else {
+        log.ttsDebug('audio.cache.lookup', lookupDetails);
+      }
       if (cached) {
         log.tts('audio.request.cache-hit', {
           requestId,
@@ -1586,7 +1596,7 @@ async function postReaderApi(
   const isSegmentPath = path.endsWith('/segment');
   const isGeneratePath = path.endsWith('/generate');
   const isTextGenerationPath = isSegmentPath || isGeneratePath;
-  const requestTimeoutMs = isTextGenerationPath ? 120_000 : 240_000;
+  const requestTimeoutMs = isTextGenerationPath ? 45_000 : 60_000;
   beginNetworkTransfer();
   recordNetworkActivity();
   try {
@@ -1632,7 +1642,7 @@ async function postReaderApi(
         url,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         data: nativeData,
-        connectTimeout: 20_000,
+        connectTimeout: 12_000,
         readTimeout: requestTimeoutMs,
       }), signal);
       if (response.status > 0) recordNetworkActivity();
@@ -1656,7 +1666,7 @@ async function postReaderApi(
         url: `${apiBase}${path}`,
         headers,
         data: requestBody,
-        connectTimeout: 20_000,
+        connectTimeout: 12_000,
         readTimeout: requestTimeoutMs,
       }), signal);
       if (response.status > 0) recordNetworkActivity();
@@ -1914,6 +1924,13 @@ async function writeCachedAudio(
 }
 
 function requestPersistentAudioStorage(cacheKey: string): Promise<void> {
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    if (!audioStoragePersistencePromise) {
+      audioStoragePersistencePromise = Promise.resolve();
+      log.debug('[Reader TTS] Android WebView không cấp navigator.storage.persist(); AudioBook offline đã lưu trực tiếp qua Android SAF.');
+    }
+    return audioStoragePersistencePromise;
+  }
   if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
     return Promise.resolve();
   }
@@ -1922,7 +1939,7 @@ function requestPersistentAudioStorage(cacheKey: string): Promise<void> {
       try {
         const alreadyPersistent = await navigator.storage.persisted();
         if (!alreadyPersistent && !(await navigator.storage.persist())) {
-          log.tts('audio.cache.persistence-not-granted', {
+          log.ttsDebug('audio.cache.persistence-not-granted', {
             cacheKeyPrefix: cacheKey.slice(0, 10),
           });
         }

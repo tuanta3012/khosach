@@ -177,15 +177,21 @@ export function removeKnownSpreadsheet(sheetId: string): void {
 
 const readStateCache = new Map<string, { timestamp: number; data: { metadata: SheetConfigMetadata; members: FamilyMember[] } | null }>();
 const driveStatusCache = new Map<string, { timestamp: number; data: { exists: boolean; trashed: boolean; name?: string; ownerEmail?: string; error?: string } }>();
+const readStateInFlight = new Map<string, Promise<{ metadata: SheetConfigMetadata; members: FamilyMember[] } | null>>();
+const driveStatusInFlight = new Map<string, Promise<{ exists: boolean; trashed: boolean; name?: string; ownerEmail?: string; error?: string }>>();
 const CACHE_TTL_MS = 120000; // 120 seconds cache to prevent rate limit quota exceeded
 
 export function clearSyncCaches(spreadsheetId?: string) {
   if (spreadsheetId) {
     readStateCache.delete(spreadsheetId);
     driveStatusCache.delete(spreadsheetId);
+    readStateInFlight.delete(spreadsheetId);
+    driveStatusInFlight.delete(spreadsheetId);
   } else {
     readStateCache.clear();
     driveStatusCache.clear();
+    readStateInFlight.clear();
+    driveStatusInFlight.clear();
   }
 }
 
@@ -196,91 +202,105 @@ export async function checkSpreadsheetStatusOnDrive(
   accessToken: string,
   spreadsheetId: string
 ): Promise<{ exists: boolean; trashed: boolean; name?: string; ownerEmail?: string; error?: string }> {
-  try {
-    if (!accessToken || !spreadsheetId) {
-      return { exists: false, trashed: false, error: 'MISSING_PARAMS' };
-    }
-
-    const cached = driveStatusCache.get(spreadsheetId);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      return cached.data;
-    }
-
-    let driveOwnerEmail: string | undefined = undefined;
-    let driveError: string | undefined = undefined;
-
-    // 1. Kiểm tra qua Drive API trước (lấy cả owner thực tế và tên file)
-    try {
-      const url = `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?fields=id,name,trashed,owners(emailAddress),appProperties&supportsAllDrives=true`;
-      const resp = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.owners && data.owners.length > 0 && data.owners[0]?.emailAddress) {
-          driveOwnerEmail = String(data.owners[0].emailAddress).trim().toLowerCase();
-        }
-        if (data.trashed) {
-          const resTrashing = { exists: false, trashed: true, name: data.name, ownerEmail: driveOwnerEmail, error: 'FILE_TRASHED' };
-          driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resTrashing });
-          return resTrashing;
-        }
-        const resOk = {
-          exists: true,
-          trashed: false,
-          name: data.name,
-          ownerEmail: driveOwnerEmail,
-        };
-        driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resOk });
-        return resOk;
-      } else {
-        if (resp.status === 404) driveError = 'FILE_NOT_FOUND';
-        else if (resp.status === 403) driveError = 'PERMISSION_DENIED';
-        else driveError = `DRIVE_HTTP_${resp.status}`;
-      }
-    } catch (e: any) {
-      driveError = e?.message || 'DRIVE_FETCH_ERROR';
-    }
-
-    // 2. Fallback: Kiểm tra trực tiếp qua Sheets API v4
-    try {
-      const sheetsUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=spreadsheetId,properties.title`;
-      const sheetsResp = await fetch(sheetsUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (sheetsResp.ok) {
-        const sData = await sheetsResp.json();
-        const resSheets = {
-          exists: true,
-          trashed: false,
-          name: sData.properties?.title || 'Kho Sách Gia Đình',
-          ownerEmail: driveOwnerEmail,
-        };
-        driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resSheets });
-        return resSheets;
-      } else if (sheetsResp.status === 404) {
-        const res404 = { exists: false, trashed: false, error: 'FILE_NOT_FOUND' };
-        driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: res404 });
-        return res404;
-      } else if (sheetsResp.status === 403) {
-        const res403 = { exists: false, trashed: false, error: 'PERMISSION_DENIED' };
-        driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: res403 });
-        return res403;
-      }
-    } catch (sheetErr) {
-      log.warn('[DriveSync] Sheets API status check fallback error:', sheetErr);
-    }
-
-    // Nếu cả Drive API và Sheets API đều không thành công, tệp không tồn tại hoặc người dùng không có quyền
-    const finalError = driveError || 'FILE_INACCESSIBLE';
-    const resFail = { exists: false, trashed: false, name: undefined, ownerEmail: driveOwnerEmail, error: finalError };
-    driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resFail });
-    return resFail;
-  } catch (err: any) {
-    log.warn('[DriveSync] checkSpreadsheetStatusOnDrive network error:', err);
-    return { exists: false, trashed: false, error: err?.message || 'NETWORK_ERROR' };
+  if (!accessToken || !spreadsheetId) {
+    return { exists: false, trashed: false, error: 'MISSING_PARAMS' };
   }
+
+  const cached = driveStatusCache.get(spreadsheetId);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const existingInFlight = driveStatusInFlight.get(spreadsheetId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const run = (async (): Promise<{ exists: boolean; trashed: boolean; name?: string; ownerEmail?: string; error?: string }> => {
+    try {
+      let driveOwnerEmail: string | undefined = undefined;
+      let driveError: string | undefined = undefined;
+
+      // 1. Kiểm tra qua Drive API trước (lấy cả owner thực tế và tên file)
+      try {
+        const url = `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?fields=id,name,trashed,owners(emailAddress),appProperties&supportsAllDrives=true`;
+        const resp = await fetch(url, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.owners && data.owners.length > 0 && data.owners[0]?.emailAddress) {
+            driveOwnerEmail = String(data.owners[0].emailAddress).trim().toLowerCase();
+          }
+          if (data.trashed) {
+            const resTrashing = { exists: false, trashed: true, name: data.name, ownerEmail: driveOwnerEmail, error: 'FILE_TRASHED' };
+            driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resTrashing });
+            return resTrashing;
+          }
+          const resOk = {
+            exists: true,
+            trashed: false,
+            name: data.name,
+            ownerEmail: driveOwnerEmail,
+          };
+          driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resOk });
+          return resOk;
+        } else {
+          if (resp.status === 404) driveError = 'FILE_NOT_FOUND';
+          else if (resp.status === 403) driveError = 'PERMISSION_DENIED';
+          else driveError = `DRIVE_HTTP_${resp.status}`;
+        }
+      } catch (e: any) {
+        driveError = e?.message || 'DRIVE_FETCH_ERROR';
+      }
+
+      // 2. Fallback: Kiểm tra trực tiếp qua Sheets API v4
+      try {
+        const sheetsUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=spreadsheetId,properties.title`;
+        const sheetsResp = await fetch(sheetsUrl, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (sheetsResp.ok) {
+          const sData = await sheetsResp.json();
+          const resSheets = {
+            exists: true,
+            trashed: false,
+            name: sData.properties?.title || 'Kho Sách Gia Đình',
+            ownerEmail: driveOwnerEmail,
+          };
+          driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resSheets });
+          return resSheets;
+        } else if (sheetsResp.status === 404) {
+          const res404 = { exists: false, trashed: false, error: 'FILE_NOT_FOUND' };
+          driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: res404 });
+          return res404;
+        } else if (sheetsResp.status === 403) {
+          const res403 = { exists: false, trashed: false, error: 'PERMISSION_DENIED' };
+          driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: res403 });
+          return res403;
+        }
+      } catch (sheetErr) {
+        log.warn('[DriveSync] Sheets API status check fallback error:', sheetErr);
+      }
+
+      // Nếu cả Drive API và Sheets API đều không thành công, tệp không tồn tại hoặc người dùng không có quyền
+      const finalError = driveError || 'FILE_INACCESSIBLE';
+      const resFail = { exists: false, trashed: false, name: undefined, ownerEmail: driveOwnerEmail, error: finalError };
+      driveStatusCache.set(spreadsheetId, { timestamp: Date.now(), data: resFail });
+      return resFail;
+    } catch (err: any) {
+      log.warn('[DriveSync] checkSpreadsheetStatusOnDrive network error:', err);
+      return { exists: false, trashed: false, error: err?.message || 'NETWORK_ERROR' };
+    }
+  })().finally(() => {
+    if (driveStatusInFlight.get(spreadsheetId) === run) {
+      driveStatusInFlight.delete(spreadsheetId);
+    }
+  });
+
+  driveStatusInFlight.set(spreadsheetId, run);
+  return run;
 }
 
 /**
@@ -1029,24 +1049,32 @@ export async function readMasterSyncStateFromGoogleSheet(
   metadata: SheetConfigMetadata;
   members: FamilyMember[];
 } | null> {
-  try {
-    if (!accessToken || !fileId) return null;
+  if (!accessToken || !fileId) return null;
 
-    if (!bypassCache) {
-      const cached = readStateCache.get(fileId);
-      if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-        return cached.data;
-      }
+  if (!bypassCache) {
+    const cached = readStateCache.get(fileId);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+      return cached.data;
     }
+    const existingInFlight = readStateInFlight.get(fileId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+  }
 
-    // 1. Thử đọc dải ô cấu hình chuẩn từ tab ẩn __CONFIG__!A1:B20
-    const configRange = `${MASTER_CONFIG_SHEET_TITLE}!A1:B20`;
-    log.info(`[Debug] Đang đọc config từ: ${fileId}, Range: ${configRange}`);
-    const res = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${fileId}/values/${encodeURIComponent(configRange)}`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    log.info(`[Debug] Kết quả đọc config (OK: ${res.ok}, Status: ${res.status})`);
+  const run = (async (): Promise<{
+    metadata: SheetConfigMetadata;
+    members: FamilyMember[];
+  } | null> => {
+    try {
+      // 1. Thử đọc dải ô cấu hình chuẩn từ tab ẩn __CONFIG__!A1:B20
+      const configRange = `${MASTER_CONFIG_SHEET_TITLE}!A1:B20`;
+      log.debug(`[Debug] Đang đọc config từ: ${fileId}, Range: ${configRange}`);
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${fileId}/values/${encodeURIComponent(configRange)}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      log.debug(`[Debug] Kết quả đọc config (OK: ${res.ok}, Status: ${res.status})`);
 
 
     if (res.ok) {
@@ -1266,10 +1294,20 @@ export async function readMasterSyncStateFromGoogleSheet(
     }
 
     return null;
-  } catch (err) {
-    log.warn('[DriveSync] readMasterSyncStateFromGoogleSheet failed:', err);
-    return null;
+    } catch (err) {
+      log.warn('[DriveSync] readMasterSyncStateFromGoogleSheet failed:', err);
+      return null;
+    }
+  })().finally(() => {
+    if (readStateInFlight.get(fileId) === run) {
+      readStateInFlight.delete(fileId);
+    }
+  });
+
+  if (!bypassCache) {
+    readStateInFlight.set(fileId, run);
   }
+  return run;
 }
 
 /**

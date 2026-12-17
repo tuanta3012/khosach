@@ -20,8 +20,12 @@ export interface AssignedShareRecord {
   lastCheckedAt?: number;
 }
 
-// Bộ nhớ đệm phiên giúp tránh ghi lặp lại lên Firestore khi bản ghi của thành viên đã khớp
+// Bộ nhớ đệm phiên giúp tránh ghi/đọc lặp lại lên Firestore khi bản ghi của thành viên đã khớp
 const publishedRelaySignatureCache = new Map<string, string>();
+const consumeRelayInFlightByEmail = new Map<string, Promise<AssignedShareRecord | null>>();
+const consumeRelayCacheByEmail = new Map<string, { timestamp: number; data: AssignedShareRecord | null }>();
+const loggedConsumedRelaySignature = new Map<string, string>();
+const RELAY_READ_COOLDOWN_MS = 10_000;
 
 function buildRelaySignature(
   fileId: string,
@@ -188,49 +192,76 @@ export async function ensureAssignedFilesPublishedForMembers(
  * mà không phụ thuộc vào localStorage của thiết bị cũ.
  */
 export async function consumeAssignedFileForMember(
-  memberEmail: string
+  memberEmail: string,
+  options?: { forceRefresh?: boolean },
 ): Promise<AssignedShareRecord | null> {
-  try {
-    const emailKey = sanitizeEmailKey(memberEmail);
-    if (!emailKey) return null;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
-    const { doc, getDoc, getSharedFirestore, isDeviceOffline } =
-      await loadFirestoreRelayDependencies();
-    if (isDeviceOffline()) return null;
+  const emailKey = sanitizeEmailKey(memberEmail);
+  if (!emailKey) return null;
 
-    const docRef = doc(getSharedFirestore(), 'assigned_shares', emailKey);
-    const snap = await getDoc(docRef);
-
-    if (!snap.exists()) {
-      return null;
+  if (!options?.forceRefresh) {
+    const inFlight = consumeRelayInFlightByEmail.get(emailKey);
+    if (inFlight) return inFlight;
+    const cached = consumeRelayCacheByEmail.get(emailKey);
+    if (cached && Date.now() - cached.timestamp < RELAY_READ_COOLDOWN_MS) {
+      return cached.data;
     }
-
-    const data = snap.data() as AssignedShareRecord;
-    if (!data || !data.assignedFileId) {
-      log.warn(`[ShareRelay] Bản ghi ${emailKey} không hợp lệ hoặc thiếu assignedFileId`);
-      return null;
-    }
-
-    log.info(`[ShareRelay] Nhận file_id cho ${memberEmail}: ${data.assignedFileId} (Tên: ${data.assignedFileName || 'Kho Sách'}, Vai trò: ${data.role})`);
-
-    // Chỉ đọc bản ghi chuyển tiếp, KHÔNG xóa khi thành viên liên kết
-    // để hỗ trợ đăng nhập tự động đa thiết bị (Điện thoại, Tablet, Web, cài lại app).
-    // Bản ghi chỉ bị xóa qua removeAssignedFileForMember() khi Admin gỡ thành viên hoặc thu hồi quyền/hủy Workspace.
-    return data;
-  } catch (err: any) {
-    const isOffline =
-      err?.code === 'unavailable' ||
-      err?.code === 'failed-precondition' ||
-      /offline|unavailable|network|failed|internet/i.test(err?.message || '') ||
-      (typeof navigator !== 'undefined' && !navigator.onLine);
-
-    if (isOffline) {
-      log.info('[ShareRelay] Thiết bị ngoại tuyến hoặc Firestore offline, bỏ qua kiểm tra relay tạm thời.');
-    } else {
-      log.warn('[ShareRelay] Lỗi kiểm tra liên kết chuyển tiếp từ Firestore:', err?.message || err);
-    }
-    return null;
   }
+
+  const run = (async (): Promise<AssignedShareRecord | null> => {
+    try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
+      const { doc, getDoc, getSharedFirestore, isDeviceOffline } =
+        await loadFirestoreRelayDependencies();
+      if (isDeviceOffline()) return null;
+
+      const docRef = doc(getSharedFirestore(), 'assigned_shares', emailKey);
+      const snap = await getDoc(docRef);
+
+      if (!snap.exists()) {
+        consumeRelayCacheByEmail.set(emailKey, { timestamp: Date.now(), data: null });
+        return null;
+      }
+
+      const data = snap.data() as AssignedShareRecord;
+      if (!data || !data.assignedFileId) {
+        log.warn(`[ShareRelay] Bản ghi ${emailKey} không hợp lệ hoặc thiếu assignedFileId`);
+        consumeRelayCacheByEmail.set(emailKey, { timestamp: Date.now(), data: null });
+        return null;
+      }
+
+      const consumedSignature = `${data.assignedFileId}::${data.assignedFileName || 'Kho Sách'}::${data.role}::${data.status || 'active'}`;
+      if (loggedConsumedRelaySignature.get(emailKey) !== consumedSignature) {
+        loggedConsumedRelaySignature.set(emailKey, consumedSignature);
+        log.info(`[ShareRelay] Nhận file_id cho ${memberEmail}: ${data.assignedFileId} (Tên: ${data.assignedFileName || 'Kho Sách'}, Vai trò: ${data.role})`);
+      }
+
+      consumeRelayCacheByEmail.set(emailKey, { timestamp: Date.now(), data });
+      // Chỉ đọc bản ghi chuyển tiếp, KHÔNG xóa khi thành viên liên kết
+      // để hỗ trợ đăng nhập tự động đa thiết bị (Điện thoại, Tablet, Web, cài lại app).
+      // Bản ghi chỉ bị xóa qua removeAssignedFileForMember() khi Admin gỡ thành viên hoặc thu hồi quyền/hủy Workspace.
+      return data;
+    } catch (err: any) {
+      const isOffline =
+        err?.code === 'unavailable' ||
+        err?.code === 'failed-precondition' ||
+        /offline|unavailable|network|failed|internet/i.test(err?.message || '') ||
+        (typeof navigator !== 'undefined' && !navigator.onLine);
+
+      if (isOffline) {
+        log.info('[ShareRelay] Thiết bị ngoại tuyến hoặc Firestore offline, bỏ qua kiểm tra relay tạm thời.');
+      } else {
+        log.warn('[ShareRelay] Lỗi kiểm tra liên kết chuyển tiếp từ Firestore:', err?.message || err);
+      }
+      return null;
+    }
+  })().finally(() => {
+    if (consumeRelayInFlightByEmail.get(emailKey) === run) {
+      consumeRelayInFlightByEmail.delete(emailKey);
+    }
+  });
+
+  consumeRelayInFlightByEmail.set(emailKey, run);
+  return run;
 }
 
 /**

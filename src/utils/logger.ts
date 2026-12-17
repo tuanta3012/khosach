@@ -206,7 +206,28 @@ const originalConsole = {
   error: console.error.bind(console),
 };
 
+const DEBUG_VERBOSE_STORAGE_KEY = 'app_debug_verbose';
+
+export function isVerboseDebugEnabled(): boolean {
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      (window as { __KHOSACH_DEBUG_LOGS__?: boolean }).__KHOSACH_DEBUG_LOGS__ === true
+    ) {
+      return true;
+    }
+    return typeof localStorage !== 'undefined' && localStorage.getItem(DEBUG_VERBOSE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export const log = {
+  debug: (message: string, ...args: unknown[]) => {
+    if (!isVerboseDebugEnabled()) return;
+    appendLog('DEBUG', message, ...args);
+    originalConsole.info(message, ...args);
+  },
   info: (message: string, ...args: unknown[]) => {
     appendLog('INFO', message, ...args);
     originalConsole.info(message, ...args);
@@ -222,6 +243,12 @@ export const log = {
   tts: (event: string, details: Record<string, unknown> = {}) => {
     const message = `[ReaderTTS] ${event}`;
     appendLog('INFO', message, details);
+    originalConsole.info(message, details);
+  },
+  ttsDebug: (event: string, details: Record<string, unknown> = {}) => {
+    if (!isVerboseDebugEnabled()) return;
+    const message = `[ReaderTTS] ${event}`;
+    appendLog('DEBUG', message, details);
     originalConsole.info(message, details);
   },
 };

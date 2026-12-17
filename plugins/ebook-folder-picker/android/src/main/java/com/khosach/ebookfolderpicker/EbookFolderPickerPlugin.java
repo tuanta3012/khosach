@@ -8,6 +8,7 @@ import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Process;
 import android.database.Cursor;
 import android.provider.DocumentsContract;
 import android.util.Base64;
@@ -73,7 +74,11 @@ public class EbookFolderPickerPlugin extends Plugin {
     private final ExecutorService readerCacheExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService metadataWritebackExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioBookIoExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService audioCompressionExecutor = Executors.newFixedThreadPool(2);
+    private final ExecutorService audioCompressionExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "khosach-audio-codec");
+        thread.setPriority(Thread.NORM_PRIORITY - 2);
+        return thread;
+    });
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> epubFileLocks = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> audioCompressionCancellations = new ConcurrentHashMap<>();
@@ -627,14 +632,23 @@ public class EbookFolderPickerPlugin extends Plugin {
 
         AtomicBoolean cancellation = new AtomicBoolean(false);
         audioCompressionCancellations.put(compressionId, cancellation);
+        final String[] base64Holder = new String[] { base64Audio };
         audioCompressionExecutor.execute(() -> {
             File tempOut = null;
             MediaCodec encoder = null;
             MediaMuxer muxer = null;
             boolean muxerStarted = false;
             try {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Exception ignored) {
+                    // Bỏ qua nếu thiết bị không cho phép hạ thread priority
+                }
                 ensureAudioCompressionActive(cancellation);
-                byte[] inputBytes = Base64.decode(base64Audio, Base64.DEFAULT);
+                String pendingBase64 = base64Holder[0];
+                base64Holder[0] = null;
+                byte[] inputBytes = Base64.decode(pendingBase64, Base64.DEFAULT);
+                pendingBase64 = null;
                 ensureAudioCompressionActive(cancellation);
                 int sampleRate = fallbackSampleRate > 0 ? fallbackSampleRate : 24000;
                 int channels = fallbackChannels > 0 ? fallbackChannels : 1;
@@ -744,7 +758,24 @@ public class EbookFolderPickerPlugin extends Plugin {
                     format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
 
                     encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS);
-                    encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    boolean configured = false;
+                    try {
+                        format.setInteger(MediaFormat.KEY_COMPLEXITY, 4);
+                        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                        configured = true;
+                    } catch (Exception complexityIgnored) {
+                        encoder.reset();
+                    }
+                    if (!configured) {
+                        MediaFormat fallbackFormat = MediaFormat.createAudioFormat(
+                            MediaFormat.MIMETYPE_AUDIO_OPUS,
+                            sampleRate,
+                            1
+                        );
+                        fallbackFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000);
+                        fallbackFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
+                        encoder.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    }
                     encoder.start();
 
                     muxer = new MediaMuxer(tempOut.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG);
@@ -795,7 +826,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     boolean madeProgress = false;
 
-                    for (int feedIter = 0; !inputDone && feedIter < 8; feedIter++) {
+                    for (int feedIter = 0; !inputDone && feedIter < 32; feedIter++) {
                         ensureAudioCompressionActive(cancellation);
                         int inputIndex = encoder.dequeueInputBuffer(0);
                         if (inputIndex < 0) {
@@ -844,7 +875,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     while (!outputDone) {
                         ensureAudioCompressionActive(cancellation);
-                        long drainTimeoutUs = (!madeProgress || inputDone) ? 5_000L : 0L;
+                        long drainTimeoutUs = !madeProgress ? 5_000L : 0L;
                         int outputIndex = encoder.dequeueOutputBuffer(bufferInfo, drainTimeoutUs);
                         if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                             break;
@@ -1037,7 +1068,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
     private static byte[] readAllBytes(InputStream input) throws java.io.IOException {
         java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
-        byte[] buffer = new byte[8192];
+        byte[] buffer = new byte[32768];
         int count;
         while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
         return output.toByteArray();

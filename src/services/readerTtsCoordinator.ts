@@ -32,6 +32,7 @@ const LEGACY_QUOTA_STORAGE_KEYS = [
   'khosach_reader_tts_quota_v1',
 ];
 const RPM_WINDOW_MS = 60_000;
+const MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS = 30_000;
 export const GEMINI_SUPPORTED_MODELS = [
   DIALOGUE_MODEL,
   PRIMARY_TTS_MODEL,
@@ -66,6 +67,7 @@ export interface TtsChannelState {
   rpdBlockedDate: string;
   rpdBlockedUntil: number;
   consecutiveErrors: number;
+  lastFailureKind?: TtsQuotaKind;
 }
 
 export interface TtsQuotaStore {
@@ -409,6 +411,7 @@ export class TtsApiCoordinator {
   private networkProbe?: (signal?: AbortSignal) => Promise<boolean>;
   private keyProvider?: () => string[];
   private store: TtsQuotaStore | null = null;
+  private readonly modelTransientOverloadUntil = new Map<string, number>();
   private readonly laneWaiters: Array<{
     model: string;
     priority: GeminiRequestPriority;
@@ -495,6 +498,7 @@ export class TtsApiCoordinator {
             rpdBlockedDate: typeof legacy.rpdBlockedDate === 'string' ? legacy.rpdBlockedDate : '',
             rpdBlockedUntil: Number.isFinite(legacy.rpdBlockedUntil) ? legacy.rpdBlockedUntil : 0,
             consecutiveErrors: Number.isFinite(legacy.consecutiveErrors) ? legacy.consecutiveErrors : 0,
+            ...(typeof legacy.lastFailureKind === 'string' ? { lastFailureKind: legacy.lastFailureKind } : {}),
           };
         }
       }
@@ -994,6 +998,8 @@ export class TtsApiCoordinator {
   reportKeySuccess(key: string, model: string, requestId?: string): void {
     const state = this.getChannelState(key, model, this.now());
     state.consecutiveErrors = 0;
+    state.lastFailureKind = undefined;
+    this.modelTransientOverloadUntil.delete(model);
     this.saveStore();
     this.onEvent?.('api.request.success', {
       requestId,
@@ -1079,8 +1085,12 @@ export class TtsApiCoordinator {
     const state = this.getChannelState(key, model, at);
     const apiError = error as TtsClassifiedApiError;
     const kind = classifyUnknownTtsError(error);
+    const copyrightRecitation = isCopyrightRecitationError(error);
 
-    state.consecutiveErrors = (state.consecutiveErrors || 0) + 1;
+    if (!copyrightRecitation) {
+      state.consecutiveErrors = (state.consecutiveErrors || 0) + 1;
+      state.lastFailureKind = kind;
+    }
 
     if (kind === 'RPD') {
       state.rpdBlockedDate = getPacificDateKey(at);
@@ -1114,7 +1124,7 @@ export class TtsApiCoordinator {
       rpdBlockedDate: state.rpdBlockedDate || null,
       rpdBlockedUntil: state.rpdBlockedUntil || null,
       cooldownUntil: state.cooldownUntil || null,
-      cooldownRemainingMs: isCopyrightRecitationError(error)
+      cooldownRemainingMs: copyrightRecitation
         ? 0
         : Math.max(0, state.cooldownUntil - at),
     });
@@ -1164,14 +1174,21 @@ export class TtsApiCoordinator {
       return `Đã hết hạn mức ngày cho toàn bộ API Key trên các model đang dùng. Hệ thống sẽ tự mở lại sau thời điểm reset tiếp theo (${resetLabel}).`;
     }
 
-    const activeCooldowns = models.flatMap((model) =>
+    const coolingDownStates = models.flatMap((model) =>
       keys
         .filter((key) => !this.isChannelRpdBlocked(key, model, at))
-        .map((key) => this.getChannelState(key, model, at).cooldownUntil)
-        .filter((until) => until > at),
+        .map((key) => this.getChannelState(key, model, at))
+        .filter((state) => state.cooldownUntil > at),
     );
-    if (activeCooldowns.length > 0) {
-      const earliestCooldown = Math.min(...activeCooldowns);
+    const rateLimitCooldowns = coolingDownStates
+      .filter((state) =>
+        state.lastFailureKind === 'RPM' ||
+        state.lastFailureKind === 'TPM' ||
+        state.lastFailureKind === undefined,
+      )
+      .map((state) => state.cooldownUntil);
+    if (coolingDownStates.length > 0 && rateLimitCooldowns.length === coolingDownStates.length) {
+      const earliestCooldown = Math.min(...rateLimitCooldowns);
       const seconds = Math.ceil((earliestCooldown - at) / 1000);
       return `Tất cả API Key đang tạm nghỉ theo giới hạn RPM/TPM. Thử lại sau khoảng ${seconds} giây.`;
     }
@@ -1191,13 +1208,14 @@ export class TtsApiCoordinator {
     onKeySelected?: (key: string, model: string) => void;
     execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
   }): Promise<{ result: T; model: string; key: string }> {
-    const { keys, models, estimatedTokens, signal, requestId, execute, taskType = 'default' } = params;
+    const { keys, models, estimatedTokens, signal, requestId, execute } = params;
     const resolveKeys = () => [...new Set(typeof params.keys === 'function' ? params.keys() : params.keys)];
     let uniqueKeys = resolveKeys();
     const priority = params.priority || 'normal';
     const excludedKeys = new Set(params.excludeKeys || []);
     let lastError: unknown;
     let shouldTryFallback = false;
+    let fallbackReason = 'primary-model-rpd-or-unavailable';
 
     for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
       const model = models[modelIndex];
@@ -1213,6 +1231,7 @@ export class TtsApiCoordinator {
       const permanentlyExcluded = new Set<string>();
       const roundFailed = new Set<string>();
       let attemptCount = 0;
+      let modelTransientFailures = 0;
       shouldTryFallback = false;
 
       if (this.isModelRpdBlocked(model, uniqueKeys)) {
@@ -1225,6 +1244,21 @@ export class TtsApiCoordinator {
           rpdBlockedUntil: block?.rpdBlockedUntil ?? null,
           cached: true,
         });
+        fallbackReason = 'primary-model-rpd-blocked';
+        shouldTryFallback = true;
+        continue;
+      }
+
+      const cachedOverloadUntil = this.modelTransientOverloadUntil.get(model) || 0;
+      if (modelIndex < models.length - 1 && cachedOverloadUntil > this.now()) {
+        this.onEvent?.('quota.model.transient-overloaded', {
+          requestId,
+          model,
+          fallbackModel: models[modelIndex + 1],
+          overloadUntil: cachedOverloadUntil,
+          cached: true,
+        });
+        fallbackReason = 'primary-model-transient-overload';
         shouldTryFallback = true;
         continue;
       }
@@ -1235,7 +1269,7 @@ export class TtsApiCoordinator {
           requestId,
           model,
           previousModel: models[modelIndex - 1],
-          reason: 'primary-model-rpd-or-unavailable',
+          reason: fallbackReason,
           totalKeys: uniqueKeys.length,
           availableKeysCount: initialAvailability.availableKeysCount,
           activeConcurrency: this.getActiveRequestCount(model),
@@ -1271,15 +1305,25 @@ export class TtsApiCoordinator {
           this.updateModelRpdBlock(model, uniqueKeys, now, requestId);
           const allRpdBlocked = uniqueKeys.length > 0 &&
             uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, now));
+          const nonExcludedKeys = uniqueKeys.filter((key) => !excludedKeys.has(key));
+          const allRemainingBlocked = nonExcludedKeys.length > 0 &&
+            nonExcludedKeys.every((key) => permanentlyExcluded.has(key) || this.isChannelRpdBlocked(key, model, now));
           this.onEvent?.('quota.no-key-available', {
             requestId,
             model,
-            reason: allRpdBlocked ? 'all-keys-rpd-blocked' : 'all-keys-excluded',
+            reason: allRpdBlocked
+              ? 'all-keys-rpd-blocked'
+              : allRemainingBlocked
+                ? 'all-keys-rpd-or-auth-blocked'
+                : 'all-keys-excluded',
             totalKeys: uniqueKeys.length,
             availableKeysCount: 0,
             keyStates: this.getQuotaSummary(uniqueKeys, model, now),
           });
-          shouldTryFallback = allRpdBlocked;
+          if (modelIndex < models.length - 1 && (allRpdBlocked || allRemainingBlocked)) {
+            fallbackReason = allRpdBlocked ? 'primary-model-rpd-blocked' : 'primary-model-rpd-or-unavailable';
+            shouldTryFallback = true;
+          }
           break;
         }
 
@@ -1294,13 +1338,26 @@ export class TtsApiCoordinator {
           requestId,
         );
         if (!slot) {
+          const checkNow = this.now();
+          const nonExcludedKeys = uniqueKeys.filter((key) => !excludedKeys.has(key));
+          const canFallbackFromPool = modelIndex < models.length - 1 &&
+            nonExcludedKeys.some((key) =>
+              this.isChannelRpdBlocked(key, model, checkNow) ||
+              permanentlyExcluded.has(key) ||
+              roundFailed.has(key),
+            );
           this.onEvent?.('quota.no-key-available', {
             requestId,
             model,
+            reason: canFallbackFromPool ? 'round-exhausted-fallback' : 'no-slot-available',
             totalKeys: uniqueKeys.length,
             availableKeysCount: availability.availableKeysCount,
-            keyStates: this.getQuotaSummary(uniqueKeys, model, this.now()),
+            keyStates: this.getQuotaSummary(uniqueKeys, model, checkNow),
           });
+          if (canFallbackFromPool) {
+            fallbackReason = 'primary-model-rpd-or-unavailable';
+            shouldTryFallback = true;
+          }
           break;
         }
         const key = slot.key;
@@ -1325,12 +1382,31 @@ export class TtsApiCoordinator {
             throw error;
           }
           if (failureKind === 'MODEL_NOT_FOUND') {
+            fallbackReason = 'model-not-found';
             shouldTryFallback = true;
             break;
           }
-          if (failureKind === 'TRANSIENT' && slot.state.consecutiveErrors >= 2) {
-            shouldTryFallback = true;
-            break;
+          if (failureKind === 'TRANSIENT') {
+            modelTransientFailures += 1;
+            if (
+              modelIndex < models.length - 1 &&
+              (modelTransientFailures >= 2 || slot.state.consecutiveErrors >= 2)
+            ) {
+              const overloadUntil = this.now() + MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS;
+              this.modelTransientOverloadUntil.set(model, overloadUntil);
+              this.onEvent?.('quota.model.transient-overloaded', {
+                requestId,
+                model,
+                fallbackModel: models[modelIndex + 1],
+                overloadUntil,
+                transientFailures: modelTransientFailures,
+                consecutiveErrors: slot.state.consecutiveErrors,
+                cached: false,
+              });
+              fallbackReason = 'primary-model-transient-overload';
+              shouldTryFallback = true;
+              break;
+            }
           }
           if (failureKind === 'AUTH') {
             permanentlyExcluded.add(key);

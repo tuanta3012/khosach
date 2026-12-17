@@ -15,7 +15,7 @@ export interface AppResumeCallback {
  * - Tự động Silent Refresh ngầm nếu token đã hết hạn
  * - Kích hoạt callback để app cập nhật trạng thái hoặc đồng bộ nếu cần
  */
-const FOREGROUND_RESUME_COOLDOWN_MS = 5000;
+const FOREGROUND_RESUME_COOLDOWN_MS = 8000;
 
 export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => void {
   let isChecking = false;
@@ -33,7 +33,7 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
     isChecking = true;
 
     try {
-      log.info('[AppLifecycle] Ứng dụng đã chuyển về Foreground (hoạt động trở lại). Đang kiểm tra phiên làm việc...');
+      log.debug('[AppLifecycle] Ứng dụng đã chuyển về Foreground (hoạt động trở lại). Đang kiểm tra phiên làm việc...');
 
       // Kiểm tra xem đã từng có phiên đăng nhập trên thiết bị hay chưa
       const hasStoredSession = Boolean(

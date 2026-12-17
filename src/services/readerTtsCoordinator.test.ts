@@ -990,6 +990,136 @@ test('detects nested cause/response 400 copyright/recitation without applying co
   assert.equal(state.rpdBlockedUntil, 0);
 });
 
+test('falls back early after 2 transient 503 errors across different keys and skips overloaded primary briefly', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    onEvent: (event, details) => events.push({ event, details }),
+  });
+  const keys = ['k1', 'k2', 'k3', 'k4', 'k5', 'k6'];
+  const trace: Array<{ key: string; model: string }> = [];
+
+  const first = await coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_500,
+    requestId: 'req-503-early',
+    execute: async (key, model) => {
+      trace.push({ key, model });
+      if (model === PRIMARY_TTS_MODEL) {
+        throw classifyTtsApiError(503, {
+          error: { message: 'This model is currently experiencing high demand.', status: 'UNAVAILABLE' },
+        });
+      }
+      return 'lite-ok';
+    },
+  });
+
+  assert.equal(first.model, FALLBACK_TTS_MODEL);
+  assert.equal(first.result, 'lite-ok');
+  const primaryAttempts = trace.filter((entry) => entry.model === PRIMARY_TTS_MODEL);
+  assert.equal(primaryAttempts.length, 2);
+  assert.notEqual(primaryAttempts[0].key, primaryAttempts[1].key);
+  assert.ok(events.some((entry) => entry.event === 'quota.model.transient-overloaded' && entry.details.cached === false));
+
+  // Subsequent chunk within 30s skips primary directly without wasting quota on remaining keys
+  trace.length = 0;
+  now += 2_000;
+  const second = await coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_500,
+    requestId: 'req-503-cached',
+    execute: async (key, model) => {
+      trace.push({ key, model });
+      return `ok-${model}`;
+    },
+  });
+  assert.equal(second.model, FALLBACK_TTS_MODEL);
+  assert.deepEqual(trace, [{ key: 'k2', model: FALLBACK_TTS_MODEL }]);
+  assert.ok(events.some((entry) => entry.event === 'quota.model.transient-overloaded' && entry.details.cached === true));
+
+  // Once transient overload window (>30s) expires and primary succeeds, overload mark clears
+  trace.length = 0;
+  now += 35_000;
+  const recovered = await coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_500,
+    execute: async (key, model) => {
+      trace.push({ key, model });
+      return `recovered-${model}`;
+    },
+  });
+  assert.equal(recovered.model, PRIMARY_TTS_MODEL);
+  assert.equal(trace[0].model, PRIMARY_TTS_MODEL);
+});
+
+test('falls back to lite model when primary keys are mixed between RPD and AUTH or round-exhausted', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+  });
+  const attempted: Array<{ key: string; model: string }> = [];
+
+  const result = await coordinator.executeAcrossModels({
+    keys: ['key-auth-bad', 'key-rpd-bad'],
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    execute: async (key, model) => {
+      attempted.push({ key, model });
+      if (model === PRIMARY_TTS_MODEL) {
+        if (key === 'key-auth-bad') {
+          throw classifyTtsApiError(403, { error: 'API key expired', failureKind: 'AUTH' });
+        }
+        throw classifyTtsApiError(429, { error: 'Daily limit reached', failureKind: 'RPD' });
+      }
+      return 'lite-recovered';
+    },
+  });
+
+  assert.equal(result.model, FALLBACK_TTS_MODEL);
+  assert.equal(result.result, 'lite-recovered');
+  assert.equal(attempted.some((entry) => entry.model === FALLBACK_TTS_MODEL), true);
+});
+
+test('does not report RPM/TPM limit message when all keys fail with 503 transient errors', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+  });
+
+  await assert.rejects(
+    () => coordinator.executeAcrossModels({
+      keys: ['k1', 'k2'],
+      models: [FALLBACK_TTS_MODEL],
+      estimatedTokens: 1_000,
+      execute: async () => {
+        throw classifyTtsApiError(503, {
+          error: 'Service temporarily experiencing high demand',
+          failureKind: 'TRANSIENT',
+        });
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(error.message, /giới hạn RPM\/TPM/i);
+      assert.match(error.message, /high demand/i);
+      assert.equal((error as { status?: number }).status, 503);
+      return true;
+    },
+  );
+  assert.equal(coordinator.getPoolExhaustionMessage(['k1', 'k2'], [FALLBACK_TTS_MODEL], now), '');
+});
+
+
 
 
 

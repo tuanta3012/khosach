@@ -72,9 +72,20 @@ if (Capacitor.isNativePlatform()) {
   });
 }
 
-// Cache access token trong memory
+// Cache access token trong memory & trạng thái single-flight chống gọi trùng khi cold start/resume
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
+let silentRefreshInFlightPromise: Promise<string | null> | null = null;
+let lastSilentRefreshAttemptAt = 0;
+let lastSilentRefreshResult: string | null = null;
+const SILENT_REFRESH_COOLDOWN_MS = 10_000;
+
+let restoreSessionInFlightPromise: Promise<boolean> | null = null;
+let lastRestoreSessionAt = 0;
+let lastRestoreSessionResult = false;
+const RESTORE_SESSION_COOLDOWN_MS = 5_000;
+
+let accessTokenInFlightPromise: Promise<string | null> | null = null;
 
 /**
  * Kiểm tra xem Token còn hợp lệ và chưa hết hạn hay không
@@ -99,6 +110,10 @@ export function isGoogleTokenValid(): boolean {
  */
 export function clearExpiredGoogleSession() {
   cachedAccessToken = null;
+  lastSilentRefreshAttemptAt = 0;
+  lastSilentRefreshResult = null;
+  lastRestoreSessionAt = 0;
+  lastRestoreSessionResult = false;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(TOKEN_EXPIRES_AT_KEY);
   Preferences.remove({ key: TOKEN_KEY }).catch(() => {});
@@ -117,6 +132,8 @@ export function saveGoogleAuthSession(session: {
 }) {
   try {
     cachedAccessToken = session.accessToken;
+    lastSilentRefreshAttemptAt = Date.now();
+    lastSilentRefreshResult = session.accessToken;
     const expiresAt = session.expiresAt || (Date.now() + 3500 * 1000);
     
     localStorage.setItem(TOKEN_KEY, session.accessToken);
@@ -146,69 +163,126 @@ export function saveGoogleAuthSession(session: {
  * TỰ ĐỘNG GIA HẠN PHIÊN NGẦM TRÊN NATIVE HOẶC LẤY TOKEN LƯU TRỮ
  * Không mở popup ngầm trên Web để tránh bị trình duyệt chặn (Browser Popup Blocker)
  */
-export async function trySilentRefresh(): Promise<string | null> {
-  // 1. Gia hạn ngầm trên thiết bị Native App (Android/iOS) dùng Capacitor Google Play Services
-  if (Capacitor.isNativePlatform()) {
-    try {
-      log.info('[GoogleAuth] Đang tiến hành làm mới Native Token ngầm (Silent Refresh)...');
-      const refreshResult = await GoogleAuth.refresh();
-      if (refreshResult && refreshResult.accessToken) {
-        const expiresAt = Date.now() + 3500 * 1000;
-        saveGoogleAuthSession({
-          accessToken: refreshResult.accessToken,
-          idToken: refreshResult.idToken || undefined,
-          expiresAt,
-        });
-        log.info('[GoogleAuth] Làm mới Native Token ngầm thành công!');
-        return refreshResult.accessToken;
-      }
-    } catch (err) {
-      log.warn('[GoogleAuth] Không thể làm mới token ngầm trên Native:', err);
+export async function trySilentRefresh(force = false): Promise<string | null> {
+  if (!force && silentRefreshInFlightPromise) {
+    return silentRefreshInFlightPromise;
+  }
+  const now = Date.now();
+  if (!force && lastSilentRefreshAttemptAt > 0 && now - lastSilentRefreshAttemptAt < SILENT_REFRESH_COOLDOWN_MS) {
+    if (lastSilentRefreshResult && isGoogleTokenValid()) {
+      return lastSilentRefreshResult;
+    }
+    if (!lastSilentRefreshResult) {
+      return null;
     }
   }
 
-  // 2. Trên Web: Trình duyệt luôn chặn popup ngầm (Browser Popup Blocker) nếu không có thao tác click từ người dùng.
-  // Tuyệt đối không gọi GIS requestAccessToken ngầm trong background để tránh lỗi GSI_LOGGER popup blocked.
-  const token = cachedAccessToken || localStorage.getItem(TOKEN_KEY);
-  if (token && isGoogleTokenValid()) {
-    cachedAccessToken = token;
-    return token;
-  }
+  const run = (async (): Promise<string | null> => {
+    // 1. Gia hạn ngầm trên thiết bị Native App (Android/iOS) dùng Capacitor Google Play Services
+    if (Capacitor.isNativePlatform()) {
+      try {
+        log.info('[GoogleAuth] Đang tiến hành làm mới Native Token ngầm (Silent Refresh)...');
+        const refreshResult = await GoogleAuth.refresh();
+        if (refreshResult && refreshResult.accessToken) {
+          const expiresAt = Date.now() + 3500 * 1000;
+          saveGoogleAuthSession({
+            accessToken: refreshResult.accessToken,
+            idToken: refreshResult.idToken || undefined,
+            expiresAt,
+          });
+          lastSilentRefreshAttemptAt = Date.now();
+          lastSilentRefreshResult = refreshResult.accessToken;
+          log.info('[GoogleAuth] Làm mới Native Token ngầm thành công!');
+          return refreshResult.accessToken;
+        }
+      } catch (err) {
+        log.warn('[GoogleAuth] Không thể làm mới token ngầm trên Native:', err);
+      }
+    }
 
-  return null;
+    // 2. Trên Web: Trình duyệt luôn chặn popup ngầm (Browser Popup Blocker) nếu không có thao tác click từ người dùng.
+    // Tuyệt đối không gọi GIS requestAccessToken ngầm trong background để tránh lỗi GSI_LOGGER popup blocked.
+    const token = cachedAccessToken || localStorage.getItem(TOKEN_KEY);
+    if (token && isGoogleTokenValid()) {
+      cachedAccessToken = token;
+      lastSilentRefreshAttemptAt = Date.now();
+      lastSilentRefreshResult = token;
+      return token;
+    }
+
+    lastSilentRefreshAttemptAt = Date.now();
+    lastSilentRefreshResult = null;
+    return null;
+  })().finally(() => {
+    if (silentRefreshInFlightPromise === run) {
+      silentRefreshInFlightPromise = null;
+    }
+  });
+
+  silentRefreshInFlightPromise = run;
+  return run;
 }
 
 /**
  * KHÔI PHỤC PHIÊN ĐĂNG NHẬP SÂU KHI KHỞI ĐỘNG (COLD START RECOVERY)
  */
 export async function restoreGoogleAuthSession(): Promise<boolean> {
-  try {
-    const tokenResult = await Preferences.get({ key: TOKEN_KEY });
-    const expiresAtResult = await Preferences.get({ key: TOKEN_EXPIRES_AT_KEY });
-    const refreshTokenResult = await Preferences.get({ key: REFRESH_TOKEN_KEY });
-    const idTokenResult = await Preferences.get({ key: ID_TOKEN_KEY });
-    const userProfileResult = await Preferences.get({ key: USER_PROFILE_KEY });
-
-    const token = tokenResult.value;
-    const expiresAt = expiresAtResult.value;
-    const refreshToken = refreshTokenResult.value;
-    const idToken = idTokenResult.value;
-    const userProfile = userProfileResult.value;
-
-    if (token) {
-      cachedAccessToken = token;
-      localStorage.setItem(TOKEN_KEY, token);
-      if (expiresAt) localStorage.setItem(TOKEN_EXPIRES_AT_KEY, expiresAt);
-      if (refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-      if (idToken) localStorage.setItem(ID_TOKEN_KEY, idToken);
-      if (userProfile) localStorage.setItem(USER_PROFILE_KEY, userProfile);
-      log.info('[GoogleAuth] Khôi phục phiên làm việc (Cold Start) thành công!');
-      return true;
-    }
-  } catch (err) {
-    log.warn('[GoogleAuth] Lỗi khôi phục phiên từ Preferences:', err);
+  if (restoreSessionInFlightPromise) {
+    return restoreSessionInFlightPromise;
   }
-  return false;
+  const now = Date.now();
+  if (lastRestoreSessionAt > 0 && now - lastRestoreSessionAt < RESTORE_SESSION_COOLDOWN_MS) {
+    return lastRestoreSessionResult;
+  }
+
+  const run = (async (): Promise<boolean> => {
+    try {
+      const [
+        tokenResult,
+        expiresAtResult,
+        refreshTokenResult,
+        idTokenResult,
+        userProfileResult,
+      ] = await Promise.all([
+        Preferences.get({ key: TOKEN_KEY }),
+        Preferences.get({ key: TOKEN_EXPIRES_AT_KEY }),
+        Preferences.get({ key: REFRESH_TOKEN_KEY }),
+        Preferences.get({ key: ID_TOKEN_KEY }),
+        Preferences.get({ key: USER_PROFILE_KEY }),
+      ]);
+
+      const token = tokenResult.value;
+      const expiresAt = expiresAtResult.value;
+      const refreshToken = refreshTokenResult.value;
+      const idToken = idTokenResult.value;
+      const userProfile = userProfileResult.value;
+
+      if (token) {
+        cachedAccessToken = token;
+        localStorage.setItem(TOKEN_KEY, token);
+        if (expiresAt) localStorage.setItem(TOKEN_EXPIRES_AT_KEY, expiresAt);
+        if (refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+        if (idToken) localStorage.setItem(ID_TOKEN_KEY, idToken);
+        if (userProfile) localStorage.setItem(USER_PROFILE_KEY, userProfile);
+        lastRestoreSessionAt = Date.now();
+        lastRestoreSessionResult = true;
+        log.info('[GoogleAuth] Khôi phục phiên làm việc (Cold Start) thành công!');
+        return true;
+      }
+      lastRestoreSessionAt = Date.now();
+      lastRestoreSessionResult = false;
+    } catch (err) {
+      log.warn('[GoogleAuth] Lỗi khôi phục phiên từ Preferences:', err);
+    }
+    return false;
+  })().finally(() => {
+    if (restoreSessionInFlightPromise === run) {
+      restoreSessionInFlightPromise = null;
+    }
+  });
+
+  restoreSessionInFlightPromise = run;
+  return run;
 }
 
 /**
@@ -223,32 +297,47 @@ export const getAccessToken = async (forceRefresh = false): Promise<string | nul
     }
   }
 
-  // Thử silent refresh ngầm (đặc biệt hữu hiệu trên Android Native qua Google Play Services)
-  const refreshedToken = await trySilentRefresh();
-  if (refreshedToken) {
-    return refreshedToken;
+  if (!forceRefresh && accessTokenInFlightPromise) {
+    return accessTokenInFlightPromise;
   }
 
-  // Thử khôi phục từ Preferences nếu có
-  await restoreGoogleAuthSession();
-  if (isGoogleTokenValid()) {
-    return cachedAccessToken || localStorage.getItem(TOKEN_KEY);
-  }
+  const run = (async (): Promise<string | null> => {
+    // Thử silent refresh ngầm (đặc biệt hữu hiệu trên Android Native qua Google Play Services)
+    const refreshedToken = await trySilentRefresh(forceRefresh);
+    if (refreshedToken) {
+      return refreshedToken;
+    }
 
-  // Fallback an toàn: nếu token vẫn còn trong storage và chưa bị chủ động logout, giữ lại để thử gọi API
-  const existingToken = cachedAccessToken || localStorage.getItem(TOKEN_KEY);
-  if (existingToken && !forceRefresh) {
-    return existingToken;
-  }
+    // Thử khôi phục từ Preferences nếu có
+    await restoreGoogleAuthSession();
+    if (isGoogleTokenValid()) {
+      return cachedAccessToken || localStorage.getItem(TOKEN_KEY);
+    }
 
-  // Nếu trên Web và token đã hết hạn hoàn toàn: Xóa token cũ
-  if (!isGoogleTokenValid()) {
-    log.info('[GoogleAuth] Token đã hết hạn và không thể gia hạn ngầm.');
-    clearExpiredGoogleSession();
+    // Fallback an toàn: nếu token vẫn còn trong storage và chưa bị chủ động logout, giữ lại để thử gọi API
+    const existingToken = cachedAccessToken || localStorage.getItem(TOKEN_KEY);
+    if (existingToken && !forceRefresh) {
+      return existingToken;
+    }
+
+    // Nếu trên Web và token đã hết hạn hoàn toàn: Xóa token cũ
+    if (!isGoogleTokenValid()) {
+      log.info('[GoogleAuth] Token đã hết hạn và không thể gia hạn ngầm.');
+      clearExpiredGoogleSession();
+      return null;
+    }
+
     return null;
-  }
+  })().finally(() => {
+    if (accessTokenInFlightPromise === run) {
+      accessTokenInFlightPromise = null;
+    }
+  });
 
-  return null;
+  if (!forceRefresh) {
+    accessTokenInFlightPromise = run;
+  }
+  return run;
 };
 
 export const initAuth = (
