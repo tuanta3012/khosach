@@ -8,8 +8,8 @@ import {
   normalizeForSpeechWithMap,
 } from './textSanitizer';
 import {
-  READER_CHUNK_MAX_LENGTH,
-  READER_CHUNK_MIN_LENGTH,
+  READER_CHUNK_MAX_WORDS,
+  READER_CHUNK_MIN_WORDS,
   chunkReaderText,
 } from './readerTextChunker';
 
@@ -141,7 +141,7 @@ test('normalizeForSpeechWithMap maintains source offset alignment for Unified Re
   assert.equal(normalized.points[cleanedOffset], originalOffset);
 });
 
-test('chunkReaderText splits sanitized long text into 5200-6400 char chunks (~1200 words) at complete sentence boundaries', () => {
+test('chunkReaderText splits sanitized text into 1100-1300 word chunks at complete sentence boundaries', () => {
   const sampleSentence =
     'Những buổi chiều cuối thu trên triền đê luôn mang lại cảm giác bình yên lạ thường cho người lữ khách phương xa. ';
   const dirtyText = [
@@ -156,9 +156,10 @@ test('chunkReaderText splits sanitized long text into 5200-6400 char chunks (~12
   assert.ok(chunks.length >= 2, 'Long sanitized text should split into multiple chunks');
   for (let i = 0; i < chunks.length - 1; i += 1) {
     const chunk = chunks[i];
+    const wordCount = (chunk.text.match(/\S+/g) || []).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
     assert.ok(
-      chunk.text.length >= READER_CHUNK_MIN_LENGTH && chunk.text.length <= READER_CHUNK_MAX_LENGTH,
-      `Chunk ${i} length ${chunk.text.length} should stay within ${READER_CHUNK_MIN_LENGTH}..${READER_CHUNK_MAX_LENGTH}`,
+      wordCount >= READER_CHUNK_MIN_WORDS && wordCount <= READER_CHUNK_MAX_WORDS,
+      `Chunk ${i} word count ${wordCount} should stay within ${READER_CHUNK_MIN_WORDS}..${READER_CHUNK_MAX_WORDS}`,
     );
     assert.match(chunk.text, /[.!?\u2026]["”’»\)\]]?$/, 'Non-final chunk should break at complete sentence');
   }

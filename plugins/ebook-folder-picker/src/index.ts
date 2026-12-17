@@ -49,6 +49,17 @@ export interface AudioBookFileReadResult {
   mimeType?: string;
 }
 
+export interface AudioBookPackageFile {
+  fileName: string;
+  sizeBytes: number;
+}
+
+export interface AudioBookPackageScan {
+  bookDir: string;
+  manifestContent?: string;
+  files: AudioBookPackageFile[];
+}
+
 export interface AudioBookCompressionResult {
   compressed: boolean;
   base64?: string;
@@ -94,6 +105,10 @@ export interface EbookFolderPickerPlugin {
     fileName: string;
     encoding?: 'utf8' | 'base64';
   }): Promise<AudioBookFileReadResult>;
+  scanAudioBookPackages(options: {
+    uri: string;
+    bookDirs: string[];
+  }): Promise<{ packages: AudioBookPackageScan[] }>;
   writeAudioBookFile(options: {
     uri: string;
     bookDir: string;
@@ -203,6 +218,15 @@ export interface BackgroundReaderPlaybackState {
   stoppedByUser?: boolean;
 }
 
+export interface AudioBookDownloadNotificationProgress {
+  title: string;
+  completedChunks: number;
+  totalChunks: number;
+  percent: number;
+  currentChunkIndex: number;
+  currentChunkPercent: number;
+}
+
 export interface BackgroundReaderAudioPlugin {
   startSession(options: { title: string; subtitle: string; state?: string }): Promise<void>;
   updateMetadata(options: { title?: string; subtitle?: string; state?: string }): Promise<void>;
@@ -246,6 +270,9 @@ export interface BackgroundReaderAudioPlugin {
   resumeAudio(): Promise<void>;
   seekTo(options: { playbackId?: string; timeSec: number }): Promise<void>;
   stopSession(): Promise<void>;
+  startAudioBookDownloadNotification(options: AudioBookDownloadNotificationProgress): Promise<void>;
+  updateAudioBookDownloadNotification(options: AudioBookDownloadNotificationProgress): Promise<void>;
+  stopAudioBookDownloadNotification(): Promise<void>;
   addListener(
     eventName: 'playbackProgress',
     listenerFunc: (event: BackgroundReaderPlaybackProgress) => void

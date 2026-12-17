@@ -16,7 +16,7 @@ import {
 } from '../utils/localEbookStorage';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
-const EBOOK_LIBRARY_SCHEMA_VERSION = 4;
+const EBOOK_LIBRARY_SCHEMA_VERSION = 6;
 const EPUB_METADATA_SIGNATURE_FIELDS = [
   'title',
   'author',
@@ -74,6 +74,7 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.lastTtsLocator === 'string' ? { lastTtsLocator: value.lastTtsLocator } : {}),
     ...(typeof value.lastTtsOffset === 'number' && Number.isFinite(value.lastTtsOffset) ? { lastTtsOffset: value.lastTtsOffset } : {}),
     ...(typeof value.lastReaderUpdatedAt === 'number' && Number.isFinite(value.lastReaderUpdatedAt) ? { lastReaderUpdatedAt: value.lastReaderUpdatedAt } : {}),
+    ...(typeof value.hasAudioBook === 'boolean' ? { hasAudioBook: value.hasAudioBook } : {}),
     fileAvailable: value.fileAvailable !== false,
     ...(typeof value.fileModifiedAt === 'number' ? { fileModifiedAt: value.fileModifiedAt } : {}),
     ...(['pending', 'synced', 'error'].includes(String(value.metadataWritebackStatus))
@@ -127,12 +128,22 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   if (!ignoredDuplicatePairs) {
     throw new Error('File ebook-library.json chứa danh sách cặp ebook loại trừ không hợp lệ.');
   }
+  const knownFilePaths = parsed.knownFilePaths === undefined
+    ? undefined
+    : Array.isArray(parsed.knownFilePaths) &&
+      parsed.knownFilePaths.every((path): path is string => typeof path === 'string' && /\.epub$/i.test(path))
+      ? Array.from(new Set(parsed.knownFilePaths.map((path) => path.replace(/\\/g, '/'))))
+      : null;
+  if (knownFilePaths === null) {
+    throw new Error('File ebook-library.json chứa danh sách file đã đối chiếu không hợp lệ.');
+  }
   return {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     books,
     blockedFiles,
     ignoredDuplicatePairs,
+    ...(knownFilePaths !== undefined ? { knownFilePaths } : {}),
   };
 }
 
@@ -213,10 +224,14 @@ export async function saveEbookLibrary(
   books: EbookRecord[],
   blockedFiles?: string[],
   ignoredDuplicatePairs?: string[],
+  knownFilePaths?: string[],
 ): Promise<EbookLibraryFile> {
-  const existingLibrary = blockedFiles === undefined || ignoredDuplicatePairs === undefined
+  const existingLibrary = blockedFiles === undefined ||
+    ignoredDuplicatePairs === undefined ||
+    knownFilePaths === undefined
     ? await loadEbookLibrary(folderUri)
     : null;
+  const resolvedKnownFilePaths = knownFilePaths ?? existingLibrary?.knownFilePaths;
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
@@ -229,6 +244,15 @@ export async function saveEbookLibrary(
         .map((pair) => pair.trim())
         .filter(Boolean),
     )),
+    ...(resolvedKnownFilePaths !== undefined
+      ? {
+          knownFilePaths: Array.from(new Set(
+            resolvedKnownFilePaths
+              .filter((path) => /\.epub$/i.test(path))
+              .map((path) => path.replace(/\\/g, '/')),
+          )),
+        }
+      : {}),
   };
   const content = JSON.stringify(library, null, 2);
   if (!folderUri || !Capacitor.isNativePlatform()) {
@@ -755,6 +779,37 @@ export function reconcileEbookPairs(
 
 export function normalizePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLocaleLowerCase();
+}
+
+export function getScannedEbookPaths(scannedPaths: string[], folderName: string): string[] {
+  const prefix = `${folderName}/`;
+  return Array.from(new Set(
+    scannedPaths
+      .map((path) => {
+        const normalized = path.replace(/\\/g, '/');
+        return normalized.toLocaleLowerCase().startsWith(prefix.toLocaleLowerCase())
+          ? normalized.slice(prefix.length)
+          : normalized;
+      })
+      .filter((path) => /\.epub$/i.test(path)),
+  ));
+}
+
+export function getEbookFilesRemovedFromLibrary(
+  library: Pick<EbookLibraryFile, 'books' | 'blockedFiles' | 'knownFilePaths'>,
+  scannedPaths: string[],
+  folderName: string,
+): string[] {
+  if (!library.knownFilePaths) return [];
+  const knownPaths = new Set(library.knownFilePaths.map(normalizePath));
+  const bookPaths = new Set(library.books.map((book) => normalizePath(book.filePath)));
+  const blockedPaths = new Set(library.blockedFiles.map(normalizePath));
+  return getScannedEbookPaths(scannedPaths, folderName).filter((path) => {
+    const normalizedPath = normalizePath(path);
+    return knownPaths.has(normalizedPath) &&
+      !bookPaths.has(normalizedPath) &&
+      !blockedPaths.has(normalizedPath);
+  });
 }
 
 function createEbookId(): string {

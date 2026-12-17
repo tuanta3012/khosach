@@ -397,7 +397,17 @@ async function startServer() {
   app.post('/api/gemini/tts/segment', async (req: Request, res: Response) => {
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
-    if (!text || text.length > 8000 || !prompt || prompt.length > 16000) {
+    const systemInstruction = typeof req.body?.systemInstruction === 'string'
+      ? req.body.systemInstruction
+      : '';
+    if (
+      !text ||
+      text.length > 8000 ||
+      !prompt ||
+      prompt.length > 16000 ||
+      !systemInstruction.trim() ||
+      systemInstruction.length > 8000
+    ) {
       res.status(400).json({ error: 'Đoạn văn bản đọc không hợp lệ.' });
       return;
     }
@@ -417,7 +427,7 @@ async function startServer() {
       const response = await serverGeminiCoordinator.executeOnKey({
         key: apiKey,
         model: GEMINI_35_MODEL,
-        estimatedTokens: estimateServerInputTokens(prompt),
+        estimatedTokens: estimateServerInputTokens(`${systemInstruction}\n\n${prompt}`),
         signal: upstreamController.signal,
         requestId: 'server:tts:segment',
         paceDispatches: false,
@@ -426,7 +436,10 @@ async function startServer() {
           const request = ai.models.generateContent({
             model: GEMINI_35_MODEL,
             contents: prompt,
-            config: { responseMimeType: 'application/json' },
+            config: {
+              responseMimeType: 'application/json',
+              systemInstruction,
+            },
           });
           return awaitServerRequestWithAbort(request, upstreamController.signal);
         },

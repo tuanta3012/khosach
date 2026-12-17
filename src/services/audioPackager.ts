@@ -23,7 +23,7 @@ export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, Aud
     container: 'ogg',
     mimeType: 'audio/ogg',
     opusBitrateKbps: 32,
-    aacFallbackBitrateKbps: 48,
+    aacFallbackBitrateKbps: 24,
     estimatedMbPerHour: '~14 MB/giờ',
   },
   medium: {
@@ -33,7 +33,7 @@ export const AUDIOBOOK_COMPRESSION_PRESETS: Record<AudioBookCompressionMode, Aud
     container: 'ogg',
     mimeType: 'audio/ogg',
     opusBitrateKbps: 24,
-    aacFallbackBitrateKbps: 32,
+    aacFallbackBitrateKbps: 24,
     estimatedMbPerHour: '~11 MB/giờ',
   },
   max: {
@@ -648,6 +648,7 @@ export class AudioPackager {
     }
     const targetCodec = options?.targetCodec ?? 'opus';
     const bitrateKbps = options?.targetBitrateKbps ?? AUDIOBOOK_SPEECH_PROFILE.bitrateKbps;
+    const fallbackBitrateKbps = options?.fallbackBitrateKbps ?? bitrateKbps;
     const cacheKey = `${targetCodec}:${bitrateKbps}`;
     const isDefaultOrNoCompressor =
       !this.compressor ||
@@ -689,7 +690,7 @@ export class AudioPackager {
           durationMs: normalized.durationMs,
           targetBitrateKbps: bitrateKbps,
           targetCodec,
-          fallbackBitrateKbps: options?.fallbackBitrateKbps,
+          fallbackBitrateKbps,
           signal: options?.signal,
         });
         if (compressed) {

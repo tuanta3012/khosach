@@ -371,6 +371,81 @@ public class EbookFolderPickerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void scanAudioBookPackages(PluginCall call) {
+        String uriValue = call.getString("uri");
+        JSArray bookDirs = call.getArray("bookDirs");
+        if (uriValue == null || uriValue.isEmpty() || bookDirs == null) {
+            call.reject("Thiếu thư mục gốc hoặc danh sách gói AudioBook.");
+            return;
+        }
+
+        audioBookIoExecutor.execute(() -> {
+            try {
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    if (root == null || !root.isDirectory()) {
+                        throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+                    }
+                    DocumentFile audioRoot = root.findFile("AudioBook");
+                    if (audioRoot != null && !audioRoot.isDirectory()) {
+                        throw new IllegalStateException("AudioBook tồn tại nhưng không phải là thư mục.");
+                    }
+
+                    List<JSObject> packages = new ArrayList<>();
+                    for (int index = 0; index < bookDirs.length(); index++) {
+                        String bookDir = validateAudioBookSegment(
+                            bookDirs.optString(index, ""),
+                            "tên thư mục AudioBook"
+                        );
+                        DocumentFile bookFolder = audioRoot == null ? null : audioRoot.findFile(bookDir);
+                        if (bookFolder != null && !bookFolder.isDirectory()) {
+                            throw new IllegalStateException("Gói AudioBook '" + bookDir + "' không phải là thư mục.");
+                        }
+
+                        List<JSObject> files = new ArrayList<>();
+                        String manifestContent = null;
+                        if (bookFolder != null) {
+                            for (DocumentFile file : bookFolder.listFiles()) {
+                                if (!file.isFile() || file.getName() == null) continue;
+                                JSObject fileEntry = new JSObject();
+                                fileEntry.put("fileName", file.getName());
+                                fileEntry.put("sizeBytes", Math.max(0, file.length()));
+                                files.add(fileEntry);
+                                if ("manifest.json".equals(file.getName())) {
+                                    if (file.length() > 10_000_000) {
+                                        throw new IllegalStateException("Manifest AudioBook vượt quá dung lượng cho phép.");
+                                    }
+                                    try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
+                                        if (input == null) {
+                                            throw new IllegalStateException("Không thể đọc manifest AudioBook.");
+                                        }
+                                        manifestContent = new String(
+                                            readAllBytes(input),
+                                            StandardCharsets.UTF_8
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        JSObject packageEntry = new JSObject();
+                        packageEntry.put("bookDir", bookDir);
+                        packageEntry.put("files", JSArray.from(files.toArray(new JSObject[0])));
+                        if (manifestContent != null) packageEntry.put("manifestContent", manifestContent);
+                        packages.add(packageEntry);
+                    }
+
+                    JSObject response = new JSObject();
+                    response.put("packages", JSArray.from(packages.toArray(new JSObject[0])));
+                    call.resolve(response);
+                }
+            } catch (Exception error) {
+                call.reject("Không thể quét thư mục AudioBook.", error);
+            }
+        });
+    }
+
+    @PluginMethod
     public void writeAudioBookFile(PluginCall call) {
         String uriValue = call.getString("uri");
         String rawBookDir = call.getString("bookDir");

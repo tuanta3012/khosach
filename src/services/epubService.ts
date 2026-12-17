@@ -13,8 +13,8 @@ import {
   SerializedInlineTag,
 } from '../types';
 
-const MAX_CHUNK_CHARS = 3500;
-const MAX_CHUNK_SEGMENTS = 32;
+export const EPUB_TRANSLATION_CHUNK_MIN_WORDS = 1_200;
+export const EPUB_TRANSLATION_CHUNK_MAX_WORDS = 1_800;
 
 const SKIP_TAGS = new Set([
   'SCRIPT',
@@ -519,6 +519,7 @@ export function buildEpubChunks(segments: EpubTranslatableSegment[]): EpubTransl
   const chunks: EpubTranslationChunk[] = [];
   let currentIds: number[] = [];
   let currentChars = 0;
+  let currentWords = 0;
   let currentFile = '';
 
   const flush = () => {
@@ -531,21 +532,22 @@ export function buildEpubChunks(segments: EpubTranslatableSegment[]): EpubTransl
     });
     currentIds = [];
     currentChars = 0;
+    currentWords = 0;
   };
 
   for (const seg of segments) {
-    const fileChanged = currentFile && currentFile !== seg.filePath;
-    const exceedsBudget =
+    const wordCount = seg.tokenText.trim().split(/\s+/u).filter(Boolean).length;
+    if (
       currentIds.length > 0 &&
-      (currentChars + seg.charLength > MAX_CHUNK_CHARS || currentIds.length >= MAX_CHUNK_SEGMENTS);
-
-    if (fileChanged || exceedsBudget) {
+      currentWords + wordCount > EPUB_TRANSLATION_CHUNK_MAX_WORDS
+    ) {
       flush();
     }
 
-    currentFile = seg.filePath;
+    if (currentIds.length === 0) currentFile = seg.filePath;
     currentIds.push(seg.segId);
     currentChars += seg.charLength;
+    currentWords += wordCount;
   }
   flush();
 

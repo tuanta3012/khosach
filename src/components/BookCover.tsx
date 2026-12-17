@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BookOpen, FileText } from 'lucide-react';
+import { BookOpen, FileText, Headphones } from 'lucide-react';
 import { getMetadataDisplayValue } from '../utils/metadataSentinel';
 
 interface BookCoverProps {
@@ -9,6 +9,7 @@ interface BookCoverProps {
   category?: string;
   hasPaper?: boolean;
   hasEbook?: boolean;
+  hasAudioBook?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
   className?: string;
   onClick?: (e: React.MouseEvent) => void;
@@ -106,6 +107,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
   category,
   hasPaper = false,
   hasEbook = false,
+  hasAudioBook = false,
   size = 'sm',
   className = '',
   onClick,
@@ -146,6 +148,15 @@ export const BookCover: React.FC<BookCoverProps> = ({
           className="absolute right-1 bottom-1 z-20 rounded-md bg-violet-600 p-1 text-white shadow-sm flex items-center justify-center"
         >
           <FileText className="h-3 w-3" />
+        </span>
+      )}
+      {hasAudioBook && (
+        <span
+          title="Có audiobook hoàn chỉnh"
+          aria-label="Có audiobook hoàn chỉnh"
+          className="absolute right-1 top-1 z-20 rounded-md bg-emerald-600 p-1 text-white shadow-sm flex items-center justify-center"
+        >
+          <Headphones className="h-3 w-3" />
         </span>
       )}
       {showImage ? (

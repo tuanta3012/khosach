@@ -1,5 +1,8 @@
 import { Capacitor } from '@capacitor/core';
-import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import {
+  EbookFolderPicker,
+  type AudioBookPackageScan,
+} from '@khosach/ebook-folder-picker';
 import { base64ToUint8Array, uint8ArrayToBase64 } from './audioPackager';
 
 const IDB_NAME = 'khosach-audiobook-packages';
@@ -91,6 +94,7 @@ export interface AudioBookStorageBackend {
   writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void>;
   readBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<{ blob: Blob; base64?: string; mimeType: string } | null>;
   writeBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string, base64: string, mimeType: string): Promise<void>;
+  scanPackages(folderUri: string | undefined, bookDirs: string[]): Promise<AudioBookPackageScan[]>;
   deleteFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<void>;
   deletePackage(folderUri: string | undefined, bookDir: string): Promise<void>;
 }
@@ -239,6 +243,59 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
       tx.objectStore(IDB_STORE).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Không thể lưu chunk audio cục bộ.'));
+    });
+  }
+
+  async scanPackages(
+    folderUri: string | undefined,
+    bookDirs: string[],
+  ): Promise<AudioBookPackageScan[]> {
+    const uniqueBookDirs = Array.from(new Set(bookDirs));
+    if (uniqueBookDirs.length === 0) return [];
+
+    if (shouldUseAndroidSaf(folderUri)) {
+      const result = await EbookFolderPicker.scanAudioBookPackages({
+        uri: folderUri,
+        bookDirs: uniqueBookDirs,
+      });
+      return result.packages;
+    }
+
+    const db = await openAudioBookDb();
+    return new Promise((resolve, reject) => {
+      const packages = new Map<string, AudioBookPackageScan>(
+        uniqueBookDirs.map((bookDir) => [bookDir, { bookDir, files: [] }]),
+      );
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const index = tx.objectStore(IDB_STORE).index('byBookDir');
+      for (const bookDir of uniqueBookDirs) {
+        const request = index.openCursor(
+          IDBKeyRange.only(`${folderUri || 'local'}::${bookDir}`),
+        );
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          const record = cursor.value as StoredIdbRecord;
+          const packageScan = packages.get(bookDir);
+          if (packageScan) {
+            const paddingBytes = record.content.endsWith('==') ? 2 : record.content.endsWith('=') ? 1 : 0;
+            const sizeBytes = record.encoding === 'base64'
+              ? Math.max(0, Math.floor(record.content.length * 3 / 4) - paddingBytes)
+              : new TextEncoder().encode(record.content).byteLength;
+            packageScan.files.push({ fileName: record.fileName, sizeBytes });
+            if (record.fileName === 'manifest.json' && record.encoding === 'utf8') {
+              packageScan.manifestContent = record.content;
+            }
+          }
+          cursor.continue();
+        };
+        request.onerror = () => {
+          tx.abort();
+        };
+      }
+      tx.oncomplete = () => resolve(Array.from(packages.values()));
+      tx.onerror = () => reject(tx.error || new Error('Không thể quét các gói AudioBook cục bộ.'));
+      tx.onabort = () => reject(tx.error || new Error('Đã hủy quét các gói AudioBook cục bộ.'));
     });
   }
 

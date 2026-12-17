@@ -777,6 +777,15 @@ export interface ExactDuplicateMergeResult<T extends BookRecord> {
   removedBooks: T[];
 }
 
+function isDuplicateProtectedBook(book: BookRecord, excludedBookIds: ReadonlySet<string>): boolean {
+  return Boolean(
+    book.is_ai_normalized ||
+    book.ai_normalized_fields?.length ||
+    ('pairedBookId' in book && book.pairedBookId) ||
+    excludedBookIds.has(book.id),
+  );
+}
+
 export function exactBookIdentityKey(book: Pick<BookRecord, 'title' | 'author'>): string | null {
   const title = normalizeForComparison(book.title || '');
   if (!title) return null;
@@ -809,11 +818,19 @@ function getMatchingAiFields(
 export function deduplicateExactBooks<T extends BookRecord>(
   books: T[],
   comparePreference?: (left: T, right: T) => number,
+  excludedBookIds: ReadonlySet<string> | string[] = [],
 ): ExactDuplicateMergeResult<T> {
   const groups = new Map<string, T[]>();
   const ungrouped: T[] = [];
+  const excludedIds = excludedBookIds instanceof Set
+    ? excludedBookIds
+    : new Set(excludedBookIds);
 
   for (const book of books) {
+    if (isDuplicateProtectedBook(book, excludedIds)) {
+      ungrouped.push(book);
+      continue;
+    }
     const key = exactBookIdentityKey(book);
     if (!key) {
       ungrouped.push(book);
@@ -910,11 +927,21 @@ export interface DuplicateGroup {
 /**
  * Tự động tìm và gộp tất cả các sách bị trùng lặp trong toàn bộ kho sách
  */
-export function deduplicateBookList(books: BookRecord[]): { cleanBooks: BookRecord[]; mergedCount: number } {
+export function deduplicateBookList(
+  books: BookRecord[],
+  excludedBookIds: ReadonlySet<string> | string[] = [],
+): { cleanBooks: BookRecord[]; mergedCount: number } {
   const result: BookRecord[] = [];
   let mergedCount = 0;
+  const excludedIds = excludedBookIds instanceof Set
+    ? excludedBookIds
+    : new Set(excludedBookIds);
 
   for (const book of books) {
+    if (isDuplicateProtectedBook(book, excludedIds)) {
+      result.push({ ...book });
+      continue;
+    }
     if (!book.title) continue;
 
     const matchIndex = result.findIndex((existing) => {
@@ -964,13 +991,20 @@ export function deduplicateBookList(books: BookRecord[]): { cleanBooks: BookReco
 /**
  * Phân nhóm tất cả các sách trùng lặp để hiển thị cho người dùng lựa chọn cuốn muốn giữ lại (đồng bộ)
  */
-export function groupDuplicateBooks(books: BookRecord[]): DuplicateGroup[] {
+export function groupDuplicateBooks(
+  books: BookRecord[],
+  excludedBookIds: ReadonlySet<string> | string[] = [],
+): DuplicateGroup[] {
   const groups: DuplicateGroup[] = [];
   const visited = new Set<string>();
   const total = books.length;
+  const excludedIds = excludedBookIds instanceof Set
+    ? excludedBookIds
+    : new Set(excludedBookIds);
 
   for (let i = 0; i < total; i++) {
     const book = books[i];
+    if (isDuplicateProtectedBook(book, excludedIds)) continue;
     if (visited.has(book.id)) continue;
 
     const dupBooks: BookRecord[] = [book];
@@ -978,6 +1012,7 @@ export function groupDuplicateBooks(books: BookRecord[]): DuplicateGroup[] {
 
     for (let j = i + 1; j < total; j++) {
       const other = books[j];
+      if (isDuplicateProtectedBook(other, excludedIds)) continue;
       if (visited.has(other.id)) continue;
 
       const res = isTrueDuplicate(
@@ -1055,12 +1090,17 @@ export async function groupDuplicateBooksAsync(
   onProgress?: (percent: number, current: number, total: number) => void,
   ignoredPairSignatures?: Set<string> | string[],
   compareKeepPreference?: (left: BookRecord, right: BookRecord) => number,
+  excludedBookIds: ReadonlySet<string> | string[] = [],
 ): Promise<DuplicateGroup[]> {
   const groups: DuplicateGroup[] = [];
   const visited = new Set<string>();
-  const total = books.length;
+  const excludedIds = excludedBookIds instanceof Set
+    ? excludedBookIds
+    : new Set(excludedBookIds);
+  const candidates = books.filter((book) => !isDuplicateProtectedBook(book, excludedIds));
+  const total = candidates.length;
   const candidatesByToken = new Map<string, number[]>();
-  const titleTokens = books.map((book) => {
+  const titleTokens = candidates.map((book) => {
     const cleanTitle = normalizeForComparison(extractBookMetadata(book.title || '').cleanTitle);
     const tokens = new Set(
       cleanTitle.split(/\s+/).filter((token) => token.length >= 3),
@@ -1091,7 +1131,7 @@ export async function groupDuplicateBooksAsync(
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
-    const book = books[i];
+    const book = candidates[i];
     if (visited.has(book.id)) continue;
 
     const dupBooks: BookRecord[] = [book];
@@ -1105,7 +1145,7 @@ export async function groupDuplicateBooksAsync(
     }
 
     for (const j of candidateIndexes) {
-      const other = books[j];
+      const other = candidates[j];
       if (visited.has(other.id)) continue;
 
       // Nếu cặp sách này đã được người dùng xác nhận giữ lại (đánh dấu không trùng) -> Bỏ qua

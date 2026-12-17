@@ -13,6 +13,7 @@ import {
   sanitizeAudioBookFolderName,
   type AudioBookStorageBackend,
 } from './audioBookStorage';
+import type { AudioBookPackageScan } from '@khosach/ebook-folder-picker';
 import {
   READER_TTS_STYLE_PRESETS,
   generateReaderTtsAudio,
@@ -21,13 +22,16 @@ import {
 import { DEFAULT_TTS_VOICE_PRESET, getTtsVoicePreset } from '../config/ttsVoicePresets';
 import {
   PRIMARY_TTS_MODEL,
-  getModelLimits,
+  getModelWorkerCount,
+  isCopyrightRecitationError,
   isAbortLikeError,
   type GeminiRequestPriority,
 } from './readerTtsCoordinator';
 import { getEffectiveGeminiKeys } from './geminiService';
 import { recordNetworkActivity } from './networkService';
+import { estimateChunkProgressPercent } from './chunkProgress';
 import { log } from '../utils/logger';
+import type { EbookRecord } from '../types';
 
 export const AUDIOBOOK_MANIFEST_FILE = 'manifest.json';
 export const AUDIOBOOK_SCRIPTS_FILE = 'scripts.json';
@@ -74,6 +78,7 @@ export interface AudioBookChunkEntry {
   charStart: number;
   charEnd: number;
   chapterTextLength: number;
+  sourceSpans?: AudioBookChunkSourceSpan[];
   durationMs: number;
   status: AudioBookChunkStatus;
   filePath: string;
@@ -82,8 +87,20 @@ export interface AudioBookChunkEntry {
   compressionFallbackReason?: string;
 }
 
+export interface AudioBookChunkSourceSpan {
+  chapterIndex: number;
+  spineIndex: number;
+  chapterTitle?: string;
+  sourceStart: number;
+  sourceEnd: number;
+  chunkStart: number;
+  chunkEnd: number;
+  chapterTextLength: number;
+}
+
 export interface AudioBookManifest {
   version: 1;
+  chunkingPlanVersion?: number;
   bookId: string;
   bookTitle: string;
   sourceFilePath: string;
@@ -123,6 +140,7 @@ export interface AudioBookDownloadProgressSnapshot {
   avgChunkDurationMs: number;
   estimatedRemainingMs: number | null;
   currentChunkIndex: number;
+  currentChunkPercent?: number;
   message: string;
   manifest: AudioBookManifest | null;
   currentModel?: string;
@@ -189,6 +207,55 @@ export function getAudioBookAvailability(manifest: AudioBookManifest | null): Au
   if (doneCount === 0) return 'none';
   if (doneCount >= manifest.totalChunks) return 'complete';
   return 'partial';
+}
+
+export function isAudioBookPackageComplete(
+  packageScan: AudioBookPackageScan | undefined,
+  expectedBookId: string,
+): boolean {
+  if (!packageScan?.manifestContent) return false;
+  try {
+    const manifest: unknown = JSON.parse(packageScan.manifestContent);
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
+    const value = manifest as { bookId?: unknown; totalChunks?: unknown; chunks?: unknown };
+    if (
+      value.bookId !== expectedBookId ||
+      !Array.isArray(value.chunks) ||
+      value.chunks.length === 0 ||
+      value.totalChunks !== value.chunks.length
+    ) return false;
+
+    const existingAudioFiles = new Set(
+      packageScan.files
+        .filter((file) => file.sizeBytes > 0)
+        .map((file) => file.fileName),
+    );
+    return value.chunks.every((chunk) => {
+      if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) return false;
+      const entry = chunk as { status?: unknown; filePath?: unknown };
+      return entry.status === 'done' &&
+        typeof entry.filePath === 'string' &&
+        entry.filePath.length > 0 &&
+        existingAudioFiles.has(entry.filePath);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function reconcileEbookAudioBookStatus(
+  books: EbookRecord[],
+  folderUri: string | undefined,
+  storage: AudioBookStorageBackend = defaultAudioBookStorage,
+): Promise<EbookRecord[]> {
+  if (books.length === 0) return books;
+  const bookDirs = books.map((book) => sanitizeAudioBookFolderName(book.title, book.id));
+  const scannedPackages = await storage.scanPackages(folderUri, bookDirs);
+  const packagesByDir = new Map(scannedPackages.map((packageScan) => [packageScan.bookDir, packageScan]));
+  return books.map((book, index) => {
+    const hasAudioBook = isAudioBookPackageComplete(packagesByDir.get(bookDirs[index]), book.id);
+    return book.hasAudioBook === hasAudioBook ? book : { ...book, hasAudioBook };
+  });
 }
 
 export function recalculateManifestSummary(manifest: AudioBookManifest): AudioBookManifest {
@@ -279,17 +346,19 @@ export function buildBlueprintFromExtractedChapters(params: {
 
   const scripts: string[] = [];
   const chunks: AudioBookChunkEntry[] = chapterChunks.map((chunk, globalIndex) => {
-    const sourceChapter = chapterByIndex.get(chunk.chapterIndex);
+    const firstSpan = chunk.sourceSpans[0];
+    const sourceChapter = chapterByIndex.get(firstSpan?.chapterIndex ?? chunk.chapterIndex);
     scripts.push(chunk.text);
     return {
       index: globalIndex,
       chapterIndex: chunk.chapterIndex,
-      spineIndex: sourceChapter?.spineIndex ?? chunk.chapterIndex,
+      spineIndex: chunk.spineIndex,
       ...(chunk.chapterTitle ? { chapterTitle: chunk.chapterTitle } : {}),
       cfiOrAnchor: sourceChapter?.locator || sourceChapter?.href || '',
-      charStart: chunk.startOffset,
-      charEnd: chunk.endOffset,
-      chapterTextLength: sourceChapter?.text.length ?? chunk.endOffset,
+      charStart: firstSpan?.sourceStart ?? chunk.startOffset,
+      charEnd: firstSpan?.sourceEnd ?? chunk.endOffset,
+      chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.text.length ?? chunk.endOffset,
+      sourceSpans: chunk.sourceSpans,
       durationMs: 0,
       status: 'pending',
       filePath: '',
@@ -300,6 +369,7 @@ export function buildBlueprintFromExtractedChapters(params: {
 
   const manifest: AudioBookManifest = {
     version: 1,
+    chunkingPlanVersion: 2,
     bookId: params.bookId,
     bookTitle: params.bookTitle,
     sourceFilePath: params.sourceFilePath,
@@ -486,6 +556,43 @@ export function extractChunkTextHintAtFraction(
   return trimmed.slice(start, Math.min(trimmed.length, start + maxHintLength)).trim();
 }
 
+function getChunkSourceSpans(chunk: AudioBookChunkEntry): AudioBookChunkSourceSpan[] {
+  if (chunk.sourceSpans?.length) return chunk.sourceSpans;
+  return [{
+    chapterIndex: chunk.chapterIndex,
+    spineIndex: chunk.spineIndex,
+    ...(chunk.chapterTitle ? { chapterTitle: chunk.chapterTitle } : {}),
+    sourceStart: chunk.charStart,
+    sourceEnd: chunk.charEnd,
+    chunkStart: 0,
+    chunkEnd: Math.max(0, chunk.charEnd - chunk.charStart),
+    chapterTextLength: chunk.chapterTextLength,
+  }];
+}
+
+export function mapAudioBookChunkFractionToSource(
+  chunk: AudioBookChunkEntry,
+  fraction: number,
+  scriptLength?: number,
+): { spineIndex: number; charOffset: number; chapterTextLength: number } {
+  const spans = getChunkSourceSpans(chunk);
+  const maxChunkOffset = Math.max(
+    1,
+    scriptLength ?? Math.max(...spans.map((span) => span.chunkEnd)),
+  );
+  const chunkOffset = Math.min(maxChunkOffset, Math.max(0, fraction * maxChunkOffset));
+  const span = spans.find((candidate) => chunkOffset <= candidate.chunkEnd) || spans[spans.length - 1];
+  const spanOffset = Math.min(
+    span.sourceEnd,
+    Math.max(span.sourceStart, span.sourceStart + chunkOffset - span.chunkStart),
+  );
+  return {
+    spineIndex: span.spineIndex,
+    charOffset: Math.round(spanOffset),
+    chapterTextLength: span.chapterTextLength,
+  };
+}
+
 export function mapViewportAnchorToManifestChunk(
   manifest: AudioBookManifest,
   anchor: ViewportManifestAnchor,
@@ -493,16 +600,14 @@ export function mapViewportAnchorToManifestChunk(
 ): { chunk: AudioBookChunkEntry; intraChunkFraction: number; matchedBy: 'text' | 'offset' | 'spine-snap' } | null {
   if (!manifest.chunks.length) return null;
 
-  const sameSpineChunks = manifest.chunks.filter((chunk) => chunk.spineIndex === anchor.spineIndex);
+  const matchingSpans = manifest.chunks.flatMap((chunk) =>
+    getChunkSourceSpans(chunk)
+      .filter((span) => span.spineIndex === anchor.spineIndex)
+      .map((span) => ({ chunk, span })),
+  );
+  const sameSpineChunks = [...new Set(matchingSpans.map(({ chunk }) => chunk))];
   if (sameSpineChunks.length > 0) {
     const last = sameSpineChunks[sameSpineChunks.length - 1];
-    const chapterLen = Math.max(
-      1,
-      last.chapterTextLength || last.charEnd || 1,
-    );
-    const scaledOffset = anchor.textLength && anchor.textLength > 0
-      ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * chapterLen)
-      : Math.max(0, anchor.charOffset);
 
     if (scripts && anchor.visibleExcerpt && anchor.visibleExcerpt.trim().length >= 14) {
       let bestMatch: {
@@ -512,30 +617,30 @@ export function mapViewportAnchorToManifestChunk(
         distanceToEstimate: number;
       } | null = null;
 
-      for (const candidate of sameSpineChunks) {
+      for (const { chunk: candidate, span } of matchingSpans) {
         const script = scripts[candidate.index] || '';
-        if (!script.trim()) continue;
-        const localPreferred = Math.max(0, Math.min(script.length, scaledOffset - candidate.charStart));
-        const matchDetail = findNormalizedExcerptMatchDetail(
-          script,
-          anchor.visibleExcerpt,
-          localPreferred,
-        );
-        if (matchDetail !== null) {
-          const estimatedGlobal = candidate.charStart + matchDetail.offset;
-          const dist = Math.abs(estimatedGlobal - scaledOffset);
-          const fraction = Math.min(0.96, Math.max(0, matchDetail.offset / Math.max(1, script.length)));
-          if (
-            !bestMatch ||
-            matchDetail.matchLength > bestMatch.matchLength + 4 ||
-            (Math.abs(matchDetail.matchLength - bestMatch.matchLength) <= 4 && dist < bestMatch.distanceToEstimate)
-          ) {
-            bestMatch = {
-              chunk: candidate,
-              fraction,
-              matchLength: matchDetail.matchLength,
-              distanceToEstimate: dist,
-            };
+        const sourceOffset = anchor.textLength && anchor.textLength > 0
+          ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * span.chapterTextLength)
+          : Math.max(0, anchor.charOffset);
+        const spanText = script.slice(span.chunkStart, span.chunkEnd);
+        if (!spanText.trim()) continue;
+        const localPreferred = Math.max(0, Math.min(spanText.length, sourceOffset - span.sourceStart));
+        const matchDetail = findNormalizedExcerptMatchDetail(spanText, anchor.visibleExcerpt, localPreferred);
+        if (matchDetail === null) continue;
+
+        const chunkOffset = span.chunkStart + matchDetail.offset;
+        const dist = Math.abs(span.sourceStart + matchDetail.offset - sourceOffset);
+        const fraction = Math.min(0.96, Math.max(0, chunkOffset / Math.max(1, script.length)));
+        if (
+          !bestMatch ||
+          matchDetail.matchLength > bestMatch.matchLength + 4 ||
+          (Math.abs(matchDetail.matchLength - bestMatch.matchLength) <= 4 && dist < bestMatch.distanceToEstimate)
+        ) {
+          bestMatch = {
+            chunk: candidate,
+            fraction,
+            matchLength: matchDetail.matchLength,
+            distanceToEstimate: dist,
           }
         }
       }
@@ -549,26 +654,33 @@ export function mapViewportAnchorToManifestChunk(
       }
     }
 
-    const exactMatch = sameSpineChunks.find(
-      (chunk) => scaledOffset >= chunk.charStart && scaledOffset < chunk.charEnd,
-    );
-    if (exactMatch) {
-      const span = Math.max(1, exactMatch.charEnd - exactMatch.charStart);
-      const fraction = Math.min(0.96, Math.max(0, (scaledOffset - exactMatch.charStart) / span));
-      return { chunk: exactMatch, intraChunkFraction: fraction, matchedBy: 'offset' };
+    for (const { chunk, span } of matchingSpans) {
+      const scaledOffset = anchor.textLength && anchor.textLength > 0
+        ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * span.chapterTextLength)
+        : Math.max(0, anchor.charOffset);
+      if (scaledOffset >= span.sourceStart && scaledOffset < span.sourceEnd) {
+        const chunkOffset = span.chunkStart + scaledOffset - span.sourceStart;
+        const scriptLength = scripts?.[chunk.index]?.length || span.chunkEnd;
+        const fraction = Math.min(0.96, Math.max(0, chunkOffset / Math.max(1, scriptLength)));
+        return { chunk, intraChunkFraction: fraction, matchedBy: 'offset' };
+      }
     }
-    if (scaledOffset < sameSpineChunks[0].charStart) {
-      return { chunk: sameSpineChunks[0], intraChunkFraction: 0, matchedBy: 'offset' };
+    const firstSpan = matchingSpans[0];
+    if (firstSpan) {
+      const firstOffset = anchor.textLength && anchor.textLength > 0
+        ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * firstSpan.span.chapterTextLength)
+        : Math.max(0, anchor.charOffset);
+      if (firstOffset < firstSpan.span.sourceStart) {
+        return { chunk: firstSpan.chunk, intraChunkFraction: 0, matchedBy: 'offset' };
+      }
     }
-    const lastSpan = Math.max(1, last.charEnd - last.charStart);
-    const tailFraction = scaledOffset >= last.charEnd
-      ? Math.min(0.92, Math.max(0, (scaledOffset - last.charStart) / lastSpan))
-      : 0;
-    return { chunk: last, intraChunkFraction: tailFraction, matchedBy: 'offset' };
+    return { chunk: last, intraChunkFraction: 0.92, matchedBy: 'offset' };
   }
 
   // If user is currently viewing front-matter or a skipped spine item, snap to the nearest next content chunk
-  const nextChunk = manifest.chunks.find((chunk) => chunk.spineIndex >= anchor.spineIndex);
+  const nextChunk = manifest.chunks.find((chunk) =>
+    getChunkSourceSpans(chunk).some((span) => span.spineIndex >= anchor.spineIndex),
+  );
   if (nextChunk) {
     return { chunk: nextChunk, intraChunkFraction: 0, matchedBy: 'spine-snap' };
   }
@@ -612,6 +724,20 @@ export async function inspectAudioBookPackage(
       charStart: typeof chunk.charStart === 'number' ? chunk.charStart : 0,
       charEnd: typeof chunk.charEnd === 'number' ? chunk.charEnd : 0,
       chapterTextLength: typeof chunk.chapterTextLength === 'number' ? chunk.chapterTextLength : 0,
+      ...(Array.isArray(chunk.sourceSpans)
+        ? {
+            sourceSpans: chunk.sourceSpans.filter((span) =>
+              span &&
+              typeof span.chapterIndex === 'number' &&
+              typeof span.spineIndex === 'number' &&
+              typeof span.sourceStart === 'number' &&
+              typeof span.sourceEnd === 'number' &&
+              typeof span.chunkStart === 'number' &&
+              typeof span.chunkEnd === 'number' &&
+              typeof span.chapterTextLength === 'number',
+            ),
+          }
+        : {}),
       durationMs: typeof chunk.durationMs === 'number' ? chunk.durationMs : 0,
       status: chunk.status === 'done' && Boolean(chunk.filePath) ? 'done' : 'pending',
       filePath: typeof chunk.filePath === 'string' ? chunk.filePath : '',
@@ -623,6 +749,8 @@ export async function inspectAudioBookPackage(
     }));
     const manifest: AudioBookManifest = recalculateManifestSummary({
       version: 1,
+      chunkingPlanVersion:
+        typeof parsed.chunkingPlanVersion === 'number' ? parsed.chunkingPlanVersion : 0,
       bookId: parsed.bookId || '',
       bookTitle: parsed.bookTitle || '',
       sourceFilePath: parsed.sourceFilePath || '',
@@ -883,6 +1011,7 @@ export interface RunAudioBookDownloadParams {
     options?: {
       priority?: GeminiRequestPriority;
       bookId?: string;
+      chunkIndex?: number;
       onModelSelected?: (model: string) => void;
     },
   ) => Promise<{ blob: Blob; model: string; cached: boolean }>;
@@ -900,6 +1029,7 @@ export async function runAudioBookDownload(
 
   let manifest = params.existingManifest ? { ...params.existingManifest, chunks: [...params.existingManifest.chunks] } : null;
   let scripts: string[] = [];
+  const activeChunkStartedAt = new Map<number, number>();
   const workersController = new AbortController();
   let hasUnsavedManifestChanges = false;
   let manifestMutationRevision = 0;
@@ -944,6 +1074,7 @@ export async function runAudioBookDownload(
 
     const canReuseExistingBlueprint =
       Boolean(manifest && manifest.chunks.length > 0) &&
+      manifest?.chunkingPlanVersion === 2 &&
       (getAudioBookAvailability(manifest) !== 'none' || Boolean(hasMatchingVoiceConfig));
 
     if (!canReuseExistingBlueprint || !manifest) {
@@ -1009,6 +1140,13 @@ export async function runAudioBookDownload(
       const total = manifest!.totalChunks;
       const completed = manifest!.completedChunks;
       const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+      const currentChunkStartedAt = activeChunkStartedAt.get(currentChunkIndex);
+      const expectedChunkDurationMs =
+        manifest!.avgChunkDurationMs > 0
+          ? manifest!.avgChunkDurationMs
+          : manifest!.voiceConfig.mode === 'dialogue'
+            ? 45_000
+            : 40_000;
       params.onProgress({
         state,
         completedChunks: completed,
@@ -1017,6 +1155,12 @@ export async function runAudioBookDownload(
         avgChunkDurationMs: manifest!.avgChunkDurationMs,
         estimatedRemainingMs: estimateRemainingDownloadMs(manifest!, sessionSampleCount, workerCount),
         currentChunkIndex,
+        currentChunkPercent:
+          state === 'completed'
+            ? 100
+            : currentChunkStartedAt !== undefined
+              ? estimateChunkProgressPercent(Date.now() - currentChunkStartedAt, expectedChunkDurationMs)
+              : 0,
         message,
         manifest: { ...manifest!, chunks: [...manifest!.chunks] },
         currentModel: currentActiveModel,
@@ -1067,13 +1211,13 @@ export async function runAudioBookDownload(
     const configuredKeyCount = typeof localStorage === 'undefined' ? 0 : getEffectiveGeminiKeys().length;
     const requestedConcurrency = params.maxConcurrency !== undefined && Number.isFinite(params.maxConcurrency)
       ? Math.max(1, Math.floor(params.maxConcurrency))
-      : getModelLimits(PRIMARY_TTS_MODEL).maxInFlight;
+      : getModelWorkerCount(PRIMARY_TTS_MODEL, configuredKeyCount);
     const maxAllowedWorkers = Math.max(
       1,
       Math.min(
         requestedConcurrency,
         Math.max(1, configuredKeyCount),
-        getModelLimits(PRIMARY_TTS_MODEL).maxInFlight,
+        getModelWorkerCount(PRIMARY_TTS_MODEL, configuredKeyCount),
       ),
     );
     const workerLimit = Math.min(pendingChunkIndices.length || 1, maxAllowedWorkers);
@@ -1125,6 +1269,7 @@ export async function runAudioBookDownload(
         const chunkText = (scripts[chunkIndex] || '').trim();
         activeChunkIndices.add(chunkIndex);
         const chunkStartedAt = Date.now();
+        activeChunkStartedAt.set(chunkIndex, chunkStartedAt);
         const chapterInfo = entry.chapterTitle ? ` · ${entry.chapterTitle}` : '';
 
         // Dynamically pick up any voice updates saved during this session
@@ -1151,6 +1296,8 @@ export async function runAudioBookDownload(
             manifest!.chunks[chunkIndex] = { ...entry, status: 'done', durationMs: 0 };
             manifest!.completedChunks = manifest!.chunks.filter((c) => c.status === 'done').length;
             scheduleManifestSave();
+            activeChunkIndices.delete(chunkIndex);
+            activeChunkStartedAt.delete(chunkIndex);
             emitSnapshot('downloading', currentChunkIndex(), `Đã lưu đoạn ${manifest!.completedChunks}/${manifest!.totalChunks}`);
             continue;
           }
@@ -1158,6 +1305,7 @@ export async function runAudioBookDownload(
           const synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
             priority: 'background',
             bookId: manifest!.bookId,
+            chunkIndex,
             onModelSelected: (selectedModel) => {
               currentActiveModel = selectedModel;
               emitSnapshot(
@@ -1228,6 +1376,8 @@ export async function runAudioBookDownload(
           sessionSampleCount += 1;
           manifest!.audioFormat = packaged.audioFormat;
 
+          activeChunkIndices.delete(chunkIndex);
+          activeChunkStartedAt.delete(chunkIndex);
           if (!params.signal.aborted) {
             emitSnapshot(
               'downloading',
@@ -1242,6 +1392,17 @@ export async function runAudioBookDownload(
             if (!firstWorkerError) firstWorkerError = error;
             return;
           }
+          if (isCopyrightRecitationError(error)) {
+            firstWorkerError = error;
+            log.tts('audiobook.queue.aborted', {
+              abortReason: 'copyright_blocked',
+              chunkIndex,
+              completedChunks: manifest!.completedChunks,
+              totalChunks: manifest!.totalChunks,
+            });
+            workersController.abort();
+            return;
+          }
           if (!firstWorkerError) {
             firstWorkerError = error;
             workersController.abort();
@@ -1249,11 +1410,26 @@ export async function runAudioBookDownload(
           return;
         } finally {
           activeChunkIndices.delete(chunkIndex);
+          activeChunkStartedAt.delete(chunkIndex);
         }
       }
     };
 
-    await Promise.all(Array.from({ length: workerLimit }, () => downloadWorker()));
+    const progressTimer = setInterval(() => {
+      if (activeChunkIndices.size > 0 && !params.signal.aborted && !workersController.signal.aborted) {
+        emitSnapshot(
+          'downloading',
+          currentChunkIndex(),
+          `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn`,
+          currentActiveModel,
+        );
+      }
+    }, 1_000);
+    try {
+      await Promise.all(Array.from({ length: workerLimit }, () => downloadWorker()));
+    } finally {
+      clearInterval(progressTimer);
+    }
     await manifestSaveQueue.catch(() => undefined);
 
     if (params.signal.aborted || isAbortLikeError(firstWorkerError)) {

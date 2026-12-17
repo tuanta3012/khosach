@@ -1321,6 +1321,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         },
         ignoredPairs,
         compareDuplicateKeepPreference,
+        maintenanceTarget === 'paper'
+          ? ebookBooks
+            .map((ebook) => ebook.pairedBookId)
+            .filter((bookId): bookId is string => Boolean(bookId))
+          : [],
       );
       setDedupScannedCount(books.length);
       if (groups.length > 0) {
@@ -1482,6 +1487,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const idsToDelete = new Set<string>();
       const newIgnoredSignatures: string[] = [];
       let ignoredEbookPairsToAdd: string[] = [];
+      const keptBooksForLearning: BookRecord[][] = [];
+      let paperIgnoredSignaturesToSync: string[] = [];
 
       duplicateGroups.forEach((group) => {
         const keepIds = new Set(selectedKeepIds[group.id] || []);
@@ -1490,16 +1497,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         // Nếu người dùng chọn giữ từ 2 cuốn trở lên trong nhóm này:
         // Đánh dấu các cặp trong nhóm này là KHÔNG TRÙNG LẶP để không bao giờ bị lọc lại
         if (keptBooks.length > 1) {
-          if (maintenanceTarget === 'paper') {
-            getAccessToken().then((token) => {
-              recordKeptDuplicatesAndHotReload(keptBooks, {
-                accessToken: token || undefined,
-                spreadsheetId: spreadsheetInfo?.id || undefined,
-              });
-            }).catch(() => {
-              recordKeptDuplicatesAndHotReload(keptBooks);
-            });
-          }
+          if (maintenanceTarget === 'paper') keptBooksForLearning.push(keptBooks);
 
           for (let i = 0; i < keptBooks.length; i++) {
             for (let j = i + 1; j < keptBooks.length; j++) {
@@ -1526,28 +1524,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (maintenanceTarget === 'ebook') {
           ignoredEbookPairsToAdd = newIgnoredSignatures;
         } else {
-          void (async () => {
+          paperIgnoredSignaturesToSync = scopedNewSignatures;
+        }
+      }
+
+      const syncPaperDedupMetadata = async () => {
+        for (const keptBooks of keptBooksForLearning) {
+          try {
+            const token = await getAccessToken();
+            recordKeptDuplicatesAndHotReload(keptBooks, {
+              accessToken: token || undefined,
+              spreadsheetId: spreadsheetInfo?.id || undefined,
+            });
+          } catch {
+            recordKeptDuplicatesAndHotReload(keptBooks);
+          }
+        }
+        if (paperIgnoredSignaturesToSync.length > 0) {
+          try {
             const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
             if (savedSheetRaw) {
               const sheetInfo = JSON.parse(savedSheetRaw);
               const token = await getAccessToken();
               if (token && sheetInfo?.id) {
-                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, scopedNewSignatures);
+                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, paperIgnoredSignaturesToSync);
               }
             }
-          })().catch((syncError) => {
+          } catch (syncError) {
             log.error('[SettingsModal] Không thể đồng bộ dấu sách không trùng lặp:', syncError);
             showToast(
               `Đã lưu lựa chọn cục bộ nhưng chưa đồng bộ dấu không trùng lặp lên Drive: ${syncError instanceof Error ? syncError.message : String(syncError)}`,
               'warning',
             );
-          });
+          }
         }
-      }
-
-      if (maintenanceTarget === 'paper') {
-        flushSessionContributionsToCloud().catch(() => {});
-      }
+        if (maintenanceTarget === 'paper') {
+          await flushSessionContributionsToCloud().catch(() => {});
+        }
+      };
 
       if (idsToDelete.size === 0) {
         if (maintenanceTarget === 'ebook' && ignoredEbookPairsToAdd.length > 0) {
@@ -1568,16 +1582,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             );
           });
         }
+        await syncPaperDedupMetadata();
         showToast('Đã giữ lại tất cả sách và đánh dấu không phải trùng lặp!', 'success');
         setDuplicateGroups(null);
         return;
       }
 
       const deleteIdsList = Array.from(idsToDelete);
+      setIsSaving(true);
       let deletionResult: {
         deletedIds: string[];
         failures: BookDeleteFailure[];
         syncError?: string;
+        pending?: boolean;
       } = {
         deletedIds: deleteIdsList,
         failures: [] as BookDeleteFailure[],
@@ -1586,10 +1603,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         throw new Error('Không thể xóa EPUB vì thao tác xóa file và bản ghi chưa được kết nối.');
       }
       if (onBatchDeleteBooks) {
-        setBatchDeleteProgress(null);
+        setBatchDeleteProgress({
+          phase: 'deleting',
+          completed: 0,
+          total: deleteIdsList.length,
+        });
         deletionResult = await onBatchDeleteBooks(
           deleteIdsList,
-          undefined,
+          setBatchDeleteProgress,
           {
             ignoredDuplicatePairsToAdd: ignoredEbookPairsToAdd,
             deletePairedRecords: false,
@@ -1603,6 +1624,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           await onBatchUpdateBooks(remainingBooks);
         }
       }
+      await syncPaperDedupMetadata();
 
       if (deletionResult.failures.length > 0 || deletionResult.syncError) {
         setBatchDeleteFailures(deletionResult.failures);
@@ -1612,7 +1634,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         showToast(
           [
-            `Đã xóa ${deletionResult.deletedIds.length} cuốn`,
+            deletionResult.pending
+              ? `Đã gửi lệnh xóa ${deletionResult.deletedIds.length} cuốn`
+              : `Đã xóa ${deletionResult.deletedIds.length} cuốn`,
             deletionResult.failures.length > 0
               ? `${deletionResult.failures.length} cuốn chưa xóa được: ${deletionResult.failures[0].reason}`
               : '',
@@ -1647,10 +1671,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } else {
         setBatchDeleteFailures([]);
         showToast(
-          newIgnoredSignatures.length > 0
+          deletionResult.pending
+            ? `Đã gửi lệnh xóa ${deletionResult.deletedIds.length} cuốn; đang đồng bộ nền.`
+            : newIgnoredSignatures.length > 0
             ? `Đã xóa ${deletionResult.deletedIds.length} cuốn trùng & ghi nhớ các cuốn giữ lại!`
             : `Đã xóa ${deletionResult.deletedIds.length} cuốn trùng!`,
-          'success',
+          deletionResult.pending ? 'info' : 'success',
         );
         setDuplicateGroups(null);
       }
@@ -2453,7 +2479,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                   className="rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition hover:bg-slate-100"
                 >
-                  <span>Tải log</span>
+                  <span>{Capacitor.isNativePlatform() ? 'Chia sẻ log' : 'Tải log'}</span>
                 </button>
                 {onCheckUpdates && (
                   <button

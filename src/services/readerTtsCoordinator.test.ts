@@ -3,22 +3,23 @@ import assert from 'node:assert/strict';
 import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
-  GEMINI_35_MIN_REQUEST_INTERVAL_MS,
   GEMINI_35_RPM_LIMIT,
   GEMINI_35_TPM_LIMIT,
+  DISPATCH_JITTER_MIN_MS,
+  DISPATCH_JITTER_MAX_MS,
   PRIMARY_TTS_MODEL,
   TTS_RPM_LIMIT,
   TTS_RPM_WINDOW_MS,
-  TTS_MIN_REQUEST_INTERVAL_MS,
   TTS_TPM_LIMIT,
   ORDERED_TTS_MODELS,
   formatTtsModelName,
   TtsApiCoordinator,
-  calculateGeminiMinGapMs,
   classifyTtsApiError,
   getModelLimits,
   getNextPacificResetAt,
   getPacificDateKey,
+  getModelWorkerCount,
+  isCopyrightRecitationError,
   type TtsCoordinatorStorage,
 } from './readerTtsCoordinator';
 
@@ -44,6 +45,183 @@ test('does not enforce any local RPD counter across 15+ requests when RPM/TPM ar
     sleep: async (ms) => {
       now += ms;
     },
+  });
+
+  test('scales request workers for N=1, N=3, and N=8 key pools', () => {
+    assert.deepEqual(
+      [1, 3, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
+      [1, 2, 4],
+    );
+    assert.deepEqual(
+      [1, 3, 8].map((count) => getModelWorkerCount(DIALOGUE_MODEL, count)),
+      [1, 3, 5],
+    );
+  });
+
+  test('distributes eight concurrent requests over eight keys and releases every in-flight slot', async () => {
+    let now = Date.parse('2026-12-10T10:00:00Z');
+    const coordinator = new TtsApiCoordinator({
+      storage: new MemoryStorage(),
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+      random: () => 0,
+    });
+    const keys = Array.from({ length: 8 }, (_, index) => `pool-key-${index + 1}`);
+    const startedKeys: string[] = [];
+    const releases: Array<() => void> = [];
+    const requests = keys.map(() => coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 1_000,
+      execute: async (key) => {
+        startedKeys.push(key);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        return key;
+      },
+    }));
+    for (let attempt = 0; attempt < 100 && startedKeys.length < keys.length; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assert.equal(startedKeys.length, keys.length);
+    assert.equal(new Set(startedKeys).size, keys.length);
+    assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 1));
+    releases.forEach((release) => release());
+    await Promise.all(requests);
+    assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 0));
+  });
+
+  test('cools a 503 for 25 seconds but does not penalize copyright or aborted requests', async () => {
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const events: Array<{ name: string; details: Record<string, unknown> }> = [];
+    const coordinator = new TtsApiCoordinator({
+      storage: new MemoryStorage(),
+      now: () => now,
+      onEvent: (name, details) => events.push({ name, details }),
+    });
+    assert.equal(
+      classifyTtsApiError(503, { error: 'Daily request quota temporarily unavailable' }).quotaKind,
+      'TRANSIENT',
+    );
+    coordinator.reportKeyFailure(
+      'key-503',
+      PRIMARY_TTS_MODEL,
+      classifyTtsApiError(503, { error: 'Service unavailable' }),
+      now,
+    );
+    assert.equal(coordinator.getChannelState('key-503', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 25_000);
+
+    const copyrightError = classifyTtsApiError(400, { error: 'Copyrighted content recitation' });
+    assert.equal(isCopyrightRecitationError(copyrightError), true);
+    assert.equal(copyrightError.quotaKind, 'NON_RETRYABLE');
+    coordinator.reportKeyFailure('key-copyright', PRIMARY_TTS_MODEL, copyrightError, now);
+    assert.equal(coordinator.getChannelState('key-copyright', PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
+    const copyrightFailureEvent = events.find((event) =>
+      event.name === 'quota.key.updated-after-failure' &&
+      event.details.quotaKind === 'NON_RETRYABLE',
+    );
+    assert.equal(copyrightFailureEvent?.details.cooldownRemainingMs, 0);
+
+    const malformedPayload = classifyTtsApiError(400, { error: 'Invalid JSON payload' });
+    const recitationBlockReason = classifyTtsApiError(400, { promptFeedback: { blockReason: 'RECITATION' } });
+    const non400CopyrightMention = classifyTtsApiError(503, { error: 'Copyright service unavailable' });
+    const dnsFailure = classifyTtsApiError(0, { error: 'DNS lookup failed' });
+    assert.equal(isCopyrightRecitationError(malformedPayload), false);
+    assert.equal(isCopyrightRecitationError(recitationBlockReason), true);
+    assert.equal(isCopyrightRecitationError(non400CopyrightMention), false);
+    assert.equal(malformedPayload.quotaKind, 'NON_RETRYABLE');
+    assert.equal(recitationBlockReason.quotaKind, 'NON_RETRYABLE');
+    assert.equal(non400CopyrightMention.quotaKind, 'TRANSIENT');
+    assert.equal(dnsFailure.quotaKind, 'TRANSIENT');
+
+    const controller = new AbortController();
+    await assert.rejects(coordinator.executeAcrossModels({
+      keys: ['key-aborted-health'],
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 1_000,
+      signal: controller.signal,
+      execute: async () => {
+        controller.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    }));
+    const abortedState = coordinator.getChannelState('key-aborted-health', PRIMARY_TTS_MODEL, now);
+    assert.equal(abortedState.inFlight, 0);
+    assert.equal(abortedState.cooldownUntil, 0);
+    assert.equal(abortedState.rpdBlockedUntil, 0);
+  });
+
+  test('stops at a copyright rejection without retrying another key or TTS model', async () => {
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const coordinator = new TtsApiCoordinator({
+      storage: new MemoryStorage(),
+      now: () => now,
+    });
+    let attempts = 0;
+    await assert.rejects(coordinator.executeAcrossModels({
+      keys: ['copyright-key', 'unused-key'],
+      models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+      estimatedTokens: 1_000,
+      execute: async () => {
+        attempts += 1;
+        throw classifyTtsApiError(400, { error: 'Copyright recitation blocked' });
+      },
+    }));
+    assert.equal(attempts, 1);
+    const state = coordinator.getChannelState('copyright-key', PRIMARY_TTS_MODEL, now);
+    assert.equal(state.inFlight, 0);
+    assert.equal(state.cooldownUntil, 0);
+    assert.equal(state.rpdBlockedUntil, 0);
+  });
+
+  test('limits temporary 429 cooldowns to the reported retry window or one minute', () => {
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const coordinator = new TtsApiCoordinator({ storage: new MemoryStorage(), now: () => now });
+    coordinator.reportKeyFailure(
+      'key-retry-after',
+      PRIMARY_TTS_MODEL,
+      classifyTtsApiError(429, { error: 'Rate limit exceeded' }, { 'retry-after': '5' }),
+      now,
+    );
+    assert.equal(coordinator.getChannelState('key-retry-after', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 5_000);
+
+    coordinator.reportKeyFailure(
+      'key-default-cooldown',
+      PRIMARY_TTS_MODEL,
+      classifyTtsApiError(429, { error: 'Rate limit exceeded', failureKind: 'RPM' }),
+      now,
+    );
+    assert.equal(coordinator.getChannelState('key-default-cooldown', PRIMARY_TTS_MODEL, now).cooldownUntil, now + 60_000);
+  });
+
+  test('skips all eight RPD-exhausted primary keys and immediately uses fallback', async () => {
+    let now = Date.parse('2026-12-10T10:00:00Z');
+    const coordinator = new TtsApiCoordinator({
+      storage: new MemoryStorage(),
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+    });
+    const keys = Array.from({ length: 8 }, (_, index) => `key-${index + 1}`);
+    for (const key of keys) {
+      coordinator.reportKeyFailure(
+        key,
+        PRIMARY_TTS_MODEL,
+        classifyTtsApiError(429, { error: 'Requests per day quota exceeded', failureKind: 'RPD' }),
+        now,
+      );
+    }
+    const calls: Array<{ key: string; model: string }> = [];
+    const result = await coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+      estimatedTokens: 1_000,
+      execute: async (key, model) => {
+        calls.push({ key, model });
+        return model;
+      },
+    });
+    assert.equal(result.model, FALLBACK_TTS_MODEL);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].model, FALLBACK_TTS_MODEL);
   });
 
   const calls: Array<{ key: string; model: string }> = [];
@@ -125,8 +303,8 @@ test('keeps rate limits independent per key-model lane', () => {
 
   coordinator.reserveRpmTpm('key-shared', PRIMARY_TTS_MODEL, 2_400, now);
   const fallbackState = coordinator.getChannelState('key-shared', FALLBACK_TTS_MODEL, now);
-  assert.equal(fallbackState.events.length, 0);
-  assert.equal(fallbackState.events.reduce((sum, event) => sum + event.tokens, 0), 0);
+  assert.equal(fallbackState.timestamps60s.length, 0);
+  assert.equal(fallbackState.tokens60s.reduce((sum, event) => sum + event.tokens, 0), 0);
   assert.equal(
     coordinator.selectAvailableKey(['key-shared'], FALLBACK_TTS_MODEL, new Set(), 1_000, now + 20_999),
     'key-shared',
@@ -149,13 +327,12 @@ test('keeps rate limits independent per key-model lane', () => {
   );
 });
 
-test('calculates the model-wide dispatch gap from the currently eligible key count', () => {
-  assert.equal(calculateGeminiMinGapMs(DIALOGUE_MODEL, 6), 767);
-  assert.equal(calculateGeminiMinGapMs(PRIMARY_TTS_MODEL, 6), 3_667);
-  assert.equal(calculateGeminiMinGapMs(PRIMARY_TTS_MODEL, 1), 22_000);
+test('bounds global dispatch jitter to 150–350 ms', () => {
+  assert.equal(DISPATCH_JITTER_MIN_MS, 150);
+  assert.equal(DISPATCH_JITTER_MAX_MS, 350);
 });
 
-test('honors RPD retry-after for the exact key-model pair', () => {
+test('blocks RPD only until the next Pacific daily reset for that key-model pair', () => {
   const now = Date.parse('2026-12-10T10:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryStorage(),
@@ -169,7 +346,7 @@ test('honors RPD retry-after for the exact key-model pair', () => {
   coordinator.recordQuotaFailure('key-rpd', PRIMARY_TTS_MODEL, rpdError, now);
   assert.equal(
     coordinator.getChannelState('key-rpd', PRIMARY_TTS_MODEL, now).rpdBlockedUntil,
-    now + 3_600_000,
+    getNextPacificResetAt(now),
   );
   assert.equal(coordinator.isChannelRpdBlocked('key-rpd', FALLBACK_TTS_MODEL, now), false);
 });
@@ -210,8 +387,8 @@ test('caps model-wide in-flight requests and dispatches again when a lane is rel
   await new Promise((resolve) => setTimeout(resolve, 0));
   const fifth = run();
   await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(started.length, 4);
-  assert.equal(maxActive, 4);
+  assert.equal(started.length, 5);
+  assert.equal(maxActive, 5);
 
   releases[0]();
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -221,7 +398,7 @@ test('caps model-wide in-flight requests and dispatches again when a lane is rel
   releases[3]();
   releases[4]();
   await Promise.all([first, second, third, fourth, fifth]);
-  assert.equal(maxActive, 4);
+  assert.equal(maxActive, 5);
 });
 
 test('reports only keys that are ready for a model at dispatch time', () => {
@@ -251,10 +428,10 @@ test('reports only keys that are ready for a model at dispatch time', () => {
   );
   const availability = coordinator.getKeyPoolAvailability(keys, PRIMARY_TTS_MODEL, 1_000, now);
   assert.equal(availability.totalKeys, 3);
-  assert.equal(availability.availableKeysCount, 0);
+  assert.equal(availability.availableKeysCount, 1);
   assert.equal(availability.rpdBlockedKeysCount, 1);
   assert.equal(availability.cooldownKeysCount, 1);
-  assert.equal(availability.rateLimitedKeysCount, 1);
+  assert.equal(availability.rateLimitedKeysCount, 0);
 });
 
 test('caches full model-pool RPD exhaustion and invalidates it when the key pool changes', async () => {
@@ -329,7 +506,8 @@ test('uses the 3.5 Flash Lite RPM/TPM profile independently from TTS models', ()
 
   assert.equal(dialogueLimits.rpmLimit, GEMINI_35_RPM_LIMIT);
   assert.equal(dialogueLimits.tpmLimit, GEMINI_35_TPM_LIMIT);
-  assert.equal(dialogueLimits.minIntervalMs, GEMINI_35_MIN_REQUEST_INTERVAL_MS);
+  assert.equal(dialogueLimits.maxInFlightPerKey, 1);
+  assert.equal(ttsLimits.maxInFlightPerKey, 1);
   assert.equal(ttsLimits.rpmLimit, TTS_RPM_LIMIT);
   assert.equal(ttsLimits.tpmLimit, TTS_TPM_LIMIT);
 });
@@ -459,7 +637,7 @@ test('wakes playback requests before background work waiting on the same lane', 
   assert.deepEqual(order, ['playback', 'background']);
 });
 
-test('keeps an aborted native HTTP lane reserved until the underlying request settles', async () => {
+test('releases the API key slot immediately when an in-flight request is aborted', async () => {
   let now = Date.now();
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryStorage(),
@@ -494,7 +672,7 @@ test('keeps an aborted native HTTP lane reserved until the underlying request se
   controller.abort();
   await assert.rejects(firstRequest, (error: unknown) =>
     error instanceof DOMException && error.name === 'AbortError');
-  now += TTS_MIN_REQUEST_INTERVAL_MS + 1_000;
+  now += 1_000;
 
   const secondRequest = coordinator.executeAcrossModels({
     keys: ['key-aborted-native'],
@@ -506,10 +684,9 @@ test('keeps an aborted native HTTP lane reserved until the underlying request se
       return 'second';
     },
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(secondRequestDidStart, false);
-  releaseNativeRequest();
   await secondRequestStarted;
+  assert.equal(secondRequestDidStart, true);
+  releaseNativeRequest();
   await secondRequest;
 });
 
@@ -637,15 +814,17 @@ test('classifies proxy RPD, Google raw QuotaFailure RPD, TPM, and RPM errors acc
   assert.equal(rpmErr.retryAfterMs, 22_000);
 });
 
-test('aborts RPM cooldown sleep immediately when AbortSignal fires', async () => {
+test('aborts sliding-window wait immediately when AbortSignal fires', async () => {
   let now = Date.parse('2026-12-10T10:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryStorage(),
     now: () => now,
   });
 
-  // Saturate min interval on key-abort so next call enters sleepWithAbort
-  coordinator.reserveRpmTpm('key-abort', PRIMARY_TTS_MODEL, 1_000, now);
+  // Fill the per-key RPM window so the next call waits for its oldest request to expire.
+  for (let request = 0; request < TTS_RPM_LIMIT; request += 1) {
+    coordinator.reserveRpmTpm('key-abort', PRIMARY_TTS_MODEL, 1_000, now);
+  }
   now += 500;
 
   const controller = new AbortController();
@@ -699,7 +878,7 @@ test('distributes sequential 65s-spaced requests evenly across all 6 keys via LR
   assert.deepEqual(selectedKeys, [...keys, ...keys]);
 });
 
-test('fails over immediately on 429 RPD without waiting for dispatch.waiting-for-pace and logs exact activeConcurrency', async () => {
+test('fails over immediately on 429 RPD without a long dispatch gap', async () => {
   let now = Date.parse('2026-12-10T10:00:00Z');
   const events: Array<{ event: string; details: Record<string, unknown> }> = [];
   const coordinator = new TtsApiCoordinator({

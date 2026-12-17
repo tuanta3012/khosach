@@ -18,8 +18,9 @@ import {
   BookOpen,
   FileText,
   FolderOpen,
+  Headphones,
 } from "lucide-react";
-import { BookRecord, EbookRecord, UserRole } from "../types";
+import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
 import { compareBooksByRecent, shuffleBookIds } from "../utils/bookSort";
 import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
@@ -51,7 +52,12 @@ interface BookTableViewProps {
   isScanningEbooks?: boolean;
   onSaveBook?: (book: BookRecord) => Promise<void>;
   onDeleteBook: (id: string) => Promise<void>;
-  onBatchDeleteBooks?: (ids: string[]) => Promise<any>;
+  onBatchDeleteBooks: (ids: string[]) => Promise<{
+    deletedIds: string[];
+    failures: BookDeleteFailure[];
+    syncError?: string;
+    pending?: boolean;
+  }>;
   onBatchUpdateBooks?: (updatedBooksList: BookRecord[], options?: { skipSync?: boolean }) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onOpenAddModal: (target?: 'paper' | 'ebook') => void;
@@ -225,14 +231,30 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     isEbookRecord(book) || ebookBookIdSet.has(book.id) || ebooksByPaperId.has(book.id);
   const hasPaper = (book: BookRecord) =>
     !isEbookRecord(book) || Boolean(book.pairedBookId && paperById.has(book.pairedBookId));
+  const hasAudioBook = (book: BookRecord) =>
+    isEbookRecord(book)
+      ? book.hasAudioBook === true
+      : ebooksByPaperId.get(book.id)?.hasAudioBook === true;
   const getDisplayedBookIndicators = (book: BookRecord) => {
     if (selectedCategory === 'ALL') {
-      return { hasPaper: false, hasEbook: !isEbookRecord(book) && hasEbook(book) };
+      return {
+        hasPaper: false,
+        hasEbook: !isEbookRecord(book) && hasEbook(book),
+        hasAudioBook: hasAudioBook(book),
+      };
     }
     if (isEbookView) {
-      return { hasPaper: isEbookRecord(book) && hasPaper(book), hasEbook: false };
+      return {
+        hasPaper: isEbookRecord(book) && hasPaper(book),
+        hasEbook: false,
+        hasAudioBook: hasAudioBook(book),
+      };
     }
-    return { hasPaper: hasPaper(book), hasEbook: hasEbook(book) };
+    return {
+      hasPaper: hasPaper(book),
+      hasEbook: hasEbook(book),
+      hasAudioBook: hasAudioBook(book),
+    };
   };
 
   // Sắp xếp
@@ -1074,6 +1096,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         category={book.category}
                         hasPaper={indicators.hasPaper}
                         hasEbook={indicators.hasEbook}
+                        hasAudioBook={indicators.hasAudioBook}
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
@@ -1135,6 +1158,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           <BookOpen
                             className="inline-block h-3.5 w-3.5 ml-1 text-amber-700 align-[-2px]"
                             aria-label="Có bản sách giấy"
+                          />
+                        )}
+                        {indicators.hasAudioBook && (
+                          <Headphones
+                            className="inline-block h-3.5 w-3.5 ml-1 text-emerald-700 align-[-2px]"
+                            aria-label="Có audiobook hoàn chỉnh"
                           />
                         )}
                       </h2>
@@ -1404,33 +1433,30 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 disabled={isBatchDeleting}
                 onClick={() => {
                   const ids = Array.from(selectedBookIds);
-                  if (onBatchDeleteBooks) {
-                    setIsBatchDeleteConfirmOpen(false);
-                    setSelectedBookIds(new Set());
-                    setIsMultiSelectMode(false);
-                    void onBatchDeleteBooks(ids)
-                      .then(() => showToast(`Đã xóa thành công ${ids.length} cuốn sách.`, 'success'))
-                      .catch((error) =>
-                        showToast(error instanceof Error ? error.message : 'Lỗi xóa sách.', 'error'),
-                      );
-                    return;
-                  }
                   setIsBatchDeleting(true);
-                  void (async () => {
-                    try {
-                      for (const id of ids) {
-                        await onDeleteBook(id);
-                      }
-                      showToast(`Đã xóa thành công ${ids.length} cuốn sách.`, 'success');
-                      setSelectedBookIds(new Set());
-                      setIsMultiSelectMode(false);
-                    } catch (error) {
-                      showToast(error instanceof Error ? error.message : 'Lỗi xóa sách.', 'error');
-                    } finally {
+                  void onBatchDeleteBooks(ids)
+                    .then((result) => {
+                      const hasFailures = result.failures.length > 0 || Boolean(result.syncError);
+                      const failureReason = result.failures[0]?.reason || result.syncError;
+                      showToast(
+                        result.pending
+                          ? `Đã gửi lệnh xóa ${result.deletedIds.length} cuốn; đang đồng bộ nền${hasFailures && failureReason ? `: ${failureReason}` : '.'}`
+                          : hasFailures
+                          ? `Đã xóa ${result.deletedIds.length} cuốn; một số thao tác chưa hoàn tất${failureReason ? `: ${failureReason}` : '.'}`
+                          : `Đã xóa thành công ${result.deletedIds.length} cuốn sách.`,
+                        hasFailures ? 'warning' : result.pending ? 'info' : 'success',
+                        hasFailures ? 10000 : 5000,
+                      );
+                    })
+                    .catch((error) =>
+                      showToast(error instanceof Error ? error.message : 'Lỗi xóa sách.', 'error'),
+                    )
+                    .finally(() => {
                       setIsBatchDeleting(false);
                       setIsBatchDeleteConfirmOpen(false);
-                    }
-                  })();
+                      setSelectedBookIds(new Set());
+                      setIsMultiSelectMode(false);
+                    });
                 }}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl font-bold text-xs transition cursor-pointer flex items-center gap-1.5 shadow-sm"
               >

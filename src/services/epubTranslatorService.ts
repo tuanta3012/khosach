@@ -10,6 +10,7 @@ import {
   EPUB_TRANSLATION_MODEL,
   executeEpubFlashLiteWithKey,
   getAvailableEpubTranslationKeys,
+  getSafeAiConcurrency,
   TranslationChannelSlot,
 } from './geminiService';
 import {
@@ -249,7 +250,10 @@ export async function runParallelEpubTranslation(
   });
 
   const systemInstruction = buildEpubSystemInstruction(genre, customNotes);
-  const channelSlots: TranslationChannelSlot[] = buildTranslationChannelSlots(availableKeys, 12);
+  const channelSlots: TranslationChannelSlot[] = buildTranslationChannelSlots(
+    availableKeys,
+    getSafeAiConcurrency(availableKeys.length),
+  );
   if (channelSlots.length === 0) {
     return {
       completed: false,
@@ -273,6 +277,7 @@ export async function runParallelEpubTranslation(
   const activeCheckpointWrites = new Set<Promise<void>>();
 
   let activeWorkersCount = channelSlots.length;
+  let nextWorkerKeyIndex = 0;
   let lastFatalOrKeyError = '';
   let contentFilteredSegmentsCount = 0;
   let lastContentFilterReason = '';
@@ -542,6 +547,8 @@ export async function runParallelEpubTranslation(
   const runChannelWorker = async (slot: TranslationChannelSlot) => {
     try {
       while (!effectiveStopSignal.current) {
+        slot.apiKey = availableKeys[nextWorkerKeyIndex % availableKeys.length];
+        nextWorkerKeyIndex += 1;
         if (checkAllDone()) break;
 
         let chunkIdx = pendingQueue.shift();

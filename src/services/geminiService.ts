@@ -43,6 +43,7 @@ import {
 import {
   DIALOGUE_MODEL,
   GEMINI_35_RPM_LIMIT,
+  getModelWorkerCount,
   geminiApiCoordinator,
 } from './readerTtsCoordinator';
 import { checkRealInternetAccess } from './networkService';
@@ -53,6 +54,7 @@ const MODEL_STORAGE_KEY = 'gemini_selected_model_v1';
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 35_000;
 
 geminiApiCoordinator.setNetworkProbe(() => checkRealInternetAccess(4_000, true));
+geminiApiCoordinator.setKeyProvider(getEffectiveGeminiKeys);
 
 export const AVAILABLE_GEMINI_MODELS: GeminiModelInfo[] = [
   { 
@@ -445,9 +447,8 @@ export function isKeyInCooldown(key: string): boolean {
 }
 
 export function getSafeAiConcurrency(keyCount: number, maxCap = 12): number {
-  // Đây là số worker xử lý dữ liệu; giới hạn request thực tế do dispatcher áp dụng riêng.
-  const effective = Math.max(1, keyCount);
-  return Math.max(1, Math.min(effective, maxCap));
+  const effective = Number.isFinite(keyCount) ? Math.max(1, Math.floor(keyCount)) : 1;
+  return Math.max(1, Math.min(getModelWorkerCount(DIALOGUE_MODEL, effective), maxCap));
 }
 
 export function getDynamicApiQuotaMetrics(): KeyQuotaMetrics {
@@ -455,7 +456,7 @@ export function getDynamicApiQuotaMetrics(): KeyQuotaMetrics {
   const keyCount = keys.length;
   const healthyCount = keys.filter(k => !isKeyInCooldown(k)).length;
   const effectiveCount = Math.max(1, healthyCount || keyCount);
-  const concurrency = getSafeAiConcurrency(effectiveCount, 12);
+  const concurrency = getSafeAiConcurrency(keyCount, 12);
 
   return {
     keyCount,

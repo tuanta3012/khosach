@@ -5,11 +5,12 @@ import {
   deduplicateExactBooks,
   getBookPairSignatures,
   isAiNormalizedPair,
+  groupDuplicateBooksAsync,
 } from '../utils/fuzzyMatcher';
-import { groupDuplicateBooksAsync } from '../utils/fuzzyMatcher';
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
   areEbookBookListsEqual,
+  getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
   isEpubMetadataComplete,
   loadCachedEbookLibrary,
@@ -48,7 +49,7 @@ function ebook(overrides: Partial<EbookRecord> = {}): EbookRecord {
   };
 }
 
-test('exact duplicate merging keeps the AI-completed metadata and does not collapse volumes', () => {
+test('exact duplicate merging excludes AI-normalized books and does not collapse volumes', () => {
   const result = deduplicateExactBooks([
     paper({ id: 'paper-raw', title: 'Vang bong mot thoi', author: 'Nguyen Tuan', is_ai_normalized: false }),
     paper({
@@ -62,15 +63,14 @@ test('exact duplicate merging keeps the AI-completed metadata and does not colla
     paper({ id: 'volume-2', title: 'Doraemon Tập 2', author: 'Fujiko F. Fujio' }),
   ]);
 
-  assert.equal(result.books.length, 3);
-  const merged = result.books.find((book) => book.is_ai_normalized && book.summary === 'AI summary');
-  assert.ok(merged);
-  assert.equal(merged.is_ai_normalized, true);
-  assert.deepEqual(merged.ai_normalized_fields, ['title', 'author']);
-  assert.deepEqual(result.removedBooks.map((book) => book.id), ['paper-raw']);
+  assert.equal(result.books.length, 4);
+  assert.ok(result.books.some((book) => book.id === 'paper-raw'));
+  assert.ok(result.books.some((book) => book.id === 'paper-ai'));
+  assert.equal(result.books.find((book) => book.id === 'paper-ai')?.summary, 'AI summary');
+  assert.deepEqual(result.removedBooks, []);
 });
 
-test('not-found metadata does not overwrite real values when merging duplicate books', () => {
+test('AI-normalized duplicate stays isolated from unnormalized metadata', () => {
   const result = deduplicateExactBooks([
     paper({
       id: 'existing-metadata',
@@ -94,11 +94,15 @@ test('not-found metadata does not overwrite real values when merging duplicate b
     }),
   ]);
 
-  assert.equal(result.books.length, 1);
-  assert.equal(result.books[0].category, 'Văn học');
-  assert.equal(result.books[0].publisher, 'NXB Trẻ');
-  assert.equal(result.books[0].summary, 'Tóm tắt có sẵn');
-  assert.equal(result.books[0].cover_url, 'https://example.test/cover.jpg');
+  assert.equal(result.books.length, 2);
+  const existing = result.books.find((book) => book.id === 'existing-metadata');
+  const ai = result.books.find((book) => book.id === 'ai-metadata');
+  assert.equal(existing?.category, 'Văn học');
+  assert.equal(existing?.publisher, 'NXB Trẻ');
+  assert.equal(existing?.summary, 'Tóm tắt có sẵn');
+  assert.equal(existing?.cover_url, 'https://example.test/cover.jpg');
+  assert.equal(ai?.category, 'NONE');
+  assert.equal(ai?.publisher, 'NONE');
 });
 
 test('a unique ebook-paper match reuses AI metadata on both records', () => {
@@ -398,7 +402,7 @@ test('duplicate scan does not group different volumes after EPUB filename normal
   );
 });
 
-test('duplicate groups put an AI-normalized record first for the default keep selection', async () => {
+test('duplicate groups exclude AI-normalized records and still group unnormalized duplicates', async () => {
   const filenameBased = ebook({
     id: 'ebook-filename',
     title: 'Dế mèn phiêu lưu ký',
@@ -413,14 +417,20 @@ test('duplicate groups put an AI-normalized record first for the default keep se
     author: 'Tô Hoài',
     is_ai_normalized: true,
   });
+  const secondRaw = ebook({
+    id: 'ebook-raw-copy',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    filePath: 'De men phieu luu ky copy.epub',
+  });
 
-  const groups = await groupDuplicateBooksAsync([filenameBased, normalized]);
+  const groups = await groupDuplicateBooksAsync([filenameBased, normalized, secondRaw]);
 
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].books[0].id, normalized.id);
+  assert.deepEqual(new Set(groups[0].books.map((book) => book.id)), new Set([filenameBased.id, secondRaw.id]));
 });
 
-test('duplicate groups prioritize a paired AI record over an unpaired record', async () => {
+test('duplicate groups exclude paired records and caller-specified paired paper books', async () => {
   const paired = ebook({
     id: 'ebook-paired',
     title: 'Dế mèn phiêu lưu ký',
@@ -431,25 +441,48 @@ test('duplicate groups prioritize a paired AI record over an unpaired record', a
     id: 'ebook-unpaired',
     title: 'Dế mèn phiêu lưu ký',
     author: 'Tô Hoài',
-    is_ai_normalized: true,
+    filePath: 'De men unpaired.epub',
+  });
+  const unpairedCopy = ebook({
+    id: 'ebook-unpaired-copy',
+    title: 'Dế mèn phiêu lưu ký',
+    author: 'Tô Hoài',
+    filePath: 'De men unpaired copy.epub',
   });
 
   const groups = await groupDuplicateBooksAsync(
-    [unpaired, paired],
+    [unpaired, paired, unpairedCopy],
     undefined,
     undefined,
-    (left, right) => {
-      const leftIsPairedAi = left.id === paired.id;
-      const rightIsPairedAi = right.id === paired.id;
-      if (leftIsPairedAi !== rightIsPairedAi) return leftIsPairedAi ? -1 : 1;
-      return 0;
-    },
+    undefined,
   );
 
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].books[0].id, paired.id);
+  assert.deepEqual(new Set(groups[0].books.map((book) => book.id)), new Set([unpaired.id, unpairedCopy.id]));
   assert.equal(isAiNormalizedPair(paired, paper()), true);
   assert.equal(isAiNormalizedPair(paired, paper({ is_ai_normalized: false })), false);
+
+  const pairedPaper = paper({ id: 'paper-paired', is_ai_normalized: false });
+  const paperCopy = paper({ id: 'paper-copy', is_ai_normalized: false });
+  assert.deepEqual(
+    await groupDuplicateBooksAsync([pairedPaper, paperCopy], undefined, undefined, undefined, [pairedPaper.id]),
+    [],
+  );
+});
+
+test('folder reconciliation detects JSON-deleted files but leaves new and blocked EPUBs alone', () => {
+  const orphanedPaths = getEbookFilesRemovedFromLibrary({
+    books: [ebook({ filePath: 'Kept.epub' })],
+    blockedFiles: ['Blocked.epub'],
+    knownFilePaths: ['Kept.epub', 'Removed-from-json.epub', 'Blocked.epub'],
+  }, [
+    'Library/Kept.epub',
+    'Library/Removed-from-json.epub',
+    'Library/Blocked.epub',
+    'Library/New-book.epub',
+  ], 'Library');
+
+  assert.deepEqual(orphanedPaths, ['Removed-from-json.epub']);
 });
 
 test('metadata writeback requires all six fields, including a cover result', () => {
@@ -511,7 +544,8 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
       is_ai_normalized: true,
       ai_normalized_fields: ['title', 'author', 'summary'],
       lastOpenedAt: 456,
-    })], [], []);
+      hasAudioBook: true,
+    })], [], [], ['Known.epub']);
     const sentinelLibrary = await loadEbookLibrary('');
     assert.equal(sentinelLibrary.books[0].category, 'NONE');
     assert.equal(sentinelLibrary.books[0].publisher, 'NONE');
@@ -519,6 +553,8 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
     assert.equal(sentinelLibrary.books[0].cover_url, 'NONE');
     assert.deepEqual(sentinelLibrary.books[0].ai_normalized_fields, ['title', 'author', 'summary']);
     assert.equal(sentinelLibrary.books[0].lastOpenedAt, 456);
+    assert.equal(sentinelLibrary.books[0].hasAudioBook, true);
+    assert.deepEqual(sentinelLibrary.knownFilePaths, ['Known.epub']);
 
     const firstDuplicate = ebook({ title: 'Repeated title', author: 'Same author' });
     const secondDuplicate = ebook({
@@ -534,6 +570,7 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
     const savedLibrary = await loadEbookLibrary('');
     assert.equal(savedLibrary.books[0].title, 'Updated title');
     assert.deepEqual(savedLibrary.ignoredDuplicatePairs, duplicateSignatures);
+    assert.deepEqual(savedLibrary.knownFilePaths, ['Known.epub']);
     assert.deepEqual(
       await groupDuplicateBooksAsync(
         [firstDuplicate, secondDuplicate],

@@ -15,6 +15,7 @@ import {
   TextChunker,
   chunkEpubChapters,
   chunkReaderText,
+  chunkReaderTextForOnline,
 } from './readerTextChunker';
 import { normalizeHeadingCase } from './textSanitizer';
 
@@ -318,48 +319,41 @@ test('EpubContentExtractor excludes publisher front matter, Vietnamese indexes, 
   assert.equal(mainContent.decision, 'keep');
 });
 
-test('TextChunker enforces word and character limits and strictly flushes at chapter boundaries', async () => {
+test('TextChunker combines EPUB chapters and keeps source spans for each chunk', async () => {
   const epubBuffer = await buildSampleEpubBuffer();
   const extracted = await extractEpubFromBuffer(epubBuffer);
 
-  assert.equal(READER_CHUNK_MAX_LENGTH, 6400);
-  assert.equal(READER_CHUNK_MAX_WORDS, 1200);
+  assert.equal(READER_CHUNK_MAX_LENGTH, 24000);
+  assert.equal(READER_CHUNK_MAX_WORDS, 1300);
   assert.ok(extracted.chapters[0].text.length < READER_CHUNK_MAX_LENGTH, 'Chapter 1 should be short to verify chapter boundary flush');
-  assert.ok(extracted.chapters[1].text.length > READER_CHUNK_MAX_LENGTH, 'Chapter 2 should span multiple chunks');
+  assert.ok(
+    countVietnameseWords(extracted.chapters[1].text) > READER_CHUNK_MAX_WORDS,
+    'Chapter 2 should span multiple chunks',
+  );
 
   const chunks = chunkEpubChapters(extracted.chapters);
-  assert.ok(chunks.length >= 3);
-
-  // Chunk đầu tiên là toàn bộ Chương 1 và kết thúc ở đúng cuối Chương 1 (không gộp Chương 2 vào cùng chunk)
+  assert.ok(chunks.length >= 2);
   assert.equal(chunks[0].chapterIndex, 0);
-  assert.equal(chunks[0].isChapterEnd, true);
-  assert.equal(chunks[0].text.includes('Chương 2'), false);
+  assert.equal(chunks[0].sourceSpans.length, 2, 'The first chunk should cross the chapter boundary');
+  assert.match(chunks[0].text, /Chương 2: Bến sông xưa\./);
+  assert.equal(chunks[0].isChapterEnd, false);
 
-  // Chương 2 bắt đầu ở một chunk mới
-  assert.equal(chunks[1].chapterIndex, 1);
-  assert.equal(chunks[1].chunkIndexInChapter, 0);
-  assert.match(chunks[1].text, /^Chương 2: Bến sông xưa\./);
-
-  // Các chunk non-final trong cùng Chương 2 đều nằm trong [5200..6400] và kết câu trọn vẹn
-  const ch2Chunks = chunks.filter((chunk) => chunk.chapterIndex === 1);
-  assert.ok(ch2Chunks.length >= 2);
-  for (let i = 0; i < ch2Chunks.length - 1; i += 1) {
-    const c = ch2Chunks[i];
+  for (let i = 0; i < chunks.length - 1; i += 1) {
+    const c = chunks[i];
     assert.ok(
       countVietnameseWords(c.text) >= READER_CHUNK_MIN_WORDS &&
         countVietnameseWords(c.text) <= READER_CHUNK_MAX_WORDS &&
         c.text.length <= READER_CHUNK_MAX_LENGTH,
-      `Chapter chunk should stay within ${READER_CHUNK_MIN_WORDS}..${READER_CHUNK_MAX_WORDS} words and at most ${READER_CHUNK_MAX_LENGTH} chars`,
+      `Full chunks should stay within ${READER_CHUNK_MIN_WORDS}..${READER_CHUNK_MAX_WORDS} words`,
     );
     assert.match(c.text, /[.!?\u2026]["”’»\)\]]?$/);
   }
-  assert.equal(ch2Chunks[ch2Chunks.length - 1].isChapterEnd, true);
+  assert.equal(chunks[chunks.length - 1].isChapterEnd, true);
 
-  // Kiểm tra chunkReaderText khi 2 chương nằm liên tiếp trong cùng một chuỗi text
+  // Heading chương không tạo ranh giới chunk mặc định.
   const combined = `${extracted.chapters[0].text}\n\n${extracted.chapters[1].text}`;
   const combinedChunks = TextChunker.chunkReaderText(combined);
-  assert.equal(combinedChunks[0].text.includes('Chương 2'), false, 'chunkReaderText must break strictly before next chapter heading');
-  assert.match(combinedChunks[1].text, /^Chương 2: Bến sông xưa\./);
+  assert.equal(combinedChunks[0].text.includes('Chương 2'), true);
 
   // Bảo toàn cấu trúc hội thoại trong ngoặc kép không bị cắt ngang khi có câu kết hợp lệ gần ranh giới
   const dialogueSentence = '"Chúng ta phải giữ bình tĩnh trong mọi hoàn cảnh." ';
@@ -372,7 +366,7 @@ test('TextChunker enforces word and character limits and strictly flushes at cha
   }
 });
 
-test('TextChunker keeps each request at or below 1200 Vietnamese words', () => {
+test('TextChunker keeps each request at or below 1300 Vietnamese words', () => {
   const text = Array.from({ length: 1600 }, () => 'từ').join(' ');
   const chunks = chunkReaderText(text);
 
@@ -382,17 +376,25 @@ test('TextChunker keeps each request at or below 1200 Vietnamese words', () => {
     chunks.every((chunk) => countVietnameseWords(chunk.text) <= READER_CHUNK_MAX_WORDS),
     `Every chunk must stay at or below ${READER_CHUNK_MAX_WORDS} words`,
   );
+  assert.ok(countVietnameseWords(chunks[0].text) >= READER_CHUNK_MIN_WORDS);
 });
 
-test('TextChunker balances long chapters instead of leaving a short final chunk', () => {
+test('TextChunker caps the final partial chunk and maintains full chunk word bounds', () => {
   const text = Array.from({ length: 2800 }, () => 'từ').join(' ');
   const chunks = chunkEpubChapters([{ text }]);
 
   assert.equal(chunks.length, 3);
-  assert.ok(
-    chunks.every((chunk) => {
-      const words = countVietnameseWords(chunk.text);
-      return words >= READER_CHUNK_MIN_WORDS && words <= READER_CHUNK_MAX_WORDS;
-    }),
-  );
+  assert.ok(chunks.slice(0, -1).every((chunk) => {
+    const words = countVietnameseWords(chunk.text);
+    return words >= READER_CHUNK_MIN_WORDS && words <= READER_CHUNK_MAX_WORDS;
+  }));
+  assert.ok(chunks.every((chunk) => countVietnameseWords(chunk.text) <= READER_CHUNK_MAX_WORDS));
+});
+
+test('online listening limits the first fresh-session chunk to 300 Vietnamese words', () => {
+  const text = Array.from({ length: 500 }, () => 'Một câu ngắn hoàn chỉnh.').join(' ');
+  const chunks = chunkReaderTextForOnline(text);
+  assert.ok(chunks.length >= 2);
+  assert.ok(countVietnameseWords(chunks[0].text) <= 300);
+  assert.ok(countVietnameseWords(chunks[1].text) <= READER_CHUNK_MAX_WORDS);
 });

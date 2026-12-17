@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_TTS_VOICE_PRESET } from '../config/ttsVoicePresets';
+import { DEFAULT_TTS_VOICE_PRESET, TTS_VOICE_PRESETS } from '../config/ttsVoicePresets';
 import {
+  buildReaderDialogueSystemInstruction,
   createReaderTtsAudioCacheKey,
+  READER_AUDIO_CACHE_BITRATE_KBPS,
+  READER_AUDIO_CACHE_CODEC,
+  READER_ONLINE_AUDIO_CACHE_TTL_MS,
   READER_TTS_VOICES,
+  isReaderTtsAudioCacheExpired,
   resolveReaderTtsDialogue,
   type ReaderTtsSettings,
 } from './readerTtsService';
@@ -22,6 +27,38 @@ const settings: ReaderTtsSettings = {
   character2Voice: 'Algieba',
   style: '',
 };
+
+test('dialogue system instruction includes each complete selected voice preset style prompt', () => {
+  for (const preset of TTS_VOICE_PRESETS) {
+    const instruction = buildReaderDialogueSystemInstruction({
+      ...settings,
+      presetId: preset.id,
+      stylePrompt: preset.stylePrompt,
+    });
+    assert.ok(instruction.includes(preset.name));
+    assert.ok(instruction.includes(preset.stylePrompt));
+  }
+
+  const fallbackInstruction = buildReaderDialogueSystemInstruction({
+    ...settings,
+    stylePrompt: '  ',
+  });
+  assert.ok(fallbackInstruction.includes(DEFAULT_TTS_VOICE_PRESET.stylePrompt));
+});
+
+test('online audio cache requests Opus at 24 kbps', () => {
+  assert.equal(READER_AUDIO_CACHE_CODEC, 'opus');
+  assert.equal(READER_AUDIO_CACHE_BITRATE_KBPS, 24);
+});
+
+test('online cache expires after 90 days while voice preview cache does not expire', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(READER_ONLINE_AUDIO_CACHE_TTL_MS, 90 * 24 * 60 * 60 * 1000);
+  assert.equal(isReaderTtsAudioCacheExpired(now - READER_ONLINE_AUDIO_CACHE_TTL_MS + 1, 'online', now), false);
+  assert.equal(isReaderTtsAudioCacheExpired(now - READER_ONLINE_AUDIO_CACHE_TTL_MS, 'online', now), true);
+  assert.equal(isReaderTtsAudioCacheExpired(0, 'voice-preview', now), false);
+  assert.equal(isReaderTtsAudioCacheExpired(Number.NaN, 'voice-preview', now), true);
+});
 
 test('falls back to the narrator as a single speaker when dialogue has fewer than two speakers', () => {
   const resolved = resolveReaderTtsDialogue(
@@ -60,6 +97,7 @@ test('keeps dialogue mode when two or more distinct speakers and voices are pres
 
 test('keeps cache identity distinct when preset, voice, mode, or style changes', async () => {
   const baseKey = await createReaderTtsAudioCacheKey('Xin chào', settings, 'model-a');
+  const previewKey = await createReaderTtsAudioCacheKey('Xin chào', settings, 'model-a', 'voice-preview');
   const changedStyleKey = await createReaderTtsAudioCacheKey(
     'Xin chào',
     { ...settings, stylePrompt: `${settings.stylePrompt} Đọc chậm hơn.` },
@@ -81,7 +119,7 @@ test('keeps cache identity distinct when preset, voice, mode, or style changes',
     'model-a',
   );
 
-  assert.equal(new Set([baseKey, changedStyleKey, changedPresetKey, changedVoiceKey, changedModeKey]).size, 5);
+  assert.equal(new Set([baseKey, previewKey, changedStyleKey, changedPresetKey, changedVoiceKey, changedModeKey]).size, 6);
 });
 
 test('includes the literature preset female and male voice profiles and keeps cache styles distinct', async () => {

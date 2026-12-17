@@ -27,6 +27,7 @@ export interface EbookRecord extends BookRecord {
   lastTtsLocator?: string;
   lastTtsOffset?: number;
   lastReaderUpdatedAt?: number;
+  hasAudioBook?: boolean;
   fileAvailable: boolean;
   fileModifiedAt?: number;
   metadataWritebackStatus?: 'pending' | 'synced' | 'error';
@@ -55,6 +56,7 @@ export interface EbookLibraryFile {
   books: EbookRecord[];
   blockedFiles: string[];
   ignoredDuplicatePairs: string[];
+  knownFilePaths?: string[];
 }
 
 export interface DraftBookItem {

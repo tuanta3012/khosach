@@ -495,6 +495,38 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod
+    public void startAudioBookDownloadNotification(PluginCall call) {
+        requestNotificationPermissionIfNeeded();
+        updateAudioBookDownloadNotification(call);
+    }
+
+    @PluginMethod
+    public void updateAudioBookDownloadNotification(PluginCall call) {
+        String title = call.getString("title", "AudioBook");
+        Integer completed = call.getInt("completedChunks", 0);
+        Integer total = call.getInt("totalChunks", 0);
+        Integer percent = call.getInt("percent", 0);
+        Integer chunkIndex = call.getInt("currentChunkIndex", -1);
+        Integer chunkPercent = call.getInt("currentChunkPercent", 0);
+        AudioBookDownloadService.update(
+            getContext(),
+            title,
+            completed != null ? completed : 0,
+            total != null ? total : 0,
+            percent != null ? percent : 0,
+            chunkIndex != null ? chunkIndex : -1,
+            chunkPercent != null ? chunkPercent : 0
+        );
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopAudioBookDownloadNotification(PluginCall call) {
+        AudioBookDownloadService.stop(getContext());
+        call.resolve();
+    }
+
     @PermissionCallback
     private void notificationsPermsCallback(PluginCall call) {
         if (call != null && getPermissionState("notifications") == PermissionState.GRANTED) {

@@ -9,10 +9,11 @@ import {
   classifyTtsApiError,
   geminiApiCoordinator,
   fingerprintKey,
+  isCopyrightRecitationError,
   type GeminiRequestPriority,
 } from './readerTtsCoordinator';
 import { normalizeForSpeech } from './textSanitizer';
-import { AUDIOBOOK_SPEECH_PROFILE, defaultAudioPackager } from './audioPackager';
+import { defaultAudioPackager } from './audioPackager';
 import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
 import { log } from '../utils/logger';
 import {
@@ -24,7 +25,9 @@ import {
 const SETTINGS_STORAGE_KEY = 'khosach_reader_tts_settings_v1';
 const AUDIO_DB_NAME = 'khosach-reader-audio';
 const AUDIO_STORE_NAME = 'audio';
-const AUDIO_CACHE_TTL_MS = 3650 * 24 * 60 * 60 * 1000; // Permanent cache
+export const READER_ONLINE_AUDIO_CACHE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const READER_AUDIO_CACHE_CODEC = 'opus' as const;
+export const READER_AUDIO_CACHE_BITRATE_KBPS = 24;
 
 const ttsCoordinator = geminiApiCoordinator;
 ttsCoordinator.setEventHandler((event, details) => {
@@ -35,6 +38,16 @@ export { chunkReaderText };
 
 export type ReaderTtsRegion = 'north' | 'south';
 export type ReaderTtsGender = 'male' | 'female';
+export type ReaderAudioCachePurpose = 'online' | 'voice-preview';
+
+export function isReaderTtsAudioCacheExpired(
+  createdAt: number,
+  purpose: ReaderAudioCachePurpose | undefined = 'online',
+  now = Date.now(),
+): boolean {
+  if (!Number.isFinite(createdAt)) return true;
+  return purpose !== 'voice-preview' && createdAt <= now - READER_ONLINE_AUDIO_CACHE_TTL_MS;
+}
 
 export interface ReaderTtsSettings {
   mode: 'single' | 'dialogue';
@@ -63,6 +76,18 @@ export interface ReaderTtsVoice {
   tone: string;
   bestFor: string;
   description: string;
+}
+
+export function buildReaderDialogueSystemInstruction(settings: ReaderTtsSettings): string {
+  const preset = getTtsVoicePreset(settings.presetId);
+  const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
+  return [
+    'Bạn là biên tập viên phân vai cho sách nói tiếng Việt.',
+    `Preset giọng đọc: ${preset.name} (${preset.id}).`,
+    'Tuân thủ đầy đủ định hướng văn phong dưới đây khi xác định người dẫn chuyện, nhân vật và cách xưng hô. Không rút gọn, diễn giải lại hoặc bỏ qua định hướng này:',
+    stylePrompt,
+    'Giữ nguyên tuyệt đối nội dung và thứ tự câu chữ; chỉ gán lời thoại cho Character 1 hoặc Character 2 khi có dấu hiệu lời nói rõ ràng.',
+  ].join('\n\n');
 }
 
 export interface ReaderTtsGenre {
@@ -369,6 +394,7 @@ interface CachedAudio {
   key: string;
   blob: Blob;
   createdAt: number;
+  cachePurpose?: ReaderAudioCachePurpose;
   bookIds?: string[];
   compressionAttempted?: boolean;
   compressionError?: string;
@@ -381,6 +407,7 @@ interface ReaderAudioResult {
 }
 
 let audioDatabasePromise: Promise<IDBDatabase> | null = null;
+let audioStoragePersistencePromise: Promise<void> | null = null;
 
 export function loadReaderTtsSettings(): ReaderTtsSettings {
   try {
@@ -466,9 +493,11 @@ export function splitReaderText(text: string): string[] {
 
 export async function segmentReaderDialogue(
   text: string,
+  settings: ReaderTtsSettings,
   signal?: AbortSignal,
   parentRequestId?: string,
   priority: GeminiRequestPriority = 'playback',
+  chunkIndex?: number,
 ): Promise<ReaderDialogueSegment[]> {
   const keys = getEffectiveGeminiKeys();
   if (!keys.length) {
@@ -477,10 +506,16 @@ export async function segmentReaderDialogue(
   }
   const startedAt = Date.now();
   const requestId = parentRequestId || createRequestId();
+  const systemInstruction = buildReaderDialogueSystemInstruction(settings);
+  const stylePrompt = settings.stylePrompt?.trim()
+    ? settings.stylePrompt
+    : getTtsVoicePreset(settings.presetId).stylePrompt;
   log.tts('dialogue.segment.start', {
     requestId,
     model: DIALOGUE_MODEL,
+    chunkIndex,
     textCharacters: text.length,
+    stylePromptCharacters: stylePrompt.length,
     totalKeys: keys.length,
   });
   const prompt = [
@@ -488,6 +523,7 @@ export async function segmentReaderDialogue(
     'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker (Narrator, Character 1 hoặc Character 2) và text.',
     'Giữ nguyên nội dung, thứ tự và ngôn ngữ. Chỉ gán Character cho câu thoại có dấu hiệu lời nói.',
     'Không thêm lời dẫn, không bỏ sót văn bản.',
+    `Định hướng văn phong đầy đủ của preset:\n${stylePrompt}`,
     text,
   ].join('\n\n');
 
@@ -495,7 +531,7 @@ export async function segmentReaderDialogue(
     const { result } = await ttsCoordinator.executeAcrossModels({
       keys: getEffectiveGeminiKeys,
       models: [DIALOGUE_MODEL],
-      estimatedTokens: estimateTokens(prompt),
+      estimatedTokens: estimateTokens(prompt, systemInstruction),
       signal,
       requestId,
       priority,
@@ -510,6 +546,7 @@ export async function segmentReaderDialogue(
           const response = await postReaderApi('/api/gemini/tts/segment', {
             model,
             prompt,
+            systemInstruction,
             text,
             generationConfig: { responseMimeType: 'application/json' },
           }, key, signal);
@@ -524,8 +561,19 @@ export async function segmentReaderDialogue(
           return segments;
         } catch (error) {
           if (!signal?.aborted) {
+            if (isCopyrightRecitationError(error)) {
+              log.tts('tts.copyright_blocked', {
+                requestId,
+                model: DIALOGUE_MODEL,
+                chunkIndex,
+                keyHash,
+                elapsedMs: Date.now() - startedAt,
+                retryAttempted: false,
+              });
+            }
             log.tts('dialogue.segment.failure', {
               requestId,
+              chunkIndex,
               keyHash,
               attempt,
               status: (error as { status?: number }).status,
@@ -552,6 +600,10 @@ export async function generateReaderTtsAudio(
     priority?: GeminiRequestPriority;
     bookId?: string;
     onModelSelected?: (model: string) => void;
+    awaitCacheWrite?: boolean;
+    requireCacheWrite?: boolean;
+    cachePurpose?: ReaderAudioCachePurpose;
+    chunkIndex?: number;
   } = {},
 ): Promise<ReaderAudioResult> {
   const priority = options.priority || 'playback';
@@ -568,7 +620,7 @@ export async function generateReaderTtsAudio(
   });
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
   const segments = settings.mode === 'dialogue'
-    ? await segmentReaderDialogue(text, signal, requestId, priority)
+    ? await segmentReaderDialogue(text, settings, signal, requestId, priority, options.chunkIndex)
     : [{ speaker: 'Narrator' as const, text }];
   return generateAudioForSegments(
     segments,
@@ -580,6 +632,10 @@ export async function generateReaderTtsAudio(
     priority,
     options.bookId,
     options.onModelSelected,
+    options.awaitCacheWrite,
+    options.requireCacheWrite,
+    options.cachePurpose,
+    options.chunkIndex,
   );
 }
 
@@ -632,6 +688,10 @@ async function generateAudioForSegments(
   priority: GeminiRequestPriority = 'playback',
   bookId?: string,
   onModelSelected?: (model: string) => void,
+  awaitCacheWrite = false,
+  requireCacheWrite = false,
+  cachePurpose: ReaderAudioCachePurpose = 'online',
+  chunkIndex?: number,
 ): Promise<ReaderAudioResult> {
   const resolvedDialogue = resolveReaderTtsDialogue(segments, settings, sourceText);
   segments = resolvedDialogue.segments;
@@ -640,7 +700,7 @@ async function generateAudioForSegments(
   if (!text) throw new Error('Không có nội dung văn bản để đọc.');
   const startedAt = Date.now();
   const models: string[] = [...ORDERED_TTS_MODELS];
-  const cacheKeys = await Promise.all(models.map((model) => createReaderTtsAudioCacheKey(text, settings, model)));
+  const cacheKeys = await Promise.all(models.map((model) => createReaderTtsAudioCacheKey(text, settings, model, cachePurpose)));
   const keys = getEffectiveGeminiKeys();
   if (checkCache) {
     for (let index = 0; index < models.length; index += 1) {
@@ -656,6 +716,7 @@ async function generateAudioForSegments(
         requestId,
         model: models[index],
         cacheKeyPrefix: cacheKeys[index].slice(0, 10),
+        cachePurpose,
         hit: Boolean(cached),
       });
       if (cached) {
@@ -710,6 +771,7 @@ async function generateAudioForSegments(
         log.tts('api.request.start', {
           requestId,
           model: selectedModel,
+          chunkIndex,
           transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
           keyHash,
           totalKeys: poolAvailability.totalKeys,
@@ -719,8 +781,8 @@ async function generateAudioForSegments(
           attempt,
           textCharacters: text.length,
           estimatedTokens,
-          rpmUsed: state.events.length,
-          tpmUsed: state.events.reduce((total, event) => total + event.tokens, 0),
+          rpmUsed: state.timestamps60s.length,
+          tpmUsed: state.tokens60s.reduce((total, event) => total + event.tokens, 0),
           inFlight: state.inFlight,
           lastUsedAt: state.lastUsedAt,
         });
@@ -751,9 +813,20 @@ async function generateAudioForSegments(
             });
             throw error;
           }
+          if (isCopyrightRecitationError(error)) {
+            log.tts('tts.copyright_blocked', {
+              requestId,
+              model: selectedModel,
+              chunkIndex,
+              keyHash,
+              elapsedMs: Date.now() - apiStartedAt,
+              retryAttempted: false,
+            });
+          }
           log.tts('api.request.failure', {
             requestId,
             model: selectedModel,
+            chunkIndex,
             keyHash,
             status: (error as { status?: number }).status,
             retryAfterMs: (error as { retryAfterMs?: number }).retryAfterMs,
@@ -766,22 +839,36 @@ async function generateAudioForSegments(
       },
     });
     if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+    const compressionStartedAt = Date.now();
     const cacheResult = await compressAudioCacheBlob(rawResult.blob, requestId, model, signal);
+    const compressionDurationMs = Date.now() - compressionStartedAt;
     const modelIndex = models.indexOf(model);
     if (modelIndex >= 0) {
-      void writeCachedAudio(cacheKeys[modelIndex], cacheResult.blob, Date.now(), {
+      const cacheWrite = writeCachedAudio(cacheKeys[modelIndex], cacheResult.blob, Date.now(), {
         compressionAttempted: cacheResult.compressionAttempted,
         compressionError: cacheResult.compressionError,
-      }, bookId).then((saved) => {
-        if (!saved) return;
+      }, bookId, cachePurpose).then((saved) => {
+        if (!saved) {
+          if (requireCacheWrite) throw new Error('Không thể lưu cache âm thanh nghe thử.');
+          return false;
+        }
         log.tts('audio.cache.write', {
           requestId,
           model,
           cacheKeyPrefix: cacheKeys[modelIndex].slice(0, 10),
+          cachePurpose,
           audioBytes: cacheResult.blob.size,
           audioMimeType: cacheResult.blob.type,
+          bitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
+          compressionDurationMs,
+          compressionAttempted: cacheResult.compressionAttempted,
           ...(cacheResult.compressionError ? { compressionError: cacheResult.compressionError } : {}),
         });
+        return true;
+      });
+      if (awaitCacheWrite) await cacheWrite;
+      else void cacheWrite.catch((error: unknown) => {
+        log.error('[Reader TTS] Không thể hoàn tất lưu cache audio:', error);
       });
     }
     return { blob: cacheResult.blob, model, cached: false };
@@ -945,7 +1032,13 @@ async function postReaderApi(
         url,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         data: isSegmentPath
-          ? { contents: [{ parts: [{ text: String(body.prompt) }] }], generationConfig: body.generationConfig }
+          ? {
+              systemInstruction: {
+                parts: [{ text: String(body.systemInstruction) }],
+              },
+              contents: [{ parts: [{ text: String(body.prompt) }] }],
+              generationConfig: body.generationConfig,
+            }
           : {
               model: body.model,
               input: [{ type: 'user_input', content: body.content }],
@@ -1043,10 +1136,17 @@ export async function createReaderTtsAudioCacheKey(
   text: string,
   settings: ReaderTtsSettings,
   model: string,
+  cachePurpose: ReaderAudioCachePurpose = 'online',
 ): Promise<string> {
   const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
   const stylePromptHash = await hashText(stylePrompt);
   const source = JSON.stringify({
+    cacheVersion: 4,
+    cachePurpose,
+    cacheCodec: READER_AUDIO_CACHE_CODEC,
+    cacheBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
+    dialogueModel: DIALOGUE_MODEL,
+    dialoguePromptVersion: 2,
     text: text.replace(/\s+/g, ' ').trim(),
     presetId: settings.presetId || DEFAULT_TTS_VOICE_PRESET.id,
     voiceName: settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice,
@@ -1128,7 +1228,7 @@ async function readCachedAudio(
           resolve(null);
           return;
         }
-        if (!Number.isFinite(record.createdAt) || record.createdAt <= Date.now() - AUDIO_CACHE_TTL_MS) {
+        if (isReaderTtsAudioCacheExpired(record.createdAt, record.cachePurpose)) {
           const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
           transaction.objectStore(AUDIO_STORE_NAME).delete(key);
           transaction.oncomplete = () => resolve(null);
@@ -1150,7 +1250,7 @@ async function readCachedAudio(
             const saved = await writeCachedAudio(key, migrated.blob, record.createdAt, {
               compressionAttempted: migrated.compressionAttempted,
               compressionError: migrated.compressionError,
-            }, bookId);
+            }, bookId, record.cachePurpose);
             if (saved && migrated.blob !== record.blob) {
               log.tts('audio.cache.migrated', {
                 requestId,
@@ -1183,8 +1283,10 @@ async function writeCachedAudio(
   createdAt = Date.now(),
   compressionMeta?: { compressionAttempted?: boolean; compressionError?: string },
   bookId?: string,
+  cachePurpose: ReaderAudioCachePurpose = 'online',
 ): Promise<boolean> {
   try {
+    await requestPersistentAudioStorage(key);
     const database = await getAudioDatabase();
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
@@ -1201,6 +1303,7 @@ async function writeCachedAudio(
           key,
           blob,
           createdAt,
+          cachePurpose,
           ...(bookIds.size > 0 ? { bookIds: [...bookIds] } : {}),
           ...(compressionMeta?.compressionAttempted ? { compressionAttempted: true } : {}),
           ...(compressionMeta?.compressionError ? { compressionError: compressionMeta.compressionError } : {}),
@@ -1221,6 +1324,27 @@ async function writeCachedAudio(
     });
     return false;
   }
+}
+
+function requestPersistentAudioStorage(cacheKey: string): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+    return Promise.resolve();
+  }
+  if (!audioStoragePersistencePromise) {
+    audioStoragePersistencePromise = (async () => {
+      try {
+        const alreadyPersistent = await navigator.storage.persisted();
+        if (!alreadyPersistent && !(await navigator.storage.persist())) {
+          log.tts('audio.cache.persistence-not-granted', {
+            cacheKeyPrefix: cacheKey.slice(0, 10),
+          });
+        }
+      } catch (error) {
+        log.warn('[Reader TTS] Không thể yêu cầu lưu cache bền vững:', error);
+      }
+    })();
+  }
+  return audioStoragePersistencePromise;
 }
 
 async function addCachedAudioBookOwner(
@@ -1315,14 +1439,17 @@ function getAudioDatabase(): Promise<IDBDatabase> {
 async function pruneExpiredCachedAudio(database: IDBDatabase): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(AUDIO_STORE_NAME, 'readwrite');
-    const cutoff = Date.now() - AUDIO_CACHE_TTL_MS;
+    const cutoff = Date.now() - READER_ONLINE_AUDIO_CACHE_TTL_MS;
     const request = transaction.objectStore(AUDIO_STORE_NAME)
       .index('createdAt')
-      .openKeyCursor(IDBKeyRange.upperBound(cutoff));
+      .openCursor(IDBKeyRange.upperBound(cutoff));
     request.onsuccess = () => {
       const cursor = request.result;
       if (!cursor) return;
-      transaction.objectStore(AUDIO_STORE_NAME).delete(cursor.primaryKey);
+      const record = cursor.value as CachedAudio;
+      if (isReaderTtsAudioCacheExpired(record.createdAt, record.cachePurpose)) {
+        cursor.delete();
+      }
       cursor.continue();
     };
     request.onerror = () => reject(request.error || new Error('Không quét được cache âm thanh hết hạn.'));
@@ -1347,7 +1474,9 @@ async function compressAudioCacheBlob(
 
   try {
     const packaged = await defaultAudioPackager.packageBlob(blob, {
-      targetBitrateKbps: AUDIOBOOK_SPEECH_PROFILE.bitrateKbps,
+      targetBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
+      targetCodec: READER_AUDIO_CACHE_CODEC,
+      fallbackBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
       signal,
     });
     return {

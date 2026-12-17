@@ -355,67 +355,23 @@ export const downloadLogs = async (appVersion?: string): Promise<ExportLogsResul
   }
 
   try {
-    try {
-      const permStatus = await Filesystem.checkPermissions();
-      if (permStatus.publicStorage !== 'granted') {
-        await Filesystem.requestPermissions().catch(() => {});
-      }
-    } catch {}
-
-    let savedUri = '';
-    let locationLabel = '';
-
-    try {
-      const extRes = await Filesystem.writeFile({
-        path: `Download/${fileName}`,
-        data: logsText,
-        directory: Directory.ExternalStorage,
-        encoding: Encoding.UTF8,
-        recursive: true,
-      });
-      savedUri = extRes.uri;
-      locationLabel = `Download/${fileName}`;
-    } catch {
-      try {
-        const docRes = await Filesystem.writeFile({
-          path: fileName,
-          data: logsText,
-          directory: Directory.Documents,
-          encoding: Encoding.UTF8,
-          recursive: true,
-        });
-        savedUri = docRes.uri;
-        locationLabel = `Documents/${fileName}`;
-      } catch {
-        const cacheRes = await Filesystem.writeFile({
-          path: fileName,
-          data: logsText,
-          directory: Directory.Cache,
-          encoding: Encoding.UTF8,
-          recursive: true,
-        });
-        savedUri = cacheRes.uri;
-        locationLabel = `Cache/${fileName}`;
-      }
-    }
-
-    if (savedUri) {
-      try {
-        await Share.share({
-          title: fileName,
-          text: `Nhật ký ứng dụng Kho Sách (${fileName})`,
-          url: savedUri,
-          dialogTitle: 'Lưu hoặc chia sẻ file log',
-        });
-      } catch {
-        // Người dùng hủy hộp thoại chia sẻ vẫn giữ file đã ghi
-      }
-    }
+    const cacheFile = await Filesystem.writeFile({
+      path: fileName,
+      data: logsText,
+      directory: Directory.Cache,
+      encoding: Encoding.UTF8,
+    });
+    await Share.share({
+      title: fileName,
+      text: `Nhật ký ứng dụng Kho Sách (${fileName})`,
+      files: [cacheFile.uri],
+      dialogTitle: 'Chia sẻ file log',
+    });
 
     return {
       success: true,
       fileName,
-      message: `Đã xuất log: ${locationLabel}`,
+      message: 'Đã mở bảng chia sẻ log.',
     };
   } catch (err) {
     return {
