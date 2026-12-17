@@ -100,14 +100,19 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
     }
   };
 
+  const isNative = Capacitor.isNativePlatform();
   document.addEventListener('visibilitychange', handleVisibilityChange);
-  window.addEventListener('blur', handleBlur);
-  window.addEventListener('focus', handleFocus);
+  if (!isNative) {
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('focus', handleFocus);
+  }
 
   return () => {
     document.removeEventListener('visibilitychange', handleVisibilityChange);
-    window.removeEventListener('blur', handleBlur);
-    window.removeEventListener('focus', handleFocus);
+    if (!isNative) {
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('focus', handleFocus);
+    }
     if (removeCapacitorListener) {
       removeCapacitorListener();
     }

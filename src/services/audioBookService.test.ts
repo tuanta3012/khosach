@@ -1545,6 +1545,94 @@ test('runAudioBookDownload dynamically syncs updated voiceConfig and emits curre
   assert.ok(modelsSeenInSnapshots.includes('gemini-3.8-flash-lite-tts'));
 });
 
+test('runAudioBookDownload lets healthy sibling worker finish on non-copyright error and preserves failedChunkIndex', async () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>([['gemini_api_keys_v1', JSON.stringify(['key-a', 'key-b'])]]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    },
+  });
+  try {
+    const storage = new MemoryAudioBookStorage();
+    const longChapter: ExtractedEpubChapter = {
+      ...makeSampleChapters()[0],
+      text: 'Nội dung kiểm tra lỗi đơn lẻ. '.repeat(1_200),
+    };
+    const blueprint = buildBlueprintFromExtractedChapters({
+      bookId: 'book-isolated-worker-error',
+      bookTitle: 'Giữ luồng khỏe',
+      sourceFilePath: 'isolated.epub',
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      chapters: [
+        longChapter,
+        { ...longChapter, title: 'Chương 2', href: 'ch2.xhtml' },
+      ],
+    });
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+    const networkError = Object.assign(new Error('This model is currently experiencing high demand.'), { status: 503 });
+    let siblingAborted = false;
+    let siblingCompleted = false;
+    const snapshots: AudioBookDownloadProgressSnapshot[] = [];
+
+    let markBothStarted!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      markBothStarted = resolve;
+    });
+    let startedCount = 0;
+
+    await assert.rejects(
+      () => runAudioBookDownload({
+        folderUri: 'tree://root',
+        bookId: blueprint.manifest.bookId,
+        bookTitle: blueprint.manifest.bookTitle,
+        sourceFilePath: blueprint.manifest.sourceFilePath,
+        bookDir: blueprint.manifest.bookDir,
+        voiceConfig: DEFAULT_VOICE_CONFIG,
+        existingManifest: blueprint.manifest,
+        signal: new AbortController().signal,
+        onProgress: (s) => snapshots.push(s),
+        storage,
+        packager: new AudioPackager(null),
+        maxConcurrency: 2,
+        synthesizeChunk: async (_text, _settings, signal, options) => {
+          startedCount += 1;
+          if (startedCount === 2) markBothStarted();
+          if (options?.chunkIndex === 0) {
+            await bothStarted;
+            throw networkError;
+          }
+          signal?.addEventListener('abort', () => {
+            siblingAborted = true;
+          }, { once: true });
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          siblingCompleted = true;
+          return { blob: makeStereoWavBlob(240, 24_000), model: 'gemini-3.8-flash-lite-tts', cached: false };
+        },
+      }),
+      (err: unknown) => err === networkError,
+    );
+
+    assert.equal(siblingAborted, false);
+    assert.equal(siblingCompleted, true);
+    const errorSnapshot = snapshots.find((s) => s.state === 'error');
+    assert.equal(errorSnapshot?.currentChunkIndex, 0);
+    assert.equal(errorSnapshot?.abortReason, 'error');
+    assert.equal(errorSnapshot?.completedChunks, 1);
+  } finally {
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
+});
+
 
 
 

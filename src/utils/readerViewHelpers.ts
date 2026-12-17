@@ -55,6 +55,69 @@ export function isCopyrightFallbackAbort(error: unknown): boolean {
   return error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error);
 }
 
+export function formatAudioBookErrorMessage(error: unknown): string {
+  const apiErr = error && typeof error === 'object'
+    ? (error as {
+        status?: number;
+        quotaKind?: string;
+        failureKind?: string;
+        retryAfterMs?: number;
+      })
+    : undefined;
+  const raw = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : '';
+  const clean = raw.trim();
+  const status = apiErr?.status;
+  const kind = (apiErr?.quotaKind || apiErr?.failureKind || '').toUpperCase();
+
+  if (isCopyrightFallbackAbort(error) || (status === 400 && /copyright|recitation/i.test(clean))) {
+    return 'Nội dung đoạn này bị bộ lọc bản quyền/trích dẫn từ chối (400).';
+  }
+  if (kind === 'RPD' || /hết hạn mức ngày/i.test(clean)) {
+    return /hết hạn mức ngày/i.test(clean)
+      ? clean
+      : 'Toàn bộ API Key đã hết hạn mức ngày (RPD). Vui lòng đợi reset hoặc thêm API Key khác.';
+  }
+  if (kind === 'RPM' || kind === 'TPM' || (status === 429 && !/per.?day|daily|rpd/i.test(clean))) {
+    if (/giới hạn RPM\/TPM|Thử lại sau/i.test(clean)) return clean;
+    const waitSec = apiErr?.retryAfterMs && apiErr.retryAfterMs > 0
+      ? Math.ceil(apiErr.retryAfterMs / 1000)
+      : null;
+    return waitSec
+      ? `API đang chạm giới hạn tốc độ (429). Thử lại sau khoảng ${waitSec} giây.`
+      : 'API đang chạm giới hạn tốc độ (429). Hãy đợi vài giây rồi thử tải tiếp.';
+  }
+  if (
+    kind === 'AUTH' ||
+    status === 401 ||
+    status === 403 ||
+    /api.?key.?not.?valid|invalid api key|expired|permission_denied|unauthenticated/i.test(clean)
+  ) {
+    return 'API Key không hợp lệ hoặc đã hết hạn (401/403). Hãy kiểm tra lại khóa trong Cài đặt.';
+  }
+  if (status === 503 || kind === 'TRANSIENT' || /high demand|unavailable|overloaded|\b503\b/i.test(clean)) {
+    return 'Máy chủ Gemini TTS đang quá tải tạm thời (503). Hãy bấm "Thử tải lại" sau ít giây.';
+  }
+  if (/encoder|mediacodec|opus|muxer|compressed/i.test(clean)) {
+    return 'Lỗi bộ nén âm thanh trên thiết bị khi xử lý đoạn audio.';
+  }
+  if (/timeout|timed out|socket|network|failed to fetch|econn|connection|dns|offline|aborted|cancel/i.test(clean)) {
+    return 'Kết nối mạng bị gián đoạn hoặc quá thời gian chờ. Kiểm tra mạng rồi thử tải tiếp.';
+  }
+  if (status === 400 && clean) {
+    return `Yêu cầu tạo âm thanh không hợp lệ (400): ${clean}`;
+  }
+  if (clean && /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(clean)) {
+    return clean;
+  }
+  return clean
+    ? `Không thể tạo âm thanh cho đoạn hiện tại (${clean}).`
+    : 'Tải AudioBook offline tạm gián đoạn.';
+}
+
 export const CHUNK_NAV_DEBOUNCE_MS = 280;
 
 export interface ChunkNavigationIntent {

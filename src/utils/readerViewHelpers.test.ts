@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
+  formatAudioBookErrorMessage,
   formatAudioTime,
   getNativePlaybackSnapshotOutcome,
   getReaderErrorMessage,
@@ -151,6 +152,37 @@ test('doesLocationsCacheMatchFile validates file size and lastModified fingerpri
   assert.equal(doesLocationsCacheMatchFile(cached, 102400, 0), true);
   assert.equal(doesLocationsCacheMatchFile(cached, 204800, 1700000000000), false);
   assert.equal(doesLocationsCacheMatchFile(cached, 102400, 1700000099999), false);
+});
+
+test('formatAudioBookErrorMessage translates API, network, quota, and codec errors cleanly into Vietnamese', () => {
+  assert.match(
+    formatAudioBookErrorMessage(Object.assign(new Error('This model is currently experiencing high demand.'), { status: 503 })),
+    /quá tải tạm thời \(503\)/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(Object.assign(new Error('Quota exceeded'), { status: 429, quotaKind: 'RPM', retryAfterMs: 18_000 })),
+    /giới hạn tốc độ \(429\).*18 giây/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(Object.assign(new Error('Daily quota exhausted'), { status: 429, quotaKind: 'RPD' })),
+    /hết hạn mức ngày \(RPD\)/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(Object.assign(new Error('API key not valid'), { status: 403 })),
+    /API Key không hợp lệ/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(new Error('Socket is closed due to timeout')),
+    /Kết nối mạng bị gián đoạn/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(new Error('opus-encoder-timeout')),
+    /bộ nén âm thanh/i,
+  );
+  assert.match(
+    formatAudioBookErrorMessage(Object.assign(new Error('RECITATION'), { status: 400 })),
+    /bản quyền\/trích dẫn.*\(400\)/i,
+  );
 });
 
 

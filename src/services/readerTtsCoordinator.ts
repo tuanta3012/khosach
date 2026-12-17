@@ -32,7 +32,7 @@ const LEGACY_QUOTA_STORAGE_KEYS = [
   'khosach_reader_tts_quota_v1',
 ];
 const RPM_WINDOW_MS = 60_000;
-const MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS = 30_000;
+const MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS = 120_000;
 export const GEMINI_SUPPORTED_MODELS = [
   DIALOGUE_MODEL,
   PRIMARY_TTS_MODEL,
@@ -76,6 +76,7 @@ export interface TtsQuotaStore {
   lastDispatchAt?: Record<string, number>;
   dispatchJitterMs?: Record<string, number>;
   modelRpdBlocks?: Record<string, TtsModelRpdBlock>;
+  modelTransientOverloadUntil?: Record<string, number>;
 }
 
 export interface TtsModelRpdBlock {
@@ -157,6 +158,8 @@ export interface ApiKeySlot {
   model: string;
   state: TtsChannelState;
   released: boolean;
+  reservedAt?: number;
+  reservedTokens?: number;
 }
 
 export function getModelWorkerCount(model: string, configuredKeysCount: number): number {
@@ -515,6 +518,17 @@ export class TtsApiCoordinator {
           }
         }
       }
+      const modelTransientOverloadUntil: Record<string, number> = {};
+      const persistedOverloadMap = (parsed as Partial<TtsQuotaStore>).modelTransientOverloadUntil;
+      if (persistedOverloadMap && typeof persistedOverloadMap === 'object') {
+        const currentNow = this.now();
+        for (const [model, until] of Object.entries(persistedOverloadMap)) {
+          if (Number.isFinite(until) && until > currentNow) {
+            modelTransientOverloadUntil[model] = until;
+            this.modelTransientOverloadUntil.set(model, until);
+          }
+        }
+      }
       this.store = {
         channels,
         roundRobinIndex: Number.isInteger(parsed.roundRobinIndex) ? parsed.roundRobinIndex! : 0,
@@ -525,9 +539,16 @@ export class TtsApiCoordinator {
           ? parsed.dispatchJitterMs
           : {},
         modelRpdBlocks,
+        modelTransientOverloadUntil,
       };
     } catch {
-      this.store = { channels: {}, roundRobinIndex: 0, lastDispatchAt: {}, dispatchJitterMs: {} };
+      this.store = {
+        channels: {},
+        roundRobinIndex: 0,
+        lastDispatchAt: {},
+        dispatchJitterMs: {},
+        modelTransientOverloadUntil: {},
+      };
     }
     for (const legacyKey of LEGACY_QUOTA_STORAGE_KEYS) {
       try {
@@ -750,6 +771,51 @@ export class TtsApiCoordinator {
     return true;
   }
 
+  getModelTransientOverloadUntil(model: string, at = this.now()): number {
+    const store = this.getStore();
+    const memUntil = this.modelTransientOverloadUntil.get(model) || 0;
+    const storedUntil = store.modelTransientOverloadUntil?.[model] || 0;
+    const until = Math.max(memUntil, storedUntil);
+    if (until <= at) {
+      if (this.modelTransientOverloadUntil.has(model) || (store.modelTransientOverloadUntil && model in store.modelTransientOverloadUntil)) {
+        this.modelTransientOverloadUntil.delete(model);
+        if (store.modelTransientOverloadUntil) {
+          delete store.modelTransientOverloadUntil[model];
+          this.saveStore();
+        }
+      }
+      return 0;
+    }
+    if (memUntil !== until) {
+      this.modelTransientOverloadUntil.set(model, until);
+    }
+    return until;
+  }
+
+  isModelTransientOverloaded(model: string, at = this.now()): boolean {
+    return this.getModelTransientOverloadUntil(model, at) > at;
+  }
+
+  private setModelTransientOverloadUntil(model: string, until: number): void {
+    this.modelTransientOverloadUntil.set(model, until);
+    const store = this.getStore();
+    store.modelTransientOverloadUntil = store.modelTransientOverloadUntil || {};
+    store.modelTransientOverloadUntil[model] = until;
+    this.saveStore();
+  }
+
+  private clearModelTransientOverload(model: string): void {
+    const hadMem = this.modelTransientOverloadUntil.delete(model);
+    const store = this.getStore();
+    const hadStore = Boolean(store.modelTransientOverloadUntil && model in store.modelTransientOverloadUntil);
+    if (hadStore && store.modelTransientOverloadUntil) {
+      delete store.modelTransientOverloadUntil[model];
+    }
+    if (hadMem || hadStore) {
+      this.saveStore();
+    }
+  }
+
   private updateModelRpdBlock(model: string, keys: string[], at: number, requestId?: string): void {
     const uniqueKeys = [...new Set(keys)];
     if (!uniqueKeys.length) return;
@@ -930,6 +996,7 @@ export class TtsApiCoordinator {
         }
 
         const selected = eligible[0];
+        const reservedTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
         this.reserveRpmTpm(selected.key, model, estimatedTokens, now);
         selected.state.inFlight += 1;
         store.lastDispatchAt = store.lastDispatchAt || {};
@@ -949,13 +1016,21 @@ export class TtsApiCoordinator {
           tpmUsed: selected.state.tokens60s.reduce((sum, item) => sum + item.tokens, 0),
           activeConcurrency: this.getActiveRequestCount(model),
         });
-        return { key: selected.key, model, state: selected.state, released: false };
+        return {
+          key: selected.key,
+          model,
+          state: selected.state,
+          released: false,
+          reservedAt: now,
+          reservedTokens,
+        };
       }
 
       const nonBusy = candidates.filter((key) =>
         this.getChannelState(key, model, now).inFlight < limits.maxInFlightPerKey,
       );
       const earliestUnlockMs = this.getNextUnlockAt(nonBusy, model, estimatedTokens, now);
+      const anyBusy = nonBusy.length < candidates.length;
       const allBusy = nonBusy.length === 0;
       const states = candidates.map((key) => this.getChannelState(key, model, now));
       const reason = allBusy
@@ -974,7 +1049,7 @@ export class TtsApiCoordinator {
         candidateKeysCount: candidates.length,
       });
 
-      if (allBusy) {
+      if (anyBusy) {
         await this.waitForLaneChange(model, signal, priority, earliestUnlockMs === null
           ? undefined
           : Math.max(0, earliestUnlockMs - now));
@@ -984,6 +1059,27 @@ export class TtsApiCoordinator {
         await this.waitForLaneChange(model, signal, priority);
       }
     }
+  }
+
+  private rollbackReservedRpmTpm(slot: ApiKeySlot): void {
+    if (slot.reservedAt === undefined) return;
+    const state = this.getChannelState(slot.key, slot.model, this.now());
+    const tsIdx = state.timestamps60s.lastIndexOf(slot.reservedAt);
+    if (tsIdx >= 0) {
+      state.timestamps60s.splice(tsIdx, 1);
+    }
+    if (slot.reservedTokens !== undefined) {
+      for (let i = state.tokens60s.length - 1; i >= 0; i -= 1) {
+        const entry = state.tokens60s[i];
+        if (entry.ts === slot.reservedAt && entry.tokens === slot.reservedTokens) {
+          state.tokens60s.splice(i, 1);
+          break;
+        }
+      }
+    }
+    slot.reservedAt = undefined;
+    slot.reservedTokens = undefined;
+    this.saveStore();
   }
 
   releaseKeySlot(slot: ApiKeySlot): void {
@@ -999,7 +1095,7 @@ export class TtsApiCoordinator {
     const state = this.getChannelState(key, model, this.now());
     state.consecutiveErrors = 0;
     state.lastFailureKind = undefined;
-    this.modelTransientOverloadUntil.delete(model);
+    this.clearModelTransientOverload(model);
     this.saveStore();
     this.onEvent?.('api.request.success', {
       requestId,
@@ -1205,6 +1301,7 @@ export class TtsApiCoordinator {
     priority?: GeminiRequestPriority;
     taskType?: string;
     excludeKeys?: string[];
+    isFallbackModel?: boolean;
     onKeySelected?: (key: string, model: string) => void;
     execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
   }): Promise<{ result: T; model: string; key: string }> {
@@ -1230,11 +1327,19 @@ export class TtsApiCoordinator {
       const effectiveTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
       const permanentlyExcluded = new Set<string>();
       const roundFailed = new Set<string>();
+      const transientFailuresByKey = new Map<string, number>();
       let attemptCount = 0;
       let modelTransientFailures = 0;
       shouldTryFallback = false;
 
-      if (this.isModelRpdBlocked(model, uniqueKeys)) {
+      const preCheckNow = this.now();
+      const preEligibleKeys = uniqueKeys.filter(
+        (key) => !excludedKeys.has(key) && !this.isChannelRpdBlocked(key, model, preCheckNow),
+      );
+      if (this.isModelRpdBlocked(model, uniqueKeys, preCheckNow) || (preEligibleKeys.length === 0 && modelIndex < models.length - 1)) {
+        if (uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, preCheckNow))) {
+          this.updateModelRpdBlock(model, uniqueKeys, preCheckNow, requestId);
+        }
         const block = this.getStore().modelRpdBlocks?.[model];
         this.onEvent?.('quota.model.rpd-pool-blocked', {
           requestId,
@@ -1249,8 +1354,8 @@ export class TtsApiCoordinator {
         continue;
       }
 
-      const cachedOverloadUntil = this.modelTransientOverloadUntil.get(model) || 0;
-      if (modelIndex < models.length - 1 && cachedOverloadUntil > this.now()) {
+      const cachedOverloadUntil = this.getModelTransientOverloadUntil(model, preCheckNow);
+      if (modelIndex < models.length - 1 && cachedOverloadUntil > preCheckNow) {
         this.onEvent?.('quota.model.transient-overloaded', {
           requestId,
           model,
@@ -1264,11 +1369,12 @@ export class TtsApiCoordinator {
       }
       const initialAvailability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens);
 
-      if (modelIndex > 0) {
+      const treatAsFallback = modelIndex > 0 || Boolean(params.isFallbackModel) || (model === FALLBACK_TTS_MODEL && models.length === 1);
+      if (treatAsFallback) {
         this.onEvent?.('model.fallback.start', {
           requestId,
           model,
-          previousModel: models[modelIndex - 1],
+          previousModel: modelIndex > 0 ? models[modelIndex - 1] : PRIMARY_TTS_MODEL,
           reason: fallbackReason,
           totalKeys: uniqueKeys.length,
           availableKeysCount: initialAvailability.availableKeysCount,
@@ -1370,6 +1476,7 @@ export class TtsApiCoordinator {
           return { result, model, key };
         } catch (error) {
           if (signal?.aborted || isAbortLikeError(error)) {
+            this.rollbackReservedRpmTpm(slot);
             throw error;
           }
           lastError = error;
@@ -1393,7 +1500,7 @@ export class TtsApiCoordinator {
               (modelTransientFailures >= 2 || slot.state.consecutiveErrors >= 2)
             ) {
               const overloadUntil = this.now() + MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS;
-              this.modelTransientOverloadUntil.set(model, overloadUntil);
+              this.setModelTransientOverloadUntil(model, overloadUntil);
               this.onEvent?.('quota.model.transient-overloaded', {
                 requestId,
                 model,
@@ -1410,8 +1517,13 @@ export class TtsApiCoordinator {
           }
           if (failureKind === 'AUTH') {
             permanentlyExcluded.add(key);
-          } else if (failureKind !== 'RPD' && failureKind !== 'RPM' && failureKind !== 'TPM') {
-            roundFailed.add(key);
+          } else if (failureKind === 'TRANSIENT' || failureKind === 'OTHER') {
+            const transientCount = (transientFailuresByKey.get(key) || 0) + 1;
+            transientFailuresByKey.set(key, transientCount);
+            const maxTransientAttemptsOnModel = modelIndex === models.length - 1 ? 2 : 1;
+            if (transientCount >= maxTransientAttemptsOnModel) {
+              roundFailed.add(key);
+            }
           }
           if (
             failureKind === 'TRANSIENT' &&

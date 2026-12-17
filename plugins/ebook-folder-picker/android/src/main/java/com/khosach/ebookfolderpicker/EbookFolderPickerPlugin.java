@@ -76,7 +76,7 @@ public class EbookFolderPickerPlugin extends Plugin {
     private final ExecutorService audioBookIoExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioCompressionExecutor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "khosach-audio-codec");
-        thread.setPriority(Thread.NORM_PRIORITY - 2);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
         return thread;
     });
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
@@ -640,7 +640,7 @@ public class EbookFolderPickerPlugin extends Plugin {
             boolean muxerStarted = false;
             try {
                 try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT + 2);
                 } catch (Exception ignored) {
                     // Bỏ qua nếu thiết bị không cho phép hạ thread priority
                 }
@@ -760,7 +760,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                     encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS);
                     boolean configured = false;
                     try {
-                        format.setInteger(MediaFormat.KEY_COMPLEXITY, 4);
+                        format.setInteger(MediaFormat.KEY_COMPLEXITY, 2);
                         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                         configured = true;
                     } catch (Exception complexityIgnored) {
@@ -875,7 +875,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     while (!outputDone) {
                         ensureAudioCompressionActive(cancellation);
-                        long drainTimeoutUs = !madeProgress ? 5_000L : 0L;
+                        long drainTimeoutUs = !madeProgress ? 1_000L : 0L;
                         int outputIndex = encoder.dequeueOutputBuffer(bufferInfo, drainTimeoutUs);
                         if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                             break;

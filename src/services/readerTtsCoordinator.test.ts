@@ -1042,10 +1042,35 @@ test('falls back early after 2 transient 503 errors across different keys and sk
   assert.deepEqual(trace, [{ key: 'k2', model: FALLBACK_TTS_MODEL }]);
   assert.ok(events.some((entry) => entry.event === 'quota.model.transient-overloaded' && entry.details.cached === true));
 
-  // Once transient overload window (>30s) expires and primary succeeds, overload mark clears
+  // After 65s (e.g. long WAV->OGG cycle), overloaded primary MUST still skip without firing model.primary.start
   trace.length = 0;
-  now += 35_000;
-  const recovered = await coordinator.executeAcrossModels({
+  events.length = 0;
+  now += 65_000;
+  const storageRef = (coordinator as unknown as { storage: MemoryStorage }).storage;
+  const reloadedCoordinator = new TtsApiCoordinator({
+    storage: storageRef,
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    onEvent: (event, details) => events.push({ event, details }),
+  });
+  const stillSkipped = await reloadedCoordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_500,
+    requestId: 'req-503-persisted',
+    execute: async (key, model) => {
+      trace.push({ key, model });
+      return `ok-${model}`;
+    },
+  });
+  assert.equal(stillSkipped.model, FALLBACK_TTS_MODEL);
+  assert.equal(events.some((entry) => entry.event === 'model.primary.start'), false);
+  assert.equal(events.some((entry) => entry.event === 'model.fallback.start' && entry.details.model === FALLBACK_TTS_MODEL), true);
+
+  // Note: stillSkipped called reportKeySuccess on FALLBACK_TTS_MODEL only; primary overload remains until >120s total
+  now += 60_000;
+  trace.length = 0;
+  const recovered = await reloadedCoordinator.executeAcrossModels({
     keys,
     models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
     estimatedTokens: 1_500,
@@ -1117,6 +1142,98 @@ test('does not report RPM/TPM limit message when all keys fail with 503 transien
     },
   );
   assert.equal(coordinator.getPoolExhaustionMessage(['k1', 'k2'], [FALLBACK_TTS_MODEL], now), '');
+});
+
+test('emits model.fallback.start for standalone fallback dispatch and rolls back RPM/TPM on AbortError', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    onEvent: (event, details) => events.push({ event, details }),
+  });
+
+  const abortErr = new DOMException('Aborted in-flight', 'AbortError');
+  await assert.rejects(
+    () => coordinator.executeAcrossModels({
+      keys: ['k-abort'],
+      models: [FALLBACK_TTS_MODEL],
+      estimatedTokens: 1_200,
+      requestId: 'req-fallback-abort',
+      isFallbackModel: true,
+      execute: async () => {
+        throw abortErr;
+      },
+    }),
+    (err: unknown) => err === abortErr,
+  );
+
+  assert.equal(events.some((e) => e.event === 'model.primary.start'), false);
+  assert.equal(events.some((e) => e.event === 'model.fallback.start' && e.details.model === FALLBACK_TTS_MODEL), true);
+  const stateAfterAbort = coordinator.getChannelState('k-abort', FALLBACK_TTS_MODEL, now);
+  assert.equal(stateAfterAbort.timestamps60s.length, 0);
+  assert.equal(stateAfterAbort.tokens60s.length, 0);
+});
+
+test('recovers on final model after transient 503 without emitting no-slot-available', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    onEvent: (event, details) => events.push({ event, details }),
+  });
+
+  let callCount = 0;
+  const result = await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    requestId: 'req-transient-recover',
+    execute: async () => {
+      callCount += 1;
+      if (callCount <= 2) {
+        throw classifyTtsApiError(503, { error: 'high demand', failureKind: 'TRANSIENT' });
+      }
+      return 'recovered-on-retry';
+    },
+  });
+
+  assert.equal(result.result, 'recovered-on-retry');
+  assert.equal(callCount, 3);
+  assert.equal(events.some((e) => e.event === 'quota.no-key-available'), false);
+});
+
+test('wakes acquireKeySlot waiter immediately when anyBusy slot finishes despite another key cooldown', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    random: () => 0,
+  });
+
+  // k1 is cooling down for 45s; k2 is currently busy (inFlight)
+  coordinator.setChannelCooldown('k1', FALLBACK_TTS_MODEL, 45_000, now);
+  const busySlot = await coordinator.acquireKeySlot(FALLBACK_TTS_MODEL, 500, undefined, ['k1', 'k2']);
+  assert.ok(busySlot);
+  assert.equal(busySlot.key, 'k2');
+
+  const startedAt = Date.now();
+  const nextSlotPromise = coordinator.acquireKeySlot(FALLBACK_TTS_MODEL, 500, undefined, ['k1', 'k2']);
+  setTimeout(() => {
+    now += 200;
+    coordinator.releaseKeySlot(busySlot);
+  }, 15);
+
+  const nextSlot = await nextSlotPromise;
+  assert.ok(nextSlot);
+  assert.equal(nextSlot.key, 'k2');
+  assert.ok(Date.now() - startedAt < 500);
+  coordinator.releaseKeySlot(nextSlot);
 });
 
 

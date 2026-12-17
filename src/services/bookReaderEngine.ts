@@ -2505,7 +2505,17 @@ class EpubReaderEngine implements BookReaderEngine {
     doc.addEventListener('keydown', onUserInteract, { once: true, passive: true });
 
     if (typeof ResizeObserver !== 'undefined' && view.element.isConnected) {
-      resizeObserver = new ResizeObserver(() => {
+      let lastWidth = Math.round(view.element.clientWidth);
+      let lastHeight = Math.round(view.element.clientHeight);
+      resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        const nextWidth = Math.round(entry?.contentRect?.width ?? view.element.clientWidth);
+        const nextHeight = Math.round(entry?.contentRect?.height ?? view.element.clientHeight);
+        if (Math.abs(nextWidth - lastWidth) <= 1 && Math.abs(nextHeight - lastHeight) <= 1) {
+          return;
+        }
+        lastWidth = nextWidth;
+        lastHeight = nextHeight;
         scheduleRepin();
       });
       resizeObserver.observe(view.element);

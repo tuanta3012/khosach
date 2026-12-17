@@ -18,11 +18,16 @@ import {
   CopyrightRetryFailedError,
   READER_TTS_STYLE_PRESETS,
   generateReaderTtsAudio,
+  createReaderTtsAudioCacheKey,
+  formatAudioBookChunkCacheKey,
+  type ReaderAudioResult,
   type ReaderTtsSettings,
 } from './readerTtsService';
 import { DEFAULT_TTS_VOICE_PRESET, getTtsVoicePreset } from '../config/ttsVoicePresets';
 import {
+  FALLBACK_TTS_MODEL,
   PRIMARY_TTS_MODEL,
+  geminiApiCoordinator,
   getModelWorkerCount,
   isCopyrightRecitationError,
   isAbortLikeError,
@@ -86,6 +91,8 @@ export interface AudioBookChunkEntry {
   modelUsed?: string;
   legacyFilePath?: string;
   compressionFallbackReason?: string;
+  primaryCacheKey?: string;
+  isCopyrightRewrite?: boolean;
 }
 
 export interface AudioBookChunkSourceSpan {
@@ -1016,7 +1023,7 @@ export interface RunAudioBookDownloadParams {
       chunkIndex?: number;
       onModelSelected?: (model: string) => void;
     },
-  ) => Promise<{ blob: Blob; model: string; cached: boolean }>;
+  ) => Promise<ReaderAudioResult>;
   maxConcurrency?: number;
   startFromChunkIndex?: number;
 }
@@ -1212,22 +1219,30 @@ export async function runAudioBookDownload(
       pendingChunkIndices = [...fromCurrent, ...beforeCurrent];
     }
 
-    const configuredKeyCount = typeof localStorage === 'undefined' ? 0 : getEffectiveGeminiKeys().length;
+    const allConfiguredKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
+    const configuredKeyCount = allConfiguredKeys.length;
+    const usableKeyCount = allConfiguredKeys.filter(
+      (key) =>
+        !geminiApiCoordinator.isChannelRpdBlocked(key, PRIMARY_TTS_MODEL) ||
+        !geminiApiCoordinator.isChannelRpdBlocked(key, FALLBACK_TTS_MODEL),
+    ).length;
+    const effectiveKeyCount = configuredKeyCount > 0 ? Math.max(1, usableKeyCount) : 0;
     const requestedConcurrency = params.maxConcurrency !== undefined && Number.isFinite(params.maxConcurrency)
       ? Math.max(1, Math.floor(params.maxConcurrency))
-      : getModelWorkerCount(PRIMARY_TTS_MODEL, configuredKeyCount);
+      : getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount);
     const maxAllowedWorkers = Math.max(
       1,
       Math.min(
         requestedConcurrency,
-        Math.max(1, configuredKeyCount),
-        getModelWorkerCount(PRIMARY_TTS_MODEL, configuredKeyCount),
+        Math.max(1, effectiveKeyCount),
+        getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount),
       ),
     );
     const workerLimit = Math.min(pendingChunkIndices.length || 1, maxAllowedWorkers);
     workerCount = workerLimit;
     let pendingCursor = 0;
     let firstWorkerError: unknown;
+    let failedChunkIndex: number | null = null;
     const activeChunkIndices = new Set<number>();
     let manifestSaveQueue = Promise.resolve();
     let manifestSaveScheduled = false;
@@ -1345,6 +1360,13 @@ export async function runAudioBookDownload(
             packaged.mimeType,
           );
 
+          const primaryCacheKey = await createReaderTtsAudioCacheKey(
+            chunkText,
+            activeTtsSettings,
+            PRIMARY_TTS_MODEL,
+            'online',
+          );
+
           manifestMutationRevision += 1;
           hasUnsavedManifestChanges = true;
           const nextEntry: AudioBookChunkEntry = {
@@ -1353,6 +1375,8 @@ export async function runAudioBookDownload(
             filePath: fileName,
             durationMs: packaged.durationMs,
             modelUsed: synthResult.model,
+            primaryCacheKey,
+            ...(synthResult.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
             ...(packaged.extension === 'wav' && packaged.fallbackReason
               ? { compressionFallbackReason: packaged.fallbackReason }
               : {}),
@@ -1399,6 +1423,7 @@ export async function runAudioBookDownload(
           if (error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error)) {
             if (!firstWorkerError) {
               firstWorkerError = error;
+              failedChunkIndex = chunkIndex;
             }
             activeChunkIndices.clear();
             activeChunkStartedAt.clear();
@@ -1416,7 +1441,7 @@ export async function runAudioBookDownload(
           }
           if (!firstWorkerError) {
             firstWorkerError = error;
-            workersController.abort();
+            failedChunkIndex = chunkIndex;
           }
           return;
         } finally {
@@ -1468,7 +1493,7 @@ export async function runAudioBookDownload(
       const errMsg = firstWorkerError instanceof Error ? firstWorkerError.message : 'Lỗi tải đoạn audio.';
       emitSnapshot(
         'error',
-        currentChunkIndex(),
+        failedChunkIndex ?? currentChunkIndex(),
         errMsg,
         undefined,
         isCopyrightAbort ? 'copyright_blocked' : 'error',

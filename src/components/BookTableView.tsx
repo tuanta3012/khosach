@@ -661,19 +661,28 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     const viewport = bookScrollViewportRef.current;
     if (!viewport) return;
 
+    let resizeRafId = 0;
     const update = () => updateBookScrollHandle();
+    const scheduleResizeUpdate = () => {
+      if (resizeRafId) return;
+      resizeRafId = window.requestAnimationFrame(() => {
+        resizeRafId = 0;
+        update();
+      });
+    };
     viewport.addEventListener('scroll', update, { passive: true });
-    window.addEventListener('resize', update);
+    window.addEventListener('resize', scheduleResizeUpdate);
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
-      : new ResizeObserver(update);
+      : new ResizeObserver(scheduleResizeUpdate);
     resizeObserver?.observe(viewport);
     if (viewport.firstElementChild) resizeObserver?.observe(viewport.firstElementChild);
     update();
 
     return () => {
+      if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
       viewport.removeEventListener('scroll', update);
-      window.removeEventListener('resize', update);
+      window.removeEventListener('resize', scheduleResizeUpdate);
       resizeObserver?.disconnect();
     };
   }, [filteredData.length, selectedCategory, updateBookScrollHandle, viewMode]);
