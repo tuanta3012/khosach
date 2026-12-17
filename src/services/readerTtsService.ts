@@ -392,7 +392,8 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
 };
 
 export const COPYRIGHT_REWRITE_TEMPERATURE = 0.75;
-export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
+export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.85;
+export const COPYRIGHT_REWRITE_MAX_WORD_RATIO = 1.15;
 
 export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
   'Bạn là biên tập viên chuẩn hóa văn bản tiếng Việt chuyên dụng cho hệ thống đọc thành tiếng (Text-to-Speech).',
@@ -535,7 +536,7 @@ export interface ReaderTtsRuntimeDeps {
 export interface RewriteGuardrailResult {
   valid: boolean;
   text: string;
-  reason?: 'empty_output' | 'excessive_truncation';
+  reason?: 'empty_output' | 'excessive_truncation' | 'excessive_expansion';
   originalWordCount: number;
   rewrittenWordCount: number;
   ratio: number;
@@ -574,12 +575,15 @@ export function validateRewrittenChunkText(
   }
   if (
     originalWordCount > 0 &&
-    rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
+    (rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO ||
+      rewrittenWordCount > originalWordCount * COPYRIGHT_REWRITE_MAX_WORD_RATIO)
   ) {
     return {
       valid: false,
       text: cleaned,
-      reason: 'excessive_truncation',
+      reason: rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
+        ? 'excessive_truncation'
+        : 'excessive_expansion',
       originalWordCount,
       rewrittenWordCount,
       ratio,
@@ -648,23 +652,17 @@ export function validateRewrittenDialogueSegments(
     };
   }
 
-  if (originalWordCount > 0 && rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO) {
+  if (
+    originalWordCount > 0 &&
+    (rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO ||
+      rewrittenWordCount > originalWordCount * COPYRIGHT_REWRITE_MAX_WORD_RATIO)
+  ) {
     return {
       valid: false,
       segments: validSegments,
-      reason: 'excessive_truncation',
-      originalWordCount,
-      rewrittenWordCount,
-      ratio,
-      voiceCounts,
-    };
-  }
-
-  if (originalWordCount > 0 && rewrittenWordCount > originalWordCount * 1.4) {
-    return {
-      valid: false,
-      segments: validSegments,
-      reason: 'excessive_expansion',
+      reason: rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
+        ? 'excessive_truncation'
+        : 'excessive_expansion',
       originalWordCount,
       rewrittenWordCount,
       ratio,
@@ -1648,35 +1646,11 @@ async function generateAudioForSegments(
         throw initialError;
       }
 
-      let liteBlockedError: unknown = initialError;
-      let resolvedAfterCopyright: { blob: Blob; status: number; model: string } | null = null;
+      recoveredFromPrimaryCopyright = lastAttemptedModel === PRIMARY_TTS_MODEL;
+      let resolvedAfterCopyright: { blob: Blob; status: number; model: string };
 
-      // Bước B1: Nếu lần đầu gọi PRIMARY_TTS_MODEL (3.8-flash-tts) bị 400 copyright/recitation -> thử 1 lần với FALLBACK_TTS_MODEL (3.8-flash-lite-tts)
-      if (lastAttemptedModel === PRIMARY_TTS_MODEL) {
-        recoveredFromPrimaryCopyright = true;
-        try {
-          resolvedAfterCopyright = await dispatchSynthesis(
-            segments,
-            settings,
-            [FALLBACK_TTS_MODEL],
-            text,
-            true,
-          );
-        } catch (fallbackError) {
-          if (signal?.aborted || !isCopyrightRecitationError(fallbackError)) {
-            throw fallbackError;
-          }
-          liteBlockedError = fallbackError;
-        }
-      } else {
-        recoveredFromPrimaryCopyright = false;
-      }
-
-      // Bước B2: Nếu vẫn dính 400 copyright/recitation (hoặc lần đầu đã là 3.8-flash-lite-tts) -> gọi 3.5-flash-lite biên tập lại rồi tổng hợp bằng 3.8-flash-lite-tts
-      if (!resolvedAfterCopyright) {
-        if (!isCopyrightRecitationError(liteBlockedError)) {
-          throw liteBlockedError;
-        }
+      // Copyright/recitation: chuyển thẳng sang 3.5-flash-lite viết lại; không thử TTS lite trước rewrite.
+      if (isCopyrightRecitationError(initialError)) {
         isCopyrightRewrite = true;
         let rewrittenSegments: ReaderDialogueSegment[];
         let rewrittenSettings: ReaderTtsSettings;
@@ -1737,6 +1711,8 @@ async function generateAudioForSegments(
           }
           throw postRewriteError;
         }
+      } else {
+        throw initialError;
       }
 
       synthOutput = resolvedAfterCopyright;

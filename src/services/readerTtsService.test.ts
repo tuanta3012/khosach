@@ -210,26 +210,27 @@ function makeSourceVietnameseChunk(wordCount = 30): string {
   return `${words.join(' ')}.`;
 }
 
-test('validateRewrittenChunkText strips triple quotes and enforces 65% word count guardrail', () => {
+test('validateRewrittenChunkText strips triple quotes and enforces ±15% word count guardrail', () => {
   const source = makeSourceVietnameseChunk(20);
-  const validWithQuotes = `"""\n${makeSourceVietnameseChunk(15)}\n"""`;
+  const validWithQuotes = `"""\n${makeSourceVietnameseChunk(18)}\n"""`;
   const validResult = validateRewrittenChunkText(source, validWithQuotes);
   assert.equal(validResult.valid, true);
   assert.equal(validResult.text.includes('"""'), false);
-  assert.equal(validResult.rewrittenWordCount, 15);
+  assert.equal(validResult.rewrittenWordCount, 18);
 
-  const tooShort = makeSourceVietnameseChunk(10); // 50% < 65%
+  const tooShort = makeSourceVietnameseChunk(16);
   const shortResult = validateRewrittenChunkText(source, tooShort);
   assert.equal(shortResult.valid, false);
   assert.equal(shortResult.reason, 'excessive_truncation');
-  assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.65);
+  assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.85);
+  assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(24)).reason, 'excessive_expansion');
 
   const emptyResult = validateRewrittenChunkText(source, '"""   """');
   assert.equal(emptyResult.valid, false);
   assert.equal(emptyResult.reason, 'empty_output');
 });
 
-test('Step B1: 3.8-flash-tts 400 copyright switches to 3.8-flash-lite-tts, compresses to Opus 24kbps, and caches primary alias', async () => {
+test('Step B1: 3.8-flash-tts 400 copyright rewrites via 3.5 immediately, then synthesizes lite TTS', async () => {
   let now = Date.parse('2026-12-10T10:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryCoordinatorStorage(),
@@ -242,7 +243,8 @@ test('Step B1: 3.8-flash-tts 400 copyright switches to 3.8-flash-lite-tts, compr
 
   const opusBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/ogg; codecs=opus' });
   const rawWav = new Blob([new Uint8Array([9, 8, 7])], { type: 'audio/wav' });
-  const sourceText = 'Đoạn văn bản gốc cần đọc thành tiếng thử nghiệm bước B1.';
+  const sourceText = makeSourceVietnameseChunk(12);
+  const rewrittenText = makeSourceVietnameseChunk(12);
 
   const first = await generateReaderTtsAudio(sourceText, singleSettings, undefined, {
     awaitCacheWrite: true,
@@ -261,7 +263,14 @@ test('Step B1: 3.8-flash-tts 400 copyright switches to 3.8-flash-lite-tts, compr
       },
       postApi: async (path, body, apiKey) => {
         apiCalls.push({ path, model: String(body.model), key: apiKey });
-        if (body.model === PRIMARY_TTS_MODEL) {
+        if (path === '/api/gemini/tts' && body.model === PRIMARY_TTS_MODEL) {
+          throw classifyTtsApiError(400, { error: 'Copyright material recitation', copyrightRecitation: true });
+        }
+        if (path === '/api/gemini/generate') {
+          return { ok: true, status: 200, data: { text: rewrittenText } };
+        }
+        const contentArr = body.content as Array<{ text?: string }>;
+        if (contentArr?.[0]?.text !== rewrittenText || body.model !== FALLBACK_TTS_MODEL) {
           throw classifyTtsApiError(400, { error: 'Copyright material recitation', copyrightRecitation: true });
         }
         return {
@@ -279,7 +288,7 @@ test('Step B1: 3.8-flash-tts 400 copyright switches to 3.8-flash-lite-tts, compr
   assert.equal(compressInvoked, 1);
   assert.deepEqual(
     apiCalls.map((call) => call.model),
-    [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    [PRIMARY_TTS_MODEL, DIALOGUE_MODEL, FALLBACK_TTS_MODEL],
   );
   // Zero penalty on key after 400 copyright
   assert.equal(coordinator.getChannelState(apiCalls[0].key, PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
@@ -300,7 +309,7 @@ test('Step B1: 3.8-flash-tts 400 copyright switches to 3.8-flash-lite-tts, compr
   assert.equal(replay.blob.type, 'audio/ogg; codecs=opus');
 });
 
-test('Step B2: when 3.8-flash-tts and 3.8-flash-lite-tts hit 400 copyright, rewrites via 3.5-flash-lite (temp 0.75) then synthesizes Opus 24kbps', async () => {
+test('Step B2: 400 copyright rewrites via 3.5-flash-lite (temp 0.75), then synthesizes once via lite TTS', async () => {
   let now = Date.parse('2026-12-10T10:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryCoordinatorStorage(),
@@ -354,12 +363,11 @@ test('Step B2: when 3.8-flash-tts and 3.8-flash-lite-tts hit 400 copyright, rewr
     apiTrace.map((entry) => ({ path: entry.path, model: entry.model })),
     [
       { path: '/api/gemini/tts', model: PRIMARY_TTS_MODEL },
-      { path: '/api/gemini/tts', model: FALLBACK_TTS_MODEL },
       { path: '/api/gemini/generate', model: DIALOGUE_MODEL },
       { path: '/api/gemini/tts', model: FALLBACK_TTS_MODEL },
     ],
   );
-  const rewriteCall = apiTrace[2].body as {
+  const rewriteCall = apiTrace[1].body as {
     contents: string;
     config: { systemInstruction: string; temperature: number };
   };
@@ -498,7 +506,6 @@ test('Step C aborts immediately with zero extra retries on rewrite block, guardr
     );
     assert.deepEqual(trace, [
       `/api/gemini/tts:${PRIMARY_TTS_MODEL}`,
-      `/api/gemini/tts:${FALLBACK_TTS_MODEL}`,
       `/api/gemini/generate:${DIALOGUE_MODEL}`,
       `/api/gemini/tts:${FALLBACK_TTS_MODEL}`,
     ]);
