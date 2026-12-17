@@ -65,6 +65,7 @@ export interface TtsChannelState {
   cooldownUntil: number;
   rpdBlockedDate: string;
   rpdBlockedUntil: number;
+  consecutiveErrors: number;
 }
 
 export interface TtsQuotaStore {
@@ -493,6 +494,7 @@ export class TtsApiCoordinator {
             cooldownUntil: Number.isFinite(legacy.cooldownUntil) ? legacy.cooldownUntil : 0,
             rpdBlockedDate: typeof legacy.rpdBlockedDate === 'string' ? legacy.rpdBlockedDate : '',
             rpdBlockedUntil: Number.isFinite(legacy.rpdBlockedUntil) ? legacy.rpdBlockedUntil : 0,
+            consecutiveErrors: Number.isFinite(legacy.consecutiveErrors) ? legacy.consecutiveErrors : 0,
           };
         }
       }
@@ -597,6 +599,7 @@ export class TtsApiCoordinator {
         cooldownUntil: 0,
         rpdBlockedDate: '',
         rpdBlockedUntil: 0,
+        consecutiveErrors: 0,
       };
       store.channels[channelKey] = state;
       changed = true;
@@ -894,10 +897,11 @@ export class TtsApiCoordinator {
         )
         .sort((left, right) =>
           left.state.inFlight - right.state.inFlight ||
+          (left.state.consecutiveErrors || 0) - (right.state.consecutiveErrors || 0) ||
+          left.state.lastUsedAt - right.state.lastUsedAt ||
           left.state.timestamps60s.length - right.state.timestamps60s.length ||
           left.state.tokens60s.reduce((sum, item) => sum + item.tokens, 0) -
-            right.state.tokens60s.reduce((sum, item) => sum + item.tokens, 0) ||
-          left.state.lastUsedAt - right.state.lastUsedAt,
+            right.state.tokens60s.reduce((sum, item) => sum + item.tokens, 0),
         );
 
       if (eligible.length > 0) {
@@ -988,6 +992,9 @@ export class TtsApiCoordinator {
   }
 
   reportKeySuccess(key: string, model: string, requestId?: string): void {
+    const state = this.getChannelState(key, model, this.now());
+    state.consecutiveErrors = 0;
+    this.saveStore();
     this.onEvent?.('api.request.success', {
       requestId,
       model,
@@ -1017,9 +1024,10 @@ export class TtsApiCoordinator {
     const effectiveTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
     let bestKey: string | null = null;
     let bestInFlight = Number.POSITIVE_INFINITY;
+    let bestConsecutiveErrors = Number.POSITIVE_INFINITY;
+    let bestLastUsedAt = Number.POSITIVE_INFINITY;
     let bestRpmUsed = Number.POSITIVE_INFINITY;
     let bestTpmUsed = Number.POSITIVE_INFINITY;
-    let bestLastUsedAt = Number.POSITIVE_INFINITY;
     for (const key of keys) {
       if (excluded.has(key)) continue;
       if (this.isChannelRpdBlocked(key, model, at)) continue;
@@ -1028,19 +1036,21 @@ export class TtsApiCoordinator {
       if (state.inFlight >= limits.maxInFlightPerKey) continue;
       if (this.getChannelReadyAt(key, model, effectiveTokens, at) > at) continue;
 
+      const consecutiveErrors = state.consecutiveErrors || 0;
       const rpmUsed = state.timestamps60s.length;
       const tpmUsed = state.tokens60s.reduce((sum, event) => sum + event.tokens, 0);
       const candidateLastUsedAt = state.lastUsedAt || 0;
       const betterCandidate = state.inFlight < bestInFlight ||
-        (state.inFlight === bestInFlight && rpmUsed < bestRpmUsed) ||
-        (state.inFlight === bestInFlight && rpmUsed === bestRpmUsed && tpmUsed < bestTpmUsed) ||
-        (state.inFlight === bestInFlight && rpmUsed === bestRpmUsed &&
-          tpmUsed === bestTpmUsed && candidateLastUsedAt < bestLastUsedAt);
+        (state.inFlight === bestInFlight && consecutiveErrors < bestConsecutiveErrors) ||
+        (state.inFlight === bestInFlight && consecutiveErrors === bestConsecutiveErrors && candidateLastUsedAt < bestLastUsedAt) ||
+        (state.inFlight === bestInFlight && consecutiveErrors === bestConsecutiveErrors && candidateLastUsedAt === bestLastUsedAt && rpmUsed < bestRpmUsed) ||
+        (state.inFlight === bestInFlight && consecutiveErrors === bestConsecutiveErrors && candidateLastUsedAt === bestLastUsedAt && rpmUsed === bestRpmUsed && tpmUsed < bestTpmUsed);
       if (betterCandidate) {
         bestInFlight = state.inFlight;
+        bestConsecutiveErrors = consecutiveErrors;
+        bestLastUsedAt = candidateLastUsedAt;
         bestRpmUsed = rpmUsed;
         bestTpmUsed = tpmUsed;
-        bestLastUsedAt = candidateLastUsedAt;
         bestKey = key;
       }
     }
@@ -1070,6 +1080,8 @@ export class TtsApiCoordinator {
     const apiError = error as TtsClassifiedApiError;
     const kind = classifyUnknownTtsError(error);
 
+    state.consecutiveErrors = (state.consecutiveErrors || 0) + 1;
+
     if (kind === 'RPD') {
       state.rpdBlockedDate = getPacificDateKey(at);
       state.rpdBlockedUntil = getNextPacificResetAt(at);
@@ -1087,10 +1099,10 @@ export class TtsApiCoordinator {
         ? Math.min(60_000, apiError.retryAfterMs)
         : 60_000;
       state.cooldownUntil = Math.max(state.cooldownUntil, at + cooldown);
-    } else if (kind === 'TRANSIENT' && apiError.status === 503) {
-      state.cooldownUntil = Math.max(state.cooldownUntil, at + 25_000);
     } else if (kind === 'TRANSIENT' || kind === 'OTHER') {
-      state.cooldownUntil = Math.max(state.cooldownUntil, at + 10_000);
+      // Short jittered cooldown (3s - 8s) for 503 / network transient errors to avoid pool deadlock
+      const shortCooldown = 3000 + Math.floor(this.random() * 5000);
+      state.cooldownUntil = Math.max(state.cooldownUntil, at + shortCooldown);
     }
     this.saveStore();
     this.onEvent?.('quota.key.updated-after-failure', {
@@ -1098,6 +1110,7 @@ export class TtsApiCoordinator {
       model,
       keyHash: fingerprintKey(key),
       quotaKind: kind,
+      consecutiveErrors: state.consecutiveErrors,
       rpdBlockedDate: state.rpdBlockedDate || null,
       rpdBlockedUntil: state.rpdBlockedUntil || null,
       cooldownUntil: state.cooldownUntil || null,
@@ -1173,11 +1186,12 @@ export class TtsApiCoordinator {
     signal?: AbortSignal;
     requestId?: string;
     priority?: GeminiRequestPriority;
+    taskType?: string;
     excludeKeys?: string[];
     onKeySelected?: (key: string, model: string) => void;
     execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
   }): Promise<{ result: T; model: string; key: string }> {
-    const { keys, models, estimatedTokens, signal, requestId, execute } = params;
+    const { keys, models, estimatedTokens, signal, requestId, execute, taskType = 'default' } = params;
     const resolveKeys = () => [...new Set(typeof params.keys === 'function' ? params.keys() : params.keys)];
     let uniqueKeys = resolveKeys();
     const priority = params.priority || 'normal';
@@ -1311,6 +1325,10 @@ export class TtsApiCoordinator {
             throw error;
           }
           if (failureKind === 'MODEL_NOT_FOUND') {
+            shouldTryFallback = true;
+            break;
+          }
+          if (failureKind === 'TRANSIENT' && slot.state.consecutiveErrors >= 2) {
             shouldTryFallback = true;
             break;
           }
