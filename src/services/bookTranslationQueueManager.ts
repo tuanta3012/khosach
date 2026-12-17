@@ -48,6 +48,10 @@ import {
   refreshBackgroundKeepAlive,
   releaseBackgroundKeepAlive,
 } from '../utils/wakeLockService';
+import {
+  detectTranslationFileFormat,
+} from '../utils/translationWorkingFile';
+import { createSafeTranslationWorkingFileWithAi } from '../utils/translationWorkingFileAi';
 
 export interface QueueNotice {
   id: number;
@@ -387,9 +391,9 @@ export async function addFilesToQueue(
   try {
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i];
-      const lowerName = file.name.toLowerCase();
-      const isEpub = lowerName.endsWith('.epub');
-      const isPdf = lowerName.endsWith('.pdf');
+      const detectedFormat = await detectTranslationFileFormat(file);
+      const isEpub = detectedFormat === 'epub';
+      const isPdf = detectedFormat === 'pdf';
 
       if (!isEpub && !isPdf) {
         skippedCount += 1;
@@ -399,6 +403,8 @@ export async function addFilesToQueue(
         }
         continue;
       }
+
+      const workingFile = await createSafeTranslationWorkingFileWithAi(file, detectedFormat);
 
       const prefix = files.length > 1 ? `(${i + 1}/${files.length}) ` : '';
       setState({
@@ -444,8 +450,8 @@ export async function addFilesToQueue(
             continue;
           }
 
-          const buffer = await file.arrayBuffer();
-          const parsedPdf = await parseDigitalPdfFile(buffer, file.name, (cur, total) => {
+          const buffer = await workingFile.file.arrayBuffer();
+          const parsedPdf = await parseDigitalPdfFile(buffer, workingFile.workingName, (cur, total) => {
             setState({
               parseStatusText: `${prefix}Tách PDF: ${cur}/${total} trang`,
             });
@@ -531,7 +537,7 @@ export async function addFilesToQueue(
             continue;
           }
 
-          const buffer = await file.arrayBuffer();
+          const buffer = await workingFile.file.arrayBuffer();
           const parsedData = await parseEpubFile(buffer);
           if (parsedData.segments.length === 0 || parsedData.chunks.length === 0) {
             skippedCount += 1;

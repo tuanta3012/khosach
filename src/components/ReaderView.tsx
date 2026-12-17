@@ -1580,9 +1580,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        let nativeStatePollTimer: number | null = null;
         const finishResolve = () => {
           if (settled) return;
           settled = true;
+          if (nativeStatePollTimer !== null) window.clearInterval(nativeStatePollTimer);
           signal.removeEventListener('abort', handleAbort);
           cleanupListeners();
           resolve();
@@ -1590,6 +1592,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const finishReject = (error: unknown) => {
           if (settled) return;
           settled = true;
+          if (nativeStatePollTimer !== null) window.clearInterval(nativeStatePollTimer);
           signal.removeEventListener('abort', handleAbort);
           cleanupListeners();
           reject(error);
@@ -1605,6 +1608,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           sawPlaying: false,
           resolveEnded: finishResolve,
         };
+
+        nativeStatePollTimer = window.setInterval(() => {
+          if (settled) return;
+          void BackgroundReaderAudio.getPlaybackState()
+            .then((liveState) => {
+              if (settled || signal.aborted || !liveState) return;
+              if (!liveState.playbackId) {
+                if (getNativePlaybackSnapshotOutcome(liveState.state) === 'ended') {
+                  finishResolve();
+                }
+                return;
+              }
+              if (liveState.playbackId !== activePlaybackId) {
+                log.tts('audio.native-state.playback-id-changed', {
+                  format,
+                  expectedPlaybackId: activePlaybackId,
+                  livePlaybackId: liveState.playbackId,
+                });
+                finishResolve();
+                return;
+              }
+              if (getNativePlaybackSnapshotOutcome(liveState.state) === 'ended') {
+                finishResolve();
+              }
+            })
+            .catch(() => undefined);
+        }, 500);
 
         void (async () => {
           try {
@@ -4590,12 +4620,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           activeManifest?.chunks.filter((c) => c.status === 'done' && c.modelUsed).pop()?.modelUsed ||
           (isDownloadingAudioBook ? PRIMARY_TTS_MODEL : undefined);
         const displayedModelName = formatTtsModelName(displayedRawModel);
-        const activeContainerLabel = activeManifest?.audioFormat?.container === 'm4a'
-          ? 'AAC .m4a'
-          : activeManifest?.audioFormat?.container === 'wav'
-            ? 'WAV'
-            : `Opus .ogg (${activePreset.opusBitrateKbps}k)`;
-
         return (
           <div
             className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
@@ -4722,61 +4746,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 )}
 
-                {(displayTotalChunks > 0 || activeManifest || audioBookDownload.message) && (
-                  <div className="space-y-2 py-3">
-                    {(displayTotalChunks > 0 || activeManifest) && (
-                      <>
-                        <div className="flex items-center justify-between text-xs font-bold tabular-nums">
-                          <span>
-                            {displayCompletedChunks}/{displayTotalChunks} đoạn ({displayPercent}%)
-                          </span>
-                          <span className="text-[#0284C7]">
-                            {isComplete
-                              ? 'Hoàn tất'
-                              : isPausingAudioBook
-                                ? 'Đang dừng…'
-                                : isDownloadingAudioBook
-                                  ? (etaLabel || 'Đang tính…')
-                                  : (etaLabel || 'Tạm dừng')}
-                          </span>
-                        </div>
-                        <div className={`h-1.5 w-full overflow-hidden rounded-full ${sheetPalette.trackBg}`}>
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${
-                              isComplete ? 'bg-emerald-500' : 'bg-[#0284C7]'
-                            }`}
-                            style={{ width: `${displayPercent}%` }}
-                          />
-                        </div>
-                        {activeAudioBookChunk > 0 && (
-                          <p className={`pt-0.5 text-[11px] font-semibold tabular-nums ${sheetPalette.muted}`}>
-                            Đoạn đang tải gần nhất: {activeAudioBookChunk}/{displayTotalChunks} ·
-                            {' '}~{audioBookDownload.currentChunkPercent || 0}%
-                          </p>
-                        )}
-                        {displayedModelName && (
-                          <div className="flex items-center justify-between text-[11px] pt-0.5">
-                            <span className={sheetPalette.muted}>
-                              {isDownloadingAudioBook ? 'Model đoạn đang tải' : 'Model AI'}
-                            </span>
-                            <span className="font-semibold text-sky-600 dark:text-sky-400">
-                              {displayedModelName}
-                            </span>
-                          </div>
-                        )}
-                      </>
-                    )}
-                    {audioBookDownload.message && (
-                      <p
-                        className={`text-xs leading-snug ${
-                          audioBookDownload.state === 'error' ? 'text-rose-500' : sheetPalette.muted
-                        }`}
-                      >
-                        {audioBookDownload.message}
-                      </p>
+                <div className="min-h-[112px] py-3">
+                  <div className="flex h-5 items-center justify-between gap-2 text-xs font-bold tabular-nums">
+                    <span className="shrink-0">
+                      {displayCompletedChunks}/{displayTotalChunks || 0} đoạn ({displayPercent}%)
+                    </span>
+                    <span className="max-w-[55%] truncate text-[#0284C7]">
+                      {isComplete
+                        ? 'Hoàn tất'
+                        : isPausingAudioBook
+                          ? 'Đang dừng…'
+                          : isDownloadingAudioBook
+                            ? (etaLabel || 'Đang tính…')
+                            : (etaLabel || 'Tạm dừng')}
+                    </span>
+                  </div>
+                  <div className={`mt-2 h-1.5 w-full overflow-hidden rounded-full ${sheetPalette.trackBg}`}>
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        isComplete ? 'bg-emerald-500' : 'bg-[#0284C7]'
+                      }`}
+                      style={{ width: `${displayPercent}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 flex h-5 items-center justify-between gap-2 text-[11px] tabular-nums">
+                    <span className={`truncate ${sheetPalette.muted}`}>
+                      {activeAudioBookChunk > 0
+                        ? `Đoạn ${activeAudioBookChunk}/${displayTotalChunks || 0} · ~${audioBookDownload.currentChunkPercent || 0}%`
+                        : 'Chưa có đoạn đang tải'}
+                    </span>
+                    {displayedModelName && (
+                      <span className="max-w-[48%] truncate font-semibold text-sky-600 dark:text-sky-400">
+                        {displayedModelName}
+                      </span>
                     )}
                   </div>
-                )}
+                  <p
+                    className={`mt-1 h-8 overflow-hidden text-[11px] leading-4 ${
+                      audioBookDownload.state === 'error' ? 'text-rose-500' : sheetPalette.muted
+                    }`}
+                  >
+                    {audioBookDownload.message || 'Thông tin tải sẽ được cập nhật tại đây.'}
+                  </p>
+                </div>
 
                 {audioBookDeleteConfirm && (
                   <div className={`py-3 ${theme === 'dark' ? 'text-rose-200' : 'text-rose-900'}`}>
@@ -4802,11 +4814,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 )}
 
-                {audioBookDir && (
-                  <p className={`truncate py-2.5 text-[11px] ${sheetPalette.muted}`}>
-                    AudioBook/{audioBookDir} · {activeContainerLabel}
-                  </p>
-                )}
               </div>
 
               <footer className={`shrink-0 border-t px-4 py-3 ${sheetPalette.border} ${sheetPalette.surface}`}>

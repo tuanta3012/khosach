@@ -6,7 +6,7 @@ const LOG_STORAGE_KEY = 'app_debug_logs';
 const LEGACY_LOG_DATE_KEY = 'app_debug_log_date';
 const MAX_LOG_CHARS = 160_000;
 const FLUSH_DEBOUNCE_MS = 1_200;
-const LOG_RETENTION_MS = 60 * 60 * 1000;
+const LOG_RETENTION_MS = 3 * 60 * 60 * 1000;
 
 interface StoredLogEntry {
   timestamp: number;
@@ -278,14 +278,14 @@ export function getStoredLogsText(appVersion?: string): string {
     `Platform: ${platform}`,
     `ConfiguredKeys: ${storedKeyCount}`,
     `ActiveModel: gemini-3.5-flash-lite`,
-    'LogRetention: rolling 1 hour',
+    'LogRetention: rolling 3 hours',
     '=========================================',
     '',
   ].join('\n');
 
   const body = logEntries.map((entry) => entry.line).join('').trim()
     ? logEntries.map((entry) => entry.line).join('')
-    : '(Chưa có log nào trong vòng 1 giờ gần nhất.)\n';
+    : '(Chưa có log nào trong vòng 3 giờ gần nhất.)\n';
   return `${header}${body}`;
 }
 
