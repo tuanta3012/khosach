@@ -36,8 +36,11 @@ import {
   type ReaderTheme,
 } from '../services/bookReaderEngine';
 import {
+  doesLocationsCacheMatchFile,
+  loadEpubLocationsCache,
   loadReaderProgress,
   recordReaderOpened,
+  saveEpubLocationsCache,
   saveReaderProgress,
   type ReaderProgress,
 } from '../utils/readerProgressStorage';
@@ -632,6 +635,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       log.info(`[Reader][${attemptId}] stage="${message}" format=${format}`);
     };
 
+    let activeFetchController: AbortController | null = null;
+
     const loadReader = async () => {
       userInteractedRef.current = false;
       progressRestoreRef.current = null;
@@ -669,7 +674,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return null;
         });
 
-        updateLoadingStage('Đang sao chép tệp từ thư mục…');
+        const locationsPromise = format === 'epub'
+          ? loadEpubLocationsCache(fileKey).catch(() => null)
+          : Promise.resolve(null);
+
+        updateLoadingStage('Đang mở tệp từ thư mục…');
         const cachePromise = Promise.resolve().then(() => EbookFolderPicker.cacheEbook({
           uri: folderUri,
           relativePath: filePath,
@@ -697,23 +706,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
 
-        updateLoadingStage('Đang nạp dữ liệu tệp…');
-        const cacheUri = await traceStage(
-          'cache.uri',
-          () => Filesystem.getUri({
-            path: cacheResult.fileName,
-            directory: Directory.Cache,
-          }),
-          15000,
-          'Quá thời gian truy cập tệp tạm trên thiết bị.',
-        );
+        updateLoadingStage('Đang nạp dữ liệu sách…');
+        const resolvedFileUri = cacheResult.cacheUri || (
+          await traceStage(
+            'cache.uri',
+            () => Filesystem.getUri({
+              path: cacheResult.fileName,
+              directory: Directory.Cache,
+            }),
+            15000,
+            'Quá thời gian truy cập tệp tạm trên thiết bị.',
+          )
+        ).uri;
         const controller = new AbortController();
+        activeFetchController = controller;
         let response: Response;
         let source: ArrayBuffer;
         try {
           response = await traceStage(
             'file.fetch',
-            () => fetch(Capacitor.convertFileSrc(cacheUri.uri), { signal: controller.signal }),
+            () => fetch(Capacitor.convertFileSrc(resolvedFileUri), { signal: controller.signal }),
             90000,
             'Quá thời gian nạp tệp ebook cục bộ.',
           );
@@ -729,9 +741,134 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           log.info(`[Reader][${attemptId}] phase=file.read bytes=${source.byteLength}`);
         } finally {
           controller.abort();
+          if (activeFetchController === controller) {
+            activeFetchController = null;
+          }
         }
         if (cancelled) return;
         epubBufferRef.current = format === 'epub' ? source : null;
+
+        const [savedProgress, cachedLocationsEntry] = await Promise.all([
+          progressPromise,
+          locationsPromise,
+        ]);
+        if (cancelled) return;
+
+        const initialLocator = savedProgress?.format === format && savedProgress.locator
+          ? savedProgress.locator
+          : null;
+        if (initialLocator && savedProgress) {
+          ttsPositionRef.current =
+            savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
+        }
+        const expectedSizeBytes = cacheResult.sizeBytes ?? source.byteLength;
+        const matchedLocationsJson = format === 'epub' &&
+          doesLocationsCacheMatchFile(cachedLocationsEntry, expectedSizeBytes, cacheResult.lastModified)
+          ? cachedLocationsEntry!.locationsJson
+          : null;
+
+        updateLoadingStage(initialLocator ? 'Đang mở trang đang đọc…' : 'Đang mở nội dung sách…');
+        const contentElement = contentRef.current;
+        const canvas = canvasRef.current;
+        if (cancelled) return;
+        if (!contentElement || !canvas) {
+          throw new Error('Không khởi tạo được vùng hiển thị ebook.');
+        }
+
+        const activeEngine = createBookReaderEngine(
+          format,
+          contentElement,
+          canvas,
+          persistLocation,
+          (action: ReaderTapAction) => {
+            log.tts('reader.tap-navigation', { format, action });
+            if (action === 'toggle-controls') {
+              toggleOrSetControlsVisible((visible) => !visible);
+              return;
+            }
+            void runEngineAction((currentEngine) =>
+              action === 'previous' ? currentEngine.previous() : currentEngine.next(),
+            );
+          },
+          handleReaderUserScrollActivity,
+        );
+        engine = activeEngine;
+        engineRef.current = activeEngine;
+        await traceStage(
+          'engine.open',
+          () => activeEngine.open(source, initialLocator, {
+            cachedLocations: matchedLocationsJson,
+            onLocationsGenerated: (locationsJson) => {
+              void saveEpubLocationsCache({
+                fileKey,
+                locationsJson,
+                sizeBytes: expectedSizeBytes,
+                ...(cacheResult.lastModified ? { lastModified: cacheResult.lastModified } : {}),
+                updatedAt: Date.now(),
+              });
+            },
+          }),
+          90000,
+          'Quá thời gian phân tích ebook. Tệp có thể bị lỗi hoặc quá lớn.',
+        );
+        if (cancelled) return;
+
+        positionRestoreSettled = true;
+        if (pendingLocation) {
+          const restoredProgress =
+            !matchedLocationsJson &&
+            initialLocator &&
+            savedProgress &&
+            Number.isFinite(savedProgress.progress) &&
+            savedProgress.progress > 0 &&
+            pendingLocation.progress === 0
+              ? Math.min(1, Math.max(0, savedProgress.progress))
+              : pendingLocation.progress;
+          const settledLocation: ReaderLocation = {
+            ...pendingLocation,
+            progress: restoredProgress,
+          };
+          pendingLocation = null;
+          latestLocationRef.current = settledLocation;
+          setLocation(settledLocation);
+        } else if (initialLocator && savedProgress) {
+          const fallbackLocation: ReaderLocation = {
+            locator: initialLocator,
+            progress: Number.isFinite(savedProgress.progress)
+              ? Math.min(1, Math.max(0, savedProgress.progress))
+              : 0,
+          };
+          latestLocationRef.current = fallbackLocation;
+          setLocation(fallbackLocation);
+        }
+
+        if (initialLocator && savedProgress) {
+          log.tts('reader.progress.restored', {
+            format,
+            locator: initialLocator,
+            progress: latestLocationRef.current?.progress ?? savedProgress.progress,
+            hasTtsCursor: Boolean(ttsPositionRef.current),
+            ttsOffset: ttsPositionRef.current?.offset,
+            singlePass: true,
+            usedLocationsCache: Boolean(matchedLocationsJson),
+          });
+        }
+
+        setContents(activeEngine.getContents());
+        setStatus('ready');
+        log.info(`[Reader][${attemptId}] event=ready format=${format}`);
+
+        const openedAt = Date.now();
+        void recordReaderOpened(fileKey, format, openedAt).catch((error: unknown) => {
+          log.error('[ReaderProgress] Không thể cập nhật thời gian mở sách:', error);
+          if (!cancelled) setSaveError('Không lưu được thời gian mở sách.');
+        });
+        if (format === 'epub' && onReaderOpened) {
+          void onReaderOpened(openedAt).catch((error: unknown) => {
+            log.error('[ReaderProgress] Không thể lưu thời gian mở ebook vào JSON:', error);
+            if (!cancelled) setSaveError('Không lưu được nhật ký mở ebook vào file JSON.');
+          });
+        }
 
         if (format === 'epub' && audioBookDir) {
           void inspectAudioBookPackage(folderUri, audioBookDir).then((inspection) => {
@@ -788,128 +925,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }).catch(() => undefined);
         }
-
-        updateLoadingStage('Đang khôi phục vị trí đọc…');
-        const contentElement = contentRef.current;
-        const canvas = canvasRef.current;
-        if (cancelled) return;
-        if (!contentElement || !canvas) {
-          throw new Error('Không khởi tạo được vùng hiển thị ebook.');
-        }
-
-        const activeEngine = createBookReaderEngine(
-          format,
-          contentElement,
-          canvas,
-          persistLocation,
-          (action: ReaderTapAction) => {
-            log.tts('reader.tap-navigation', { format, action });
-            if (action === 'toggle-controls') {
-              toggleOrSetControlsVisible((visible) => !visible);
-              return;
-            }
-            void runEngineAction((currentEngine) =>
-              action === 'previous' ? currentEngine.previous() : currentEngine.next(),
-            );
-          },
-          handleReaderUserScrollActivity,
-        );
-        engine = activeEngine;
-        engineRef.current = activeEngine;
-        updateLoadingStage('Đang phân tích nội dung sách…');
-        await traceStage(
-          'engine.open',
-          () => activeEngine.open(source, null),
-          90000,
-          'Quá thời gian phân tích ebook. Tệp có thể bị lỗi hoặc quá lớn.',
-        );
-        if (cancelled) return;
-
-        setContents(activeEngine.getContents());
-        setStatus('ready');
-        log.info(`[Reader][${attemptId}] event=ready format=${format}`);
-        const openedAt = Date.now();
-        void recordReaderOpened(fileKey, format, openedAt).catch((error: unknown) => {
-          log.error('[ReaderProgress] Không thể cập nhật thời gian mở sách:', error);
-          if (!cancelled) setSaveError('Không lưu được thời gian mở sách.');
-        });
-        if (format === 'epub' && onReaderOpened) {
-          void onReaderOpened(openedAt).catch((error: unknown) => {
-            log.error('[ReaderProgress] Không thể lưu thời gian mở ebook vào JSON:', error);
-            if (!cancelled) setSaveError('Không lưu được nhật ký mở ebook vào file JSON.');
-          });
-        }
-        void progressPromise.then(async (savedProgress) => {
-          if (cancelled || engineRef.current !== activeEngine) return;
-
-          if (savedProgress?.format === format && savedProgress.locator && !userInteractedRef.current) {
-            const openingLocation = pendingLocation;
-            pendingLocation = null;
-            try {
-              log.info(`[Reader][${attemptId}] phase=progress.restore event=start`);
-              const restore = traceStage(
-                'progress.restore',
-                () => activeEngine.goTo(savedProgress.locator),
-                20000,
-                'Quá thời gian khôi phục vị trí đọc.',
-              );
-              progressRestoreRef.current = restore;
-              try {
-                await restore;
-              } finally {
-                if (progressRestoreRef.current === restore) {
-                  progressRestoreRef.current = null;
-                }
-              }
-              const restoredEventLocation = pendingLocation;
-              pendingLocation = null;
-              const restoredProgress = Number.isFinite(savedProgress.progress)
-                ? Math.min(1, Math.max(0, savedProgress.progress))
-                : restoredEventLocation?.progress ?? openingLocation?.progress ?? 0;
-              const restoredLocation: ReaderLocation = {
-                locator: savedProgress.locator,
-                progress: restoredProgress,
-                ...(restoredEventLocation?.current !== undefined
-                  ? { current: restoredEventLocation.current }
-                  : {}),
-                ...(restoredEventLocation?.total !== undefined
-                  ? { total: restoredEventLocation.total }
-                  : {}),
-              };
-              latestLocationRef.current = restoredLocation;
-              setLocation(restoredLocation);
-              positionRestoreSettled = true;
-              ttsPositionRef.current =
-                savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
-              log.tts('reader.progress.restored', {
-                format,
-                locator: savedProgress.locator,
-                progress: restoredProgress,
-                hasTtsCursor: Boolean(ttsPositionRef.current),
-                ttsOffset: ttsPositionRef.current?.offset,
-              });
-            } catch (error) {
-              positionRestoreSettled = true;
-              pendingLocation = null;
-              log.error(`[Reader][${attemptId}] phase=progress.restore fallback=current-position`, error);
-              setSaveError('Không thể khôi phục vị trí cũ; tiếp tục tại vị trí hiện tại.');
-              if (openingLocation) scheduleProgressSave(openingLocation);
-              return;
-            }
-          } else {
-            log.info(
-              `[Reader][${attemptId}] phase=progress.restore event=skipped reason=${
-                userInteractedRef.current ? 'user-interaction' : 'no-matching-position'
-              }`,
-            );
-          }
-
-          positionRestoreSettled = true;
-          if (pendingLocation) scheduleProgressSave(pendingLocation);
-          if (offlineManifestRef.current && ttsPlayerStatusRef.current === 'idle') {
-            void syncAudioToReaderRef.current();
-          }
-        });
       } catch (error) {
         if (cancelled) return;
         destroyReaderEngineSafely(engine, 'mở sách thất bại');
@@ -932,6 +947,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     return () => {
       cancelled = true;
+      activeFetchController?.abort();
+      activeFetchController = null;
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
       epubBufferRef.current = null;

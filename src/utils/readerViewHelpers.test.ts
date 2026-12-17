@@ -5,10 +5,12 @@ import {
   createChunkNavigationCoordinator,
   formatAudioTime,
   getNativePlaybackSnapshotOutcome,
+  getReaderErrorMessage,
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   READER_SCROLL_DRAG_THRESHOLD_PX,
 } from './readerViewHelpers';
+import { doesLocationsCacheMatchFile } from './readerProgressStorage';
 import { CopyrightRetryFailedError } from '../services/readerTtsService';
 
 test('hasExceededDragThreshold ignores small tap jitter under threshold', () => {
@@ -116,4 +118,39 @@ test('isCopyrightFallbackAbort detects CopyrightRetryFailedError and HTTP 400 re
     false,
   );
 });
+
+test('getReaderErrorMessage distinguishes SAF permission, missing file, and timeout errors', () => {
+  assert.match(
+    getReaderErrorMessage(new Error('Không thể mở thư mục ebook đã chọn.'), 'epub'),
+    /quyền truy cập thư mục ebook/i,
+  );
+  assert.match(
+    getReaderErrorMessage(new Error('Không tìm thấy tệp ebook trong thư mục đã chọn.'), 'epub'),
+    /Không tìm thấy tệp ebook/i,
+  );
+  assert.match(
+    getReaderErrorMessage(new Error('Quá thời gian đọc tệp từ thư mục.'), 'epub'),
+    /quá thời gian chờ/i,
+  );
+  assert.match(
+    getReaderErrorMessage(new Error('Corrupt zip archive'), 'epub'),
+    /bị hỏng hoặc được bảo vệ/i,
+  );
+});
+
+test('doesLocationsCacheMatchFile validates file size and lastModified fingerprint', () => {
+  const cached = {
+    fileKey: 'book-1',
+    locationsJson: '["epubcfi(/6/2!/4)"]',
+    sizeBytes: 102400,
+    lastModified: 1700000000000,
+    updatedAt: 1700000001000,
+  };
+  assert.equal(doesLocationsCacheMatchFile(null, 102400, 1700000000000), false);
+  assert.equal(doesLocationsCacheMatchFile(cached, 102400, 1700000000000), true);
+  assert.equal(doesLocationsCacheMatchFile(cached, 102400, 0), true);
+  assert.equal(doesLocationsCacheMatchFile(cached, 204800, 1700000000000), false);
+  assert.equal(doesLocationsCacheMatchFile(cached, 102400, 1700000099999), false);
+});
+
 

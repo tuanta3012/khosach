@@ -50,9 +50,18 @@ function updateLibraryJsonProgress(fileKey: string, updates: {
 }
 
 const DATABASE_NAME = 'khosach-reader';
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const STORE_NAME = 'progress';
+const LOCATIONS_STORE_NAME = 'epub_locations';
 export const READER_RECENT_UPDATED_EVENT = 'khosach-reader-recent-updated';
+
+export interface EpubLocationsCacheEntry {
+  fileKey: string;
+  locationsJson: string;
+  sizeBytes?: number;
+  lastModified?: number;
+  updatedAt: number;
+}
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
@@ -71,6 +80,9 @@ function openDatabase(): Promise<IDBDatabase> {
       const database = request.result;
       if (!database.objectStoreNames.contains(STORE_NAME)) {
         database.createObjectStore(STORE_NAME, { keyPath: 'fileKey' });
+      }
+      if (!database.objectStoreNames.contains(LOCATIONS_STORE_NAME)) {
+        database.createObjectStore(LOCATIONS_STORE_NAME, { keyPath: 'fileKey' });
       }
     };
     request.onsuccess = () => {
@@ -275,4 +287,89 @@ export async function saveReaderProgress(progress: ReaderProgress): Promise<void
       reject(error);
     };
   });
+}
+
+export function doesLocationsCacheMatchFile(
+  entry: EpubLocationsCacheEntry | null,
+  sizeBytes?: number,
+  lastModified?: number,
+): boolean {
+  if (!entry || typeof entry.locationsJson !== 'string' || !entry.locationsJson) {
+    return false;
+  }
+  if (
+    typeof sizeBytes === 'number' &&
+    sizeBytes > 0 &&
+    typeof entry.sizeBytes === 'number' &&
+    entry.sizeBytes > 0 &&
+    entry.sizeBytes !== sizeBytes
+  ) {
+    return false;
+  }
+  if (
+    typeof lastModified === 'number' &&
+    lastModified > 0 &&
+    typeof entry.lastModified === 'number' &&
+    entry.lastModified > 0 &&
+    entry.lastModified !== lastModified
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function loadEpubLocationsCache(
+  fileKey: string,
+): Promise<EpubLocationsCacheEntry | null> {
+  try {
+    const database = await openDatabase();
+    if (!database.objectStoreNames.contains(LOCATIONS_STORE_NAME)) {
+      return null;
+    }
+    return await new Promise((resolve) => {
+      const transaction = database.transaction(LOCATIONS_STORE_NAME, 'readonly');
+      const request = transaction.objectStore(LOCATIONS_STORE_NAME).get(fileKey);
+      request.onsuccess = () => {
+        const value = request.result as Partial<EpubLocationsCacheEntry> | undefined;
+        if (
+          value &&
+          value.fileKey === fileKey &&
+          typeof value.locationsJson === 'string' &&
+          value.locationsJson.length > 0
+        ) {
+          resolve({
+            fileKey,
+            locationsJson: value.locationsJson,
+            ...(typeof value.sizeBytes === 'number' ? { sizeBytes: value.sizeBytes } : {}),
+            ...(typeof value.lastModified === 'number' ? { lastModified: value.lastModified } : {}),
+            updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
+          });
+          return;
+        }
+        resolve(null);
+      };
+      request.onerror = () => resolve(null);
+      transaction.onabort = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveEpubLocationsCache(entry: EpubLocationsCacheEntry): Promise<void> {
+  try {
+    const database = await openDatabase();
+    if (!database.objectStoreNames.contains(LOCATIONS_STORE_NAME)) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const transaction = database.transaction(LOCATIONS_STORE_NAME, 'readwrite');
+      transaction.objectStore(LOCATIONS_STORE_NAME).put(entry);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => resolve();
+      transaction.onabort = () => resolve();
+    });
+  } catch {
+    // Bỏ qua lỗi lưu cache phân trang phụ trợ
+  }
 }

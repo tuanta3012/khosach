@@ -4,6 +4,15 @@ import { CopyrightRetryFailedError } from '../services/readerTtsService';
 
 export function getReaderErrorMessage(error: unknown, format: ReaderFormat): string {
   const detail = error instanceof Error ? error.message : 'Lỗi không xác định.';
+  if (/quyền truy cập|thư mục ebook|permission|SecurityException/i.test(detail)) {
+    return `Không có quyền truy cập thư mục ebook. Hãy chọn lại thư mục trong Cài đặt rồi thử mở lại. (${detail})`;
+  }
+  if (/Không tìm thấy tệp|đã chọn không phải tệp|no longer exists/i.test(detail)) {
+    return `Không tìm thấy tệp ebook trong thư mục đã chọn (có thể đã bị di chuyển hoặc đổi tên). (${detail})`;
+  }
+  if (/Quá thời gian|timeout|timed out/i.test(detail)) {
+    return `Tải tệp ebook quá thời gian chờ. Hãy thử mở lại hoặc kiểm tra bộ nhớ thiết bị. (${detail})`;
+  }
   if (format === 'pdf') {
     return `Không thể đọc tệp PDF. Hãy kiểm tra tệp có bị hỏng hoặc được bảo vệ hay không. (${detail})`;
   }

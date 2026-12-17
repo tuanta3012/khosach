@@ -41,6 +41,9 @@ export interface EbookMetadataReadProgress {
 
 export interface CachedEbookFile {
   fileName: string;
+  cacheUri?: string;
+  sizeBytes?: number;
+  lastModified?: number;
 }
 
 export interface AudioBookFileReadResult {

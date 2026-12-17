@@ -62,8 +62,13 @@ export interface ReaderAnchorPosition {
   visibleExcerpt?: string;
 }
 
+export interface BookOpenOptions {
+  cachedLocations?: string | null;
+  onLocationsGenerated?: (locationsJson: string) => void;
+}
+
 export interface BookReaderEngine {
-  open(source: ArrayBuffer, savedLocator: string | null): Promise<void>;
+  open(source: ArrayBuffer, savedLocator: string | null, options?: BookOpenOptions): Promise<void>;
   destroy(): void;
   resize?(): void;
   next(): Promise<void>;
@@ -445,6 +450,7 @@ class EpubReaderEngine implements BookReaderEngine {
   private cancelActivePin: (() => void) | null = null;
   private maskedContainer: HTMLElement | null = null;
   private latestStartLocation: { cfi: string; index: number } | null = null;
+  private locationsGenerationTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly appliedDocumentThemes = new WeakMap<Document, ReaderTheme>();
   private readonly indexedDocumentCache = new WeakMap<Document, {
     partLabel: string | null;
@@ -474,7 +480,7 @@ class EpubReaderEngine implements BookReaderEngine {
     return Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : null;
   }
 
-  async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
+  async open(source: ArrayBuffer, savedLocator: string | null, options?: BookOpenOptions): Promise<void> {
     const book = ePub(source);
     this.book = book;
     await book.ready;
@@ -752,30 +758,67 @@ class EpubReaderEngine implements BookReaderEngine {
         }
       }
     });
-    await rendition.display(savedLocator || undefined);
+    let loadedCachedLocations = false;
+    if (options?.cachedLocations) {
+      try {
+        const loaded = book.locations.load(options.cachedLocations);
+        if (Array.isArray(loaded) && loaded.length > 0) {
+          loadedCachedLocations = true;
+          log.info(`[Reader] Đã nạp tức thì ${loaded.length} điểm chỉ mục phân trang từ cache.`);
+        }
+      } catch (error) {
+        log.warn('[Reader] Cache chỉ mục phân trang không hợp lệ; sẽ tạo lại ở nền:', error);
+      }
+    }
+
+    try {
+      await rendition.display(savedLocator || undefined);
+    } catch (error) {
+      if (!savedLocator || this.destroyed) throw error;
+      log.warn('[Reader] Không thể mở thẳng vị trí cũ; lùi về đầu sách:', error);
+      await rendition.display(undefined);
+    }
     if (this.destroyed) return;
     this.patchContinuousManager();
 
-    void book.locations.generate(1200)
-      .then(() => {
-        if (this.destroyed) return;
-        const latestLocation = this.latestStartLocation;
-        const progress = latestLocation
-          ? this.getGeneratedProgress(latestLocation.cfi)
-          : null;
-        if (latestLocation && progress !== null) {
-          this.onLocationChange({ locator: latestLocation.cfi, progress });
-        }
-        void rendition.reportLocation();
-      })
-      .catch((error: unknown) => {
-        log.warn('[Reader] Không thể tạo chỉ mục tiến độ EPUB:', error);
-      });
+    if (!loadedCachedLocations) {
+      this.locationsGenerationTimer = setTimeout(() => {
+        this.locationsGenerationTimer = null;
+        if (this.destroyed || this.book !== book) return;
+        void book.locations.generate(1200)
+          .then(() => {
+            if (this.destroyed || this.book !== book) return;
+            try {
+              const serialized = book.locations.save();
+              if (serialized) {
+                options?.onLocationsGenerated?.(serialized);
+              }
+            } catch (error) {
+              log.warn('[Reader] Không thể lưu cache chỉ mục phân trang EPUB:', error);
+            }
+            const latestLocation = this.latestStartLocation;
+            const progress = latestLocation
+              ? this.getGeneratedProgress(latestLocation.cfi)
+              : null;
+            if (latestLocation && progress !== null) {
+              this.onLocationChange({ locator: latestLocation.cfi, progress });
+            }
+            void rendition.reportLocation();
+          })
+          .catch((error: unknown) => {
+            log.warn('[Reader] Không thể tạo chỉ mục tiến độ EPUB:', error);
+          });
+      }, 250);
+    }
   }
 
   destroy(): void {
     this.destroyed = true;
     this.navigationGeneration += 1;
+    if (this.locationsGenerationTimer !== null) {
+      clearTimeout(this.locationsGenerationTimer);
+      this.locationsGenerationTimer = null;
+    }
     this.cancelActivePin?.();
     this.cancelActivePin = null;
     this.clearTransitionMask();
