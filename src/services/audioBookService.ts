@@ -926,6 +926,7 @@ export async function inspectAudioBookPackage(
   folderUri: string | undefined,
   bookDir: string,
   storage: AudioBookStorageBackend = defaultAudioBookStorage,
+  verifyPhysicalFiles = true,
 ): Promise<AudioBookInspectionResult> {
   try {
     const raw = await storage.readTextFile(folderUri, bookDir, AUDIOBOOK_MANIFEST_FILE);
@@ -938,19 +939,21 @@ export async function inspectAudioBookPackage(
     }
 
     let packageFiles: Map<string, number> | null = null;
-    try {
-      const scans = await storage.scanPackages(folderUri, [bookDir]);
-      const scan = scans.find((item) => item.bookDir === bookDir);
-      if (scan) {
-        packageFiles = new Map(
-          scan.files
-            .filter((file) => file.fileName && file.sizeBytes > 0)
-            .map((file) => [file.fileName, file.sizeBytes]),
-        );
+    if (verifyPhysicalFiles) {
+      try {
+        const scans = await storage.scanPackages(folderUri, [bookDir]);
+        const scan = scans.find((item) => item.bookDir === bookDir);
+        if (scan) {
+          packageFiles = new Map(
+            scan.files
+              .filter((file) => file.fileName && file.sizeBytes > 0)
+              .map((file) => [file.fileName, file.sizeBytes]),
+          );
+        }
+      } catch (error) {
+        log.warn('[AudioBook] Không thể quét file để xác thực manifest offline:', error);
+        packageFiles = null;
       }
-    } catch (error) {
-      log.warn('[AudioBook] Không thể quét file để xác thực manifest offline:', error);
-      packageFiles = null;
     }
 
     const normalizedChunks: AudioBookChunkEntry[] = parsed.chunks.map((chunk, idx) => {
@@ -1064,6 +1067,7 @@ export async function inspectAudioBookPackage(
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       chunks: normalizedChunks,
     });
+    writeCachedAudioBookManifest(folderUri, manifest);
     return {
       status: getAudioBookAvailability(manifest),
       bookDir,

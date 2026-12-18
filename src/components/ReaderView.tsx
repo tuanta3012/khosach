@@ -988,6 +988,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               : previous.percent,
             message: 'Đang xác thực các đoạn AudioBook đã lưu…',
           }));
+          void inspectAudioBookPackage(folderUri, audioBookDir, undefined, false).then((fastInspection) => {
+            if (cancelled) return;
+            if (fastInspection.manifest) {
+              offlineManifestRef.current = fastInspection.manifest;
+              setAudioBookManifest(fastInspection.manifest);
+              setAudioBookAvailability(fastInspection.status);
+              setAudioBookDownload({
+                state: fastInspection.status === 'complete'
+                  ? 'completed'
+                  : fastInspection.status === 'partial'
+                    ? 'paused'
+                    : 'idle',
+                completedChunks: fastInspection.manifest.completedChunks,
+                totalChunks: fastInspection.manifest.totalChunks,
+                percent: fastInspection.manifest.totalChunks > 0
+                  ? Math.round((fastInspection.manifest.completedChunks / fastInspection.manifest.totalChunks) * 100)
+                  : 0,
+                avgChunkDurationMs: fastInspection.manifest.avgChunkDurationMs,
+                estimatedRemainingMs: fastInspection.status === 'partial'
+                  ? estimateRemainingDownloadMs(fastInspection.manifest)
+                  : null,
+                currentChunkIndex: fastInspection.manifest.completedChunks,
+                currentChunkPercent: 0,
+                message: fastInspection.status === 'complete'
+                  ? `Đã tải sẵn ${fastInspection.manifest.totalChunks} đoạn AudioBook offline.`
+                  : fastInspection.status === 'partial'
+                    ? `Đã tải ${fastInspection.manifest.completedChunks}/${fastInspection.manifest.totalChunks} đoạn.`
+                    : '',
+                manifest: fastInspection.manifest,
+              });
+              if (fastInspection.status === 'complete') {
+                updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
+              }
+            }
+          }).catch(() => undefined);
+
           void inspectAudioBookPackage(folderUri, audioBookDir).then((inspection) => {
             if (cancelled) return;
             offlineManifestRef.current = inspection.manifest;

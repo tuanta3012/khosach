@@ -1883,6 +1883,55 @@ test('manifest cache makes completed AudioBook state available immediately and d
   }
 });
 
+test('fast manifest-only inspection preserves complete status before physical verification', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const manifest: AudioBookManifest = {
+    version: 1,
+    chunkingPlanVersion: 2,
+    bookId: 'fast-status',
+    bookTitle: 'Fast Status',
+    sourceFilePath: 'fast-status.epub',
+    bookDir: 'Fast_Status',
+    createdAt: 1,
+    updatedAt: 2,
+    avgChunkDurationMs: 5000,
+    audioFormat: {
+      container: 'ogg',
+      mimeType: 'audio/ogg',
+      codec: 'opus',
+      channels: 1,
+      sampleRate: 24000,
+      bitrateKbps: 24,
+    },
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    totalChunks: 1,
+    completedChunks: 1,
+    chunks: [{
+      index: 0,
+      entryId: 'c0000',
+      parentChunkIndex: 0,
+      splitDepth: 0,
+      subIndex: 0,
+      rewriteVersion: 0,
+      chapterIndex: 0,
+      spineIndex: 2,
+      cfiOrAnchor: 'fast.xhtml',
+      charStart: 0,
+      charEnd: 100,
+      chapterTextLength: 100,
+      durationMs: 5000,
+      status: 'done',
+      filePath: 'chunk_000.ogg',
+    }],
+  };
+  await storage.writeTextFile('tree://root', manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(manifest));
+
+  const fast = await inspectAudioBookPackage('tree://root', manifest.bookDir, storage, false);
+  assert.equal(fast.status, 'complete');
+  assert.equal(fast.manifest?.completedChunks, 1);
+  assert.equal(fast.manifest?.chunks[0].status, 'done');
+});
+
 test('inspectAudioBookPackage downgrades done chunks with missing physical files', async () => {
   const storage = new MemoryAudioBookStorage();
   const manifest: AudioBookManifest = {
