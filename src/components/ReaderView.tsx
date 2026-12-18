@@ -382,12 +382,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const runProgrammaticNavigation = async <T,>(fn: () => Promise<T>): Promise<T> => {
     programmaticNavDepthRef.current += 1;
-    programmaticNavUntilRef.current = Date.now() + 900;
+    programmaticNavUntilRef.current = Date.now() + 3000;
     try {
       return await fn();
     } finally {
       programmaticNavDepthRef.current = Math.max(0, programmaticNavDepthRef.current - 1);
-      programmaticNavUntilRef.current = Date.now() + 550;
+      programmaticNavUntilRef.current = Date.now() + 3000;
     }
   };
 
@@ -1224,9 +1224,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const current = units[unitIndex];
       if (!current || unitIndex !== units.length - 1) return null;
       const source = await engineRef.current?.getAdjacentTextUnit(current.lastSourceId, 1);
-      if (!source) return null;
+      if (!source) {
+        log.tts('playlist.adjacent-unit.none', {
+          direction: 1,
+          unitIndex,
+          sourceId: current.lastSourceId,
+        });
+        return null;
+      }
       const next = await prepareReaderUnit(source);
-      if (!next.chunks.length) return null;
+      if (!next.chunks.length) {
+        log.tts('playlist.adjacent-unit.empty', {
+          direction: 1,
+          unitIndex,
+          sourceId: source.id,
+        });
+        return null;
+      }
       units.push(next);
       return { unit: next, index: units.length - 1 };
     }
@@ -2489,6 +2503,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (controller.signal.aborted) return;
         const next = await nextChunkPromise;
         if (!next) {
+          log.tts('playlist.finished', {
+            reason: 'no-adjacent-chunk',
+            sourceId: unit.source.id,
+            unitIndex: cursor.unitIndex,
+            chunkIndex: cursor.chunkIndex,
+          });
           setTtsNextChunkProgress(null);
           playbackProgressRef.current = null;
           setPlaybackProgress(null);

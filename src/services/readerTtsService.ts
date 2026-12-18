@@ -531,7 +531,12 @@ export interface ReaderTtsRuntimeDeps {
     key: string,
     blob: Blob,
     createdAt?: number,
-    compressionMeta?: { compressionAttempted?: boolean; compressionError?: string },
+    compressionMeta?: {
+      compressionAttempted?: boolean;
+      compressionError?: string;
+      isCopyrightRewrite?: boolean;
+      rewriteTextLengthRatio?: number;
+    },
     bookId?: string,
     cachePurpose?: ReaderAudioCachePurpose,
   ) => Promise<boolean>;
@@ -738,6 +743,20 @@ interface CachedAudio {
   bookIds?: string[];
   compressionAttempted?: boolean;
   compressionError?: string;
+  isCopyrightRewrite?: boolean;
+  rewriteTextLengthRatio?: number;
+}
+
+const cachedAudioMetadata = new WeakMap<Blob, {
+  isCopyrightRewrite?: boolean;
+  rewriteTextLengthRatio?: number;
+}>();
+
+function getCachedAudioMetadata(blob: Blob): {
+  isCopyrightRewrite?: boolean;
+  rewriteTextLengthRatio?: number;
+} {
+  return cachedAudioMetadata.get(blob) || {};
 }
 
 export interface ReaderAudioResult {
@@ -1381,7 +1400,14 @@ async function generateAudioForSegments(
           durationMs: Date.now() - startedAt,
         });
         onModelSelected?.(models[0]);
-        return { blob: cachedByAlias, model: models[0], cached: true };
+        const cacheMetadata = getCachedAudioMetadata(cachedByAlias);
+        return {
+          blob: cachedByAlias,
+          model: models[0],
+          cached: true,
+          ...(cacheMetadata.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+          ...(cacheMetadata.rewriteTextLengthRatio ? { rewriteTextLengthRatio: cacheMetadata.rewriteTextLengthRatio } : {}),
+        };
       }
     }
     for (let index = 0; index < models.length; index += 1) {
@@ -1416,7 +1442,14 @@ async function generateAudioForSegments(
           durationMs: Date.now() - startedAt,
         });
         onModelSelected?.(models[index]);
-        return { blob: cached, model: models[index], cached: true };
+        const cacheMetadata = getCachedAudioMetadata(cached);
+        return {
+          blob: cached,
+          model: models[index],
+          cached: true,
+          ...(cacheMetadata.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+          ...(cacheMetadata.rewriteTextLengthRatio ? { rewriteTextLengthRatio: cacheMetadata.rewriteTextLengthRatio } : {}),
+        };
       }
     }
   }
@@ -1747,6 +1780,8 @@ async function generateAudioForSegments(
           writeCache(cacheKey, cacheResult.blob, Date.now(), {
             compressionAttempted: cacheResult.compressionAttempted,
             compressionError: cacheResult.compressionError,
+            isCopyrightRewrite,
+            rewriteTextLengthRatio,
           }, bookId, cachePurpose),
         ),
       ).then((results) => {
@@ -2217,6 +2252,14 @@ async function readCachedAudio(
           resolve(null);
           return;
         }
+        cachedAudioMetadata.set(record.blob, {
+          ...(typeof record.isCopyrightRewrite === 'boolean'
+            ? { isCopyrightRewrite: record.isCopyrightRewrite }
+            : {}),
+          ...(typeof record.rewriteTextLengthRatio === 'number'
+            ? { rewriteTextLengthRatio: record.rewriteTextLengthRatio }
+            : {}),
+        });
         void (async () => {
           if (bookId) await addCachedAudioBookOwner(database, key, bookId);
           if (record.compressionAttempted || /audio\/(mp4|aac)/i.test(record.blob.type)) {
@@ -2227,8 +2270,18 @@ async function readCachedAudio(
             const saved = await writeCachedAudio(key, migrated.blob, record.createdAt, {
               compressionAttempted: migrated.compressionAttempted,
               compressionError: migrated.compressionError,
+              isCopyrightRewrite: record.isCopyrightRewrite,
+              rewriteTextLengthRatio: record.rewriteTextLengthRatio,
             }, bookId, record.cachePurpose);
             if (saved && migrated.blob !== record.blob) {
+              cachedAudioMetadata.set(migrated.blob, {
+                ...(typeof record.isCopyrightRewrite === 'boolean'
+                  ? { isCopyrightRewrite: record.isCopyrightRewrite }
+                  : {}),
+                ...(typeof record.rewriteTextLengthRatio === 'number'
+                  ? { rewriteTextLengthRatio: record.rewriteTextLengthRatio }
+                  : {}),
+              });
               log.tts('audio.cache.migrated', {
                 requestId,
                 model,
@@ -2268,7 +2321,12 @@ async function writeCachedAudio(
   key: string,
   blob: Blob,
   createdAt = Date.now(),
-  compressionMeta?: { compressionAttempted?: boolean; compressionError?: string },
+  compressionMeta?: {
+    compressionAttempted?: boolean;
+    compressionError?: string;
+    isCopyrightRewrite?: boolean;
+    rewriteTextLengthRatio?: number;
+  },
   bookId?: string,
   cachePurpose: ReaderAudioCachePurpose = 'online',
 ): Promise<boolean> {
@@ -2294,6 +2352,16 @@ async function writeCachedAudio(
           ...(bookIds.size > 0 ? { bookIds: [...bookIds] } : {}),
           ...(compressionMeta?.compressionAttempted ? { compressionAttempted: true } : {}),
           ...(compressionMeta?.compressionError ? { compressionError: compressionMeta.compressionError } : {}),
+          ...(typeof compressionMeta?.isCopyrightRewrite === 'boolean'
+            ? { isCopyrightRewrite: compressionMeta.isCopyrightRewrite }
+            : typeof existing?.isCopyrightRewrite === 'boolean'
+              ? { isCopyrightRewrite: existing.isCopyrightRewrite }
+              : {}),
+          ...(typeof compressionMeta?.rewriteTextLengthRatio === 'number'
+            ? { rewriteTextLengthRatio: compressionMeta.rewriteTextLengthRatio }
+            : typeof existing?.rewriteTextLengthRatio === 'number'
+              ? { rewriteTextLengthRatio: existing.rewriteTextLengthRatio }
+              : {}),
         };
         store.put(record);
       };
