@@ -41,6 +41,128 @@ export function getNativePlaybackSnapshotOutcome(
 }
 
 export const READER_SCROLL_DRAG_THRESHOLD_PX = 8;
+export const READER_TAP_JITTER_THRESHOLD_PX = 18;
+
+export interface OnlineChunkSourceSpan {
+  unitId: string;
+  spineIndex: number;
+  startOffset: number;
+  endOffset: number;
+  textLength?: number;
+}
+
+export interface OnlinePreparedChunkLike {
+  unitId: string;
+  startOffset: number;
+  endOffset: number;
+  locator?: string;
+  sourceSpans?: OnlineChunkSourceSpan[];
+}
+
+export interface OnlinePreparedUnitLike {
+  source: { id: string; text: string };
+  chunks: OnlinePreparedChunkLike[];
+}
+
+export type OnlineSyncAction =
+  | { action: 'keep'; reason: 'within-active-chunk' }
+  | { action: 'jump-chunk'; cursor: { unitIndex: number; chunkIndex: number } }
+  | { action: 'reprepare' };
+
+function doesChunkMatchAnchor(
+  chunk: OnlinePreparedChunkLike,
+  anchor: { spineIndex: number; charOffset: number; textLength?: number },
+  tolerance: number,
+): boolean {
+  if (chunk.sourceSpans?.length) {
+    return chunk.sourceSpans.some((span) => {
+      if (span.spineIndex !== anchor.spineIndex) return false;
+      const offset =
+        span.textLength && span.textLength > 0 && anchor.textLength && anchor.textLength > 0
+          ? Math.round((anchor.charOffset / anchor.textLength) * span.textLength)
+          : anchor.charOffset;
+      return offset >= span.startOffset - tolerance && offset <= span.endOffset + tolerance;
+    });
+  }
+  const epubMatch = chunk.unitId.match(/^epub:(\d+)$/);
+  if (epubMatch && Number(epubMatch[1]) !== anchor.spineIndex) {
+    return false;
+  }
+  return anchor.charOffset >= chunk.startOffset - tolerance && anchor.charOffset <= chunk.endOffset + tolerance;
+}
+
+function doesChunkMatchCurrentUnit(
+  chunk: OnlinePreparedChunkLike,
+  currentUnit: { id: string; startOffset: number },
+  tolerance: number,
+): boolean {
+  if (chunk.sourceSpans?.length) {
+    return chunk.sourceSpans.some(
+      (span) =>
+        span.unitId === currentUnit.id &&
+        currentUnit.startOffset >= span.startOffset - tolerance &&
+        currentUnit.startOffset <= span.endOffset + tolerance,
+    );
+  }
+  return (
+    chunk.unitId === currentUnit.id &&
+    currentUnit.startOffset >= chunk.startOffset - tolerance &&
+    currentUnit.startOffset <= chunk.endOffset + tolerance
+  );
+}
+
+export function resolveOnlineSyncAction(params: {
+  units: OnlinePreparedUnitLike[];
+  cursor: { unitIndex: number; chunkIndex: number };
+  anchor?: {
+    spineIndex: number;
+    charOffset: number;
+    textLength?: number;
+    locator?: string;
+  } | null;
+  currentUnit?: {
+    id: string;
+    startOffset: number;
+    locator?: string;
+  } | null;
+  toleranceChars?: number;
+}): OnlineSyncAction {
+  if (!params.units.length) {
+    return { action: 'reprepare' };
+  }
+  const tol = Math.max(0, params.toleranceChars ?? 220);
+  const activeChunk = params.units[params.cursor.unitIndex]?.chunks[params.cursor.chunkIndex];
+  if (activeChunk) {
+    if (params.anchor && doesChunkMatchAnchor(activeChunk, params.anchor, tol)) {
+      return { action: 'keep', reason: 'within-active-chunk' };
+    }
+    if (!params.anchor && params.currentUnit && doesChunkMatchCurrentUnit(activeChunk, params.currentUnit, tol)) {
+      return { action: 'keep', reason: 'within-active-chunk' };
+    }
+  }
+
+  for (const passTolerance of [0, tol]) {
+    for (let uIdx = 0; uIdx < params.units.length; uIdx += 1) {
+      const unit = params.units[uIdx];
+      for (let cIdx = 0; cIdx < unit.chunks.length; cIdx += 1) {
+        const chunk = unit.chunks[cIdx];
+        const matched = params.anchor
+          ? doesChunkMatchAnchor(chunk, params.anchor, passTolerance)
+          : params.currentUnit
+            ? doesChunkMatchCurrentUnit(chunk, params.currentUnit, passTolerance)
+            : false;
+        if (matched) {
+          if (uIdx === params.cursor.unitIndex && cIdx === params.cursor.chunkIndex) {
+            return { action: 'keep', reason: 'within-active-chunk' };
+          }
+          return { action: 'jump-chunk', cursor: { unitIndex: uIdx, chunkIndex: cIdx } };
+        }
+      }
+    }
+  }
+
+  return { action: 'reprepare' };
+}
 
 export function hasExceededDragThreshold(
   start: { x: number; y: number } | null,

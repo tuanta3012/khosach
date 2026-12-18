@@ -170,6 +170,7 @@ import {
   saveEbookLibrary,
   copySharedMetadata,
   writeEpubMetadataToSource,
+  classifyEpubWritebackError,
 } from './services/ebookLibraryService';
 import { arePaperBookListsEquivalent } from './utils/driveSyncSafety';
 
@@ -395,7 +396,8 @@ export default function App() {
           else unchanged++;
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const classified = classifyEpubWritebackError(error);
+        const message = `[${classified.kind}] ${classified.userMessage}`;
         const latestAfterFailure = ebookBooksRef.current.find((book) => book.id === candidate.id);
         if (
           latestAfterFailure &&
@@ -408,7 +410,7 @@ export default function App() {
           });
         }
         failed++;
-        log.error(`[EpubMetadata] Không ghi được metadata vào ${candidate.filePath}:`, error);
+        log.warn(`[EpubMetadata] Không ghi được metadata vào ${candidate.filePath} (${classified.kind}):`, error);
       }
 
       completed++;

@@ -468,6 +468,7 @@ export function normalizeWavBytesToCompactMono(
 
 class AndroidAudioCompressor implements AudioCompressor {
   readonly name = 'android-mediacodec-audio';
+  readonly maxConcurrent = 1;
   private compressionQueue: Promise<void> = Promise.resolve();
 
   private async runSerialized<T>(
@@ -565,6 +566,7 @@ class AndroidAudioCompressor implements AudioCompressor {
     }
 
     return this.runSerialized(input.signal, async () => {
+      const compressionStartedAt = Date.now();
       const wavBase64 = uint8ArrayToBase64(input.wavBytes);
       const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
 
@@ -588,13 +590,18 @@ class AndroidAudioCompressor implements AudioCompressor {
           if (input.signal?.aborted) {
             throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
           }
-          return this.buildPackagedChunk(
+          const packagedOpus = this.buildPackagedChunk(
             res,
             'opus',
             input.sampleRate,
             input.targetBitrateKbps,
             input.durationMs,
           );
+          const opusElapsedMs = Date.now() - compressionStartedAt;
+          if (opusElapsedMs > 10_000) {
+            log.warn(`[AudioPackager] Nén Opus OGG chậm (${opusElapsedMs}ms, ${input.wavBytes.byteLength} bytes).`);
+          }
+          return packagedOpus;
         } catch (opusError) {
           if (input.signal?.aborted || (opusError instanceof Error && opusError.name === 'AbortError')) {
             throw opusError;
@@ -609,6 +616,7 @@ class AndroidAudioCompressor implements AudioCompressor {
         throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
       }
 
+      const aacStartedAt = Date.now();
       const aacBitrateKbps = preferOpus
         ? (input.fallbackBitrateKbps ?? Math.min(64, Math.max(32, Math.round(input.targetBitrateKbps * 1.5))))
         : input.targetBitrateKbps;
@@ -631,13 +639,18 @@ class AndroidAudioCompressor implements AudioCompressor {
         if (input.signal?.aborted) {
           throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
         }
-        return this.buildPackagedChunk(
+        const packagedAac = this.buildPackagedChunk(
           res,
           'aac',
           input.sampleRate,
           aacBitrateKbps,
           input.durationMs,
         );
+        const aacElapsedMs = Date.now() - aacStartedAt;
+        if (aacElapsedMs > 10_000) {
+          log.warn(`[AudioPackager] Nén AAC M4A chậm (${aacElapsedMs}ms, ${input.wavBytes.byteLength} bytes).`);
+        }
+        return packagedAac;
       } finally {
         input.signal?.removeEventListener('abort', onAacAbort);
       }

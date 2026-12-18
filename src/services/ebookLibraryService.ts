@@ -519,6 +519,49 @@ function getEpubSignatureValues(signature: string): string[] {
   return [];
 }
 
+export type EpubWritebackErrorKind =
+  | 'file_missing'
+  | 'permission_denied'
+  | 'saf_read_only'
+  | 'invalid_archive'
+  | 'io_error';
+
+export function classifyEpubWritebackError(error: unknown): {
+  kind: EpubWritebackErrorKind;
+  userMessage: string;
+} {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const lower = raw.toLowerCase();
+  if (/not found|no such file|enoent|filenotfound|không tìm thấy/.test(lower)) {
+    return {
+      kind: 'file_missing',
+      userMessage: 'Không tìm thấy tệp EPUB gốc trong thư mục đã chọn.',
+    };
+  }
+  if (/permission|securityexception|denied|chưa cấp quyền|cấp quyền/.test(lower)) {
+    return {
+      kind: 'permission_denied',
+      userMessage: 'Thiếu quyền ghi tệp qua SAF; vui lòng cấp lại quyền thư mục ebook.',
+    };
+  }
+  if (/read.?only|write mode|cannot open.*write|unsupported|not writable|chỉ cho phép đọc/.test(lower)) {
+    return {
+      kind: 'saf_read_only',
+      userMessage: 'Thư mục SAF hiện tại chỉ cho phép đọc, không hỗ trợ ghi ngược EPUB.',
+    };
+  }
+  if (/zip|opf|corrupt|invalid epub|container\.xml/.test(lower)) {
+    return {
+      kind: 'invalid_archive',
+      userMessage: 'Cấu trúc tệp EPUB/OPF không hợp lệ để cập nhật metadata.',
+    };
+  }
+  return {
+    kind: 'io_error',
+    userMessage: raw || 'Lỗi I/O khi ghi metadata vào tệp EPUB qua SAF.',
+  };
+}
+
 export async function writeEpubMetadataToSource(
   folderUri: string,
   book: EbookRecord,
@@ -530,18 +573,29 @@ export async function writeEpubMetadataToSource(
   if (!isEpubMetadataComplete(book)) {
     throw new Error('Chưa đủ 6 trường metadata để ghi vào EPUB.');
   }
-  const result = await EbookFolderPicker.writeEpubMetadata({
-    uri: folderUri,
-    relativePath: book.filePath,
-    title: book.title,
-    author: book.author,
-    publisher: isMetadataNotFound(book.publisher) ? '' : book.publisher || '',
-    category: isMetadataNotFound(book.category) ? '' : book.category || '',
-    summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
-    coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
-    updateCover: options?.updateCover !== false,
-  });
-  return result;
+  try {
+    const result = await EbookFolderPicker.writeEpubMetadata({
+      uri: folderUri,
+      relativePath: book.filePath,
+      title: book.title,
+      author: book.author,
+      publisher: isMetadataNotFound(book.publisher) ? '' : book.publisher || '',
+      category: isMetadataNotFound(book.category) ? '' : book.category || '',
+      summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
+      coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
+      updateCover: options?.updateCover !== false,
+    });
+    return result;
+  } catch (error) {
+    const classified = classifyEpubWritebackError(error);
+    const wrapped = new Error(classified.userMessage) as Error & {
+      kind?: EpubWritebackErrorKind;
+      cause?: unknown;
+    };
+    wrapped.kind = classified.kind;
+    wrapped.cause = error;
+    throw wrapped;
+  }
 }
 
 export function pairEbookWithPaper(

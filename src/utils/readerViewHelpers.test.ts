@@ -10,6 +10,8 @@ import {
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   READER_SCROLL_DRAG_THRESHOLD_PX,
+  READER_TAP_JITTER_THRESHOLD_PX,
+  resolveOnlineSyncAction,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
 import { CopyrightRetryFailedError } from '../services/readerTtsService';
@@ -187,4 +189,64 @@ test('formatAudioBookErrorMessage translates API, network, quota, and codec erro
   );
 });
 
+test('READER_TAP_JITTER_THRESHOLD_PX allows suppressing accidental 10-17px finger wobble during fullscreen toggle', () => {
+  const start = { x: 200, y: 400 };
+  assert.equal(hasExceededDragThreshold(start, { x: 200, y: 414 }, READER_TAP_JITTER_THRESHOLD_PX), false);
+  assert.equal(hasExceededDragThreshold(start, { x: 200, y: 400 + READER_TAP_JITTER_THRESHOLD_PX }, READER_TAP_JITTER_THRESHOLD_PX), true);
+});
 
+test('resolveOnlineSyncAction keeps current playlist for same chunk/gap and jumps cleanly without reset for other chunks', () => {
+  const unit = {
+    source: { id: 'epub:1', text: 'full' },
+    chunks: [
+      {
+        unitId: 'epub:1',
+        startOffset: 0,
+        endOffset: 500,
+        sourceSpans: [{ unitId: 'epub:1', spineIndex: 1, startOffset: 0, endOffset: 500 }],
+      },
+      {
+        unitId: 'epub:1',
+        startOffset: 500,
+        endOffset: 1200,
+        sourceSpans: [{ unitId: 'epub:1', spineIndex: 1, startOffset: 500, endOffset: 1200 }],
+      },
+      {
+        unitId: 'epub:2',
+        startOffset: 1200,
+        endOffset: 2000,
+        sourceSpans: [{ unitId: 'epub:2', spineIndex: 2, startOffset: 0, endOffset: 800 }],
+      },
+    ],
+  };
+
+  // Light swipe within the currently playing chunk -> keep playback untouched
+  assert.deepEqual(
+    resolveOnlineSyncAction({
+      units: [unit],
+      cursor: { unitIndex: 0, chunkIndex: 1 },
+      anchor: { spineIndex: 1, charOffset: 650 },
+    }),
+    { action: 'keep', reason: 'within-active-chunk' },
+  );
+
+  // Page flip to chunk 2 inside the same combined prepared unit -> jump-chunk in-place, NO reprepare/reset
+  assert.deepEqual(
+    resolveOnlineSyncAction({
+      units: [unit],
+      cursor: { unitIndex: 0, chunkIndex: 0 },
+      anchor: { spineIndex: 2, charOffset: 200 },
+    }),
+    { action: 'jump-chunk', cursor: { unitIndex: 0, chunkIndex: 2 } },
+  );
+
+  // Navigating to an outside spine -> reprepare
+  assert.deepEqual(
+    resolveOnlineSyncAction({
+      units: [unit],
+      cursor: { unitIndex: 0, chunkIndex: 0 },
+      anchor: { spineIndex: 99, charOffset: 100 },
+    }),
+    { action: 'reprepare' },
+  );
+});

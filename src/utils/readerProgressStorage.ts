@@ -14,38 +14,102 @@ export interface ReaderProgress {
   };
 }
 
-function updateLibraryJsonProgress(fileKey: string, updates: {
+interface LibraryJsonProgressPatch {
   lastOpenedAt?: number;
   locator?: string;
   progress?: number;
   tts?: { locator: string; offset: number };
   updatedAt?: number;
-}): void {
+}
+
+export const LIBRARY_PROGRESS_SYNC_DEBOUNCE_MS = 900;
+const pendingLibraryProgressByFolder = new Map<string, Map<string, LibraryJsonProgressPatch>>();
+const libraryProgressTimersByFolder = new Map<string, ReturnType<typeof setTimeout>>();
+const libraryProgressQueueByFolder = new Map<string, Promise<void>>();
+
+function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
+  const existingQueue = libraryProgressQueueByFolder.get(folderUri) || Promise.resolve();
+  const nextTask = existingQueue.then(async () => {
+    const pendingForFolder = pendingLibraryProgressByFolder.get(folderUri);
+    if (!pendingForFolder || pendingForFolder.size === 0) return;
+
+    const batch = new Map(pendingForFolder);
+    pendingForFolder.clear();
+    if (pendingForFolder.size === 0) {
+      pendingLibraryProgressByFolder.delete(folderUri);
+    }
+
+    const library = await loadEbookLibrary(folderUri);
+    let dirty = false;
+    for (const [filePath, updates] of batch.entries()) {
+      const bookIndex = library.books.findIndex((b) => b.filePath === filePath);
+      if (bookIndex < 0) continue;
+      const book = library.books[bookIndex];
+      library.books[bookIndex] = {
+        ...book,
+        ...(updates.lastOpenedAt !== undefined ? { lastOpenedAt: updates.lastOpenedAt } : {}),
+        ...(updates.locator !== undefined ? { lastLocator: updates.locator } : {}),
+        ...(updates.progress !== undefined ? { lastProgress: updates.progress } : {}),
+        ...(updates.tts ? {
+          lastTtsLocator: updates.tts.locator,
+          lastTtsOffset: updates.tts.offset,
+        } : {}),
+        ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
+      };
+      dirty = true;
+    }
+    if (dirty) {
+      await saveEbookLibrary(folderUri, library.books, library.blockedFiles, library.ignoredDuplicatePairs);
+    }
+  }).catch(() => undefined);
+  libraryProgressQueueByFolder.set(folderUri, nextTask);
+  return nextTask;
+}
+
+export async function flushPendingLibraryJsonProgressSync(folderUri?: string): Promise<void> {
+  const targets = folderUri
+    ? [folderUri]
+    : [...new Set([
+        ...pendingLibraryProgressByFolder.keys(),
+        ...libraryProgressTimersByFolder.keys(),
+      ])];
+  await Promise.all(targets.map(async (uri) => {
+    const timer = libraryProgressTimersByFolder.get(uri);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      libraryProgressTimersByFolder.delete(uri);
+    }
+    await enqueueFolderLibraryProgressFlush(uri);
+  }));
+}
+
+function updateLibraryJsonProgress(fileKey: string, updates: LibraryJsonProgressPatch): void {
   try {
     const parsedKey = JSON.parse(fileKey);
-    if (Array.isArray(parsedKey) && parsedKey.length === 2) {
-      const [folderUri, filePath] = parsedKey;
-      if (typeof folderUri === 'string' && typeof filePath === 'string') {
-        void loadEbookLibrary(folderUri).then(async (library) => {
-          const bookIndex = library.books.findIndex((b) => b.filePath === filePath);
-          if (bookIndex >= 0) {
-            const book = library.books[bookIndex];
-            library.books[bookIndex] = {
-              ...book,
-              ...(updates.lastOpenedAt !== undefined ? { lastOpenedAt: updates.lastOpenedAt } : {}),
-              ...(updates.locator !== undefined ? { lastLocator: updates.locator } : {}),
-              ...(updates.progress !== undefined ? { lastProgress: updates.progress } : {}),
-              ...(updates.tts ? {
-                lastTtsLocator: updates.tts.locator,
-                lastTtsOffset: updates.tts.offset,
-              } : {}),
-              ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
-            };
-            await saveEbookLibrary(folderUri, library.books, library.blockedFiles, library.ignoredDuplicatePairs);
-          }
-        }).catch(() => undefined);
-      }
+    if (!Array.isArray(parsedKey) || parsedKey.length !== 2) return;
+    const [folderUri, filePath] = parsedKey;
+    if (typeof folderUri !== 'string' || typeof filePath !== 'string' || !folderUri || !filePath) return;
+
+    let folderMap = pendingLibraryProgressByFolder.get(folderUri);
+    if (!folderMap) {
+      folderMap = new Map<string, LibraryJsonProgressPatch>();
+      pendingLibraryProgressByFolder.set(folderUri, folderMap);
     }
+    const prevPatch = folderMap.get(filePath) || {};
+    folderMap.set(filePath, {
+      ...prevPatch,
+      ...updates,
+    });
+
+    const prevTimer = libraryProgressTimersByFolder.get(folderUri);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+    }
+    const timer = setTimeout(() => {
+      libraryProgressTimersByFolder.delete(folderUri);
+      void enqueueFolderLibraryProgressFlush(folderUri);
+    }, LIBRARY_PROGRESS_SYNC_DEBOUNCE_MS);
+    libraryProgressTimersByFolder.set(folderUri, timer);
   } catch {}
 }
 

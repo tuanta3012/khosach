@@ -665,7 +665,11 @@ export class TtsApiCoordinator {
 
   isChannelRpdBlocked(key: string, model: string, at = this.now()): boolean {
     const state = this.getChannelState(key, model, at);
-    return state.rpdBlockedUntil > at;
+    if (state.rpdBlockedUntil <= at) return false;
+    if (state.rpdBlockedDate && state.rpdBlockedDate !== getPacificDateKey(at)) {
+      return false;
+    }
+    return true;
   }
 
   isChannelCoolingDown(key: string, model: string, at = this.now()): boolean {
@@ -823,19 +827,21 @@ export class TtsApiCoordinator {
     const allBlocked = uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, at));
     if (!allBlocked) return;
 
+    const currentPacificDate = getPacificDateKey(at);
     const states = uniqueKeys.map((key) => this.getChannelState(key, model, at));
     const rpdBlockedUntil = Math.min(...states.map((state) => state.rpdBlockedUntil).filter((value) => value > at));
     if (!Number.isFinite(rpdBlockedUntil)) return;
     store.modelRpdBlocks = store.modelRpdBlocks || {};
     store.modelRpdBlocks[model] = {
       keySetHash: getKeySetHash(uniqueKeys),
-      rpdBlockedDate: getPacificDateKey(at),
+      rpdBlockedDate: currentPacificDate,
       rpdBlockedUntil,
     };
     this.saveStore();
     this.onEvent?.('quota.model.rpd-pool-blocked', {
       requestId,
       model,
+      pacificDate: currentPacificDate,
       totalKeys: uniqueKeys.length,
       availableKeysCount: 0,
       rpdBlockedUntil,
@@ -1011,7 +1017,7 @@ export class TtsApiCoordinator {
           model,
           keyHash: fingerprintKey(selected.key),
           totalKeys: uniqueKeys.length,
-          availableKeysCount: eligible.length,
+          availableKeysCount: Math.max(0, eligible.length - 1),
           rpmUsed: selected.state.timestamps60s.length,
           tpmUsed: selected.state.tokens60s.reduce((sum, item) => sum + item.tokens, 0),
           activeConcurrency: this.getActiveRequestCount(model),
@@ -1206,9 +1212,11 @@ export class TtsApiCoordinator {
         : 60_000;
       state.cooldownUntil = Math.max(state.cooldownUntil, at + cooldown);
     } else if (kind === 'TRANSIENT' || kind === 'OTHER') {
-      // Short jittered cooldown (3s - 8s) for 503 / network transient errors to avoid pool deadlock
-      const shortCooldown = 3000 + Math.floor(this.random() * 5000);
-      state.cooldownUntil = Math.max(state.cooldownUntil, at + shortCooldown);
+      // Escalating jittered cooldown for 503 / transient errors (3-8s initially, bounded up to 10-15s) to prevent burst retries
+      const errorStep = Math.min(2, Math.max(0, (state.consecutiveErrors || 1) - 1));
+      const baseCooldown = errorStep === 0 ? 3000 : errorStep === 1 ? 6000 : 10000;
+      const jitterCooldown = Math.floor(this.random() * 5000);
+      state.cooldownUntil = Math.max(state.cooldownUntil, at + baseCooldown + jitterCooldown);
     }
     this.saveStore();
     this.onEvent?.('quota.key.updated-after-failure', {

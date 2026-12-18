@@ -17,11 +17,14 @@ import type { AudioBookPackageScan } from '@khosach/ebook-folder-picker';
 import {
   CopyrightRetryFailedError,
   READER_TTS_STYLE_PRESETS,
+  computeChunkTextHash,
   generateReaderTtsAudio,
   createReaderTtsAudioCacheKey,
   readReaderTtsCachedAudio,
   createRequestId,
+  splitTextIntoBalancedHalves,
   type ReaderAudioResult,
+  type ReaderTtsCacheIdentityScope,
   type ReaderTtsSettings,
 } from './readerTtsService';
 import { DEFAULT_TTS_VOICE_PRESET, getTtsVoicePreset } from '../config/ttsVoicePresets';
@@ -74,7 +77,7 @@ export function isVoiceConfigEqual(
   );
 }
 
-export type AudioBookChunkStatus = 'pending' | 'done';
+export type AudioBookChunkStatus = 'pending' | 'done' | 'paused_400';
 
 export interface AudioBookChunkEntry {
   index: number;
@@ -96,6 +99,16 @@ export interface AudioBookChunkEntry {
   isCopyrightRewrite?: boolean;
   rewriteSourceCharStart?: number;
   rewriteSourceCharEnd?: number;
+  parentChunkIndex?: number;
+  splitDepth?: number;
+  subIndex?: number;
+  virtualIndex?: number;
+  orderKey?: string;
+  sourceStartOffset?: number;
+  sourceEndOffset?: number;
+  rewriteVersion?: number;
+  textHash?: string;
+  lastError?: string;
 }
 
 export interface AudioBookChunkSourceSpan {
@@ -134,6 +147,7 @@ export type AudioBookDownloadState =
   | 'downloading'
   | 'pausing'
   | 'paused'
+  | 'paused_needs_retry'
   | 'completed'
   | 'error';
 
@@ -156,6 +170,7 @@ export interface AudioBookDownloadProgressSnapshot {
   manifest: AudioBookManifest | null;
   currentModel?: string;
   abortReason?: 'copyright_blocked' | 'paused' | 'error';
+  paused400Chunks?: number[];
 }
 
 export interface AudioBookBlueprint {
@@ -163,10 +178,32 @@ export interface AudioBookBlueprint {
   scripts: string[];
 }
 
-export function formatAudioBookChunkFileName(index: number, extension: string): string {
+export function formatAudioBookChunkFileName(
+  index: number,
+  extension: string,
+  splitDepth?: number,
+  subIndex?: number,
+): string {
   const padded = String(Math.max(0, Math.floor(index))).padStart(3, '0');
   const safeExt = (extension || 'm4a').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'm4a';
+  if ((splitDepth ?? 0) > 0) {
+    const safeDepth = Math.max(1, Math.floor(splitDepth || 1));
+    const safeSub = Math.max(0, Math.floor(subIndex || 0));
+    return `chunk_${padded}_d${safeDepth}_s${safeSub}.${safeExt}`;
+  }
   return `chunk_${padded}.${safeExt}`;
+}
+
+export function compareAudioBookChunkOrder(a: AudioBookChunkEntry, b: AudioBookChunkEntry): number {
+  const aParts = (a.orderKey || String(a.virtualIndex ?? a.index).padStart(6, '0')).split('.').map(Number);
+  const bParts = (b.orderKey || String(b.virtualIndex ?? b.index).padStart(6, '0')).split('.').map(Number);
+  const maxLen = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const av = i < aParts.length && Number.isFinite(aParts[i]) ? aParts[i] : -1;
+    const bv = i < bParts.length && Number.isFinite(bParts[i]) ? bParts[i] : -1;
+    if (av !== bv) return av - bv;
+  }
+  return (a.virtualIndex ?? a.index) - (b.virtualIndex ?? b.index);
 }
 
 export function toAudioBookVoiceConfig(settings: ReaderTtsSettings): AudioBookVoiceConfig {
@@ -359,18 +396,27 @@ export function buildBlueprintFromExtractedChapters(params: {
   const scripts: string[] = [];
   const chunks: AudioBookChunkEntry[] = chapterChunks.map((chunk, globalIndex) => {
     const firstSpan = chunk.sourceSpans[0];
+    const lastSpan = chunk.sourceSpans[chunk.sourceSpans.length - 1];
     const sourceChapter = chapterByIndex.get(firstSpan?.chapterIndex ?? chunk.chapterIndex);
+    const sourceStartOffset = firstSpan?.sourceStart ?? chunk.startOffset;
+    const sourceEndOffset = lastSpan?.sourceEnd ?? chunk.endOffset;
     scripts.push(chunk.text);
     return {
       index: globalIndex,
+      virtualIndex: globalIndex,
+      orderKey: String(globalIndex).padStart(6, '0'),
+      splitDepth: 0,
       chapterIndex: chunk.chapterIndex,
       spineIndex: chunk.spineIndex,
       ...(chunk.chapterTitle ? { chapterTitle: chunk.chapterTitle } : {}),
       cfiOrAnchor: sourceChapter?.locator || sourceChapter?.href || '',
-      charStart: firstSpan?.sourceStart ?? chunk.startOffset,
+      charStart: sourceStartOffset,
       charEnd: firstSpan?.sourceEnd ?? chunk.endOffset,
+      sourceStartOffset,
+      sourceEndOffset,
       chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.text.length ?? chunk.endOffset,
       sourceSpans: chunk.sourceSpans,
+      textHash: computeChunkTextHash(chunk.text),
       durationMs: 0,
       status: 'pending',
       filePath: '',
@@ -585,32 +631,32 @@ function getChunkSourceSpans(chunk: AudioBookChunkEntry): AudioBookChunkSourceSp
 export function mapAudioBookChunkFractionToSource(
   chunk: AudioBookChunkEntry,
   fraction: number,
-  scriptLength?: number,
+  _scriptLength?: number,
 ): { spineIndex: number; charOffset: number; chapterTextLength: number } {
+  const clampedFraction = Math.min(1, Math.max(0, Number.isFinite(fraction) ? fraction : 0));
   const spans = getChunkSourceSpans(chunk);
-  const maxChunkOffset = Math.max(
-    1,
-    scriptLength ?? Math.max(...spans.map((span) => span.chunkEnd)),
-  );
-  const chunkOffset = Math.min(maxChunkOffset, Math.max(0, fraction * maxChunkOffset));
-  const span = spans.find((candidate) => chunkOffset <= candidate.chunkEnd) || spans[spans.length - 1];
-  const spanOffset = Math.min(
-    span.sourceEnd,
-    Math.max(span.sourceStart, span.sourceStart + chunkOffset - span.chunkStart),
-  );
-  if (chunk.isCopyrightRewrite) {
-    const rewriteStart = chunk.rewriteSourceCharStart ?? span.sourceStart;
-    const rewriteEnd = chunk.rewriteSourceCharEnd ?? span.sourceEnd;
-    const boundedOffset = Math.min(rewriteEnd, Math.max(rewriteStart, spanOffset));
+  const maxSpanEnd = Math.max(1, ...spans.map((span) => span.chunkEnd));
+  const spanChunkOffset = clampedFraction * maxSpanEnd;
+  const span = spans.find((candidate) => spanChunkOffset <= candidate.chunkEnd) || spans[spans.length - 1];
+  const spanChunkLen = Math.max(0, span.chunkEnd - span.chunkStart);
+  const localSpanRatio =
+    spanChunkLen > 0
+      ? Math.min(1, Math.max(0, (spanChunkOffset - span.chunkStart) / spanChunkLen))
+      : clampedFraction;
+  const spanOffset = span.sourceStart + (span.sourceEnd - span.sourceStart) * localSpanRatio;
+  if (chunk.isCopyrightRewrite && spans.length === 1) {
+    const rewriteStart = chunk.rewriteSourceCharStart ?? chunk.sourceStartOffset ?? span.sourceStart;
+    const rewriteEnd = chunk.rewriteSourceCharEnd ?? chunk.sourceEndOffset ?? span.sourceEnd;
+    const boundedOffset = rewriteStart + (rewriteEnd - rewriteStart) * localSpanRatio;
     return {
       spineIndex: span.spineIndex,
-      charOffset: Math.round(boundedOffset),
+      charOffset: Math.round(Math.min(rewriteEnd, Math.max(rewriteStart, boundedOffset))),
       chapterTextLength: span.chapterTextLength,
     };
   }
   return {
     spineIndex: span.spineIndex,
-    charOffset: Math.round(spanOffset),
+    charOffset: Math.round(Math.min(span.sourceEnd, Math.max(span.sourceStart, spanOffset))),
     chapterTextLength: span.chapterTextLength,
   };
 }
@@ -622,10 +668,10 @@ export function mapViewportAnchorToManifestChunk(
 ): { chunk: AudioBookChunkEntry; intraChunkFraction: number; matchedBy: 'text' | 'offset' | 'spine-snap' } | null {
   if (!manifest.chunks.length) return null;
 
-  const matchingSpans = manifest.chunks.flatMap((chunk) =>
+  const matchingSpans = manifest.chunks.flatMap((chunk, chunkArrayIdx) =>
     getChunkSourceSpans(chunk)
       .filter((span) => span.spineIndex === anchor.spineIndex)
-      .map((span) => ({ chunk, span })),
+      .map((span) => ({ chunk, chunkArrayIdx, span })),
   );
   const sameSpineChunks = [...new Set(matchingSpans.map(({ chunk }) => chunk))];
   if (sameSpineChunks.length > 0) {
@@ -639,18 +685,22 @@ export function mapViewportAnchorToManifestChunk(
         distanceToEstimate: number;
       } | null = null;
 
-      for (const { chunk: candidate, span } of matchingSpans) {
-        const script = scripts[candidate.index] || '';
+      for (const { chunk: candidate, chunkArrayIdx, span } of matchingSpans) {
+        const script = scripts[chunkArrayIdx] ?? scripts[candidate.index] ?? '';
         const sourceOffset = anchor.textLength && anchor.textLength > 0
           ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * span.chapterTextLength)
           : Math.max(0, anchor.charOffset);
-        const spanText = script.slice(span.chunkStart, span.chunkEnd);
+        const allSpans = getChunkSourceSpans(candidate);
+        const totalChunkSpanEnd = Math.max(1, allSpans[allSpans.length - 1].chunkEnd);
+        const sliceStart = Math.max(0, Math.min(script.length, Math.round((span.chunkStart / totalChunkSpanEnd) * script.length)));
+        const sliceEnd = Math.max(sliceStart, Math.min(script.length, Math.round((span.chunkEnd / totalChunkSpanEnd) * script.length)));
+        const spanText = script.slice(sliceStart, sliceEnd);
         if (!spanText.trim()) continue;
         const localPreferred = Math.max(0, Math.min(spanText.length, sourceOffset - span.sourceStart));
         const matchDetail = findNormalizedExcerptMatchDetail(spanText, anchor.visibleExcerpt, localPreferred);
         if (matchDetail === null) continue;
 
-        const chunkOffset = span.chunkStart + matchDetail.offset;
+        const chunkOffset = sliceStart + matchDetail.offset;
         const dist = Math.abs(span.sourceStart + matchDetail.offset - sourceOffset);
         const fraction = Math.min(0.96, Math.max(0, chunkOffset / Math.max(1, script.length)));
         if (
@@ -663,7 +713,7 @@ export function mapViewportAnchorToManifestChunk(
             fraction,
             matchLength: matchDetail.matchLength,
             distanceToEstimate: dist,
-          }
+          };
         }
       }
 
@@ -676,16 +726,29 @@ export function mapViewportAnchorToManifestChunk(
       }
     }
 
+    let previousCandidate: { chunk: AudioBookChunkEntry; span: AudioBookChunkSourceSpan } | null = null;
     for (const { chunk, span } of matchingSpans) {
       const scaledOffset = anchor.textLength && anchor.textLength > 0
         ? Math.round((Math.max(0, anchor.charOffset) / anchor.textLength) * span.chapterTextLength)
         : Math.max(0, anchor.charOffset);
       if (scaledOffset >= span.sourceStart && scaledOffset < span.sourceEnd) {
-        const chunkOffset = span.chunkStart + scaledOffset - span.sourceStart;
-        const scriptLength = scripts?.[chunk.index]?.length || span.chunkEnd;
-        const fraction = Math.min(0.96, Math.max(0, chunkOffset / Math.max(1, scriptLength)));
+        const allSpans = getChunkSourceSpans(chunk);
+        const totalChunkSpanLen = Math.max(1, allSpans[allSpans.length - 1].chunkEnd);
+        const spanSourceLen = Math.max(1, span.sourceEnd - span.sourceStart);
+        const spanFrac = Math.min(1, Math.max(0, (scaledOffset - span.sourceStart) / spanSourceLen));
+        const spanChunkOffset = span.chunkStart + (span.chunkEnd - span.chunkStart) * spanFrac;
+        const fraction = Math.min(0.96, Math.max(0, spanChunkOffset / totalChunkSpanLen));
         return { chunk, intraChunkFraction: fraction, matchedBy: 'offset' };
       }
+      if (previousCandidate && scaledOffset >= previousCandidate.span.sourceEnd && scaledOffset < span.sourceStart) {
+        const distToPrev = scaledOffset - previousCandidate.span.sourceEnd;
+        const distToNext = span.sourceStart - scaledOffset;
+        if (distToNext <= distToPrev) {
+          return { chunk, intraChunkFraction: 0, matchedBy: 'offset' };
+        }
+        return { chunk: previousCandidate.chunk, intraChunkFraction: 0.96, matchedBy: 'offset' };
+      }
+      previousCandidate = { chunk, span };
     }
     const firstSpan = matchingSpans[0];
     if (firstSpan) {
@@ -737,46 +800,65 @@ export async function inspectAudioBookPackage(
     if (!parsed || !Array.isArray(parsed.chunks) || parsed.chunks.length === 0) {
       return { status: 'none', bookDir, manifest: null };
     }
-    const normalizedChunks: AudioBookChunkEntry[] = parsed.chunks.map((chunk, idx) => ({
-      index: typeof chunk.index === 'number' ? chunk.index : idx,
-      chapterIndex: typeof chunk.chapterIndex === 'number' ? chunk.chapterIndex : 0,
-      spineIndex: typeof chunk.spineIndex === 'number' ? chunk.spineIndex : 0,
-      ...(chunk.chapterTitle ? { chapterTitle: chunk.chapterTitle } : {}),
-      cfiOrAnchor: typeof chunk.cfiOrAnchor === 'string' ? chunk.cfiOrAnchor : '',
-      charStart: typeof chunk.charStart === 'number' ? chunk.charStart : 0,
-      charEnd: typeof chunk.charEnd === 'number' ? chunk.charEnd : 0,
-      chapterTextLength: typeof chunk.chapterTextLength === 'number' ? chunk.chapterTextLength : 0,
-      ...(Array.isArray(chunk.sourceSpans)
-        ? {
-            sourceSpans: chunk.sourceSpans.filter((span) =>
-              span &&
-              typeof span.chapterIndex === 'number' &&
-              typeof span.spineIndex === 'number' &&
-              typeof span.sourceStart === 'number' &&
-              typeof span.sourceEnd === 'number' &&
-              typeof span.chunkStart === 'number' &&
-              typeof span.chunkEnd === 'number' &&
-              typeof span.chapterTextLength === 'number',
-            ),
-          }
-        : {}),
-      durationMs: typeof chunk.durationMs === 'number' ? chunk.durationMs : 0,
-      status: chunk.status === 'done' && Boolean(chunk.filePath) ? 'done' : 'pending',
-      filePath: typeof chunk.filePath === 'string' ? chunk.filePath : '',
-      ...(typeof chunk.modelUsed === 'string' ? { modelUsed: chunk.modelUsed } : {}),
-      ...(typeof chunk.legacyFilePath === 'string' ? { legacyFilePath: chunk.legacyFilePath } : {}),
-      ...(typeof chunk.compressionFallbackReason === 'string' && chunk.compressionFallbackReason
-        ? { compressionFallbackReason: chunk.compressionFallbackReason }
-        : {}),
-      ...(chunk.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
-      ...(typeof chunk.rewriteSourceCharStart === 'number'
-        ? { rewriteSourceCharStart: chunk.rewriteSourceCharStart }
-        : {}),
-      ...(typeof chunk.rewriteSourceCharEnd === 'number'
-        ? { rewriteSourceCharEnd: chunk.rewriteSourceCharEnd }
-        : {}),
-      ...(typeof chunk.primaryCacheKey === 'string' ? { primaryCacheKey: chunk.primaryCacheKey } : {}),
-    }));
+    const normalizedChunks: AudioBookChunkEntry[] = parsed.chunks.map((chunk, idx) => {
+      const status: AudioBookChunkStatus =
+        chunk.status === 'done' && Boolean(chunk.filePath)
+          ? 'done'
+          : chunk.status === 'paused_400'
+            ? 'paused_400'
+            : 'pending';
+      return {
+        index: typeof chunk.index === 'number' ? chunk.index : idx,
+        chapterIndex: typeof chunk.chapterIndex === 'number' ? chunk.chapterIndex : 0,
+        spineIndex: typeof chunk.spineIndex === 'number' ? chunk.spineIndex : 0,
+        ...(chunk.chapterTitle ? { chapterTitle: chunk.chapterTitle } : {}),
+        cfiOrAnchor: typeof chunk.cfiOrAnchor === 'string' ? chunk.cfiOrAnchor : '',
+        charStart: typeof chunk.charStart === 'number' ? chunk.charStart : 0,
+        charEnd: typeof chunk.charEnd === 'number' ? chunk.charEnd : 0,
+        chapterTextLength: typeof chunk.chapterTextLength === 'number' ? chunk.chapterTextLength : 0,
+        ...(Array.isArray(chunk.sourceSpans)
+          ? {
+              sourceSpans: chunk.sourceSpans.filter((span) =>
+                span &&
+                typeof span.chapterIndex === 'number' &&
+                typeof span.spineIndex === 'number' &&
+                typeof span.sourceStart === 'number' &&
+                typeof span.sourceEnd === 'number' &&
+                typeof span.chunkStart === 'number' &&
+                typeof span.chunkEnd === 'number' &&
+                typeof span.chapterTextLength === 'number',
+              ),
+            }
+          : {}),
+        durationMs: typeof chunk.durationMs === 'number' ? chunk.durationMs : 0,
+        status,
+        filePath: typeof chunk.filePath === 'string' ? chunk.filePath : '',
+        ...(typeof chunk.modelUsed === 'string' ? { modelUsed: chunk.modelUsed } : {}),
+        ...(typeof chunk.legacyFilePath === 'string' ? { legacyFilePath: chunk.legacyFilePath } : {}),
+        ...(typeof chunk.compressionFallbackReason === 'string' && chunk.compressionFallbackReason
+          ? { compressionFallbackReason: chunk.compressionFallbackReason }
+          : {}),
+        ...(chunk.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+        ...(typeof chunk.rewriteSourceCharStart === 'number'
+          ? { rewriteSourceCharStart: chunk.rewriteSourceCharStart }
+          : {}),
+        ...(typeof chunk.rewriteSourceCharEnd === 'number'
+          ? { rewriteSourceCharEnd: chunk.rewriteSourceCharEnd }
+          : {}),
+        ...(typeof chunk.primaryCacheKey === 'string' ? { primaryCacheKey: chunk.primaryCacheKey } : {}),
+        ...(typeof chunk.parentChunkIndex === 'number' ? { parentChunkIndex: chunk.parentChunkIndex } : {}),
+        ...(typeof chunk.splitDepth === 'number' ? { splitDepth: chunk.splitDepth } : {}),
+        ...(typeof chunk.subIndex === 'number' ? { subIndex: chunk.subIndex } : {}),
+        ...(typeof chunk.virtualIndex === 'number' ? { virtualIndex: chunk.virtualIndex } : {}),
+        ...(typeof chunk.orderKey === 'string' ? { orderKey: chunk.orderKey } : {}),
+        ...(typeof chunk.sourceStartOffset === 'number' ? { sourceStartOffset: chunk.sourceStartOffset } : {}),
+        ...(typeof chunk.sourceEndOffset === 'number' ? { sourceEndOffset: chunk.sourceEndOffset } : {}),
+        ...(typeof chunk.rewriteVersion === 'number' ? { rewriteVersion: chunk.rewriteVersion } : {}),
+        ...(typeof chunk.textHash === 'string' ? { textHash: chunk.textHash } : {}),
+        ...(typeof chunk.lastError === 'string' && status === 'paused_400' ? { lastError: chunk.lastError } : {}),
+      };
+    });
+    normalizedChunks.sort(compareAudioBookChunkOrder);
     const manifest: AudioBookManifest = recalculateManifestSummary({
       version: 1,
       chunkingPlanVersion:
@@ -918,8 +1000,8 @@ async function migrateLegacyWavChunks(params: {
     if (!/\.wav$/i.test(chunk.filePath) || chunk.compressionFallbackReason) continue;
     params.onProgress(manifest, index);
     const oldFilePath = chunk.filePath;
-    const oggFilePath = formatAudioBookChunkFileName(chunk.index, 'ogg');
-    const m4aFilePath = formatAudioBookChunkFileName(chunk.index, 'm4a');
+    const oggFilePath = formatAudioBookChunkFileName(chunk.index, 'ogg', chunk.splitDepth, chunk.subIndex);
+    const m4aFilePath = formatAudioBookChunkFileName(chunk.index, 'm4a', chunk.splitDepth, chunk.subIndex);
     const oldAudio = await params.storage.readBinaryFile(params.folderUri, manifest.bookDir, oldFilePath);
     throwIfDownloadAborted(params.signal);
     if (!oldAudio) {
@@ -965,7 +1047,12 @@ async function migrateLegacyWavChunks(params: {
         signal: params.signal,
       });
       throwIfDownloadAborted(params.signal);
-      const targetFilePath = formatAudioBookChunkFileName(chunk.index, packaged.extension);
+      const targetFilePath = formatAudioBookChunkFileName(
+        chunk.index,
+        packaged.extension,
+        chunk.splitDepth,
+        chunk.subIndex,
+      );
       if (targetFilePath !== oldFilePath) {
         await params.storage.writeBinaryFile(
           params.folderUri,
@@ -1042,11 +1129,131 @@ export interface RunAudioBookDownloadParams {
       priority?: GeminiRequestPriority;
       bookId?: string;
       chunkIndex?: number;
+      parentChunkIndex?: number;
+      splitDepth?: number;
+      subIndex?: number;
+      rewriteVersion?: number;
+      textHash?: string;
+      forceRewriteOnStart?: boolean;
+      skipWholeChunkRewriteOn400?: boolean;
+      enableCopyrightSplitFallback?: boolean;
+      maxSplitDepth?: number;
       onModelSelected?: (model: string) => void;
     },
   ) => Promise<ReaderAudioResult>;
   maxConcurrency?: number;
   startFromChunkIndex?: number;
+}
+
+const MAX_AUDIOBOOK_SPLIT_DEPTH = 2;
+
+function sliceSpansForSplitHalves(
+  entry: AudioBookChunkEntry,
+  leftText: string,
+  rightText: string,
+): { leftSpans: AudioBookChunkSourceSpan[]; rightSpans: AudioBookChunkSourceSpan[] } {
+  const spans = getChunkSourceSpans(entry);
+  const totalOrigChunkEnd = Math.max(1, spans[spans.length - 1].chunkEnd);
+  const totalTextLen = Math.max(1, leftText.length + rightText.length);
+  const leftRatio = Math.min(0.85, Math.max(0.15, leftText.length / totalTextLen));
+  const splitSpanOffset = Math.round(totalOrigChunkEnd * leftRatio);
+
+  const leftSpans: AudioBookChunkSourceSpan[] = [];
+  const rightSpans: AudioBookChunkSourceSpan[] = [];
+  let leftCursor = 0;
+  let rightCursor = 0;
+
+  for (const span of spans) {
+    const spanLen = Math.max(1, span.chunkEnd - span.chunkStart);
+    const sourceLen = Math.max(0, span.sourceEnd - span.sourceStart);
+
+    if (span.chunkStart < splitSpanOffset) {
+      const endInOrig = Math.min(span.chunkEnd, splitSpanOffset);
+      const fracStart = 0;
+      const fracEnd = (endInOrig - span.chunkStart) / spanLen;
+      const nextSourceEnd = span.sourceStart + Math.round(sourceLen * fracEnd);
+      const nextChunkLen = Math.max(1, endInOrig - span.chunkStart);
+      leftSpans.push({
+        ...span,
+        sourceStart: span.sourceStart + Math.round(sourceLen * fracStart),
+        sourceEnd: Math.max(span.sourceStart, nextSourceEnd),
+        chunkStart: leftCursor,
+        chunkEnd: leftCursor + nextChunkLen,
+      });
+      leftCursor += nextChunkLen;
+    }
+
+    if (span.chunkEnd > splitSpanOffset) {
+      const startInOrig = Math.max(span.chunkStart, splitSpanOffset);
+      const fracStart = (startInOrig - span.chunkStart) / spanLen;
+      const nextSourceStart = span.sourceStart + Math.round(sourceLen * fracStart);
+      const nextChunkLen = Math.max(1, span.chunkEnd - startInOrig);
+      rightSpans.push({
+        ...span,
+        sourceStart: Math.min(span.sourceEnd, nextSourceStart),
+        sourceEnd: span.sourceEnd,
+        chunkStart: rightCursor,
+        chunkEnd: rightCursor + nextChunkLen,
+      });
+      rightCursor += nextChunkLen;
+    }
+  }
+
+  return {
+    leftSpans: leftSpans.length ? leftSpans : [spans[0]],
+    rightSpans: rightSpans.length ? rightSpans : [spans[spans.length - 1]],
+  };
+}
+
+function buildSplitChunkEntries(
+  parentEntry: AudioBookChunkEntry,
+  leftText: string,
+  rightText: string,
+): [AudioBookChunkEntry, AudioBookChunkEntry] {
+  const nextDepth = (parentEntry.splitDepth ?? 0) + 1;
+  const baseSubIndex = parentEntry.subIndex ?? 0;
+  const parentIndex = parentEntry.parentChunkIndex ?? parentEntry.index;
+  const baseOrderKey = parentEntry.orderKey || String(parentEntry.virtualIndex ?? parentEntry.index).padStart(6, '0');
+  const nextRewriteVersion = (parentEntry.rewriteVersion ?? 0) + 1;
+  const { leftSpans, rightSpans } = sliceSpansForSplitHalves(parentEntry, leftText, rightText);
+
+  const makeHalf = (
+    halfSpans: AudioBookChunkSourceSpan[],
+    halfText: string,
+    subOffset: 0 | 1,
+  ): AudioBookChunkEntry => {
+    const first = halfSpans[0];
+    const last = halfSpans[halfSpans.length - 1];
+    const subIdx = baseSubIndex * 2 + subOffset;
+    return {
+      index: parentEntry.index,
+      virtualIndex: parentEntry.virtualIndex ?? parentEntry.index,
+      orderKey: `${baseOrderKey}.${subOffset}`,
+      parentChunkIndex: parentIndex,
+      splitDepth: nextDepth,
+      subIndex: subIdx,
+      rewriteVersion: nextRewriteVersion,
+      textHash: computeChunkTextHash(halfText),
+      chapterIndex: first.chapterIndex,
+      spineIndex: first.spineIndex,
+      ...(first.chapterTitle ? { chapterTitle: first.chapterTitle } : parentEntry.chapterTitle ? { chapterTitle: parentEntry.chapterTitle } : {}),
+      cfiOrAnchor: parentEntry.cfiOrAnchor,
+      charStart: first.sourceStart,
+      charEnd: first.sourceEnd,
+      sourceStartOffset: first.sourceStart,
+      sourceEndOffset: last.sourceEnd,
+      chapterTextLength: first.chapterTextLength,
+      sourceSpans: halfSpans,
+      durationMs: 0,
+      status: 'pending',
+      filePath: '',
+    };
+  };
+
+  return [
+    makeHalf(leftSpans, leftText, 0),
+    makeHalf(rightSpans, rightText, 1),
+  ];
 }
 
 export async function runAudioBookDownload(
@@ -1059,9 +1266,10 @@ export async function runAudioBookDownload(
 
   let manifest = params.existingManifest ? { ...params.existingManifest, chunks: [...params.existingManifest.chunks] } : null;
   let scripts: string[] = [];
-  const activeChunkStartedAt = new Map<number, number>();
+  const activeChunkStartedAt = new Map<AudioBookChunkEntry, number>();
   const workersController = new AbortController();
   let hasUnsavedManifestChanges = false;
+  let scriptsDirty = false;
   let manifestMutationRevision = 0;
 
   const notifyPausing = () => {
@@ -1101,11 +1309,12 @@ export async function runAudioBookDownload(
 
     const hasMatchingVoiceConfig =
       manifest && isVoiceConfigEqual(manifest.voiceConfig, params.voiceConfig);
+    const hasPaused400Chunks = Boolean(manifest?.chunks.some((chunk) => chunk.status === 'paused_400'));
 
     const canReuseExistingBlueprint =
       Boolean(manifest && manifest.chunks.length > 0) &&
       manifest?.chunkingPlanVersion === 2 &&
-      (getAudioBookAvailability(manifest) !== 'none' || Boolean(hasMatchingVoiceConfig));
+      (getAudioBookAvailability(manifest) !== 'none' || hasPaused400Chunks || Boolean(hasMatchingVoiceConfig));
 
     if (!canReuseExistingBlueprint || !manifest) {
       throwIfDownloadAborted(params.signal);
@@ -1132,6 +1341,7 @@ export async function runAudioBookDownload(
       throwIfDownloadAborted(params.signal);
       manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
       hasUnsavedManifestChanges = false;
+      scriptsDirty = false;
     } else {
       if (!hasMatchingVoiceConfig) {
         for (const chunk of manifest.chunks) {
@@ -1140,12 +1350,16 @@ export async function runAudioBookDownload(
           }
         }
         manifest.voiceConfig = { ...params.voiceConfig };
-        manifest.chunks = manifest.chunks.map((chunk) => ({
-          ...chunk,
-          status: 'pending',
-          filePath: '',
-          durationMs: 0,
-        }));
+        manifest.chunks = manifest.chunks.map((chunk) => {
+          const resetChunk: AudioBookChunkEntry = {
+            ...chunk,
+            status: 'pending',
+            filePath: '',
+            durationMs: 0,
+          };
+          delete resetChunk.lastError;
+          return resetChunk;
+        });
         manifestMutationRevision += 1;
         hasUnsavedManifestChanges = true;
         await saveAudioBookManifest(params.folderUri, manifest, storage);
@@ -1182,13 +1396,17 @@ export async function runAudioBookDownload(
       const total = manifest!.totalChunks;
       const completed = manifest!.completedChunks;
       const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
-      const currentChunkStartedAt = activeChunkStartedAt.get(currentChunkIndex);
+      const activeEntry = Array.from(activeChunkStartedAt.keys()).find((item) => item.index === currentChunkIndex);
+      const currentChunkStartedAt = activeEntry ? activeChunkStartedAt.get(activeEntry) : undefined;
       const expectedChunkDurationMs =
         manifest!.avgChunkDurationMs > 0
           ? manifest!.avgChunkDurationMs
           : manifest!.voiceConfig.mode === 'dialogue'
             ? 45_000
             : 40_000;
+      const paused400Indices = manifest!.chunks
+        .filter((chunk) => chunk.status === 'paused_400')
+        .map((chunk) => chunk.index);
       params.onProgress({
         state,
         completedChunks: completed,
@@ -1207,6 +1425,7 @@ export async function runAudioBookDownload(
         manifest: { ...manifest!, chunks: [...manifest!.chunks] },
         currentModel: currentActiveModel,
         ...(abortReason ? { abortReason } : {}),
+        ...(paused400Indices.length > 0 ? { paused400Chunks: paused400Indices } : {}),
       });
     };
 
@@ -1235,20 +1454,31 @@ export async function runAudioBookDownload(
       throw error;
     }
 
-    let pendingChunkIndices = manifest.chunks
-      .map((chunk, index) => ({ chunk, index }))
-      .filter(({ chunk }) => chunk.status !== 'done' || !chunk.filePath)
-      .map(({ index }) => index);
+    // Đồng bộ cấu trúc 1:1 giữa manifest.chunks và scripts (dù có tách chunk khi lỗi 400)
+    const reindexItems = (): void => {
+      for (let idx = 0; idx < manifest!.chunks.length; idx += 1) {
+        manifest!.chunks[idx].index = idx;
+        manifest!.chunks[idx].virtualIndex = idx;
+        if (!manifest!.chunks[idx].orderKey) {
+          manifest!.chunks[idx].orderKey = String(idx).padStart(6, '0');
+        }
+      }
+      manifest = recalculateManifestSummary(manifest!);
+    };
+    reindexItems();
+
+    let pendingEntries: AudioBookChunkEntry[] = manifest.chunks
+      .filter((chunk) => chunk.status !== 'done' || !chunk.filePath);
 
     if (
       typeof params.startFromChunkIndex === 'number' &&
       params.startFromChunkIndex > 0 &&
-      pendingChunkIndices.length > 0
+      pendingEntries.length > 0
     ) {
       const startIdx = Math.max(0, Math.min(params.startFromChunkIndex, manifest.chunks.length - 1));
-      const fromCurrent = pendingChunkIndices.filter((idx) => idx >= startIdx);
-      const beforeCurrent = pendingChunkIndices.filter((idx) => idx < startIdx);
-      pendingChunkIndices = [...fromCurrent, ...beforeCurrent];
+      const fromCurrent = pendingEntries.filter((entry) => entry.index >= startIdx);
+      const beforeCurrent = pendingEntries.filter((entry) => entry.index < startIdx);
+      pendingEntries = [...fromCurrent, ...beforeCurrent];
     }
 
     const allConfiguredKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
@@ -1270,16 +1500,16 @@ export async function runAudioBookDownload(
         getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount),
       ),
     );
-    const workerLimit = Math.min(pendingChunkIndices.length || 1, maxAllowedWorkers);
+    const workerLimit = Math.min(pendingEntries.length || 1, maxAllowedWorkers);
     workerCount = workerLimit;
-    let pendingCursor = 0;
-    let firstWorkerError: unknown;
+    let firstFatalError: unknown;
     let failedChunkIndex: number | null = null;
-    const activeChunkIndices = new Set<number>();
+    let stopSpawning = false;
+    const activeEntries = new Set<AudioBookChunkEntry>();
     let manifestSaveQueue = Promise.resolve();
     let manifestSaveScheduled = false;
 
-    const scheduleManifestSave = (): void => {
+    const scheduleManifestAndScriptsSave = (): void => {
       manifest = recalculateManifestSummary(manifest!);
       if (manifestSaveScheduled) {
         return;
@@ -1290,8 +1520,21 @@ export async function runAudioBookDownload(
         .then(async () => {
           manifestSaveScheduled = false;
           const targetRevision = manifestMutationRevision;
+          const shouldWriteScripts = scriptsDirty;
+          const scriptsSnapshot = shouldWriteScripts ? [...scripts] : null;
           const snapshot = recalculateManifestSummary(manifest!);
           snapshot.chunks = manifest!.chunks.map((chunk) => ({ ...chunk }));
+          if (scriptsSnapshot) {
+            await storage.writeTextFile(
+              params.folderUri,
+              snapshot.bookDir,
+              AUDIOBOOK_SCRIPTS_FILE,
+              JSON.stringify(scriptsSnapshot),
+            );
+            if (manifestMutationRevision === targetRevision) {
+              scriptsDirty = false;
+            }
+          }
           await saveAudioBookManifest(params.folderUri, snapshot, storage);
           if (manifestMutationRevision === targetRevision) {
             hasUnsavedManifestChanges = false;
@@ -1299,28 +1542,34 @@ export async function runAudioBookDownload(
         });
     };
 
-    const currentChunkIndex = () =>
-      activeChunkIndices.size > 0
-        ? Math.min(...activeChunkIndices)
-        : pendingChunkIndices[pendingCursor] ?? manifest!.totalChunks;
+    const currentChunkIndex = (): number => {
+      if (activeEntries.size > 0) {
+        return Math.min(...Array.from(activeEntries).map((item) => item.index));
+      }
+      return pendingEntries[0]?.index ?? manifest!.totalChunks;
+    };
+
+    const findEntryArrayIndex = (target: AudioBookChunkEntry): number =>
+      manifest!.chunks.indexOf(target);
 
     const downloadWorker = async () => {
-      while (!firstWorkerError) {
+      while (!firstFatalError && !stopSpawning) {
         if (params.signal.aborted || workersController.signal.aborted) {
-          if (!firstWorkerError && params.signal.aborted) {
-            firstWorkerError = new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
+          if (!firstFatalError && params.signal.aborted) {
+            firstFatalError = new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
           return;
         }
 
-        const chunkIndex = pendingChunkIndices[pendingCursor];
-        pendingCursor += 1;
-        if (chunkIndex === undefined) return;
-        const entry = manifest!.chunks[chunkIndex];
-        const chunkText = (scripts[chunkIndex] || '').trim();
-        activeChunkIndices.add(chunkIndex);
+        const entry = pendingEntries.shift();
+        if (!entry) return;
+        const entryArrayIndex = findEntryArrayIndex(entry);
+        if (entryArrayIndex < 0) continue;
+
+        const chunkText = (scripts[entryArrayIndex] || '').trim();
+        activeEntries.add(entry);
         const chunkStartedAt = Date.now();
-        activeChunkStartedAt.set(chunkIndex, chunkStartedAt);
+        activeChunkStartedAt.set(entry, chunkStartedAt);
         const chapterInfo = entry.chapterTitle ? ` · ${entry.chapterTitle}` : '';
 
         // Dynamically pick up any voice updates saved during this session
@@ -1329,70 +1578,95 @@ export async function runAudioBookDownload(
           manifest!.voiceConfig = { ...currentVoiceConfig };
           manifestMutationRevision += 1;
           hasUnsavedManifestChanges = true;
-          scheduleManifestSave();
+          scheduleManifestAndScriptsSave();
         }
         const activeTtsSettings = voiceConfigToReaderTtsSettings(manifest!.voiceConfig);
 
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+          `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
           currentActiveModel,
         );
 
         try {
+          const liveIdx = findEntryArrayIndex(entry);
+          if (liveIdx < 0) continue;
           if (!chunkText) {
             manifestMutationRevision += 1;
             hasUnsavedManifestChanges = true;
-            manifest!.chunks[chunkIndex] = { ...entry, status: 'done', durationMs: 0 };
-            manifest!.completedChunks = manifest!.chunks.filter((c) => c.status === 'done').length;
-            scheduleManifestSave();
-            activeChunkIndices.delete(chunkIndex);
-            activeChunkStartedAt.delete(chunkIndex);
+            delete entry.lastError;
+            entry.status = 'done';
+            entry.durationMs = 0;
+            manifest = recalculateManifestSummary(manifest!);
+            scheduleManifestAndScriptsSave();
+            activeEntries.delete(entry);
+            activeChunkStartedAt.delete(entry);
             emitSnapshot('downloading', currentChunkIndex(), `Đã lưu đoạn ${manifest!.completedChunks}/${manifest!.totalChunks}`);
             continue;
           }
 
+          const resolvedSplitDepth = entry.splitDepth ?? 0;
+          const cacheScope: ReaderTtsCacheIdentityScope = {
+            bookId: manifest!.bookId,
+            parentChunkIndex: entry.parentChunkIndex ?? entry.index,
+            splitDepth: resolvedSplitDepth,
+            subIndex: entry.subIndex ?? 0,
+            rewriteVersion: entry.rewriteVersion ?? 0,
+            textHash: entry.textHash || computeChunkTextHash(chunkText),
+            cachePurpose: 'online',
+          };
+          const lookupModel = resolvedSplitDepth > 0 ? FALLBACK_TTS_MODEL : PRIMARY_TTS_MODEL;
           const primaryCacheKey = await createReaderTtsAudioCacheKey(
             chunkText,
             activeTtsSettings,
-            PRIMARY_TTS_MODEL,
+            lookupModel,
             'online',
+            cacheScope,
           );
           const cachedOnlineBlob = await readReaderTtsCachedAudio(
             primaryCacheKey,
             createRequestId(),
-            PRIMARY_TTS_MODEL,
+            lookupModel,
             workersController.signal,
             manifest!.bookId,
           ).catch(() => null);
           let synthResult: ReaderAudioResult;
           if (cachedOnlineBlob) {
-            synthResult = { blob: cachedOnlineBlob, model: PRIMARY_TTS_MODEL, cached: true };
-            currentActiveModel = PRIMARY_TTS_MODEL;
+            synthResult = { blob: cachedOnlineBlob, model: lookupModel, cached: true };
+            currentActiveModel = lookupModel;
             log.tts('audiobook.cache-hit', {
               bookId: manifest!.bookId,
-              chunkIndex,
+              chunkIndex: entry.index,
+              splitDepth: resolvedSplitDepth,
               cacheKeyPrefix: primaryCacheKey.slice(0, 10),
               voiceConfig: manifest!.voiceConfig,
             });
             emitSnapshot(
               'downloading',
               currentChunkIndex(),
-              `Tái sử dụng cache online · ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
-              PRIMARY_TTS_MODEL,
+              `Tái sử dụng cache online · ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+              lookupModel,
             );
           } else {
             synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
               priority: 'background',
               bookId: manifest!.bookId,
-              chunkIndex,
+              chunkIndex: entry.index,
+              parentChunkIndex: cacheScope.parentChunkIndex,
+              splitDepth: resolvedSplitDepth,
+              subIndex: cacheScope.subIndex,
+              rewriteVersion: cacheScope.rewriteVersion,
+              textHash: cacheScope.textHash,
+              forceRewriteOnStart: resolvedSplitDepth > 0,
+              skipWholeChunkRewriteOn400: resolvedSplitDepth === 0,
+              enableCopyrightSplitFallback: false,
               onModelSelected: (selectedModel) => {
                 currentActiveModel = selectedModel;
                 emitSnapshot(
                   'downloading',
                   currentChunkIndex(),
-                  `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+                  `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
                   selectedModel,
                 );
               },
@@ -1404,17 +1678,41 @@ export async function runAudioBookDownload(
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
+          const packageStart = Date.now();
           const packaged = await packager.packageBlob(synthResult.blob, {
             targetCodec: compressionPreset.codec,
             targetBitrateKbps: compressionPreset.opusBitrateKbps,
             fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
             signal: workersController.signal,
           });
+          const packageDurationMs = Date.now() - packageStart;
+          if (packageDurationMs > 10_000) {
+            log.warn('[AudioBook] Nén audio chunk kéo dài vượt 10 giây:', {
+              bookId: manifest!.bookId,
+              chunkIndex: entry.index,
+              packageDurationMs,
+              codec: packaged.audioFormat.codec,
+              audioBytes: synthResult.blob.size,
+            });
+            log.tts('audiobook.compress.slow', {
+              bookId: manifest!.bookId,
+              chunkIndex: entry.index,
+              compressionDurationMs: packageDurationMs,
+              audioBytes: synthResult.blob.size,
+            });
+          }
           if (params.signal.aborted || workersController.signal.aborted) {
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          const fileName = formatAudioBookChunkFileName(entry.index, packaged.extension);
+          const currentIdxNow = findEntryArrayIndex(entry);
+          const stableFileBaseIndex = currentIdxNow >= 0 ? entry.index : entryArrayIndex;
+          const fileName = formatAudioBookChunkFileName(
+            stableFileBaseIndex,
+            packaged.extension,
+            entry.splitDepth,
+            entry.subIndex,
+          );
           await storage.writeBinaryFile(
             params.folderUri,
             manifest!.bookDir,
@@ -1425,37 +1723,34 @@ export async function runAudioBookDownload(
 
           manifestMutationRevision += 1;
           hasUnsavedManifestChanges = true;
-          const nextEntry: AudioBookChunkEntry = {
-            ...entry,
-            status: 'done',
-            filePath: fileName,
-            durationMs: packaged.durationMs,
-            modelUsed: synthResult.model,
-            primaryCacheKey,
-            ...(synthResult.isCopyrightRewrite
-              ? {
-                  isCopyrightRewrite: true,
-                  rewriteSourceCharStart: entry.charStart,
-                  rewriteSourceCharEnd: entry.charEnd,
-                }
-              : {}),
-            ...(packaged.extension === 'wav' && packaged.fallbackReason
-              ? { compressionFallbackReason: packaged.fallbackReason }
-              : {}),
-          };
-          if (packaged.extension !== 'wav') {
-            delete nextEntry.compressionFallbackReason;
+          entry.status = 'done';
+          entry.filePath = fileName;
+          entry.durationMs = packaged.durationMs;
+          entry.modelUsed = synthResult.model;
+          entry.primaryCacheKey = primaryCacheKey;
+          entry.textHash = cacheScope.textHash;
+          delete entry.lastError;
+          if (synthResult.isCopyrightRewrite || resolvedSplitDepth > 0) {
+            entry.isCopyrightRewrite = true;
+            entry.rewriteSourceCharStart = entry.sourceStartOffset ?? entry.charStart;
+            entry.rewriteSourceCharEnd = entry.sourceEndOffset ?? entry.charEnd;
           }
-          manifest!.chunks[chunkIndex] = nextEntry;
-          manifest!.completedChunks = manifest!.chunks.filter((c) => c.status === 'done').length;
+          if (packaged.extension === 'wav' && packaged.fallbackReason) {
+            entry.compressionFallbackReason = packaged.fallbackReason;
+          } else {
+            delete entry.compressionFallbackReason;
+          }
+
+          manifest = recalculateManifestSummary(manifest!);
           if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
             log.tts('audiobook.chunk.completed', {
-              requestId: `audiobook:${manifest!.bookId}:${chunkIndex}`,
+              requestId: `audiobook:${manifest!.bookId}:${entry.index}`,
               bookId: manifest!.bookId,
-              chunkIndex,
+              chunkIndex: entry.index,
+              splitDepth: resolvedSplitDepth,
               model: synthResult.model,
               totalKeys: getEffectiveGeminiKeys().length,
-              activeConcurrency: activeChunkIndices.size,
+              activeConcurrency: activeEntries.size,
             });
           }
           manifest!.avgChunkDurationMs = updateMovingAvgDurationMs(
@@ -1466,8 +1761,8 @@ export async function runAudioBookDownload(
           sessionSampleCount += 1;
           manifest!.audioFormat = packaged.audioFormat;
 
-          activeChunkIndices.delete(chunkIndex);
-          activeChunkStartedAt.delete(chunkIndex);
+          activeEntries.delete(entry);
+          activeChunkStartedAt.delete(entry);
           if (!params.signal.aborted) {
             emitSnapshot(
               'downloading',
@@ -1476,58 +1771,97 @@ export async function runAudioBookDownload(
             );
           }
 
-          scheduleManifestSave();
+          scheduleManifestAndScriptsSave();
         } catch (error) {
           if (params.signal.aborted) {
-            if (!firstWorkerError) firstWorkerError = error;
+            if (!firstFatalError) firstFatalError = error;
             return;
           }
           if (error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error)) {
+            const liveIdx = findEntryArrayIndex(entry);
+            const currentDepth = entry.splitDepth ?? 0;
+            const errMessage = error instanceof Error ? error.message : 'Nội dung bị giới hạn bản quyền/trích dẫn (400).';
             log.tts('audiobook.copyright.detected', {
               isCopyrightRetry: true,
               status: 400,
               bookId: manifest!.bookId,
-              chunkIndex,
+              chunkIndex: entry.index,
+              splitDepth: currentDepth,
               model: (error as { model?: string })?.model || currentActiveModel,
               completedChunks: manifest!.completedChunks,
               totalChunks: manifest!.totalChunks,
             });
-            if (!firstWorkerError) {
-              firstWorkerError = error;
-              failedChunkIndex = chunkIndex;
+
+            if (liveIdx >= 0 && currentDepth < MAX_AUDIOBOOK_SPLIT_DEPTH) {
+              const halves = splitTextIntoBalancedHalves(chunkText);
+              if (halves) {
+                const [leftText, rightText] = halves;
+                const [leftEntry, rightEntry] = buildSplitChunkEntries(entry, leftText, rightText);
+                manifest!.chunks.splice(liveIdx, 1, leftEntry, rightEntry);
+                scripts.splice(liveIdx, 1, leftText, rightText);
+                reindexItems();
+                pendingEntries.unshift(leftEntry, rightEntry);
+                manifestMutationRevision += 1;
+                hasUnsavedManifestChanges = true;
+                scriptsDirty = true;
+
+                log.tts('audiobook.copyright.split', {
+                  isCopyrightRetry: true,
+                  bookId: manifest!.bookId,
+                  parentChunkIndex: leftEntry.parentChunkIndex,
+                  splitDepth: leftEntry.splitDepth,
+                  newTotalChunks: manifest!.totalChunks,
+                  leftChars: leftText.length,
+                  rightChars: rightText.length,
+                });
+
+                scheduleManifestAndScriptsSave();
+                emitSnapshot(
+                  'downloading',
+                  leftEntry.index,
+                  `Đoạn ${entry.index + 1} gặp lỗi 400, đã tách thành 2 phần để viết lại và đọc tiếp…`,
+                );
+                continue;
+              }
             }
-            activeChunkIndices.clear();
-            activeChunkStartedAt.clear();
-            log.tts('audiobook.queue.aborted', {
+
+            // Đã chạm giới hạn depth 2 hoặc không thể tách thêm -> đánh dấu paused_400 riêng chunk này, KHÔNG abort worker đang chạy
+            entry.status = 'paused_400';
+            entry.lastError = errMessage;
+            manifest = recalculateManifestSummary(manifest!);
+            manifestMutationRevision += 1;
+            hasUnsavedManifestChanges = true;
+            stopSpawning = true;
+            log.tts('audiobook.chunk.paused_400', {
               isCopyrightRetry: true,
-              abortReason: 'copyright_blocked',
               bookId: manifest!.bookId,
-              chunkIndex,
+              chunkIndex: entry.index,
+              splitDepth: currentDepth,
               completedChunks: manifest!.completedChunks,
               totalChunks: manifest!.totalChunks,
               model: (error as { model?: string })?.model || currentActiveModel,
             });
-            workersController.abort();
+            scheduleManifestAndScriptsSave();
             return;
           }
-          if (!firstWorkerError) {
-            firstWorkerError = error;
-            failedChunkIndex = chunkIndex;
+          if (!firstFatalError) {
+            firstFatalError = error;
+            failedChunkIndex = entry.index;
           }
           return;
         } finally {
-          activeChunkIndices.delete(chunkIndex);
-          activeChunkStartedAt.delete(chunkIndex);
+          activeEntries.delete(entry);
+          activeChunkStartedAt.delete(entry);
         }
       }
     };
 
     const progressTimer = setInterval(() => {
-      if (activeChunkIndices.size > 0 && !params.signal.aborted && !workersController.signal.aborted) {
+      if (activeEntries.size > 0 && !params.signal.aborted && !workersController.signal.aborted) {
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn`,
+          `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn`,
           currentActiveModel,
         );
       }
@@ -1539,9 +1873,13 @@ export async function runAudioBookDownload(
     }
     await manifestSaveQueue.catch(() => undefined);
 
-    if (params.signal.aborted || isAbortLikeError(firstWorkerError)) {
+    if (params.signal.aborted || isAbortLikeError(firstFatalError)) {
+      if (scriptsDirty) {
+        await storage.writeTextFile(params.folderUri, manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(scripts));
+        scriptsDirty = false;
+      }
       if (hasUnsavedManifestChanges) {
-        await saveAudioBookManifest(params.folderUri, manifest, storage);
+        manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
         hasUnsavedManifestChanges = false;
       }
       emitSnapshot(
@@ -1553,27 +1891,47 @@ export async function runAudioBookDownload(
       );
       throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
     }
-    if (firstWorkerError) {
+
+    if (firstFatalError) {
+      if (scriptsDirty) {
+        await storage.writeTextFile(params.folderUri, manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(scripts));
+        scriptsDirty = false;
+      }
       if (hasUnsavedManifestChanges) {
-        await saveAudioBookManifest(params.folderUri, manifest, storage);
+        manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
         hasUnsavedManifestChanges = false;
       }
-      const isCopyrightAbort =
-        firstWorkerError instanceof CopyrightRetryFailedError ||
-        isCopyrightRecitationError(firstWorkerError);
-      const errMsg = firstWorkerError instanceof Error ? firstWorkerError.message : 'Lỗi tải đoạn audio.';
+      const errMsg = firstFatalError instanceof Error ? firstFatalError.message : 'Lỗi tải đoạn audio.';
       emitSnapshot(
         'error',
         failedChunkIndex ?? currentChunkIndex(),
         errMsg,
         undefined,
-        isCopyrightAbort ? 'copyright_blocked' : 'error',
+        'error',
       );
-      throw firstWorkerError;
+      throw firstFatalError;
     }
 
+    if (scriptsDirty) {
+      await storage.writeTextFile(params.folderUri, manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(scripts));
+      scriptsDirty = false;
+    }
     manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
     hasUnsavedManifestChanges = false;
+
+    const paused400List = manifest.chunks.filter((chunk) => chunk.status === 'paused_400');
+    if (paused400List.length > 0) {
+      const firstPaused = paused400List[0];
+      emitSnapshot(
+        'paused_needs_retry',
+        firstPaused.index,
+        `Tạm dừng tại đoạn ${firstPaused.index + 1}/${manifest.totalChunks} do giới hạn bản quyền (400). Các đoạn đã tải (${manifest.completedChunks}/${manifest.totalChunks}) vẫn được giữ nguyên.`,
+        undefined,
+        'copyright_blocked',
+      );
+      return manifest;
+    }
+
     emitSnapshot(
       'completed',
       manifest.totalChunks,

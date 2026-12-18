@@ -393,6 +393,192 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
 
 export const COPYRIGHT_REWRITE_TEMPERATURE = 0.75;
 export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
+export const COPYRIGHT_REWRITE_MAX_WORD_RATIO = 1.25;
+export const COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH = 2;
+
+export function computeChunkTextHash(text: string): string {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const code = normalized.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function splitTextIntoBalancedHalves(text: string): [string, string] | null {
+  const cleaned = String(text || '').trim();
+  if (cleaned.length < 40) return null;
+  const totalWords = countVietnameseWords(cleaned);
+  if (totalWords < 10) return null;
+
+  const mid = Math.floor(cleaned.length / 2);
+  const minPos = Math.max(15, Math.floor(cleaned.length * 0.2));
+  const maxPos = Math.min(cleaned.length - 15, Math.ceil(cleaned.length * 0.8));
+
+  const tryPickClosest = (candidates: number[]): number => {
+    let best = -1;
+    let bestDist = Infinity;
+    for (const pos of candidates) {
+      if (pos < minPos || pos > maxPos) continue;
+      const dist = Math.abs(pos - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = pos;
+      }
+    }
+    return best;
+  };
+
+  // 1. Ưu tiên ranh giới đoạn văn (\n\n) gần điểm giữa
+  const paragraphBreaks: number[] = [];
+  let cursor = cleaned.indexOf('\n\n');
+  while (cursor >= 0) {
+    paragraphBreaks.push(cursor);
+    cursor = cleaned.indexOf('\n\n', cursor + 2);
+  }
+  let splitAt = tryPickClosest(paragraphBreaks);
+
+  // 2. Ranh giới kết thúc câu (. ! ? …) kèm khoảng trắng
+  if (splitAt < 0) {
+    const sentenceBreaks: number[] = [];
+    const sentenceRegex = /[.!?\u2026]["”’»\)\]]*(?=\s)/g;
+    let match: RegExpExecArray | null;
+    while ((match = sentenceRegex.exec(cleaned)) !== null) {
+      sentenceBreaks.push(match.index + match[0].length);
+    }
+    splitAt = tryPickClosest(sentenceBreaks);
+  }
+
+  // 3. Ranh giới xuống dòng đơn
+  if (splitAt < 0) {
+    const lineBreaks: number[] = [];
+    let nl = cleaned.indexOf('\n');
+    while (nl >= 0) {
+      lineBreaks.push(nl);
+      nl = cleaned.indexOf('\n', nl + 1);
+    }
+    splitAt = tryPickClosest(lineBreaks);
+  }
+
+  // 4. Ranh giới khoảng trắng gần điểm giữa
+  if (splitAt < 0) {
+    const spaceBreaks: number[] = [];
+    for (let i = minPos; i <= maxPos; i += 1) {
+      if (/\s/.test(cleaned[i])) spaceBreaks.push(i);
+    }
+    splitAt = tryPickClosest(spaceBreaks);
+  }
+
+  if (splitAt < 0) return null;
+  const left = cleaned.slice(0, splitAt).trim();
+  const right = cleaned.slice(splitAt).trim();
+  if (!left || !right || left.length < 15 || right.length < 15) return null;
+  if (countVietnameseWords(left) < 4 || countVietnameseWords(right) < 4) return null;
+  return [left, right];
+}
+
+export async function concatenatePcmWavBlobs(blobs: Blob[]): Promise<Blob> {
+  if (blobs.length === 0) {
+    return new Blob([], { type: 'audio/wav' });
+  }
+  if (blobs.length === 1) {
+    return blobs[0];
+  }
+
+  interface ParsedWavData {
+    channels: number;
+    sampleRate: number;
+    bitsPerSample: number;
+    pcmBytes: Uint8Array;
+  }
+
+  const parsedList: ParsedWavData[] = [];
+  for (const blob of blobs) {
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 44) {
+      parsedList.length = 0;
+      break;
+    }
+    const view = new DataView(buffer);
+    const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    const wave = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    if (riff !== 'RIFF' || wave !== 'WAVE') {
+      parsedList.length = 0;
+      break;
+    }
+    let offset = 12;
+    let channels = 1;
+    let sampleRate = 24_000;
+    let bitsPerSample = 16;
+    let audioFormat = 1;
+    let pcmBytes: Uint8Array | null = null;
+    while (offset + 8 <= bytes.length) {
+      const id = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+      const chunkSize = view.getUint32(offset + 4, true);
+      const dataStart = offset + 8;
+      const dataEnd = Math.min(bytes.length, dataStart + chunkSize);
+      if (id === 'fmt ' && dataEnd - dataStart >= 16) {
+        audioFormat = view.getUint16(dataStart, true);
+        channels = view.getUint16(dataStart + 2, true);
+        sampleRate = view.getUint32(dataStart + 4, true);
+        bitsPerSample = view.getUint16(dataStart + 14, true);
+      } else if (id === 'data') {
+        pcmBytes = bytes.subarray(dataStart, dataEnd);
+        break;
+      }
+      offset = dataStart + chunkSize + (chunkSize % 2);
+    }
+    if (audioFormat !== 1 || !pcmBytes) {
+      parsedList.length = 0;
+      break;
+    }
+    parsedList.push({ channels, sampleRate, bitsPerSample, pcmBytes });
+  }
+
+  if (parsedList.length === blobs.length) {
+    const first = parsedList[0];
+    const compatible = parsedList.every(
+      (item) =>
+        item.channels === first.channels &&
+        item.sampleRate === first.sampleRate &&
+        item.bitsPerSample === first.bitsPerSample,
+    );
+    if (compatible) {
+      const totalPcmBytes = parsedList.reduce((sum, item) => sum + item.pcmBytes.byteLength, 0);
+      const out = new Uint8Array(44 + totalPcmBytes);
+      const outView = new DataView(out.buffer);
+      out.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      outView.setUint32(4, 36 + totalPcmBytes, true);
+      out.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+      out.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt 
+      outView.setUint32(16, 16, true);
+      outView.setUint16(20, 1, true);
+      outView.setUint16(22, first.channels, true);
+      outView.setUint32(24, first.sampleRate, true);
+      const byteRate = first.sampleRate * first.channels * (first.bitsPerSample / 8);
+      const blockAlign = first.channels * (first.bitsPerSample / 8);
+      outView.setUint32(28, byteRate, true);
+      outView.setUint16(32, blockAlign, true);
+      outView.setUint16(34, first.bitsPerSample, true);
+      out.set([0x64, 0x61, 0x74, 0x61], 36); // data
+      outView.setUint32(40, totalPcmBytes, true);
+      let writeOffset = 44;
+      for (const item of parsedList) {
+        out.set(item.pcmBytes, writeOffset);
+        writeOffset += item.pcmBytes.byteLength;
+      }
+      return new Blob([out.buffer], { type: 'audio/wav' });
+    }
+  }
+
+  return new Blob(blobs, { type: blobs[0]?.type || 'audio/wav' });
+}
 
 export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
   'Bạn là biên tập viên chuẩn hóa văn bản tiếng Việt chuyên dụng cho hệ thống đọc thành tiếng (Text-to-Speech).',
@@ -400,12 +586,13 @@ export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
   '',
   'QUY TẮC BẮT BUỘC:',
   '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu và thứ tự diễn biến. Không tóm tắt, không lược bỏ bất kỳ câu hay chi tiết nào.',
-  '2. Thay đổi cấu trúc diễn đạt:',
+  '2. Độ dài tương đương bản gốc: Giữ tổng số từ trong khoảng 90%–110% so với bản gốc, tuyệt đối KHÔNG kéo dài hoặc giải thích thêm vượt quá 1.20 lần số từ bản gốc.',
+  '3. Thay đổi cấu trúc diễn đạt:',
   '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép dài thành các câu ngắn gọn mạch lạc, hoặc nối các ý liền mạch).',
   '   - Thay thế từ vựng và từ nối phổ thông bằng các từ đồng nghĩa tiếng Việt tự nhiên, giàu tính khẩu ngữ/kể chuyện để tăng độ trôi chảy khi đọc thành tiếng.',
   '   - Chuyển đổi các chữ số, ngày tháng, đơn vị đo lường sang dạng chữ đọc tiếng Việt tự nhiên (ví dụ: "1945" -> "năm một nghìn chín trăm bốn mươi lăm", "20%" -> "hai mươi phần trăm").',
-  '3. Giữ nguyên lời thoại và sắc thái nhân vật: Với các câu thoại trực tiếp, giữ đúng nội dung trao đổi và tính cách nhân vật, chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu cho tự nhiên.',
-  '4. Định dạng đầu ra sạch cho TTS:',
+  '4. Giữ nguyên lời thoại và sắc thái nhân vật: Với các câu thoại trực tiếp, giữ đúng nội dung trao đổi và tính cách nhân vật, chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu cho tự nhiên.',
+  '5. Định dạng đầu ra sạch cho TTS:',
   '   - Chỉ trả về duy nhất phần văn bản tiếng Việt đã biên tập.',
   '   - Không thêm lời mở đầu, lời giải thích, tiêu đề, ghi chú, dấu ngoặc vuông hay ký tự định dạng thừa.',
   '   - Không sử dụng ký tự ẩn hoặc ký tự đặc biệt làm ngắt âm tiết tiếng Việt.',
@@ -413,7 +600,7 @@ export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
 
 export function buildCopyrightRewritePrompt(chunkText: string): string {
   return [
-    'Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây để tối ưu nhịp điệu cho giọng đọc tự động, đảm bảo giữ nguyên đầy đủ mọi chi tiết và ý nghĩa:',
+    'Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây để tối ưu nhịp điệu cho giọng đọc tự động, đảm bảo giữ nguyên đầy đủ mọi chi tiết, ý nghĩa và giữ tổng số từ sát bản gốc (~90%–115%, không kéo dài quá 1.20 lần):',
     '',
     '"""',
     chunkText,
@@ -426,6 +613,7 @@ export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderT
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
   const narratorVoice = settings.narratorVoice || DEFAULT_SETTINGS.narratorVoice;
   const character1Voice = settings.character1Voice || preset.characterVoices[0] || 'Algenib';
+  const character2Voice = settings.character2Voice || preset.characterVoices[1] || character1Voice;
 
   return [
     'Bạn là biên tập viên cao cấp kiêm đạo diễn lồng tiếng sách nói (AudioBook) tiếng Việt.',
@@ -433,20 +621,21 @@ export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderT
     '',
     'QUY TẮC BẮT BUỘC:',
     '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu và thứ tự diễn biến. Không tóm tắt, không lược bỏ bất kỳ câu hay chi tiết nào.',
-    '2. Thay đổi cấu trúc diễn đạt:',
-    '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép dài thành câu ngắn mạch lạc, hoặc nối các ý liền mạch).',
-    '   - Thay thế từ vựng và từ nối phổ thông bằng từ đồng nghĩa tiếng Việt tự nhiên, giàu tính khẩu ngữ/kể chuyện để tăng độ trôi chảy cho TTS.',
+    '2. Độ dài tương đương bản gốc: Giữ tổng số từ trong khoảng 90%–110% so với bản gốc, tuyệt đối KHÔNG viết dài dòng hay mở rộng quá 1.20 lần số từ bản gốc.',
+    '3. Thay đổi cấu trúc diễn đạt:',
+    '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép dài thành các câu ngắn mạch lạc, hoặc nối các ý liền mạch).',
+    '   - Thay thế từ vựng và từ nối phổ thông bằng từ đồng nghĩa tiếng Việt tự nhiên, giàu tính khẩu ngữ/kể chuyện cho TTS.',
     '   - Chuyển đổi số, ngày tháng, đơn vị đo sang dạng chữ đọc tiếng Việt tự nhiên.',
-    '3. Giữ nguyên lời thoại và sắc thái nhân vật. Chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu.',
-    '4. Chế độ hội thoại chỉ hỗ trợ đúng 2 giọng: Narrator (dẫn chuyện) và Character 1 (nhân vật chính).',
+    '4. Giữ nguyên lời thoại và sắc thái nhân vật. Chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu.',
+    '5. Chế độ hội thoại hỗ trợ dẫn chuyện (Narrator) và giọng nhân vật (Character 1):',
     `   - Người dẫn chuyện (Narrator): gán nhãn "Narrator" (giọng: ${narratorVoice}).`,
-    `   - Nhân vật chính: gán nhãn "Character 1" (giọng: ${character1Voice}).`,
-    '   Không tạo nhân vật thứ hai hoặc nhãn vai khác.',
+    `   - Nhân vật: gán nhãn "Character 1" (giọng chính: ${character1Voice}; dự phòng bộ preset: ${character2Voice}).`,
+    '   Không tạo thêm nhãn vai ngoài "Narrator" và "Character 1".',
     `Preset giọng đọc: ${preset.name} (${preset.id}).`,
     'Định hướng văn phong đầy đủ của preset (tuân thủ tuyệt đối, không bỏ qua):',
     stylePrompt,
     '- Đầu ra bắt buộc là JSON thuần object có thuộc tính "segments"; mỗi phần tử gồm "speaker" ("Narrator" hoặc "Character 1") và "text".',
-    '- Chỉ gán Character 1 cho lời thoại trực tiếp của nhân vật chính có dấu hiệu hội thoại.',
+    '- Chỉ gán Character 1 cho lời thoại trực tiếp của nhân vật có dấu hiệu hội thoại.',
     '- Chỉ trả JSON, không lời mở đầu, giải thích, markdown fence hoặc ký tự định dạng thừa.',
   ].join('\n\n');
 }
@@ -454,16 +643,19 @@ export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderT
 export function buildDialogueCopyrightRewritePrompt(chunkText: string, settings: ReaderTtsSettings): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
+  const characterVoices = Array.from(
+    new Set([settings.character1Voice, settings.character2Voice].filter(Boolean)),
+  );
   return [
     'Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây để tối ưu nhịp điệu cho giọng đọc tự động, đồng thời phân vai hội thoại.',
     'Yêu cầu:',
     '- Trả về đúng JSON format: { "segments": [{ "speaker": "Narrator" | "Character 1", "text": "..." }] }.',
-    '- Chỉ dùng 2 giọng: Narrator và Character 1 (nhân vật chính); không tạo nhân vật hoặc vai thứ hai.',
+    '- Dùng nhãn "Narrator" cho dẫn chuyện và "Character 1" cho thoại nhân vật.',
     `- Đảm bảo tuân thủ định hướng văn phong preset (${preset.name}):\n${stylePrompt}`,
-    `- Phân bổ vai rõ ràng giữa Narrator (${settings.narratorVoice}) và nhân vật chính Character 1 (${settings.character1Voice}).`,
+    `- Phân bổ vai rõ ràng giữa Narrator (${settings.narratorVoice}) và danh sách giọng nhân vật (${characterVoices.join(', ')}).`,
     '- Giữ nguyên đầy đủ mọi chi tiết, tình tiết, tên riêng, số liệu, lời thoại, sắc thái nhân vật và thứ tự diễn biến.',
-    '- Không tóm tắt hoặc lược bỏ.',
-    '- Giữ độ dài không rút gọn quá mức; nếu kết quả dưới 65% số từ bản gốc sẽ không đạt.',
+    '- Không tóm tắt hoặc lược bỏ, đồng thời KHÔNG thêm thắt kéo dài quá mức.',
+    '- Ràng buộc số từ: giữ trong khoảng 0.65x đến 1.25x so với bản gốc (tốt nhất 0.90x–1.10x).',
     '',
     'Văn bản gốc:',
     '"""',
@@ -473,6 +665,7 @@ export function buildDialogueCopyrightRewritePrompt(chunkText: string, settings:
 }
 
 export type CopyrightRetryFailureReason =
+  | 'tts_copyright_blocked'
   | 'rewrite_copyright_blocked'
   | 'rewrite_guardrail_failed'
   | 'post_rewrite_tts_copyright_blocked';
@@ -545,7 +738,7 @@ export interface ReaderTtsRuntimeDeps {
 export interface RewriteGuardrailResult {
   valid: boolean;
   text: string;
-  reason?: 'empty_output' | 'excessive_truncation';
+  reason?: 'empty_output' | 'excessive_truncation' | 'excessive_expansion';
   originalWordCount: number;
   rewrittenWordCount: number;
   ratio: number;
@@ -595,6 +788,19 @@ export function validateRewrittenChunkText(
       ratio,
     };
   }
+  if (
+    originalWordCount > 0 &&
+    ratio > COPYRIGHT_REWRITE_MAX_WORD_RATIO
+  ) {
+    return {
+      valid: false,
+      text: cleaned,
+      reason: 'excessive_expansion',
+      originalWordCount,
+      rewrittenWordCount,
+      ratio,
+    };
+  }
   return {
     valid: true,
     text: cleaned,
@@ -607,7 +813,7 @@ export function validateRewrittenChunkText(
 export interface DialogueRewriteGuardrailResult {
   valid: boolean;
   segments: ReaderDialogueSegment[];
-  reason?: 'empty_output' | 'missing_segments' | 'excessive_truncation';
+  reason?: 'empty_output' | 'missing_segments' | 'excessive_truncation' | 'excessive_expansion';
   originalWordCount: number;
   rewrittenWordCount: number;
   ratio: number;
@@ -666,6 +872,21 @@ export function validateRewrittenDialogueSegments(
       valid: false,
       segments: validSegments,
       reason: 'excessive_truncation',
+      originalWordCount,
+      rewrittenWordCount,
+      ratio,
+      voiceCounts,
+    };
+  }
+
+  if (
+    originalWordCount > 0 &&
+    ratio > COPYRIGHT_REWRITE_MAX_WORD_RATIO
+  ) {
+    return {
+      valid: false,
+      segments: validSegments,
+      reason: 'excessive_expansion',
       originalWordCount,
       rewrittenWordCount,
       ratio,
@@ -1238,23 +1459,37 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
   }
 }
 
+export interface GenerateReaderTtsAudioOptions {
+  priority?: GeminiRequestPriority;
+  bookId?: string;
+  unitId?: string;
+  onModelSelected?: (model: string) => void;
+  awaitCacheWrite?: boolean;
+  requireCacheWrite?: boolean;
+  cachePurpose?: ReaderAudioCachePurpose;
+  chunkIndex?: number;
+  parentChunkIndex?: number;
+  splitDepth?: number;
+  subIndex?: number;
+  rewriteVersion?: number;
+  textHash?: string;
+  forceRewriteOnStart?: boolean;
+  skipWholeChunkRewriteOn400?: boolean;
+  enableCopyrightSplitFallback?: boolean;
+  maxSplitDepth?: number;
+  skipCompression?: boolean;
+  deps?: ReaderTtsRuntimeDeps;
+}
+
 export async function generateReaderTtsAudio(
   rawText: string,
   settings: ReaderTtsSettings,
   signal?: AbortSignal,
-  options: {
-    priority?: GeminiRequestPriority;
-    bookId?: string;
-    onModelSelected?: (model: string) => void;
-    awaitCacheWrite?: boolean;
-    requireCacheWrite?: boolean;
-    cachePurpose?: ReaderAudioCachePurpose;
-    chunkIndex?: number;
-    deps?: ReaderTtsRuntimeDeps;
-  } = {},
+  options: GenerateReaderTtsAudioOptions = {},
 ): Promise<ReaderAudioResult> {
   const priority = options.priority || 'playback';
   const text = normalizeForSpeech(rawText);
+  const textHash = options.textHash || computeChunkTextHash(text);
   const requestId = createRequestId();
   log.tts('audio.request.start', {
     requestId,
@@ -1262,47 +1497,256 @@ export async function generateReaderTtsAudio(
     mode: settings.mode,
     narratorVoice: settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice,
     characterVoices: settings.mode === 'dialogue'
-      ? [settings.character1Voice]
+      ? [settings.character1Voice, settings.character2Voice].filter(Boolean)
       : undefined,
+    ...(options.unitId ? { unitId: options.unitId } : {}),
+    ...(options.splitDepth ? { splitDepth: options.splitDepth, subIndex: options.subIndex } : {}),
   });
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
-  let segments: ReaderDialogueSegment[];
-  let forceCopyrightRewritten = false;
-  if (settings.mode === 'dialogue') {
-    try {
-      segments = await segmentReaderDialogue(text, settings, signal, requestId, priority, options.chunkIndex);
-    } catch (segmentError) {
-      if (signal?.aborted || !isCopyrightRecitationError(segmentError)) {
-        throw segmentError;
-      }
-      segments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+
+  const cacheIdentity: ReaderTtsCacheIdentityScope = {
+    bookId: options.bookId,
+    unitId: options.unitId,
+    chunkIndex: options.chunkIndex,
+    parentChunkIndex: options.parentChunkIndex,
+    splitDepth: options.splitDepth,
+    subIndex: options.subIndex,
+    rewriteVersion: options.rewriteVersion,
+    textHash,
+    cachePurpose: options.cachePurpose,
+  };
+
+  if (options.forceRewriteOnStart) {
+    let rewrittenSegments: ReaderDialogueSegment[];
+    let synthText: string;
+    if (settings.mode === 'dialogue') {
+      rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
         requestId,
         chunkIndex: options.chunkIndex,
         priority,
         deps: options.deps,
       });
-      forceCopyrightRewritten = true;
+      synthText = rewrittenSegments.map((s) => s.text).join('\n');
+    } else {
+      const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+        requestId,
+        chunkIndex: options.chunkIndex,
+        priority,
+        deps: options.deps,
+      });
+      rewrittenSegments = [{ speaker: 'Narrator' as const, text: rewrittenText }];
+      synthText = rewrittenText;
     }
-  } else {
-    segments = [{ speaker: 'Narrator' as const, text }];
+    const rewriteTextLengthRatio = text.length > 0 ? synthText.length / text.length : undefined;
+    return generateAudioForSegments(
+      rewrittenSegments,
+      settings,
+      synthText,
+      signal,
+      true,
+      requestId,
+      priority,
+      options.bookId,
+      options.onModelSelected,
+      options.awaitCacheWrite,
+      options.requireCacheWrite,
+      options.cachePurpose,
+      options.chunkIndex,
+      options.deps,
+      true,
+      {
+        ...cacheIdentity,
+        rewriteVersion: options.rewriteVersion ?? 1,
+        sourceTextForCacheKey: text,
+        rewriteTextLengthRatio,
+        skipWholeChunkRewriteOn400: true,
+        skipCompression: options.skipCompression,
+      },
+    );
   }
-  return generateAudioForSegments(
-    segments,
-    settings,
-    text,
-    signal,
-    true,
-    requestId,
-    priority,
-    options.bookId,
-    options.onModelSelected,
-    options.awaitCacheWrite,
-    options.requireCacheWrite,
-    options.cachePurpose,
-    options.chunkIndex,
-    options.deps,
-    forceCopyrightRewritten,
-  );
+
+  const runDirectAttempt = async (): Promise<ReaderAudioResult> => {
+    let segments: ReaderDialogueSegment[];
+    let forceCopyrightRewritten = false;
+    if (settings.mode === 'dialogue') {
+      try {
+        segments = await segmentReaderDialogue(text, settings, signal, requestId, priority, options.chunkIndex);
+      } catch (segmentError) {
+        if (signal?.aborted || !isCopyrightRecitationError(segmentError)) {
+          throw segmentError;
+        }
+        if (options.skipWholeChunkRewriteOn400 || options.enableCopyrightSplitFallback) {
+          throw segmentError;
+        }
+        segments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+          requestId,
+          chunkIndex: options.chunkIndex,
+          priority,
+          deps: options.deps,
+        });
+        forceCopyrightRewritten = true;
+      }
+    } else {
+      segments = [{ speaker: 'Narrator' as const, text }];
+    }
+    return generateAudioForSegments(
+      segments,
+      settings,
+      text,
+      signal,
+      true,
+      requestId,
+      priority,
+      options.bookId,
+      options.onModelSelected,
+      options.awaitCacheWrite,
+      options.requireCacheWrite,
+      options.cachePurpose,
+      options.chunkIndex,
+      options.deps,
+      forceCopyrightRewritten,
+      {
+        ...cacheIdentity,
+        skipWholeChunkRewriteOn400: Boolean(
+          options.skipWholeChunkRewriteOn400 || options.enableCopyrightSplitFallback,
+        ),
+        skipCompression: options.skipCompression,
+      },
+    );
+  };
+
+  try {
+    return await runDirectAttempt();
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      !options.enableCopyrightSplitFallback ||
+      !(error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error))
+    ) {
+      throw error;
+    }
+
+    // Luồng Online Split -> Rewrite -> TTS (không thử TTS lại mảnh vừa cắt trước khi rewrite)
+    const maxDepth = Math.max(1, Math.min(COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH, options.maxSplitDepth ?? COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH));
+    const currentDepth = options.splitDepth ?? 0;
+    const synthesizeWithSplit = async (
+      partText: string,
+      depth: number,
+      subIdx: number,
+    ): Promise<{ blobs: Blob[]; model: string; ratioSum: number; ratioCount: number }> => {
+      if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+      if (depth > 0) {
+        try {
+          const piece = await generateReaderTtsAudio(partText, settings, signal, {
+            ...options,
+            splitDepth: depth,
+            subIndex: subIdx,
+            parentChunkIndex: options.parentChunkIndex ?? options.chunkIndex,
+            rewriteVersion: (options.rewriteVersion ?? 0) + 1,
+            textHash: computeChunkTextHash(partText),
+            forceRewriteOnStart: true,
+            skipWholeChunkRewriteOn400: true,
+            enableCopyrightSplitFallback: false,
+            awaitCacheWrite: false,
+            requireCacheWrite: false,
+            skipCompression: true,
+          });
+          return {
+            blobs: [piece.blob],
+            model: piece.model,
+            ratioSum: piece.rewriteTextLengthRatio || 1,
+            ratioCount: 1,
+          };
+        } catch (pieceError) {
+          if (
+            signal?.aborted ||
+            depth >= maxDepth ||
+            !(pieceError instanceof CopyrightRetryFailedError || isCopyrightRecitationError(pieceError))
+          ) {
+            throw pieceError;
+          }
+        }
+      }
+
+      const halves = splitTextIntoBalancedHalves(partText);
+      if (!halves) {
+        throw error;
+      }
+      log.tts('tts.copyright_split.created', {
+        isCopyrightRetry: true,
+        requestId,
+        bookId: options.bookId,
+        unitId: options.unitId,
+        chunkIndex: options.chunkIndex,
+        splitDepth: depth + 1,
+        leftLength: halves[0].length,
+        rightLength: halves[1].length,
+      });
+      const leftRes = await synthesizeWithSplit(halves[0], depth + 1, subIdx * 2);
+      const rightRes = await synthesizeWithSplit(halves[1], depth + 1, subIdx * 2 + 1);
+      return {
+        blobs: [...leftRes.blobs, ...rightRes.blobs],
+        model: rightRes.model || leftRes.model,
+        ratioSum: leftRes.ratioSum + rightRes.ratioSum,
+        ratioCount: leftRes.ratioCount + rightRes.ratioCount,
+      };
+    };
+
+    const splitOutcome = await synthesizeWithSplit(text, currentDepth, 0);
+    const mergedRawBlob = await concatenatePcmWavBlobs(splitOutcome.blobs);
+    const compressFn = options.deps?.compressBlob || compressAudioCacheBlob;
+    const compressStart = Date.now();
+    const compressed = await compressFn(mergedRawBlob, requestId, splitOutcome.model, signal);
+    const compressionDurationMs = Date.now() - compressStart;
+    if (compressionDurationMs > 10_000) {
+      log.warn('[Reader TTS] Nén OGG/M4A kéo dài vượt 10 giây:', {
+        requestId,
+        compressionDurationMs,
+        audioBytes: mergedRawBlob.size,
+      });
+      log.tts('audio.cache.compress-slow', {
+        requestId,
+        model: splitOutcome.model,
+        compressionDurationMs,
+        audioBytes: mergedRawBlob.size,
+      });
+    }
+    const cachePurpose = options.cachePurpose || 'online';
+    const writeFn = options.deps?.writeCache || writeCachedAudio;
+    const finalCacheKey = await createReaderTtsAudioCacheKey(
+      text,
+      settings,
+      splitOutcome.model,
+      cachePurpose,
+      cacheIdentity,
+    );
+    const avgRatio = splitOutcome.ratioCount > 0
+      ? splitOutcome.ratioSum / splitOutcome.ratioCount
+      : undefined;
+    const cacheWritePromise = writeFn(
+      finalCacheKey,
+      compressed.blob,
+      Date.now(),
+      {
+        compressionAttempted: compressed.compressionAttempted,
+        compressionError: compressed.compressionError,
+        isCopyrightRewrite: true,
+        rewriteTextLengthRatio: avgRatio,
+      },
+      options.bookId,
+      cachePurpose,
+    );
+    if (options.awaitCacheWrite) await cacheWritePromise;
+    else void cacheWritePromise.catch(() => undefined);
+
+    return {
+      blob: compressed.blob,
+      model: splitOutcome.model,
+      cached: false,
+      isCopyrightRewrite: true,
+      ...(avgRatio ? { rewriteTextLengthRatio: avgRatio } : {}),
+    };
+  }
 }
 
 export async function synthesizeReaderAudio(
@@ -1364,11 +1808,19 @@ async function generateAudioForSegments(
   chunkIndex?: number,
   deps?: ReaderTtsRuntimeDeps,
   forceCopyrightRewritten = false,
+  extra?: ReaderTtsCacheIdentityScope & {
+    sourceTextForCacheKey?: string;
+    rewriteTextLengthRatio?: number;
+    skipWholeChunkRewriteOn400?: boolean;
+    skipCompression?: boolean;
+  },
 ): Promise<ReaderAudioResult> {
   const coordinator = deps?.coordinator || ttsCoordinator;
   const resolveKeys = deps?.getKeys || getEffectiveGeminiKeys;
   const postApi = deps?.postApi || postReaderApi;
-  const compressBlob = deps?.compressBlob || compressAudioCacheBlob;
+  const compressBlob: NonNullable<ReaderTtsRuntimeDeps['compressBlob']> = extra?.skipCompression
+    ? async (blob: Blob) => ({ blob, compressionAttempted: false })
+    : (deps?.compressBlob || compressAudioCacheBlob);
   const readCache = deps?.readCache || readCachedAudio;
   const writeCache = deps?.writeCache || writeCachedAudio;
 
@@ -1379,37 +1831,45 @@ async function generateAudioForSegments(
   if (!text) throw new Error('Không có nội dung văn bản để đọc.');
   const startedAt = Date.now();
   const models: string[] = forceCopyrightRewritten ? [FALLBACK_TTS_MODEL] : [...ORDERED_TTS_MODELS];
-  const cacheKeys = await Promise.all(models.map((model) => createReaderTtsAudioCacheKey(text, settings, model, cachePurpose)));
+  const cacheScope: ReaderTtsCacheIdentityScope | undefined =
+    bookId || extra?.unitId || extra?.splitDepth !== undefined || extra?.rewriteVersion !== undefined
+      ? {
+          bookId,
+          unitId: extra?.unitId,
+          chunkIndex,
+          parentChunkIndex: extra?.parentChunkIndex,
+          splitDepth: extra?.splitDepth,
+          subIndex: extra?.subIndex,
+          rewriteVersion: extra?.rewriteVersion,
+          textHash: extra?.textHash || computeChunkTextHash(extra?.sourceTextForCacheKey || text),
+          cachePurpose,
+        }
+      : undefined;
+  const cacheSourceText = extra?.sourceTextForCacheKey || text;
+  const cacheKeys = await Promise.all(
+    models.map((model) => createReaderTtsAudioCacheKey(cacheSourceText, settings, model, cachePurpose, cacheScope)),
+  );
+  const scopedAliasKey =
+    bookId && chunkIndex !== undefined && !extra?.unitId && cachePurpose === 'online'
+      ? formatAudioBookChunkCacheKey({
+          bookId,
+          chunkIndex,
+          parentChunkIndex: extra?.parentChunkIndex,
+          splitDepth: extra?.splitDepth,
+          subIndex: extra?.subIndex,
+          rewriteVersion: extra?.rewriteVersion,
+          textHash: cacheScope?.textHash,
+          mode: settings.mode,
+          singleVoice: settings.singleVoice,
+          narratorVoice: settings.narratorVoice,
+          character1Voice: settings.character1Voice,
+          character2Voice: settings.character2Voice,
+          cachePurpose,
+        })
+      : undefined;
+
   const keys = resolveKeys();
   if (checkCache) {
-    if (bookId && chunkIndex !== undefined) {
-      const aliasKey = formatAudioBookChunkCacheKey(bookId, chunkIndex);
-      const cachedByAlias = await readCache(aliasKey, requestId, models[0], signal, bookId);
-      if (cachedByAlias) {
-        log.tts('audio.cache.lookup', {
-          requestId,
-          model: models[0],
-          cacheKeyPrefix: aliasKey.slice(0, 10),
-          cachePurpose,
-          hit: true,
-        });
-        log.tts('audio.request.cache-hit', {
-          requestId,
-          model: models[0],
-          audioBytes: cachedByAlias.size,
-          durationMs: Date.now() - startedAt,
-        });
-        onModelSelected?.(models[0]);
-        const cacheMetadata = getCachedAudioMetadata(cachedByAlias);
-        return {
-          blob: cachedByAlias,
-          model: models[0],
-          cached: true,
-          ...(cacheMetadata.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
-          ...(cacheMetadata.rewriteTextLengthRatio ? { rewriteTextLengthRatio: cacheMetadata.rewriteTextLengthRatio } : {}),
-        };
-      }
-    }
     for (let index = 0; index < models.length; index += 1) {
       if (
         index > 0 &&
@@ -1452,6 +1912,33 @@ async function generateAudioForSegments(
         };
       }
     }
+    if (scopedAliasKey) {
+      const cachedByAlias = await readCache(scopedAliasKey, requestId, models[0], signal, bookId);
+      if (cachedByAlias) {
+        log.tts('audio.cache.lookup', {
+          requestId,
+          model: models[0],
+          cacheKeyPrefix: scopedAliasKey.slice(0, 18),
+          cachePurpose,
+          hit: true,
+        });
+        log.tts('audio.request.cache-hit', {
+          requestId,
+          model: models[0],
+          audioBytes: cachedByAlias.size,
+          durationMs: Date.now() - startedAt,
+        });
+        onModelSelected?.(models[0]);
+        const cacheMetadata = getCachedAudioMetadata(cachedByAlias);
+        return {
+          blob: cachedByAlias,
+          model: models[0],
+          cached: true,
+          ...(cacheMetadata.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+          ...(cacheMetadata.rewriteTextLengthRatio ? { rewriteTextLengthRatio: cacheMetadata.rewriteTextLengthRatio } : {}),
+        };
+      }
+    }
   }
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
 
@@ -1469,6 +1956,7 @@ async function generateAudioForSegments(
     segmentCount: segments.length,
     totalKeys: keys.length,
     mode: settings.mode,
+    ...(extra?.splitDepth ? { splitDepth: extra.splitDepth, subIndex: extra.subIndex } : {}),
   });
 
   const dispatchSynthesis = async (
@@ -1504,8 +1992,12 @@ async function generateAudioForSegments(
           transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
           keyHash,
           totalKeys: poolAvailability.totalKeys,
-          availableKeysCount: poolAvailability.eligibleKeysCount,
-          activeConcurrency: coordinator.getActiveRequestCount(selectedModel),
+          availableKeysCount: poolAvailability.availableKeysCount,
+          inFlightKeysCount: poolAvailability.inFlightKeysCount,
+          activeConcurrency: Math.max(
+            poolAvailability.inFlightKeysCount,
+            coordinator.getActiveRequestCount(selectedModel),
+          ),
           rpdBlockedUntil: state.rpdBlockedUntil || null,
           attempt,
           textCharacters: targetSourceText.length,
@@ -1578,7 +2070,7 @@ async function generateAudioForSegments(
     let lastAttemptedModel = models[0];
     let recoveredFromPrimaryCopyright = false;
     let isCopyrightRewrite = forceCopyrightRewritten;
-    let rewriteTextLengthRatio: number | undefined;
+    let rewriteTextLengthRatio: number | undefined = extra?.rewriteTextLengthRatio;
     let synthOutput: { blob: Blob; status: number; model: string };
 
     const trackingExecuteModels = async (): Promise<{ blob: Blob; status: number; model: string }> => {
@@ -1592,6 +2084,7 @@ async function generateAudioForSegments(
         signal,
         requestId,
         priority,
+        isFallbackModel: models[0] !== PRIMARY_TTS_MODEL,
         onKeySelected: (_key, selectedModel) => {
           lastAttemptedModel = selectedModel;
           onModelSelected?.(selectedModel);
@@ -1609,8 +2102,12 @@ async function generateAudioForSegments(
             transport: Capacitor.isNativePlatform() ? 'capacitor-http' : 'server-proxy',
             keyHash,
             totalKeys: poolAvailability.totalKeys,
-            availableKeysCount: poolAvailability.eligibleKeysCount,
-            activeConcurrency: coordinator.getActiveRequestCount(selectedModel),
+            availableKeysCount: poolAvailability.availableKeysCount,
+            inFlightKeysCount: poolAvailability.inFlightKeysCount,
+            activeConcurrency: Math.max(
+              poolAvailability.inFlightKeysCount,
+              coordinator.getActiveRequestCount(selectedModel),
+            ),
             rpdBlockedUntil: state.rpdBlockedUntil || null,
             attempt,
             textCharacters: text.length,
@@ -1656,7 +2153,7 @@ async function generateAudioForSegments(
                 keyId: keyHash,
                 keyHash,
                 elapsedMs: Date.now() - apiStartedAt,
-                retryAttempted: false,
+                retryAttempted: forceCopyrightRewritten,
               });
             }
             log.tts('api.request.failure', {
@@ -1684,76 +2181,103 @@ async function generateAudioForSegments(
         throw initialError;
       }
 
+      if (forceCopyrightRewritten) {
+        log.tts('tts.copyright_retry.aborted', {
+          isCopyrightRetry: true,
+          requestId,
+          model: lastAttemptedModel,
+          chunkIndex,
+          elapsedMs: Date.now() - startedAt,
+          abortReason: 'copyright_blocked',
+          status: (initialError as { status?: number })?.status ?? 400,
+        });
+        throw new CopyrightRetryFailedError(
+          initialError instanceof Error && initialError.message
+            ? initialError.message
+            : 'Không thể tạo âm thanh sau khi biên tập lại vì giới hạn bản quyền/trích dẫn.',
+          'post_rewrite_tts_copyright_blocked',
+          lastAttemptedModel,
+          { cause: initialError },
+        );
+      }
+
+      if (extra?.skipWholeChunkRewriteOn400) {
+        throw new CopyrightRetryFailedError(
+          initialError instanceof Error && initialError.message
+            ? initialError.message
+            : 'Đoạn hiện tại bị giới hạn bản quyền/trích dẫn (400).',
+          'tts_copyright_blocked',
+          lastAttemptedModel,
+          { cause: initialError },
+        );
+      }
+
       recoveredFromPrimaryCopyright = lastAttemptedModel === PRIMARY_TTS_MODEL;
       let resolvedAfterCopyright: { blob: Blob; status: number; model: string };
 
       // Copyright/recitation: chuyển thẳng sang 3.5-flash-lite viết lại; không thử TTS lite trước rewrite.
-      if (isCopyrightRecitationError(initialError)) {
-        isCopyrightRewrite = true;
-        let rewrittenSegments: ReaderDialogueSegment[];
-        let rewrittenSettings: ReaderTtsSettings;
-        let synthText: string;
+      isCopyrightRewrite = true;
+      let rewrittenSegments: ReaderDialogueSegment[];
+      let rewrittenSettings: ReaderTtsSettings;
+      let synthText: string;
 
-        if (settings.mode === 'dialogue') {
-          rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
-            requestId,
-            chunkIndex,
-            priority,
-            deps,
-          });
-          rewrittenSettings = settings;
-          synthText = rewrittenSegments.map((s) => s.text).join('\n');
-        } else {
-          const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
-            requestId,
-            chunkIndex,
-            priority,
-            deps,
-          });
-          rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
-          rewrittenSettings = settings;
-          synthText = rewrittenText;
-        }
-        rewriteTextLengthRatio = text.length > 0
-          ? synthText.length / text.length
-          : undefined;
+      if (settings.mode === 'dialogue') {
+        rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+          requestId,
+          chunkIndex,
+          priority,
+          deps,
+        });
+        rewrittenSettings = settings;
+        synthText = rewrittenSegments.map((s) => s.text).join('\n');
+      } else {
+        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+          requestId,
+          chunkIndex,
+          priority,
+          deps,
+        });
+        rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
+        rewrittenSettings = settings;
+        synthText = rewrittenText;
+      }
+      rewriteTextLengthRatio = text.length > 0
+        ? synthText.length / text.length
+        : undefined;
 
-        try {
-          resolvedAfterCopyright = await dispatchSynthesis(
-            rewrittenSegments,
-            rewrittenSettings,
-            [FALLBACK_TTS_MODEL],
-            synthText,
-            true,
-          );
-        } catch (postRewriteError) {
-          if (signal?.aborted || (postRewriteError as Error)?.name === 'AbortError') {
-            throw postRewriteError;
-          }
-          const status = (postRewriteError as { status?: number })?.status;
-          if (status === 400 || isCopyrightRecitationError(postRewriteError)) {
-            log.tts('tts.copyright_retry.aborted', {
-              isCopyrightRetry: true,
-              requestId,
-              model: FALLBACK_TTS_MODEL,
-              chunkIndex,
-              elapsedMs: Date.now() - startedAt,
-              abortReason: 'copyright_blocked',
-              status: status ?? 400,
-            });
-            throw new CopyrightRetryFailedError(
-              postRewriteError instanceof Error && postRewriteError.message
-                ? postRewriteError.message
-                : 'Không thể tạo âm thanh sau khi biên tập lại vì giới hạn bản quyền/trích dẫn.',
-              'post_rewrite_tts_copyright_blocked',
-              FALLBACK_TTS_MODEL,
-              { cause: postRewriteError },
-            );
-          }
+      try {
+        resolvedAfterCopyright = await dispatchSynthesis(
+          rewrittenSegments,
+          rewrittenSettings,
+          [FALLBACK_TTS_MODEL],
+          synthText,
+          true,
+        );
+      } catch (postRewriteError) {
+        if (signal?.aborted || (postRewriteError as Error)?.name === 'AbortError') {
           throw postRewriteError;
         }
-      } else {
-        throw initialError;
+        const status = (postRewriteError as { status?: number })?.status;
+        if (status === 400 || isCopyrightRecitationError(postRewriteError)) {
+          log.tts('tts.copyright_retry.aborted', {
+            isCopyrightRetry: true,
+            requestId,
+            model: FALLBACK_TTS_MODEL,
+            chunkIndex,
+            elapsedMs: Date.now() - startedAt,
+            abortReason: 'copyright_blocked',
+            status: status ?? 400,
+          });
+          throw new CopyrightRetryFailedError(
+            postRewriteError instanceof Error && postRewriteError.message
+              ? postRewriteError.message
+              : 'Không thể tạo âm thanh sau khi biên tập lại vì giới hạn bản quyền/trích dẫn.',
+            'post_rewrite_tts_copyright_blocked',
+            FALLBACK_TTS_MODEL,
+            { cause: postRewriteError },
+          );
+        }
+        throw postRewriteError;
       }
 
       synthOutput = resolvedAfterCopyright;
@@ -1764,15 +2288,29 @@ async function generateAudioForSegments(
     const compressionStartedAt = Date.now();
     const cacheResult = await compressBlob(synthOutput.blob, requestId, model, signal);
     const compressionDurationMs = Date.now() - compressionStartedAt;
+    if (compressionDurationMs > 10_000) {
+      log.warn('[Reader TTS] Nén audio OGG/M4A chậm bất thường (>10s):', {
+        requestId,
+        model,
+        compressionDurationMs,
+        audioBytes: synthOutput.blob.size,
+      });
+      log.tts('audio.cache.compress-slow', {
+        requestId,
+        model,
+        compressionDurationMs,
+        audioBytes: synthOutput.blob.size,
+      });
+    }
     const modelIndex = models.indexOf(model);
-    if (modelIndex >= 0) {
+    if (modelIndex >= 0 && !extra?.skipCompression) {
       const targetCacheKeys = new Set<string>();
       targetCacheKeys.add(cacheKeys[modelIndex]);
       if (cacheKeys[0]) {
         targetCacheKeys.add(cacheKeys[0]);
       }
-      if (bookId && chunkIndex !== undefined) {
-        targetCacheKeys.add(formatAudioBookChunkCacheKey(bookId, chunkIndex));
+      if (scopedAliasKey) {
+        targetCacheKeys.add(scopedAliasKey);
       }
 
       const cacheWrite = Promise.all(
@@ -2140,8 +2678,47 @@ export function estimateReaderTtsTokens(text: string, settings: ReaderTtsSetting
   return estimateTokens(normalizedText, buildEffectiveTtsStyle(settings));
 }
 
-export function formatAudioBookChunkCacheKey(bookId: string, chunkIndex: number): string {
-  return `audiobook-chunk:${bookId}:${chunkIndex}`;
+export interface ReaderTtsCacheIdentityScope {
+  bookId?: string;
+  unitId?: string;
+  chunkIndex?: number;
+  parentChunkIndex?: number;
+  splitDepth?: number;
+  subIndex?: number;
+  rewriteVersion?: number;
+  textHash?: string;
+  mode?: ReaderTtsSettings['mode'];
+  singleVoice?: string;
+  narratorVoice?: string;
+  character1Voice?: string;
+  character2Voice?: string;
+  cachePurpose?: ReaderAudioCachePurpose;
+}
+
+export function formatAudioBookChunkCacheKey(
+  bookIdOrScope: string | (ReaderTtsCacheIdentityScope & { bookId: string; chunkIndex: number }),
+  chunkIndex?: number,
+): string {
+  if (typeof bookIdOrScope === 'string') {
+    return `audiobook-chunk:${bookIdOrScope}:${chunkIndex ?? 0}`;
+  }
+  const scope = bookIdOrScope;
+  const voiceKey = scope.mode === 'dialogue'
+    ? `d:${scope.narratorVoice || '-'}:${scope.character1Voice || '-'}:${scope.character2Voice || '-'}`
+    : `s:${scope.singleVoice || '-'}`;
+  const parent = scope.parentChunkIndex ?? scope.chunkIndex ?? 0;
+  return [
+    'audiobook-chunk:v2',
+    scope.bookId,
+    scope.unitId || '-',
+    String(parent),
+    String(scope.splitDepth ?? 0),
+    String(scope.subIndex ?? 0),
+    String(scope.rewriteVersion ?? 0),
+    scope.textHash || '-',
+    voiceKey,
+    scope.cachePurpose || 'online',
+  ].join(':');
 }
 
 export async function createReaderTtsAudioCacheKey(
@@ -2149,17 +2726,25 @@ export async function createReaderTtsAudioCacheKey(
   settings: ReaderTtsSettings,
   model: string,
   cachePurpose: ReaderAudioCachePurpose = 'online',
+  scope?: ReaderTtsCacheIdentityScope,
 ): Promise<string> {
   const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
   const stylePromptHash = await hashText(stylePrompt);
   const source = JSON.stringify({
-    cacheVersion: 4,
+    cacheVersion: 5,
     cachePurpose,
     cacheCodec: READER_AUDIO_CACHE_CODEC,
     cacheBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
     dialogueModel: DIALOGUE_MODEL,
-    dialoguePromptVersion: 2,
+    dialoguePromptVersion: 3,
     text: text.replace(/\s+/g, ' ').trim(),
+    ...(scope?.bookId ? { bookId: scope.bookId } : {}),
+    ...(scope?.unitId ? { unitId: scope.unitId } : {}),
+    ...(scope?.parentChunkIndex !== undefined ? { parentChunkIndex: scope.parentChunkIndex } : {}),
+    ...(scope?.splitDepth !== undefined ? { splitDepth: scope.splitDepth } : {}),
+    ...(scope?.subIndex !== undefined ? { subIndex: scope.subIndex } : {}),
+    ...(scope?.rewriteVersion !== undefined ? { rewriteVersion: scope.rewriteVersion } : {}),
+    ...(scope?.textHash ? { textHash: scope.textHash } : {}),
     presetId: settings.presetId || DEFAULT_TTS_VOICE_PRESET.id,
     voiceName: settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice,
     voiceNames: {

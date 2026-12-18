@@ -124,12 +124,28 @@ const API_BASE = ((import.meta as unknown as { env?: Record<string, string> })?.
 const CACHE_KEY = 'book_lookup_cache_v2';
 const COVER_CACHE_KEY = 'book_cover_lookup_cache_v1';
 const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const COVER_NEGATIVE_CACHE_TTL_MS = 3 * 60 * 1000;
+const GOOGLE_BOOKS_RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 160;
 
 const lookupCache = new Map<string, { savedAt: number; result: BookLookupResult }>();
 const coverCache = new Map<string, { savedAt: number; candidates: BookCoverCandidate[] }>();
 let cacheLoaded = false;
 let coverCacheLoaded = false;
+let googleBooksRateLimitedUntil = 0;
+
+function isGoogleBooksRateLimited(now = Date.now()): boolean {
+  return now < googleBooksRateLimitedUntil;
+}
+
+function recordGoogleBooksRateLimit(status: number): void {
+  if (status !== 429) return;
+  const until = Date.now() + GOOGLE_BOOKS_RATE_LIMIT_COOLDOWN_MS;
+  if (until > googleBooksRateLimitedUntil) {
+    googleBooksRateLimitedUntil = until;
+    log.warn('[Book Lookup] Google Books trả về HTTP 429; tạm nghỉ gọi API trong 10 phút.');
+  }
+}
 
 const providerRequestQueues = new Map<string, Promise<void>>();
 const providerNextRequestAt = new Map<string, number>();
@@ -297,7 +313,9 @@ function loadCoverCache(): void {
     const saved = JSON.parse(localStorage.getItem(COVER_CACHE_KEY) || '[]') as Array<[string, { savedAt: number; candidates: BookCoverCandidate[] }]>;
     const now = Date.now();
     for (const [key, value] of saved) {
-      if (value && now - value.savedAt < CACHE_TTL_MS) coverCache.set(key, value);
+      if (!value || !Array.isArray(value.candidates)) continue;
+      const ttl = value.candidates.length > 0 ? CACHE_TTL_MS : COVER_NEGATIVE_CACHE_TTL_MS;
+      if (now - value.savedAt < ttl) coverCache.set(key, value);
     }
   } catch {}
 }
@@ -410,13 +428,17 @@ function scoreCoverMatch(
 }
 
 async function searchGoogleBooks(title: string, author: string): Promise<BookSource[]> {
+  if (isGoogleBooksRateLimited()) return [];
   const query = [`intitle:${title}`, author ? `inauthor:${author}` : ''].filter(Boolean).join(' ');
   const params = new URLSearchParams({ q: query, maxResults: '5', printType: 'books' });
   const response = await fetchWithRateLimit(
     `https://www.googleapis.com/books/v1/volumes?${params.toString()}`,
     'Google Books'
   );
-  if (!response.ok) throw new Error(`Google Books returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    recordGoogleBooksRateLimit(response.status);
+    throw new Error(`Google Books returned HTTP ${response.status}.`);
+  }
 
   const payload = (await response.json()) as GoogleBooksResponse;
   return (payload.items || []).flatMap((item) => {
@@ -685,6 +707,7 @@ async function searchGoogleBooksCoverCandidates(
   const cleanTitle = title.trim();
   const cleanIsbn = (isbn || '').replace(/[^0-9Xx]/g, '');
   if (!cleanTitle && !cleanIsbn) return [];
+  if (isGoogleBooksRateLimited()) return [];
 
   try {
     const query = cleanIsbn
@@ -698,7 +721,10 @@ async function searchGoogleBooksCoverCandidates(
       'Google Books',
       { timeoutMs: 5500 }
     );
-    if (!resp.ok) return [];
+    if (!resp.ok) {
+      recordGoogleBooksRateLimit(resp.status);
+      return [];
+    }
     const payload = (await resp.json()) as GoogleBooksResponse;
 
     const candidates: BookCoverCandidate[] = [];
@@ -818,8 +844,11 @@ export async function findBookCoverCandidates(
   const cacheKey = normalizedBookText(`${cleanTitle} ${cleanAuthor} ${origTitle} ${isbn}`);
   if (!options?.skipCache) {
     const cached = coverCache.get(cacheKey);
-    if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS && cached.candidates.length > 0) {
-      return cached.candidates;
+    if (cached) {
+      const ttl = cached.candidates.length > 0 ? CACHE_TTL_MS : COVER_NEGATIVE_CACHE_TTL_MS;
+      if (Date.now() - cached.savedAt < ttl) {
+        return cached.candidates;
+      }
     }
   }
 
@@ -891,15 +920,13 @@ export async function findBookCoverCandidates(
   }
 
   const finalCandidates = deduplicateAndSortCandidates(allCandidates).slice(0, 8);
-  if (finalCandidates.length > 0) {
-    coverCache.set(cacheKey, { savedAt: Date.now(), candidates: finalCandidates });
-    while (coverCache.size > MAX_CACHE_ENTRIES) {
-      const oldestKey = coverCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      coverCache.delete(oldestKey);
-    }
-    saveCoverCache();
+  coverCache.set(cacheKey, { savedAt: Date.now(), candidates: finalCandidates });
+  while (coverCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = coverCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    coverCache.delete(oldestKey);
   }
+  saveCoverCache();
 
   return finalCandidates;
 }

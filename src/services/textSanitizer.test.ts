@@ -141,7 +141,7 @@ test('normalizeForSpeechWithMap maintains source offset alignment for Unified Re
   assert.equal(normalized.points[cleanedOffset], originalOffset);
 });
 
-test('chunkReaderText splits sanitized text into 1100-1300 word chunks at complete sentence boundaries', () => {
+test('chunkReaderText splits sanitized text into 650-850 word chunks at complete sentence boundaries', () => {
   const sampleSentence =
     'Những buổi chiều cuối thu trên triền đê luôn mang lại cảm giác bình yên lạ thường cho người lữ khách phương xa. ';
   const dirtyText = [

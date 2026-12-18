@@ -323,8 +323,8 @@ test('TextChunker combines EPUB chapters and keeps source spans for each chunk',
   const epubBuffer = await buildSampleEpubBuffer();
   const extracted = await extractEpubFromBuffer(epubBuffer);
 
-  assert.equal(READER_CHUNK_MAX_LENGTH, 24000);
-  assert.equal(READER_CHUNK_MAX_WORDS, 1300);
+  assert.equal(READER_CHUNK_MAX_LENGTH, 4500);
+  assert.equal(READER_CHUNK_MAX_WORDS, 850);
   assert.ok(extracted.chapters[0].text.length < READER_CHUNK_MAX_LENGTH, 'Chapter 1 should be short to verify chapter boundary flush');
   assert.ok(
     countVietnameseWords(extracted.chapters[1].text) > READER_CHUNK_MAX_WORDS,
@@ -366,7 +366,7 @@ test('TextChunker combines EPUB chapters and keeps source spans for each chunk',
   }
 });
 
-test('TextChunker keeps each request at or below 1300 Vietnamese words', () => {
+test('TextChunker keeps each request at or below 850 Vietnamese words', () => {
   const text = Array.from({ length: 1600 }, () => 'từ').join(' ');
   const chunks = chunkReaderText(text);
 
@@ -383,7 +383,7 @@ test('TextChunker caps the final partial chunk and maintains full chunk word bou
   const text = Array.from({ length: 2800 }, () => 'từ').join(' ');
   const chunks = chunkEpubChapters([{ text }]);
 
-  assert.equal(chunks.length, 3);
+  assert.equal(chunks.length, 4);
   assert.ok(chunks.slice(0, -1).every((chunk) => {
     const words = countVietnameseWords(chunk.text);
     return words >= READER_CHUNK_MIN_WORDS && words <= READER_CHUNK_MAX_WORDS;

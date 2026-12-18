@@ -49,6 +49,7 @@ import {
   READER_TTS_VOICES,
   blobToBase64,
   chunkReaderText,
+  computeChunkTextHash,
   createRequestId,
   formatAudioBookChunkCacheKey,
   generateReaderTtsAudio,
@@ -94,6 +95,8 @@ import {
 import { log } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
+  READER_SCROLL_DRAG_THRESHOLD_PX,
+  READER_TAP_JITTER_THRESHOLD_PX,
   createChunkNavigationCoordinator,
   formatAudioBookErrorMessage,
   formatAudioTime,
@@ -101,6 +104,8 @@ import {
   getReaderErrorMessage,
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
+  resolveOnlineSyncAction,
+  type OnlineChunkSourceSpan,
 } from '../utils/readerViewHelpers';
 import {
   getTtsVoicePreset,
@@ -162,6 +167,8 @@ function applyReaderVoicePreset(
 
 interface PreparedReaderChunk extends ReaderTextChunk {
   unitId: string;
+  sourceUnitId?: string;
+  sourceSpans?: OnlineChunkSourceSpan[];
   locator: string;
   progress: number;
   current?: number;
@@ -227,6 +234,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const programmaticNavDepthRef = useRef(0);
   const programmaticNavUntilRef = useRef(0);
   const uiTransitionSuppressSyncUntilRef = useRef(0);
+  const controlsTransitionUntilRef = useRef(0);
   const contentGestureStartRef = useRef<{ x: number; y: number } | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
@@ -376,7 +384,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       window.clearTimeout(userSyncTimerRef.current);
       userSyncTimerRef.current = null;
     }
-    uiTransitionSuppressSyncUntilRef.current = Date.now() + 1200;
+    const now = Date.now();
+    uiTransitionSuppressSyncUntilRef.current = now + 1600;
+    controlsTransitionUntilRef.current = now + 650;
     setControlsVisible(next);
   };
 
@@ -580,7 +590,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
 
     const handleReaderUserScrollActivity = (source: 'gesture' | 'scroll' = 'scroll') => {
+      const now = Date.now();
+      if (now < controlsTransitionUntilRef.current) {
+        return;
+      }
       if (source === 'gesture') {
+        if (isUiTransitionSyncSuppressed()) {
+          return;
+        }
         uiTransitionSuppressSyncUntilRef.current = 0;
       } else if (isUiTransitionSyncSuppressed()) {
         return;
@@ -882,23 +899,32 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const total = inspection.manifest.totalChunks;
               const completed = inspection.manifest.completedChunks;
               const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+              const paused400Chunks = inspection.manifest.chunks
+                .filter((chunk) => chunk.status === 'paused_400')
+                .map((chunk) => chunk.index);
+              const hasPaused400 = paused400Chunks.length > 0;
               setAudioBookDownload({
                 state: inspection.status === 'complete'
                   ? 'completed'
-                  : inspection.status === 'partial'
-                    ? 'paused'
-                    : 'idle',
+                  : hasPaused400
+                    ? 'paused_needs_retry'
+                    : inspection.status === 'partial'
+                      ? 'paused'
+                      : 'idle',
                 completedChunks: completed,
                 totalChunks: total,
                 percent,
                 avgChunkDurationMs: inspection.manifest.avgChunkDurationMs,
                 estimatedRemainingMs: estimateRemainingDownloadMs(inspection.manifest),
-                currentChunkIndex: completed,
+                currentChunkIndex: hasPaused400 ? paused400Chunks[0] : completed,
+                ...(hasPaused400 ? { abortReason: 'copyright_blocked' as const, paused400Chunks } : {}),
                 message: inspection.status === 'complete'
                   ? `Đã tải sẵn ${total} đoạn AudioBook offline.`
-                  : inspection.status === 'partial'
-                    ? `Đã tải ${completed}/${total} đoạn. Có thể tiếp tục tải hoặc nghe ngay.`
-                    : '',
+                  : hasPaused400
+                    ? `Tạm dừng tại đoạn ${paused400Chunks[0] + 1}/${total} do giới hạn bản quyền (400). Các đoạn đã tải (${completed}/${total}) vẫn được giữ nguyên.`
+                    : inspection.status === 'partial'
+                      ? `Đã tải ${completed}/${total} đoạn. Có thể tiếp tục tải hoặc nghe ngay.`
+                      : '',
                 manifest: inspection.manifest,
               });
               if (inspection.status === 'complete') {
@@ -1025,7 +1051,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         rafId = 0;
         uiTransitionSuppressSyncUntilRef.current = Math.max(
           uiTransitionSuppressSyncUntilRef.current,
-          Date.now() + 900,
+          Date.now() + 1500,
         );
         engineRef.current?.resize?.();
       });
@@ -1092,17 +1118,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setFontSize(nextSize);
   };
 
+  const parseSpineIndexFromUnitId = (unitId: string): number => {
+    const match = unitId.match(/^epub:(\d+)$/);
+    return match ? Number(match[1]) : -1;
+  };
+
   const combineEpubReaderUnits = async (
     initialSource: ReaderTextUnit,
     direction: -1 | 1,
-  ): Promise<{ source: ReaderTextUnit; lastSourceId: string }> => {
+  ): Promise<{
+    source: ReaderTextUnit;
+    lastSourceId: string;
+    ranges: Array<{ source: ReaderTextUnit; start: number; end: number }>;
+  }> => {
     if (format !== 'epub' || !initialSource.id.startsWith('epub:')) {
-      return { source: initialSource, lastSourceId: initialSource.id };
+      return {
+        source: initialSource,
+        lastSourceId: initialSource.id,
+        ranges: [{ source: initialSource, start: 0, end: initialSource.text.length }],
+      };
     }
 
     const engine = engineRef.current;
     if (!engine?.getAdjacentTextUnit) {
-      return { source: initialSource, lastSourceId: initialSource.id };
+      return {
+        source: initialSource,
+        lastSourceId: initialSource.id,
+        ranges: [{ source: initialSource, start: 0, end: initialSource.text.length }],
+      };
     }
 
     const sources = [initialSource];
@@ -1121,7 +1164,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     if (sources.length === 1) {
-      return { source: initialSource, lastSourceId: initialSource.id };
+      return {
+        source: initialSource,
+        lastSourceId: initialSource.id,
+        ranges: [{ source: initialSource, start: 0, end: initialSource.text.length }],
+      };
     }
 
     const ranges: Array<{ source: ReaderTextUnit; start: number; end: number }> = [];
@@ -1152,6 +1199,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return {
       source: combinedSource,
       lastSourceId: sources[sources.length - 1].id,
+      ranges,
     };
   };
 
@@ -1188,9 +1236,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     const chunks = await Promise.all(textChunks.map(async (chunk) => {
       const position = await source.positionAtOffset(chunk.startOffset);
+      const overlappedSpans: OnlineChunkSourceSpan[] = [];
+      for (const range of combined.ranges) {
+        const overlapStart = Math.max(chunk.startOffset, range.start);
+        const overlapEnd = Math.min(chunk.endOffset, range.end);
+        if (overlapEnd > overlapStart || (chunk.startOffset === chunk.endOffset && chunk.startOffset >= range.start && chunk.startOffset <= range.end)) {
+          overlappedSpans.push({
+            unitId: range.source.id,
+            spineIndex: parseSpineIndexFromUnitId(range.source.id),
+            startOffset: Math.max(0, overlapStart - range.start),
+            endOffset: Math.max(0, overlapEnd - range.start),
+            textLength: range.source.text.length,
+          });
+        }
+      }
+      const primaryRange = overlappedSpans[0];
       return {
         ...chunk,
         unitId: source.id,
+        sourceUnitId: primaryRange?.unitId || source.id,
+        ...(overlappedSpans.length > 0 ? { sourceSpans: overlappedSpans } : {}),
         locator: position.locator,
         progress: position.progress,
         current: position.current,
@@ -1285,7 +1350,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const getAudioKey = (chunk: PreparedReaderChunk) =>
-    `${chunk.unitId}:${chunk.startOffset}:${JSON.stringify(getEffectiveTtsSettings(ttsSettings))}`;
+    `${chunk.sourceUnitId || chunk.unitId}:${chunk.startOffset}:${computeChunkTextHash(chunk.text)}:${JSON.stringify(getEffectiveTtsSettings(ttsSettingsRef.current))}`;
 
   const trackTtsChunkDownload = <T,>(
     promise: Promise<T>,
@@ -1383,7 +1448,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           chunk.text,
           getEffectiveTtsSettings(ttsSettings),
           signal,
-          { bookId: resolvedBookId, chunkIndex },
+          {
+            bookId: resolvedBookId,
+            unitId: chunk.sourceUnitId || chunk.unitId,
+            chunkIndex,
+            parentChunkIndex: chunkIndex,
+            splitDepth: 0,
+            subIndex: 0,
+            rewriteVersion: 0,
+            textHash: computeChunkTextHash(chunk.text),
+            enableCopyrightSplitFallback: true,
+          },
         ),
         chunk.text,
         label,
@@ -2224,16 +2299,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (controller.signal.aborted) return;
 
         if (!audioBlob) {
-          // Tier 2: Check IndexedDB cache via primaryCacheKey or formatAudioBookChunkCacheKey alias
-          const aliasKey = formatAudioBookChunkCacheKey(manifest.bookId, chunk.index);
-          const cachedAliasBlob = await readReaderTtsCachedAudio(aliasKey, createRequestId(), PRIMARY_TTS_MODEL, controller.signal, manifest.bookId).catch(() => null);
-          if (cachedAliasBlob) {
-            audioBlob = cachedAliasBlob;
-            isOfflineSource = true;
-          } else if (chunk.primaryCacheKey) {
-            const cachedPrimaryBlob = await readReaderTtsCachedAudio(chunk.primaryCacheKey, createRequestId(), PRIMARY_TTS_MODEL, controller.signal, manifest.bookId).catch(() => null);
+          // Tier 2: Check IndexedDB cache via exact primaryCacheKey or scoped key
+          if (chunk.primaryCacheKey) {
+            const cachedPrimaryBlob = await readReaderTtsCachedAudio(
+              chunk.primaryCacheKey,
+              createRequestId(),
+              chunk.modelUsed || PRIMARY_TTS_MODEL,
+              controller.signal,
+              manifest.bookId,
+            ).catch(() => null);
             if (cachedPrimaryBlob) {
               audioBlob = cachedPrimaryBlob;
+              isOfflineSource = true;
+            }
+          }
+          if (!audioBlob) {
+            const chunkScript = offlineScriptsRef.current?.[chunk.index] || '';
+            const scopedAliasKey = formatAudioBookChunkCacheKey({
+              bookId: manifest.bookId,
+              chunkIndex: chunk.index,
+              parentChunkIndex: chunk.parentChunkIndex ?? chunk.index,
+              splitDepth: chunk.splitDepth ?? 0,
+              subIndex: chunk.subIndex ?? 0,
+              rewriteVersion: chunk.rewriteVersion ?? 0,
+              textHash: chunk.textHash || (chunkScript ? computeChunkTextHash(chunkScript) : undefined),
+              mode: manifest.voiceConfig.mode,
+              singleVoice: manifest.voiceConfig.singleVoice,
+              narratorVoice: manifest.voiceConfig.narratorVoice,
+              character1Voice: manifest.voiceConfig.character1Voice || manifest.voiceConfig.characterVoice,
+              character2Voice: manifest.voiceConfig.character2Voice,
+              cachePurpose: 'online',
+            });
+            const cachedAliasBlob = await readReaderTtsCachedAudio(
+              scopedAliasKey,
+              createRequestId(),
+              chunk.modelUsed || PRIMARY_TTS_MODEL,
+              controller.signal,
+              manifest.bookId,
+            ).catch(() => null);
+            if (cachedAliasBlob) {
+              audioBlob = cachedAliasBlob;
               isOfflineSource = true;
             }
           }
@@ -2431,7 +2536,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               {
                 priority: 'prefetch',
                 bookId: resolvedBookId,
+                unitId: next.chunk.sourceUnitId || next.chunk.unitId,
                 chunkIndex: next.cursor.chunkIndex,
+                parentChunkIndex: next.cursor.chunkIndex,
+                splitDepth: 0,
+                subIndex: 0,
+                rewriteVersion: 0,
+                textHash: computeChunkTextHash(next.chunk.text),
+                enableCopyrightSplitFallback: true,
               },
             ),
             next.chunk.text,
@@ -2851,13 +2963,73 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     if (!wasPlaying && !isPaused) return;
 
+    const anchor = format === 'epub'
+      ? await engine.getCurrentAnchorPosition?.().catch(() => null)
+      : null;
+    const currentUnit = anchor
+      ? null
+      : await engine.getCurrentTextUnit().catch(() => null);
+
+    const syncOutcome = resolveOnlineSyncAction({
+      units: ttsUnitsRef.current,
+      cursor: ttsCursorRef.current,
+      anchor: anchor
+        ? {
+            spineIndex: anchor.spineIndex,
+            charOffset: anchor.charOffset,
+            textLength: anchor.textLength,
+            locator: anchor.locator,
+          }
+        : null,
+      currentUnit: currentUnit
+        ? {
+            id: currentUnit.id,
+            startOffset: currentUnit.startOffset,
+            locator: currentUnit.locator,
+          }
+        : null,
+      toleranceChars: 220,
+    });
+
+    if (syncOutcome.action === 'keep') {
+      return;
+    }
+
+    if (syncOutcome.action === 'jump-chunk') {
+      const targetUnit = ttsUnitsRef.current[syncOutcome.cursor.unitIndex];
+      const targetChunk = targetUnit?.chunks[syncOutcome.cursor.chunkIndex];
+      if (targetChunk) {
+        ttsCursorRef.current = syncOutcome.cursor;
+        ttsPositionRef.current = { locator: targetChunk.locator, offset: targetChunk.resumeOffset };
+        lastSyncedOffsetRef.current = targetChunk.startOffset;
+        setTtsChunkLabel(`Đoạn ${syncOutcome.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
+        speechAbortRef.current?.abort();
+        speechAbortRef.current = null;
+        clearTtsAudio();
+        if (!wasPlaying) {
+          pausedAudioStaleRef.current = true;
+          updateTtsPlayerState('paused', 'Đã đồng bộ theo trang mới — bấm Phát để nghe.');
+          return;
+        }
+        const controller = new AbortController();
+        speechAbortRef.current = controller;
+        updateTtsPlayerState('loading', 'Đang chuyển tới đoạn đang đọc…');
+        void runTtsPlaylist(controller);
+        return;
+      }
+    }
+
     if (!wasPlaying) {
       speechAbortRef.current?.abort();
       speechAbortRef.current = null;
       clearTtsAudio();
       pausedAudioStaleRef.current = true;
       ttsUnitsRef.current = [];
-      ttsPositionRef.current = null;
+      ttsPositionRef.current = anchor
+        ? { locator: anchor.locator, offset: anchor.charOffset }
+        : currentUnit
+          ? { locator: currentUnit.locator, offset: currentUnit.startOffset }
+          : null;
       return;
     }
 
@@ -2866,7 +3038,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     clearTtsAudio();
     prefetchedAudioRef.current = null;
     ttsUnitsRef.current = [];
-    ttsPositionRef.current = null;
+    ttsPositionRef.current = anchor
+      ? { locator: anchor.locator, offset: anchor.charOffset }
+      : currentUnit
+        ? { locator: currentUnit.locator, offset: currentUnit.startOffset }
+        : null;
     ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
     updateTtsPlayerState('idle', 'Đang đồng bộ vị trí nghe mới…');
     await startReadingAloud();
@@ -3324,14 +3500,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     } catch (error) {
       if (isCopyrightFallbackAbort(error)) {
         const msg =
-          'Hàng đợi tạo Audiobook đã dừng ngay do nội dung bị chặn bản quyền/trích dẫn (400). Các đoạn đã tải vẫn được giữ an toàn; ứng dụng đã chuyển sang chế độ đọc văn bản.';
+          'Đã tạm dừng đoạn gặp lỗi bản quyền (400). Các đoạn đã tải vẫn được giữ an toàn; bạn có thể bấm "Thử lại đoạn lỗi (400)" hoặc phát offline các đoạn sẵn có.';
         setAudioBookDownload((prev) => ({
           ...prev,
-          state: 'error',
+          state: 'paused_needs_retry',
           abortReason: 'copyright_blocked',
           message: msg,
         }));
-        switchToTextReadingMode(msg, 'audiobook');
       } else if (controller.signal.aborted || isAbortLikeError(error)) {
         setAudioBookDownload((prev) => ({
           ...prev,
@@ -4004,9 +4179,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onPointerMove={(event) => {
               const current = { x: event.clientX, y: event.clientY };
-              if (event.buttons > 0 && hasExceededDragThreshold(contentGestureStartRef.current, current)) {
+              const threshold = Date.now() < controlsTransitionUntilRef.current
+                ? READER_TAP_JITTER_THRESHOLD_PX
+                : READER_SCROLL_DRAG_THRESHOLD_PX;
+              if (event.buttons > 0 && hasExceededDragThreshold(contentGestureStartRef.current, current, threshold)) {
+                const clearSuppress = hasExceededDragThreshold(
+                  contentGestureStartRef.current,
+                  current,
+                  READER_TAP_JITTER_THRESHOLD_PX,
+                );
                 contentGestureStartRef.current = current;
-                uiTransitionSuppressSyncUntilRef.current = 0;
+                if (clearSuppress && Date.now() >= controlsTransitionUntilRef.current) {
+                  uiTransitionSuppressSyncUntilRef.current = 0;
+                }
                 programmaticNavUntilRef.current = 0;
                 userScrollSuppressFollowUntilRef.current = Date.now() + 900;
               }
@@ -4026,9 +4211,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const touch = event.touches[0];
               if (!touch) return;
               const current = { x: touch.clientX, y: touch.clientY };
-              if (hasExceededDragThreshold(contentGestureStartRef.current, current)) {
+              const threshold = Date.now() < controlsTransitionUntilRef.current
+                ? READER_TAP_JITTER_THRESHOLD_PX
+                : READER_SCROLL_DRAG_THRESHOLD_PX;
+              if (hasExceededDragThreshold(contentGestureStartRef.current, current, threshold)) {
+                const clearSuppress = hasExceededDragThreshold(
+                  contentGestureStartRef.current,
+                  current,
+                  READER_TAP_JITTER_THRESHOLD_PX,
+                );
                 contentGestureStartRef.current = current;
-                uiTransitionSuppressSyncUntilRef.current = 0;
+                if (clearSuppress && Date.now() >= controlsTransitionUntilRef.current) {
+                  uiTransitionSuppressSyncUntilRef.current = 0;
+                }
                 programmaticNavUntilRef.current = 0;
                 userScrollSuppressFollowUntilRef.current = Date.now() + 900;
               }
@@ -4823,7 +5018,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           activeManifest?.chunks.filter((c) => c.status === 'done' && c.modelUsed).pop()?.modelUsed ||
           (isDownloadingAudioBook ? PRIMARY_TTS_MODEL : undefined);
         const displayedModelName = formatTtsModelName(displayedRawModel);
-        const isErrorAudioBook = audioBookDownload.state === 'error';
+        const isPaused400AudioBook =
+          audioBookDownload.state === 'paused_needs_retry' ||
+          Boolean(activeManifest?.chunks.some((c) => c.status === 'paused_400'));
+        const isErrorAudioBook = audioBookDownload.state === 'error' || isPaused400AudioBook;
         const hasPartialProgress = audioBookAvailability === 'partial' || displayCompletedChunks > 0;
         const headerStatusLabel = isComplete
           ? 'Hoàn tất'
@@ -4833,11 +5031,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ? 'Đang chuẩn bị…'
               : isDownloadingAudioBook
                 ? (etaLabel || 'Đang tải…')
-                : isErrorAudioBook
-                  ? 'Tạm gián đoạn'
-                  : hasPartialProgress
-                    ? (etaLabel ? `Tạm dừng · ${etaLabel}` : 'Đang tạm dừng')
-                    : 'Sẵn sàng tải';
+                : isPaused400AudioBook
+                  ? 'Tạm dừng (400)'
+                  : isErrorAudioBook
+                    ? 'Tạm gián đoạn'
+                    : hasPartialProgress
+                      ? (etaLabel ? `Tạm dừng · ${etaLabel}` : 'Đang tạm dừng')
+                      : 'Sẵn sàng tải';
         const chunkDetailLabel = isComplete
           ? `Đã tải đủ ${displayTotalChunks} đoạn offline`
           : isPausingAudioBook
@@ -4850,15 +5050,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 ? (activeAudioBookChunk > 0
                     ? `Đang xử lý đoạn ${activeAudioBookChunk}/${displayTotalChunks || 0} · ~${audioBookDownload.currentChunkPercent || 0}%`
                     : `Đang khởi chạy tải (${displayCompletedChunks}/${displayTotalChunks || 0})…`)
-                : isErrorAudioBook
-                  ? (audioBookDownload.currentChunkIndex < displayTotalChunks && displayTotalChunks > 0
-                      ? `Gặp lỗi tại đoạn ${audioBookDownload.currentChunkIndex + 1}/${displayTotalChunks}`
-                      : hasPartialProgress
-                        ? `Đã lưu ${displayCompletedChunks}/${displayTotalChunks || 0} đoạn`
-                        : 'Chưa hoàn tất tải')
-                  : hasPartialProgress
-                    ? `Còn ${Math.max(0, displayTotalChunks - displayCompletedChunks)} đoạn chưa tải`
-                    : 'Sẵn sàng tải AudioBook về máy';
+                : isPaused400AudioBook
+                  ? `Đoạn ${(audioBookDownload.paused400Chunks?.[0] ?? audioBookDownload.currentChunkIndex) + 1}/${displayTotalChunks || 0} cần thử lại (giữ nguyên ${displayCompletedChunks} đoạn)`
+                  : isErrorAudioBook
+                    ? (audioBookDownload.currentChunkIndex < displayTotalChunks && displayTotalChunks > 0
+                        ? `Gặp lỗi tại đoạn ${audioBookDownload.currentChunkIndex + 1}/${displayTotalChunks}`
+                        : hasPartialProgress
+                          ? `Đã lưu ${displayCompletedChunks}/${displayTotalChunks || 0} đoạn`
+                          : 'Chưa hoàn tất tải')
+                    : hasPartialProgress
+                      ? `Còn ${Math.max(0, displayTotalChunks - displayCompletedChunks)} đoạn chưa tải`
+                      : 'Sẵn sàng tải AudioBook về máy';
         return (
           <div
             className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
@@ -5122,7 +5324,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       >
                         <Download className="h-4 w-4" />
                         <span className="tabular-nums">
-                          {isErrorAudioBook ? `Thử tải tiếp · ${displayPercent}%` : `Tải tiếp · ${displayPercent}%`}
+                          {isPaused400AudioBook
+                            ? `Thử lại đoạn lỗi (400) · ${displayPercent}%`
+                            : isErrorAudioBook
+                              ? `Thử tải tiếp · ${displayPercent}%`
+                              : `Tải tiếp · ${displayPercent}%`}
                         </span>
                       </button>
                       <button
@@ -5142,7 +5348,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#0284C7] px-4 text-sm font-bold text-white hover:bg-sky-700 active:scale-[0.98] transition-transform"
                     >
                       <Download className="h-4 w-4" />
-                      <span>{isErrorAudioBook ? 'Thử tải lại' : 'Tải AudioBook'}</span>
+                      <span>
+                        {isPaused400AudioBook
+                          ? 'Thử lại đoạn lỗi (400)'
+                          : isErrorAudioBook
+                            ? 'Thử tải lại'
+                            : 'Tải AudioBook'}
+                      </span>
                     </button>
                   )}
                 </div>

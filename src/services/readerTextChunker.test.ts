@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   chunkReaderText,
   chunkReaderTextForOnline,
+  READER_CHUNK_MAX_LENGTH,
   READER_CHUNK_MAX_WORDS,
   READER_CHUNK_MIN_WORDS,
 } from './readerTextChunker';
@@ -21,28 +22,32 @@ function buildLongVietnameseProse(sentenceCount: number): string {
   return sentences.join(' ');
 }
 
-test('chunkReaderText splits long prose into 1100-1300 word chunks on clean sentence boundaries', () => {
-  // ~22 words/sentence * 160 sentences ≈ 3,520 words -> 3 chunks in [1100..1300]
+test('chunkReaderText splits long prose into bounded 650-850 word chunks <= 4500 chars on clean sentence boundaries', () => {
+  // ~22 words/sentence * 160 sentences ≈ 3,520 words -> 5 chunks within [650..850]
   const text = buildLongVietnameseProse(160);
   const chunks = chunkReaderText(text);
 
-  assert.equal(chunks.length, 3);
+  assert.equal(chunks.length, 5);
   for (const chunk of chunks) {
     const words = countWords(chunk.text);
     assert.ok(
       words >= READER_CHUNK_MIN_WORDS && words <= READER_CHUNK_MAX_WORDS,
       `Expected chunk word count in [${READER_CHUNK_MIN_WORDS}, ${READER_CHUNK_MAX_WORDS}], got ${words}`,
     );
+    assert.ok(
+      chunk.text.length <= READER_CHUNK_MAX_LENGTH,
+      `Expected chunk character length <= ${READER_CHUNK_MAX_LENGTH}, got ${chunk.text.length}`,
+    );
     assert.match(chunk.text.trim(), /[.!?]$/);
   }
 });
 
-test('chunkReaderTextForOnline starts with a fast 300-500 word first chunk followed by 1100-1300 word chunks', () => {
-  // ~22 words/sentence * 130 sentences ≈ 2,860 words -> ~440 first chunk + 2 chunks of ~1210 words each
+test('chunkReaderTextForOnline starts with a fast 300-500 word first chunk followed by standard chunks', () => {
+  // ~22 words/sentence * 130 sentences ≈ 2,860 words -> ~440 first chunk + bounded chunks of ~750 words each
   const text = buildLongVietnameseProse(130);
   const chunks = chunkReaderTextForOnline(text);
 
-  assert.ok(chunks.length >= 3);
+  assert.ok(chunks.length >= 4);
   const firstWords = countWords(chunks[0].text);
   assert.ok(
     firstWords >= 300 && firstWords <= 500,

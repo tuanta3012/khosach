@@ -732,7 +732,7 @@ test('runAudioBookDownload respects dispatcher concurrency and records the model
   }
 });
 
-test('runAudioBookDownload aborts sibling workers immediately on a copyright rejection', async () => {
+test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> paused_400 without aborting sibling workers', async () => {
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const values = new Map<string, string>([['gemini_api_keys_v1', JSON.stringify(['key-a', 'key-b'])]]);
   Object.defineProperty(globalThis, 'localStorage', {
@@ -744,43 +744,36 @@ test('runAudioBookDownload aborts sibling workers immediately on a copyright rej
     },
   });
   try {
+    clearStoredLogs();
     const storage = new MemoryAudioBookStorage();
-    const longChapter: ExtractedEpubChapter = {
-      ...makeSampleChapters()[0],
-      text: 'Đây là câu văn thử nghiệm. '.repeat(1_200),
-    };
+    const longTextA = Array.from({ length: 85 }, (_, i) => `Câu bản quyền số ${i + 1} cần chia nhỏ để viết lại mượt mà.`).join(' ');
+    const longTextB = Array.from({ length: 85 }, (_, i) => `Câu bình thường số ${i + 1} của phần sau không bị chặn.`).join(' ');
     const blueprint = buildBlueprintFromExtractedChapters({
-      bookId: 'book-copyright-abort',
-      bookTitle: 'Dừng khi bị chặn',
-      sourceFilePath: 'copyright.epub',
+      bookId: 'book-copyright-split-pause',
+      bookTitle: 'Chia nhỏ và tạm dừng 400',
+      sourceFilePath: 'split400.epub',
       voiceConfig: DEFAULT_VOICE_CONFIG,
       chapters: [
-        longChapter,
-        { ...longChapter, title: 'Chương 2', href: 'ch2.xhtml' },
+        { ...makeSampleChapters()[0], text: longTextA, wordCount: longTextA.split(/\s+/).length },
+        { ...makeSampleChapters()[1], text: longTextB, wordCount: longTextB.split(/\s+/).length },
       ],
     });
-    await storage.writeTextFile(
-      'tree://root',
-      blueprint.manifest.bookDir,
-      AUDIOBOOK_MANIFEST_FILE,
-      JSON.stringify(blueprint.manifest),
-    );
-    await storage.writeTextFile(
-      'tree://root',
-      blueprint.manifest.bookDir,
-      AUDIOBOOK_SCRIPTS_FILE,
-      JSON.stringify(blueprint.scripts),
-    );
+    assert.ok(blueprint.manifest.totalChunks >= 2);
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
 
     const copyrightError = Object.assign(new Error('Copyright recitation blocked'), { status: 400 });
-    let synthCalls = 0;
-    let siblingSignalAborted = false;
     const snapshots: AudioBookDownloadProgressSnapshot[] = [];
-    let markBothWorkersStarted!: () => void;
-    const bothWorkersStarted = new Promise<void>((resolve) => {
-      markBothWorkersStarted = resolve;
-    });
-    const download = runAudioBookDownload({
+    const callOptions: Array<{
+      splitDepth?: number;
+      subIndex?: number;
+      forceRewriteOnStart?: boolean;
+      skipWholeChunkRewriteOn400?: boolean;
+    }> = [];
+    let siblingSignalAborted = false;
+    let siblingCompleted = false;
+
+    const resultManifest = await runAudioBookDownload({
       folderUri: 'tree://root',
       bookId: blueprint.manifest.bookId,
       bookTitle: blueprint.manifest.bookTitle,
@@ -795,35 +788,93 @@ test('runAudioBookDownload aborts sibling workers immediately on a copyright rej
       storage,
       packager: new AudioPackager(null),
       maxConcurrency: 2,
-      synthesizeChunk: async (_text, _settings, signal) => {
-        synthCalls += 1;
-        if (synthCalls === 2) markBothWorkersStarted();
-        if (synthCalls === 1) {
-          await bothWorkersStarted;
-          throw copyrightError;
-        }
-        return new Promise((_resolve, reject) => {
-          if (signal?.aborted) {
-            siblingSignalAborted = true;
-            reject(new DOMException('Aborted', 'AbortError'));
-            return;
-          }
+      synthesizeChunk: async (text, _settings, signal, options) => {
+        callOptions.push({
+          splitDepth: options?.splitDepth,
+          subIndex: options?.subIndex,
+          forceRewriteOnStart: options?.forceRewriteOnStart,
+          skipWholeChunkRewriteOn400: options?.skipWholeChunkRewriteOn400,
+        });
+        // Sibling non-blocked chunk stays alive & finishes even while chunk 0 splits and pauses at depth 2
+        if (!text.includes('Câu bản quyền')) {
           signal?.addEventListener('abort', () => {
             siblingSignalAborted = true;
-            reject(new DOMException('Aborted', 'AbortError'));
           }, { once: true });
-        });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          siblingCompleted = true;
+          return { blob: makeStereoWavBlob(240, 24_000), model: 'mock-tts', cached: false };
+        }
+        // Depth 0 -> 400 triggers split to depth 1 (s0, s1)
+        if ((options?.splitDepth ?? 0) === 0) {
+          throw copyrightError;
+        }
+        // Depth 1, subIndex 0 succeeds via forceRewriteOnStart; Depth 1, subIndex 1 hits 400 again -> splits to depth 2
+        if (options?.splitDepth === 1 && options?.subIndex === 0) {
+          return { blob: makeStereoWavBlob(200, 24_000), model: 'mock-tts', cached: false, isCopyrightRewrite: true };
+        }
+        // Depth 1 subIndex 1 and Depth 2 always fail 400 -> must pause only failing sub-chunk cleanly
+        throw copyrightError;
       },
     });
 
-    await assert.rejects(download, (error: unknown) => error === copyrightError);
-    assert.equal(synthCalls, 2);
-    assert.equal(siblingSignalAborted, true);
-    const abortSnapshot = snapshots.find((s) => s.state === 'error');
-    assert.equal(abortSnapshot?.abortReason, 'copyright_blocked');
+    // Must NOT abort sibling worker or emit audiobook.queue.aborted
+    assert.equal(siblingSignalAborted, false);
+    assert.equal(siblingCompleted, true);
     const logsText = getStoredLogsText();
-    assert.match(logsText, /audiobook\.queue\.aborted/);
-    assert.match(logsText, /"abortReason":"copyright_blocked"/);
+    assert.equal(logsText.includes('audiobook.queue.aborted'), false);
+    assert.match(logsText, /audiobook\.copyright\.split/);
+
+    // Split sub-chunks must be dispatched with forceRewriteOnStart=true (no raw TTS retry on halves)
+    const splitCalls = callOptions.filter((c) => (c.splitDepth ?? 0) >= 1);
+    assert.ok(splitCalls.length >= 3);
+    assert.ok(splitCalls.every((c) => c.forceRewriteOnStart === true));
+    assert.ok(callOptions.filter((c) => (c.splitDepth ?? 0) === 0).every((c) => c.skipWholeChunkRewriteOn400 === true));
+
+    // Returned manifest preserves 'done' chunks and marks depth-2 failure as 'paused_400'
+    assert.ok(resultManifest.chunks.some((c) => c.status === 'done'));
+    const paused400 = resultManifest.chunks.filter((c) => c.status === 'paused_400');
+    assert.ok(paused400.length >= 1);
+    assert.ok(paused400.some((c) => (c.splitDepth ?? 0) === 2));
+
+    // Manifest and scripts.json stay strictly aligned 1:1
+    const savedScripts = JSON.parse(
+      (await storage.readTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE)) || '[]',
+    ) as string[];
+    assert.equal(resultManifest.chunks.length, savedScripts.length);
+    assert.equal(resultManifest.totalChunks, savedScripts.length);
+
+    // Final progress snapshot is 'paused_needs_retry' (NOT 'error')
+    const lastSnapshot = snapshots[snapshots.length - 1];
+    assert.equal(lastSnapshot?.state, 'paused_needs_retry');
+    assert.ok((lastSnapshot?.paused400Chunks?.length || 0) >= 1);
+
+    // Inspect & Resume: preserves all 'done' chunks, retries only paused_400/pending chunks and completes
+    const inspected = await inspectAudioBookPackage('tree://root', blueprint.manifest.bookDir, storage);
+    assert.equal(inspected.status, 'partial');
+    const doneIndicesBeforeResume = new Set(
+      resultManifest.chunks.filter((c) => c.status === 'done').map((c) => c.index),
+    );
+    const resumedIndices: number[] = [];
+    const resumed = await runAudioBookDownload({
+      folderUri: 'tree://root',
+      bookId: blueprint.manifest.bookId,
+      bookTitle: blueprint.manifest.bookTitle,
+      sourceFilePath: blueprint.manifest.sourceFilePath,
+      bookDir: blueprint.manifest.bookDir,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      existingManifest: inspected.manifest!,
+      signal: new AbortController().signal,
+      onProgress: () => undefined,
+      storage,
+      packager: new AudioPackager(null),
+      synthesizeChunk: async (_text, _settings, _signal, options) => {
+        if (options?.chunkIndex !== undefined) resumedIndices.push(options.chunkIndex);
+        return { blob: makeStereoWavBlob(180, 24_000), model: 'mock-tts', cached: false };
+      },
+    });
+    assert.ok(resumedIndices.every((idx) => !doneIndicesBeforeResume.has(idx)));
+    assert.equal(resumed.completedChunks, resumed.totalChunks);
+    assert.equal(getAudioBookAvailability(resumed), 'complete');
   } finally {
     clearStoredLogs();
     if (previousStorage) {
@@ -1571,8 +1622,10 @@ test('runAudioBookDownload dynamically syncs updated voiceConfig and emits curre
     },
   });
 
-  // Second chunk should have synthesized with the newly selected voice
-  assert.deepEqual(syntheticVoicesUsed, ['Charon', 'Kore']);
+  // First chunk uses Charon; subsequent chunks synthesized after voice update must pick up Kore
+  assert.equal(syntheticVoicesUsed[0], 'Charon');
+  assert.ok(syntheticVoicesUsed.length >= 2);
+  assert.ok(syntheticVoicesUsed.slice(1).every((voice) => voice === 'Kore'));
   // Manifest should have updated its voiceConfig to the new one
   assert.equal(completed.voiceConfig.singleVoice, 'Kore');
   assert.equal(completed.voiceConfig.stylePreset, 'calm');
@@ -1667,6 +1720,138 @@ test('runAudioBookDownload lets healthy sibling worker finish on non-copyright e
     }
   }
 });
+
+test('inspectAudioBookPackage preserves legacy manifest backward compatibility and supports paused_400 status', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const bookDir = 'Legacy_Book_dir';
+  const legacyManifest = {
+    bookId: 'legacy-1',
+    bookTitle: 'Sách cũ',
+    sourceFilePath: 'legacy.epub',
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
+    audioFormat: {
+      container: 'ogg',
+      mimeType: 'audio/ogg',
+      codec: 'opus',
+      channels: 1,
+      sampleRate: 24000,
+      bitrateKbps: 24,
+    },
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    totalChunks: 2,
+    completedChunks: 1,
+    totalDurationMs: 5000,
+    chunks: [
+      {
+        index: 0,
+        chapterIndex: 0,
+        spineIndex: 1,
+        cfiOrAnchor: 'ch1.xhtml',
+        charStart: 0,
+        charEnd: 400,
+        chapterTextLength: 800,
+        durationMs: 5000,
+        status: 'done',
+        filePath: 'chunk_000.ogg',
+      },
+      {
+        index: 1,
+        chapterIndex: 0,
+        spineIndex: 1,
+        cfiOrAnchor: 'ch1.xhtml',
+        charStart: 400,
+        charEnd: 800,
+        chapterTextLength: 800,
+        durationMs: 0,
+        status: 'paused_400',
+        filePath: '',
+        lastError: 'Blocked after depth 2',
+      },
+    ],
+  };
+
+  await storage.writeTextFile('tree://root', bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(legacyManifest));
+  await storage.writeBinaryFile('tree://root', bookDir, 'chunk_000.ogg', uint8ArrayToBase64(new Uint8Array([0x4f, 0x67, 0x67, 0x53])), 'audio/ogg');
+
+  const inspected = await inspectAudioBookPackage('tree://root', bookDir, storage);
+  assert.equal(inspected.status, 'partial');
+  assert.equal(inspected.manifest?.chunks[0].status, 'done');
+  assert.equal(inspected.manifest?.chunks[1].status, 'paused_400');
+  assert.equal(inspected.manifest?.chunks[1].lastError, 'Blocked after depth 2');
+});
+
+test('mapViewportAnchorToManifestChunk snaps inter-chunk gaps cleanly and handles split rewritten chunks', () => {
+  const manifest: AudioBookManifest = {
+    version: 1,
+    bookId: 'book-split-map',
+    bookTitle: 'Split Map',
+    sourceFilePath: 'split.epub',
+    bookDir: 'Split_Map',
+    createdAt: 1,
+    updatedAt: 1,
+    audioFormat: { container: 'ogg', mimeType: 'audio/ogg', codec: 'opus', channels: 1, sampleRate: 24000, bitrateKbps: 24 },
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    totalChunks: 2,
+    completedChunks: 2,
+    avgChunkDurationMs: 5000,
+    chunks: [
+      {
+        index: 0,
+        chapterIndex: 0,
+        spineIndex: 2,
+        cfiOrAnchor: 'ch1.xhtml',
+        charStart: 0,
+        charEnd: 290,
+        chapterTextLength: 600,
+        durationMs: 5000,
+        status: 'done',
+        filePath: 'chunk_000_d1_s0.ogg',
+        parentChunkIndex: 0,
+        splitDepth: 1,
+        subIndex: 0,
+        sourceStartOffset: 0,
+        sourceEndOffset: 290,
+      },
+      {
+        index: 1,
+        chapterIndex: 0,
+        spineIndex: 2,
+        cfiOrAnchor: 'ch1.xhtml',
+        charStart: 310,
+        charEnd: 600,
+        chapterTextLength: 600,
+        durationMs: 5000,
+        status: 'done',
+        filePath: 'chunk_000_d1_s1.ogg',
+        parentChunkIndex: 0,
+        splitDepth: 1,
+        subIndex: 1,
+        sourceStartOffset: 310,
+        sourceEndOffset: 600,
+        isCopyrightRewrite: true,
+        rewriteSourceCharStart: 310,
+        rewriteSourceCharEnd: 600,
+      },
+    ],
+  };
+
+  // Offset 298 lies in the whitespace gap between chunk 0 (0..290) and chunk 1 (310..600)
+  const gapMapped = mapViewportAnchorToManifestChunk(manifest, {
+    spineIndex: 2,
+    charOffset: 298,
+    textLength: 600,
+  });
+  assert.ok(gapMapped);
+  assert.equal(gapMapped.chunk.index, 0);
+  assert.ok(gapMapped.intraChunkFraction >= 0.9);
+
+  // Reverse mapping inside rewritten split chunk stays strictly inside [310..600]
+  const reverseMid = mapAudioBookChunkFractionToSource(manifest.chunks[1], 0.5, 420);
+  assert.equal(reverseMid.spineIndex, 2);
+  assert.ok(reverseMid.charOffset >= 310 && reverseMid.charOffset <= 600);
+});
+
 
 
 
