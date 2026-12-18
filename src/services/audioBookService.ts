@@ -950,7 +950,7 @@ export async function inspectAudioBookPackage(
       }
     } catch (error) {
       log.warn('[AudioBook] Không thể quét file để xác thực manifest offline:', error);
-      packageFiles = new Map();
+      packageFiles = null;
     }
 
     const normalizedChunks: AudioBookChunkEntry[] = parsed.chunks.map((chunk, idx) => {

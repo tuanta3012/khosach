@@ -943,13 +943,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         if (format === 'epub' && audioBookDir) {
+          const cachedManifest =
+            offlineManifestRef.current ||
+            readCachedAudioBookManifest(folderUri, audioBookDir);
+          if (cachedManifest) {
+            offlineManifestRef.current = cachedManifest;
+            setAudioBookManifest(cachedManifest);
+            const cachedAvailability = getAudioBookAvailability(cachedManifest);
+            setAudioBookAvailability(cachedAvailability);
+            setAudioBookDownload({
+              state: cachedAvailability === 'complete'
+                ? 'completed'
+                : cachedAvailability === 'partial'
+                  ? 'paused'
+                  : 'idle',
+              completedChunks: cachedManifest.completedChunks,
+              totalChunks: cachedManifest.totalChunks,
+              percent: cachedManifest.totalChunks > 0
+                ? Math.round((cachedManifest.completedChunks / cachedManifest.totalChunks) * 100)
+                : 0,
+              avgChunkDurationMs: cachedManifest.avgChunkDurationMs,
+              estimatedRemainingMs: cachedAvailability === 'partial'
+                ? estimateRemainingDownloadMs(cachedManifest)
+                : null,
+              currentChunkIndex: cachedAvailability === 'partial'
+                ? cachedManifest.completedChunks
+                : 0,
+              currentChunkPercent: 0,
+              message: cachedAvailability === 'complete'
+                ? `Đã tải sẵn ${cachedManifest.totalChunks} đoạn AudioBook offline.`
+                : cachedAvailability === 'partial'
+                  ? `Đã tải ${cachedManifest.completedChunks}/${cachedManifest.totalChunks} đoạn.`
+                  : '',
+              manifest: cachedManifest,
+            });
+          }
           setAudioBookDownload((previous) => ({
             ...previous,
             state: 'preparing',
-            completedChunks: 0,
-            totalChunks: offlineManifestRef.current?.totalChunks || previous.totalChunks,
-            percent: offlineManifestRef.current?.totalChunks
-              ? Math.round(((offlineManifestRef.current.completedChunks || 0) / offlineManifestRef.current.totalChunks) * 100)
+            completedChunks: cachedManifest?.completedChunks ?? previous.completedChunks,
+            totalChunks: cachedManifest?.totalChunks ?? previous.totalChunks,
+            percent: cachedManifest?.totalChunks
+              ? Math.round(((cachedManifest.completedChunks || 0) / cachedManifest.totalChunks) * 100)
               : previous.percent,
             message: 'Đang xác thực các đoạn AudioBook đã lưu…',
           }));
@@ -1004,18 +1039,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 });
               }
             } else {
-              offlineScriptsRef.current = null;
-              setAudioBookDownload({
-                state: 'idle',
-                completedChunks: 0,
-                totalChunks: 0,
-                percent: 0,
-                avgChunkDurationMs: 0,
-                estimatedRemainingMs: null,
-                currentChunkIndex: 0,
-                message: '',
-                manifest: null,
-              });
+              if (!cachedManifest) {
+                offlineManifestRef.current = null;
+                offlineScriptsRef.current = null;
+                setAudioBookManifest(null);
+                setAudioBookAvailability('none');
+                setAudioBookDownload({
+                  state: 'idle',
+                  completedChunks: 0,
+                  totalChunks: 0,
+                  percent: 0,
+                  avgChunkDurationMs: 0,
+                  estimatedRemainingMs: null,
+                  currentChunkIndex: 0,
+                  message: '',
+                  manifest: null,
+                });
+              }
             }
           }).catch(() => undefined);
         }
