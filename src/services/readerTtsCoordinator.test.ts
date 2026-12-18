@@ -109,7 +109,7 @@ test('distributes eight concurrent requests over eight keys and releases every i
   assert.ok(keys.every((key) => coordinator.getChannelState(key, PRIMARY_TTS_MODEL, now).inFlight === 0));
 });
 
-test('cools a 503 for a short jittered duration (3-8s) but does not penalize copyright or aborted requests', async () => {
+test('cools a 503 for an escalating jittered duration but does not penalize copyright or aborted requests', async () => {
   const now = Date.parse('2026-12-10T10:00:00Z');
   const events: Array<{ name: string; details: Record<string, unknown> }> = [];
   const coordinator = new TtsApiCoordinator({
@@ -129,7 +129,7 @@ test('cools a 503 for a short jittered duration (3-8s) but does not penalize cop
     now,
   );
   const cooldownMs = coordinator.getChannelState('key-503', PRIMARY_TTS_MODEL, now).cooldownUntil - now;
-  assert.ok(cooldownMs >= 3000 && cooldownMs <= 8000);
+  assert.ok(cooldownMs >= 8000 && cooldownMs <= 13000);
 
   const copyrightError = classifyTtsApiError(400, { error: 'Copyrighted content recitation' });
   assert.equal(isCopyrightRecitationError(copyrightError), true);

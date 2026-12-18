@@ -750,6 +750,15 @@ export class AudioPackager {
         if (!this.compressor) {
           throw new Error('Thiếu bộ nén MediaCodec trên Android.');
         }
+        if (normalized.wavBytes.byteLength > 6 * 1024 * 1024) {
+          await new Promise<void>((resolve) => {
+            if (typeof window !== 'undefined') {
+              window.setTimeout(resolve, 0);
+            } else {
+              setTimeout(resolve, 0);
+            }
+          });
+        }
         const compressed = await this.compressor.compress({
           wavBytes: normalized.wavBytes,
           sampleRate: normalized.sampleRate,

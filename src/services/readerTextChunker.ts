@@ -43,11 +43,11 @@ export interface ChapterChunkSourceSpan {
   chapterTextLength: number;
 }
 
-export const READER_CHUNK_MIN_LENGTH = 5000;
-export const READER_CHUNK_TARGET_LENGTH = 6200;
-export const READER_CHUNK_MAX_LENGTH = 7500;
-export const READER_CHUNK_MIN_WORDS = 1000;
-export const READER_CHUNK_TARGET_WORDS = 1150;
+export const READER_CHUNK_MIN_LENGTH = 6600;
+export const READER_CHUNK_TARGET_LENGTH = 8000;
+export const READER_CHUNK_MAX_LENGTH = 24000;
+export const READER_CHUNK_MIN_WORDS = 1100;
+export const READER_CHUNK_TARGET_WORDS = 1200;
 export const READER_CHUNK_MAX_WORDS = 1300;
 
 function countWordsFrom(text: string, start: number): number {

@@ -394,7 +394,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
 export const COPYRIGHT_REWRITE_TEMPERATURE = 0.3;
 export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
 export const COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO = 1.18;
-export const COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO = 1.38;
+export const COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO = 1.25;
 export const COPYRIGHT_REWRITE_MAX_WORD_RATIO = COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO;
 export const COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH = 1;
 export const COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO = 1.15;
@@ -3168,9 +3168,15 @@ async function postReaderApi(
         connectTimeout: 12_000,
         readTimeout: requestTimeoutMs,
       }), signal);
+      if (!response || !Number.isFinite(Number(response.status))) {
+        throw new Error('Gemini TTS trả về phản hồi native rỗng.');
+      }
       if (response.status > 0) recordNetworkActivity();
       if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
-      const responseData = typeof response.data === 'string' ? parseJson(response.data) || response.data : response.data;
+      const responseData =
+        typeof response?.data === 'string'
+          ? parseJson(response.data) || response.data
+          : response?.data ?? null;
       if (response.status < 200 || response.status >= 300) {
         throw classifyTtsApiError(response.status, responseData, response.headers as Record<string, string> | undefined);
       }
@@ -3192,9 +3198,15 @@ async function postReaderApi(
         connectTimeout: 12_000,
         readTimeout: requestTimeoutMs,
       }), signal);
+      if (!response || !Number.isFinite(Number(response.status))) {
+        throw new Error('Gemini TTS proxy trả về phản hồi native rỗng.');
+      }
       if (response.status > 0) recordNetworkActivity();
       if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
-      const data = typeof response.data === 'string' ? parseJson(response.data) || response.data : response.data;
+      const data =
+        typeof response?.data === 'string'
+          ? parseJson(response.data) || response.data
+          : response?.data ?? null;
       if (response.status < 200 || response.status >= 300) {
         throw classifyTtsApiError(response.status, data, response.headers as Record<string, string> | undefined);
       }
@@ -3219,6 +3231,9 @@ async function postReaderApi(
         body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
+      if (!response) {
+        throw new Error('Gemini TTS không trả về response.');
+      }
       if (response.status > 0) recordNetworkActivity();
       const data = await response.json().catch(() => null);
       if (!response.ok) {

@@ -1215,9 +1215,9 @@ export class TtsApiCoordinator {
         : 60_000;
       state.cooldownUntil = Math.max(state.cooldownUntil, at + cooldown);
     } else if (kind === 'TRANSIENT' || kind === 'OTHER') {
-      // Escalating jittered cooldown for 503 / transient errors (3-8s initially, bounded up to 10-15s) to prevent burst retries
+      // Escalating jittered cooldown for 503 / timeout: tránh burst retry vào cùng key/model.
       const errorStep = Math.min(2, Math.max(0, (state.consecutiveErrors || 1) - 1));
-      const baseCooldown = errorStep === 0 ? 3000 : errorStep === 1 ? 6000 : 10000;
+      const baseCooldown = errorStep === 0 ? 8000 : errorStep === 1 ? 15000 : 30000;
       const jitterCooldown = Math.floor(this.random() * 5000);
       state.cooldownUntil = Math.max(state.cooldownUntil, at + baseCooldown + jitterCooldown);
     }

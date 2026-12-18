@@ -233,7 +233,7 @@ test('validateRewrittenChunkText strips triple quotes and enforces 0.65..1.18 wo
   assert.equal(shortResult.reason, 'excessive_truncation');
   assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.65);
   assert.ok(COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO === 1.18);
-  assert.ok(COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO === 1.38);
+  assert.ok(COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO === 1.25);
   assert.ok(COPYRIGHT_REWRITE_MAX_WORD_RATIO === 1.18);
   assert.ok(COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH === 1);
   assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(23)).valid, true);

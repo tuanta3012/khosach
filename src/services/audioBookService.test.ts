@@ -721,7 +721,7 @@ test('runAudioBookDownload respects dispatcher concurrency and records the model
     });
 
     assert.ok(blueprint.manifest.totalChunks > 4);
-    assert.equal(maxActiveWorkers, 3);
+    assert.equal(maxActiveWorkers, 2);
     assert.deepEqual([...cacheOwnerIds], [blueprint.manifest.bookId]);
     assert.equal(completed.completedChunks, completed.totalChunks);
     assert.ok(completed.chunks.every((chunk) => chunk.modelUsed === 'test-model'));
@@ -1242,6 +1242,84 @@ test('cross-chapter audiobook chunks map playback fractions to the corresponding
   );
   assert.equal(midpoint.spineIndex, 5);
   assert.ok(midpoint.charOffset > 0);
+});
+
+test('cross-chapter chunk fractions map to the exact chapter and never leak into adjacent source spans', () => {
+  const chunk: AudioBookChunkEntry = {
+    index: 4,
+    chapterIndex: 1,
+    spineIndex: 4,
+    cfiOrAnchor: 'chapter-4',
+    charStart: 80,
+    charEnd: 720,
+    chapterTextLength: 1000,
+    sourceSpans: [
+      {
+        chapterIndex: 1,
+        spineIndex: 4,
+        sourceStart: 80,
+        sourceEnd: 500,
+        chunkStart: 0,
+        chunkEnd: 420,
+        chapterTextLength: 1000,
+      },
+      {
+        chapterIndex: 2,
+        spineIndex: 5,
+        sourceStart: 0,
+        sourceEnd: 220,
+        chunkStart: 420,
+        chunkEnd: 640,
+        chapterTextLength: 220,
+      },
+    ],
+    durationMs: 6400,
+    status: 'done',
+    filePath: 'chunk_0004.ogg',
+  };
+
+  const chapter1Start = mapAudioBookChunkFractionToSource(chunk, 0);
+  assert.equal(chapter1Start.spineIndex, 4);
+  assert.equal(chapter1Start.charOffset, 80);
+
+  const chapter1Middle = mapAudioBookChunkFractionToSource(chunk, 420 / 640);
+  assert.equal(chapter1Middle.spineIndex, 5);
+  assert.ok(chapter1Middle.charOffset >= 0);
+  assert.ok(chapter1Middle.charOffset <= 220);
+
+  const chapter2End = mapAudioBookChunkFractionToSource(chunk, 1);
+  assert.equal(chapter2End.spineIndex, 5);
+  assert.equal(chapter2End.charOffset, 220);
+
+  const atChapter4 = mapViewportAnchorToManifestChunk(
+    {
+      version: 1,
+      chunkingPlanVersion: 2,
+      bookId: 'cross-chapter-sync',
+      bookTitle: 'Cross Chapter Sync',
+      sourceFilePath: 'cross-chapter.epub',
+      bookDir: 'cross-chapter',
+      createdAt: 1,
+      updatedAt: 1,
+      audioFormat: {
+        container: 'ogg',
+        mimeType: 'audio/ogg',
+        codec: 'opus',
+        channels: 1,
+        sampleRate: 24000,
+        bitrateKbps: 24,
+      },
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      totalChunks: 1,
+      completedChunks: 1,
+      avgChunkDurationMs: 6400,
+      chunks: [chunk],
+    },
+    { spineIndex: 4, charOffset: 300, textLength: 1000 },
+  );
+  assert.equal(atChapter4?.chunk.index, 4);
+  assert.ok((atChapter4?.intraChunkFraction || 0) > 0.2);
+  assert.ok((atChapter4?.intraChunkFraction || 0) < 0.5);
 });
 
 test('copyright rewrite chunks stay synchronized within their original source chunk bounds', () => {

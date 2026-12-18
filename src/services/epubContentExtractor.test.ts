@@ -323,7 +323,7 @@ test('TextChunker combines EPUB chapters and keeps source spans for each chunk',
   const epubBuffer = await buildSampleEpubBuffer();
   const extracted = await extractEpubFromBuffer(epubBuffer);
 
-  assert.equal(READER_CHUNK_MAX_LENGTH, 7500);
+  assert.equal(READER_CHUNK_MAX_LENGTH, 24000);
   assert.equal(READER_CHUNK_MAX_WORDS, 1300);
   assert.ok(extracted.chapters[0].text.length < READER_CHUNK_MAX_LENGTH, 'Chapter 1 should be short to verify chapter boundary flush');
   assert.ok(
