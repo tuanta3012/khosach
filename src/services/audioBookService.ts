@@ -45,6 +45,60 @@ import type { EbookRecord } from '../types';
 
 export const AUDIOBOOK_MANIFEST_FILE = 'manifest.json';
 export const AUDIOBOOK_SCRIPTS_FILE = 'scripts.json';
+const AUDIOBOOK_MANIFEST_CACHE_PREFIX = 'khosach_audiobook_manifest_v1';
+
+function getManifestCacheKey(folderUri: string | undefined, bookDir: string): string {
+  return `${AUDIOBOOK_MANIFEST_CACHE_PREFIX}:${folderUri || 'local'}:${bookDir}`;
+}
+
+export function readCachedAudioBookManifest(
+  folderUri: string | undefined,
+  bookDir: string,
+): AudioBookManifest | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(getManifestCacheKey(folderUri, bookDir));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AudioBookManifest>;
+    if (!parsed || !Array.isArray(parsed.chunks) || parsed.chunks.length === 0) return null;
+    return recalculateManifestSummary({
+      ...parsed,
+      bookDir: parsed.bookDir || bookDir,
+      chunks: parsed.chunks,
+      totalChunks: parsed.chunks.length,
+      completedChunks: parsed.chunks.filter((chunk) => chunk.status === 'done' && Boolean(chunk.filePath)).length,
+    } as AudioBookManifest);
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedAudioBookManifest(
+  folderUri: string | undefined,
+  manifest: AudioBookManifest,
+): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      getManifestCacheKey(folderUri, manifest.bookDir),
+      JSON.stringify(recalculateManifestSummary(manifest)),
+    );
+  } catch {
+    // Cache is optional; SAF manifest remains the source of truth.
+  }
+}
+
+export function deleteCachedAudioBookManifest(
+  folderUri: string | undefined,
+  bookDir: string,
+): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(getManifestCacheKey(folderUri, bookDir));
+  } catch {
+    // Cache cleanup is optional.
+  }
+}
 
 export interface AudioBookVoiceConfig {
   mode: 'single' | 'dialogue';
@@ -882,9 +936,30 @@ export async function inspectAudioBookPackage(
     if (!parsed || !Array.isArray(parsed.chunks) || parsed.chunks.length === 0) {
       return { status: 'none', bookDir, manifest: null };
     }
+
+    let packageFiles: Map<string, number> | null = null;
+    try {
+      const scans = await storage.scanPackages(folderUri, [bookDir]);
+      const scan = scans.find((item) => item.bookDir === bookDir);
+      if (scan) {
+        packageFiles = new Map(
+          scan.files
+            .filter((file) => file.fileName && file.sizeBytes > 0)
+            .map((file) => [file.fileName, file.sizeBytes]),
+        );
+      }
+    } catch (error) {
+      log.warn('[AudioBook] Không thể quét file để xác thực manifest offline:', error);
+      packageFiles = new Map();
+    }
+
     const normalizedChunks: AudioBookChunkEntry[] = parsed.chunks.map((chunk, idx) => {
+      const fileExists =
+        packageFiles === null ||
+        typeof chunk.filePath !== 'string' ||
+        packageFiles.has(chunk.filePath);
       const status: AudioBookChunkStatus =
-        chunk.status === 'done' && Boolean(chunk.filePath)
+        chunk.status === 'done' && Boolean(chunk.filePath) && fileExists
           ? 'done'
           : chunk.status === 'paused_400'
             ? 'paused_400'
@@ -1012,6 +1087,7 @@ export async function saveAudioBookManifest(
     AUDIOBOOK_MANIFEST_FILE,
     JSON.stringify(synced, null, 2),
   );
+  writeCachedAudioBookManifest(folderUri, synced);
   return synced;
 }
 

@@ -70,6 +70,7 @@ import { estimateChunkProgressPercent } from '../services/chunkProgress';
 import { sanitizeAudioBookFolderName } from '../services/audioBookStorage';
 import {
   deleteAudioBookPackageData,
+  deleteCachedAudioBookManifest,
   estimateRemainingDownloadMs,
   extractChunkTextHintAtFraction,
   formatEtaVietnamese,
@@ -78,6 +79,7 @@ import {
   loadOrRebuildAudioBookScripts,
   mapAudioBookChunkFractionToSource,
   mapViewportAnchorToManifestChunk,
+  readCachedAudioBookManifest,
   readOfflineAudioChunk,
   resolveAudioBookChunkUnitId,
   runAudioBookDownload,
@@ -356,25 +358,70 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     chunkIndex?: number;
   } | null>(null);
   const [scrubbingAudioSec, setScrubbingAudioSec] = useState<number | null>(null);
-  const [audioBookManifest, setAudioBookManifest] = useState<AudioBookManifest | null>(null);
-  const [audioBookAvailability, setAudioBookAvailability] = useState<AudioBookAvailabilityStatus>('none');
+  const [audioBookManifest, setAudioBookManifest] = useState<AudioBookManifest | null>(() =>
+    format === 'epub' && audioBookDir
+      ? readCachedAudioBookManifest(folderUri, audioBookDir)
+      : null,
+  );
+  const [audioBookAvailability, setAudioBookAvailability] = useState<AudioBookAvailabilityStatus>(() => {
+    if (format !== 'epub' || !audioBookDir) return 'none';
+    return getAudioBookAvailability(readCachedAudioBookManifest(folderUri, audioBookDir));
+  });
   const [audioBookSheetOpen, setAudioBookSheetOpen] = useState(false);
   const [audioBookDeleteConfirm, setAudioBookDeleteConfirm] = useState(false);
   const [downloadPrioritizeCurrent, setDownloadPrioritizeCurrent] = useState(true);
   const [audioBookCompressionMode, setAudioBookCompressionMode] = useState<AudioBookCompressionMode>(
     () => loadAudioBookCompressionMode(),
   );
-  const [audioBookDownload, setAudioBookDownload] = useState<AudioBookDownloadProgressSnapshot>({
-    state: 'idle',
-    completedChunks: 0,
-    totalChunks: 0,
-    percent: 0,
-    avgChunkDurationMs: 0,
-    estimatedRemainingMs: null,
-    currentChunkIndex: 0,
-    currentChunkPercent: 0,
-    message: '',
-    manifest: null,
+  const [audioBookDownload, setAudioBookDownload] = useState<AudioBookDownloadProgressSnapshot>(() => {
+    if (format !== 'epub' || !audioBookDir) {
+      return {
+        state: 'idle',
+        completedChunks: 0,
+        totalChunks: 0,
+        percent: 0,
+        avgChunkDurationMs: 0,
+        estimatedRemainingMs: null,
+        currentChunkIndex: 0,
+        currentChunkPercent: 0,
+        message: '',
+        manifest: null,
+      };
+    }
+    const cached = readCachedAudioBookManifest(folderUri, audioBookDir);
+    if (!cached) {
+      return {
+        state: 'idle',
+        completedChunks: 0,
+        totalChunks: 0,
+        percent: 0,
+        avgChunkDurationMs: 0,
+        estimatedRemainingMs: null,
+        currentChunkIndex: 0,
+        currentChunkPercent: 0,
+        message: '',
+        manifest: null,
+      };
+    }
+    const availability = getAudioBookAvailability(cached);
+    const completed = cached.completedChunks;
+    const total = cached.totalChunks;
+    return {
+      state: availability === 'complete' ? 'completed' : availability === 'partial' ? 'paused' : 'idle',
+      completedChunks: completed,
+      totalChunks: total,
+      percent: total > 0 ? Math.round((completed / total) * 100) : 0,
+      avgChunkDurationMs: cached.avgChunkDurationMs,
+      estimatedRemainingMs: availability === 'partial' ? estimateRemainingDownloadMs(cached) : null,
+      currentChunkIndex: availability === 'partial' ? completed : 0,
+      currentChunkPercent: 0,
+      message: availability === 'complete'
+        ? `Đã tải sẵn ${total} đoạn AudioBook offline.`
+        : availability === 'partial'
+          ? `Đã tải ${completed}/${total} đoạn.`
+          : '',
+      manifest: cached,
+    };
   });
   useKeepScreenAwake(true);
 
@@ -896,6 +943,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         if (format === 'epub' && audioBookDir) {
+          setAudioBookDownload((previous) => ({
+            ...previous,
+            state: 'preparing',
+            completedChunks: 0,
+            totalChunks: offlineManifestRef.current?.totalChunks || previous.totalChunks,
+            percent: offlineManifestRef.current?.totalChunks
+              ? Math.round(((offlineManifestRef.current.completedChunks || 0) / offlineManifestRef.current.totalChunks) * 100)
+              : previous.percent,
+            message: 'Đang xác thực các đoạn AudioBook đã lưu…',
+          }));
           void inspectAudioBookPackage(folderUri, audioBookDir).then((inspection) => {
             if (cancelled) return;
             offlineManifestRef.current = inspection.manifest;
@@ -935,6 +992,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               });
               if (inspection.status === 'complete') {
                 updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
+                void onAudioBookStatusChanged?.(resolvedBookId, true).catch((error: unknown) => {
+                  log.warn('[AudioBook] Không thể lưu trạng thái hoàn tất vào thư viện ebook:', error);
+                });
               }
               if (inspection.status === 'complete' || inspection.status === 'partial') {
                 void ensureOfflineScriptsLoaded(inspection.manifest).then(() => {
@@ -2829,6 +2889,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 : 0,
               manifest: inspection.manifest,
             }));
+            if (inspection.status === 'complete') {
+              void onAudioBookStatusChanged?.(resolvedBookId, true).catch((error: unknown) => {
+                log.warn('[AudioBook] Không thể lưu trạng thái hoàn tất vào thư viện ebook:', error);
+              });
+            }
           }
         } catch (error) {
           log.warn('[Reader TTS] Không thể đối chiếu lại manifest offline trước khi phát:', error);
@@ -3694,6 +3759,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     try {
       await deleteAudioBookPackageData(folderUri, audioBookDir);
+      deleteCachedAudioBookManifest(folderUri, audioBookDir);
       offlineManifestRef.current = null;
       offlineScriptsRef.current = null;
       offlineChunkIndexRef.current = 0;

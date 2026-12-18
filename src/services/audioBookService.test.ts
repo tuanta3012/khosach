@@ -38,6 +38,9 @@ import {
   mapAudioBookChunkFractionToSource,
   updateMovingAvgDurationMs,
   voiceConfigToReaderTtsSettings,
+  readCachedAudioBookManifest,
+  writeCachedAudioBookManifest,
+  deleteCachedAudioBookManifest,
   type AudioBookManifest,
   type AudioBookChunkEntry,
   type AudioBookVoiceConfig,
@@ -1808,6 +1811,125 @@ test('runAudioBookDownload lets healthy sibling worker finish on non-copyright e
       Reflect.deleteProperty(globalThis, 'localStorage');
     }
   }
+});
+
+test('manifest cache makes completed AudioBook state available immediately and delete clears it', () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    },
+  });
+
+  try {
+    const manifest: AudioBookManifest = {
+      version: 1,
+      chunkingPlanVersion: 2,
+      bookId: 'cached-audio',
+      bookTitle: 'Cached Audio',
+      sourceFilePath: 'cached.epub',
+      bookDir: 'Cached_Audio',
+      createdAt: 1,
+      updatedAt: 2,
+      avgChunkDurationMs: 5000,
+      audioFormat: {
+        container: 'ogg',
+        mimeType: 'audio/ogg',
+        codec: 'opus',
+        channels: 1,
+        sampleRate: 24000,
+        bitrateKbps: 16,
+      },
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      totalChunks: 1,
+      completedChunks: 1,
+      chunks: [{
+        index: 0,
+        entryId: 'c0000',
+        parentChunkIndex: 0,
+        splitDepth: 0,
+        subIndex: 0,
+        rewriteVersion: 0,
+        chapterIndex: 0,
+        spineIndex: 2,
+        cfiOrAnchor: 'cached.xhtml',
+        charStart: 0,
+        charEnd: 100,
+        chapterTextLength: 100,
+        durationMs: 5000,
+        status: 'done',
+        filePath: 'chunk_000.ogg',
+      }],
+    };
+
+    writeCachedAudioBookManifest('tree://root', manifest);
+    const cached = readCachedAudioBookManifest('tree://root', 'Cached_Audio');
+    assert.equal(cached?.completedChunks, 1);
+    assert.equal(cached?.totalChunks, 1);
+    assert.equal(getAudioBookAvailability(cached), 'complete');
+
+    deleteCachedAudioBookManifest('tree://root', 'Cached_Audio');
+    assert.equal(readCachedAudioBookManifest('tree://root', 'Cached_Audio'), null);
+  } finally {
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
+});
+
+test('inspectAudioBookPackage downgrades done chunks with missing physical files', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const manifest: AudioBookManifest = {
+    version: 1,
+    chunkingPlanVersion: 2,
+    bookId: 'missing-files',
+    bookTitle: 'Missing Files',
+    sourceFilePath: 'missing.epub',
+    bookDir: 'Missing_Files',
+    createdAt: 1,
+    updatedAt: 1,
+    avgChunkDurationMs: 1000,
+    audioFormat: {
+      container: 'ogg',
+      mimeType: 'audio/ogg',
+      codec: 'opus',
+      channels: 1,
+      sampleRate: 24000,
+      bitrateKbps: 16,
+    },
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    totalChunks: 1,
+    completedChunks: 1,
+    chunks: [{
+      index: 0,
+      entryId: 'c0000',
+      parentChunkIndex: 0,
+      splitDepth: 0,
+      subIndex: 0,
+      rewriteVersion: 0,
+      chapterIndex: 0,
+      spineIndex: 2,
+      cfiOrAnchor: 'missing.xhtml',
+      charStart: 0,
+      charEnd: 100,
+      chapterTextLength: 100,
+      durationMs: 1000,
+      status: 'done',
+      filePath: 'chunk_000.ogg',
+    }],
+  };
+  await storage.writeTextFile('tree://root', manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(manifest));
+
+  const inspected = await inspectAudioBookPackage('tree://root', manifest.bookDir, storage);
+  assert.equal(inspected.status, 'none');
+  assert.equal(inspected.manifest?.completedChunks, 0);
+  assert.equal(inspected.manifest?.chunks[0].status, 'pending');
 });
 
 test('inspectAudioBookPackage preserves legacy manifest backward compatibility and supports paused_400 status', async () => {

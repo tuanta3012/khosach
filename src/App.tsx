@@ -280,13 +280,22 @@ export default function App() {
   }, [ebookBooks]);
   const persistEbookWritebackPatches = useCallback(async (
     folderUri: string,
-    generation: number,
+    _generation: number,
     patches: Map<string, Partial<EbookRecord>>,
   ): Promise<EbookRecord[]> => {
     let persistedBooks = ebookBooksRef.current;
     const updateTask = ebookMutationQueueRef.current.then(async () => {
-      if (!isEbookLibraryOperationCurrent(generation)) return;
-      const currentBooks = ebookBooksRef.current;
+      let currentBooks = ebookBooksRef.current;
+      if (folderUri) {
+        try {
+          const latestLibrary = await loadEbookLibrary(folderUri);
+          if (latestLibrary.books.length > 0) {
+            currentBooks = latestLibrary.books;
+          }
+        } catch (error) {
+          log.warn('[EbookLibrary] Không thể đọc JSON mới nhất trước khi ghi patch; dùng cache ứng dụng:', error);
+        }
+      }
       const nextBooks = currentBooks.map((book) => {
         const patch = patches.get(book.id);
         return patch ? { ...book, ...patch } : book;
