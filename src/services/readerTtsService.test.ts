@@ -210,7 +210,7 @@ function makeSourceVietnameseChunk(wordCount = 30): string {
   return `${words.join(' ')}.`;
 }
 
-test('validateRewrittenChunkText strips triple quotes and enforces ±15% word count guardrail', () => {
+test('validateRewrittenChunkText strips triple quotes and enforces 65% minimum guardrail', () => {
   const source = makeSourceVietnameseChunk(20);
   const validWithQuotes = `"""\n${makeSourceVietnameseChunk(18)}\n"""`;
   const validResult = validateRewrittenChunkText(source, validWithQuotes);
@@ -218,12 +218,12 @@ test('validateRewrittenChunkText strips triple quotes and enforces ±15% word co
   assert.equal(validResult.text.includes('"""'), false);
   assert.equal(validResult.rewrittenWordCount, 18);
 
-  const tooShort = makeSourceVietnameseChunk(16);
+  const tooShort = makeSourceVietnameseChunk(10);
   const shortResult = validateRewrittenChunkText(source, tooShort);
   assert.equal(shortResult.valid, false);
   assert.equal(shortResult.reason, 'excessive_truncation');
-  assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.85);
-  assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(24)).reason, 'excessive_expansion');
+  assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.65);
+  assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(24)).valid, true);
 
   const emptyResult = validateRewrittenChunkText(source, '"""   """');
   assert.equal(emptyResult.valid, false);

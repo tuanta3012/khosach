@@ -57,7 +57,10 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks: {
+            'vendor-react': ['react', 'react-dom'],
             'vendor-icons': ['lucide-react'],
+            'vendor-xlsx': ['xlsx'],
+            'vendor-epub': ['epubjs', 'jszip'],
           },
         },
       },

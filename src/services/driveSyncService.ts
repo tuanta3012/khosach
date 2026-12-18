@@ -1,6 +1,5 @@
 import { BookRecord, NORMALIZE_FIELD_KEYS, NormalizeFieldKey, UserRole } from '../types';
 import { sanitizeDocId, sanitizeSingleCategory, smartDriveFetch } from '../utils/driveSyncClient';
-import { checkDuplicateBook } from '../utils/fuzzyMatcher';
 import { getAccessToken } from './googleAuthService';
 
 // Toàn bộ lệnh gọi Google API trong module này được định tuyến tự động qua smartDriveFetch:
@@ -25,8 +24,6 @@ import {
   removeAssignedFilesForWorkspace,
   removeAssignedFileForMember,
   consumeAssignedFileForMember,
-  publishAssignedFile,
-  publishAssignedFilesForMembers,
   ensureAssignedFilesPublishedForMembers,
 } from './firebaseShareRelayService';
 import { findClosestExistingCategory, insertCategoryIntoList } from '../utils/categoryMatcher';

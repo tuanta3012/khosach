@@ -94,7 +94,7 @@ export function buildReaderDialogueSystemInstruction(settings: ReaderTtsSettings
     `Preset giọng đọc: ${preset.name} (${preset.id}).`,
     'Tuân thủ đầy đủ định hướng văn phong dưới đây khi xác định người dẫn chuyện, nhân vật và cách xưng hô. Không rút gọn, diễn giải lại hoặc bỏ qua định hướng này:',
     stylePrompt,
-    'Giữ nguyên tuyệt đối nội dung và thứ tự câu chữ; chỉ gán lời thoại cho Character 1 hoặc Character 2 khi có dấu hiệu lời nói rõ ràng.',
+    'Giữ nguyên tuyệt đối nội dung và thứ tự câu chữ; chế độ hội thoại chỉ dùng Narrator và Character 1 (nhân vật chính), chỉ gán Character 1 khi có dấu hiệu lời nói rõ ràng.',
   ].join('\n\n');
 }
 
@@ -392,8 +392,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
 };
 
 export const COPYRIGHT_REWRITE_TEMPERATURE = 0.75;
-export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.85;
-export const COPYRIGHT_REWRITE_MAX_WORD_RATIO = 1.15;
+export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
 
 export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
   'Bạn là biên tập viên chuẩn hóa văn bản tiếng Việt chuyên dụng cho hệ thống đọc thành tiếng (Text-to-Speech).',
@@ -427,26 +426,28 @@ export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderT
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
   const narratorVoice = settings.narratorVoice || DEFAULT_SETTINGS.narratorVoice;
   const character1Voice = settings.character1Voice || preset.characterVoices[0] || 'Algenib';
-  const character2Voice = settings.character2Voice || preset.characterVoices[1] || 'Aoede';
 
   return [
     'Bạn là biên tập viên cao cấp kiêm đạo diễn lồng tiếng sách nói (AudioBook) tiếng Việt.',
-    'Nhiệm vụ của bạn là thực hiện đồng thời 2 công việc trong cùng một lần xử lý:',
-    '1. BIÊN TẬP VĂN PHONG CHỐNG BẢN QUYỀN / TRÍCH DẪN (Recitation / Copyright): Diễn đạt lại câu chữ theo văn phong tự nhiên, giàu tính khẩu ngữ kể chuyện để đọc thành tiếng (TTS), thay đổi cấu trúc câu và từ đồng nghĩa so với bản gốc nhưng bảo toàn 100% tình tiết, nhân vật, cảm xúc và thứ tự diễn biến.',
-    '2. PHÂN TÁCH LƯỢT THOẠI VÀ GÁN VAI HỘI THOẠI:',
-    `   - Người dẫn chuyện (Narrator): gán nhãn "Narrator" (giọng: ${narratorVoice}).`,
-    `   - Nhân vật thoại 1 (Character 1): gán nhãn "Character 1" (giọng: ${character1Voice}).`,
-    `   - Nhân vật thoại 2 (Character 2): gán nhãn "Character 2" (giọng: ${character2Voice}).`,
+    'Nhiệm vụ của bạn là viết lại chống trích dẫn/bản quyền và phân vai hội thoại trong cùng một lần xử lý.',
     '',
+    'QUY TẮC BẮT BUỘC:',
+    '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu và thứ tự diễn biến. Không tóm tắt, không lược bỏ bất kỳ câu hay chi tiết nào.',
+    '2. Thay đổi cấu trúc diễn đạt:',
+    '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép dài thành câu ngắn mạch lạc, hoặc nối các ý liền mạch).',
+    '   - Thay thế từ vựng và từ nối phổ thông bằng từ đồng nghĩa tiếng Việt tự nhiên, giàu tính khẩu ngữ/kể chuyện để tăng độ trôi chảy cho TTS.',
+    '   - Chuyển đổi số, ngày tháng, đơn vị đo sang dạng chữ đọc tiếng Việt tự nhiên.',
+    '3. Giữ nguyên lời thoại và sắc thái nhân vật. Chỉ tinh chỉnh nhẹ cách dẫn thoại hoặc nhịp ngắt câu.',
+    '4. Chế độ hội thoại chỉ hỗ trợ đúng 2 giọng: Narrator (dẫn chuyện) và Character 1 (nhân vật chính).',
+    `   - Người dẫn chuyện (Narrator): gán nhãn "Narrator" (giọng: ${narratorVoice}).`,
+    `   - Nhân vật chính: gán nhãn "Character 1" (giọng: ${character1Voice}).`,
+    '   Không tạo nhân vật thứ hai hoặc nhãn vai khác.',
     `Preset giọng đọc: ${preset.name} (${preset.id}).`,
     'Định hướng văn phong đầy đủ của preset (tuân thủ tuyệt đối, không bỏ qua):',
     stylePrompt,
-    '',
-    'QUY TẮC RÀNG BUỘC NGHIÊM NGẶT:',
-    '- ĐẦU RA BẮT BUỘC LÀ JSON: Trả về duy nhất 1 JSON object có thuộc tính "segments", mỗi phần tử gồm "speaker" ("Narrator", "Character 1" hoặc "Character 2") và "text".',
-    '- GIỮ ĐỘ DÀI TƯƠNG ĐƯƠNG BẢN GỐC (±10% - 15%): Tổng số từ sau khi viết lại không được chênh lệch quá nhiều so với bản gốc để tránh phình dung lượng âm thanh.',
-    '- Chỉ gán "Character 1" hoặc "Character 2" cho các câu trực tiếp có dấu hiệu lời nói (dấu gạch đầu dòng, ngoặc kép, đối thoại). Lời dẫn thoại vẫn thuộc "Narrator".',
-    '- Không chèn lời giải thích, ghi chú ngoài lề hay markdown fence.',
+    '- Đầu ra bắt buộc là JSON thuần object có thuộc tính "segments"; mỗi phần tử gồm "speaker" ("Narrator" hoặc "Character 1") và "text".',
+    '- Chỉ gán Character 1 cho lời thoại trực tiếp của nhân vật chính có dấu hiệu hội thoại.',
+    '- Chỉ trả JSON, không lời mở đầu, giải thích, markdown fence hoặc ký tự định dạng thừa.',
   ].join('\n\n');
 }
 
@@ -454,12 +455,15 @@ export function buildDialogueCopyrightRewritePrompt(chunkText: string, settings:
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
   return [
-    'Hãy viết lại chống trích dẫn/bản quyền và đồng thời phân tách vai hội thoại cho đoạn văn tiếng Việt dưới đây.',
+    'Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây để tối ưu nhịp điệu cho giọng đọc tự động, đồng thời phân vai hội thoại.',
     'Yêu cầu:',
-    '- Trả về đúng JSON format: { "segments": [{ "speaker": "Narrator" | "Character 1" | "Character 2", "text": "..." }] }.',
+    '- Trả về đúng JSON format: { "segments": [{ "speaker": "Narrator" | "Character 1", "text": "..." }] }.',
+    '- Chỉ dùng 2 giọng: Narrator và Character 1 (nhân vật chính); không tạo nhân vật hoặc vai thứ hai.',
     `- Đảm bảo tuân thủ định hướng văn phong preset (${preset.name}):\n${stylePrompt}`,
-    `- Phân bổ vai rõ ràng giữa Narrator (${settings.narratorVoice}), Character 1 (${settings.character1Voice}), Character 2 (${settings.character2Voice}).`,
-    '- Giữ tổng số từ tương đương văn bản gốc (±10% đến 15%), giữ nguyên trọn vẹn ngữ nghĩa và tên riêng.',
+    `- Phân bổ vai rõ ràng giữa Narrator (${settings.narratorVoice}) và nhân vật chính Character 1 (${settings.character1Voice}).`,
+    '- Giữ nguyên đầy đủ mọi chi tiết, tình tiết, tên riêng, số liệu, lời thoại, sắc thái nhân vật và thứ tự diễn biến.',
+    '- Không tóm tắt hoặc lược bỏ.',
+    '- Giữ độ dài không rút gọn quá mức; nếu kết quả dưới 65% số từ bản gốc sẽ không đạt.',
     '',
     'Văn bản gốc:',
     '"""',
@@ -536,7 +540,7 @@ export interface ReaderTtsRuntimeDeps {
 export interface RewriteGuardrailResult {
   valid: boolean;
   text: string;
-  reason?: 'empty_output' | 'excessive_truncation' | 'excessive_expansion';
+  reason?: 'empty_output' | 'excessive_truncation';
   originalWordCount: number;
   rewrittenWordCount: number;
   ratio: number;
@@ -575,15 +579,12 @@ export function validateRewrittenChunkText(
   }
   if (
     originalWordCount > 0 &&
-    (rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO ||
-      rewrittenWordCount > originalWordCount * COPYRIGHT_REWRITE_MAX_WORD_RATIO)
+    rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
   ) {
     return {
       valid: false,
       text: cleaned,
-      reason: rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
-        ? 'excessive_truncation'
-        : 'excessive_expansion',
+      reason: 'excessive_truncation',
       originalWordCount,
       rewrittenWordCount,
       ratio,
@@ -601,7 +602,7 @@ export function validateRewrittenChunkText(
 export interface DialogueRewriteGuardrailResult {
   valid: boolean;
   segments: ReaderDialogueSegment[];
-  reason?: 'empty_output' | 'missing_segments' | 'excessive_truncation' | 'excessive_expansion';
+  reason?: 'empty_output' | 'missing_segments' | 'excessive_truncation';
   originalWordCount: number;
   rewrittenWordCount: number;
   ratio: number;
@@ -613,12 +614,12 @@ export function validateRewrittenDialogueSegments(
   rawSegments: ReaderDialogueSegment[],
 ): DialogueRewriteGuardrailResult {
   const originalWordCount = countVietnameseWords(originalText);
-  const voiceCounts: Record<string, number> = { Narrator: 0, Character1: 0, Character2: 0 };
+  const voiceCounts: Record<string, number> = { Narrator: 0, Character1: 0 };
 
   const validSegments: ReaderDialogueSegment[] = [];
   for (const seg of rawSegments || []) {
     if (seg && typeof seg.text === 'string' && seg.text.trim()) {
-      const speaker = seg.speaker === 'Character1' || seg.speaker === 'Character2' ? seg.speaker : 'Narrator';
+      const speaker = seg.speaker === 'Character1' ? 'Character1' : 'Narrator';
       validSegments.push({ speaker, text: seg.text.trim() });
       voiceCounts[speaker] = (voiceCounts[speaker] || 0) + 1;
     }
@@ -654,15 +655,12 @@ export function validateRewrittenDialogueSegments(
 
   if (
     originalWordCount > 0 &&
-    (rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO ||
-      rewrittenWordCount > originalWordCount * COPYRIGHT_REWRITE_MAX_WORD_RATIO)
+    rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
   ) {
     return {
       valid: false,
       segments: validSegments,
-      reason: rewrittenWordCount < originalWordCount * COPYRIGHT_REWRITE_MIN_WORD_RATIO
-        ? 'excessive_truncation'
-        : 'excessive_expansion',
+      reason: 'excessive_truncation',
       originalWordCount,
       rewrittenWordCount,
       ratio,
@@ -747,6 +745,7 @@ export interface ReaderAudioResult {
   model: string;
   cached: boolean;
   isCopyrightRewrite?: boolean;
+  rewriteTextLengthRatio?: number;
 }
 
 let audioDatabasePromise: Promise<IDBDatabase> | null = null;
@@ -759,7 +758,8 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       typeof voice === 'string' && READER_TTS_VOICES.some((option) => option.id === voice)
         ? voice
         : fallback;
-    const storedPresetId = TTS_VOICE_PRESETS.some((preset) => preset.id === stored.presetId)
+    const storedPresetId = typeof stored.presetId === 'string' &&
+      TTS_VOICE_PRESETS.some((preset) => preset.id === stored.presetId)
       ? stored.presetId
       : '';
     const voicePreset = getTtsVoicePreset(storedPresetId);
@@ -863,8 +863,9 @@ export async function segmentReaderDialogue(
   });
   const prompt = [
     'Chia đoạn văn sau thành các lượt dẫn chuyện và lời thoại.',
-    'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker (Narrator, Character 1 hoặc Character 2) và text.',
-    'Giữ nguyên nội dung, thứ tự và ngôn ngữ. Chỉ gán Character cho câu thoại có dấu hiệu lời nói.',
+    'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker (Narrator hoặc Character 1) và text.',
+    'Chế độ hội thoại chỉ hỗ trợ dẫn chuyện và nhân vật chính; không tạo Character 2 hoặc vai thứ hai.',
+    'Giữ nguyên nội dung, thứ tự và ngôn ngữ. Chỉ gán Character 1 cho câu thoại có dấu hiệu lời nói.',
     'Không thêm lời dẫn, không bỏ sót văn bản.',
     `Định hướng văn phong đầy đủ của preset:\n${stylePrompt}`,
     text,
@@ -1119,7 +1120,6 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
     stylePromptCharacters: stylePrompt.length,
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
-    character2Voice: settings.character2Voice,
     totalKeys: keys.length,
   });
 
@@ -1243,7 +1243,7 @@ export async function generateReaderTtsAudio(
     mode: settings.mode,
     narratorVoice: settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice,
     characterVoices: settings.mode === 'dialogue'
-      ? [settings.character1Voice, settings.character2Voice]
+      ? [settings.character1Voice]
       : undefined,
   });
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
@@ -1300,7 +1300,12 @@ export function resolveReaderTtsDialogue(
   settings: ReaderTtsSettings,
   fallbackText = '',
 ): { segments: ReaderDialogueSegment[]; settings: ReaderTtsSettings } {
-  const validSegments = segments.filter((segment) => segment.text.trim());
+  const validSegments = segments
+    .filter((segment) => segment.text.trim())
+    .map((segment) => ({
+      ...segment,
+      speaker: segment.speaker === 'Character2' ? 'Character1' : segment.speaker,
+    }));
   if (settings.mode !== 'dialogue') {
     return {
       segments: validSegments.length ? validSegments : [{ speaker: 'Narrator', text: fallbackText }],
@@ -1310,8 +1315,7 @@ export function resolveReaderTtsDialogue(
 
   const speakers = Array.from(new Set(validSegments.map((segment) => segment.speaker)));
   const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
-    if (speaker === 'Character1') return settings.character1Voice;
-    if (speaker === 'Character2') return settings.character2Voice;
+    if (speaker === 'Character1' || speaker === 'Character2') return settings.character1Voice;
     return settings.narratorVoice;
   };
   const distinctVoices = new Set(speakers.map(voiceFor));
@@ -1541,6 +1545,7 @@ async function generateAudioForSegments(
     let lastAttemptedModel = models[0];
     let recoveredFromPrimaryCopyright = false;
     let isCopyrightRewrite = forceCopyrightRewritten;
+    let rewriteTextLengthRatio: number | undefined;
     let synthOutput: { blob: Blob; status: number; model: string };
 
     const trackingExecuteModels = async (): Promise<{ blob: Blob; status: number; model: string }> => {
@@ -1676,6 +1681,9 @@ async function generateAudioForSegments(
           rewrittenSettings = settings;
           synthText = rewrittenText;
         }
+        rewriteTextLengthRatio = text.length > 0
+          ? synthText.length / text.length
+          : undefined;
 
         try {
           resolvedAfterCopyright = await dispatchSynthesis(
@@ -1774,6 +1782,7 @@ async function generateAudioForSegments(
       model,
       cached: false,
       ...(isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+      ...(rewriteTextLengthRatio ? { rewriteTextLengthRatio } : {}),
     };
   } catch (error) {
     if (!signal?.aborted) {
@@ -1816,12 +1825,11 @@ function buildTtsPayload(
   const multiSpeaker = settings.mode === 'dialogue';
   const speakers = Array.from(new Set(segments.map((segment) => segment.speaker)));
   const voiceFor = (speaker: ReaderDialogueSegment['speaker']) => {
-    if (speaker === 'Character1') return settings.character1Voice;
-    if (speaker === 'Character2') return settings.character2Voice;
+    if (speaker === 'Character1' || speaker === 'Character2') return settings.character1Voice;
     return settings.narratorVoice;
   };
   const toApiSpeaker = (speaker: ReaderDialogueSegment['speaker']) =>
-    speaker === 'Character1' ? 'Character 1' : speaker === 'Character2' ? 'Character 2' : 'Narrator';
+    speaker === 'Character1' || speaker === 'Character2' ? 'Character 1' : 'Narrator';
   const content = segments.map((segment) => {
     const speakerVoice = multiSpeaker ? voiceFor(segment.speaker) : settings.singleVoice;
     const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice);
@@ -1896,11 +1904,12 @@ function extractDialogueSegments(data: unknown): ReaderDialogueSegment[] {
     if (!item || typeof item !== 'object') return [];
     const value = item as { speaker?: unknown; text?: unknown };
     if (typeof value.text !== 'string' || !value.text.trim()) return [];
-    const speaker = value.speaker === 'Character1' || value.speaker === 'Character 1'
+    const speaker = value.speaker === 'Character1' ||
+      value.speaker === 'Character 1' ||
+      value.speaker === 'Character2' ||
+      value.speaker === 'Character 2'
       ? 'Character1'
-      : value.speaker === 'Character2' || value.speaker === 'Character 2'
-        ? 'Character2'
-        : 'Narrator';
+      : 'Narrator';
     return [{ speaker, text: value.text.trim() }];
   });
 }

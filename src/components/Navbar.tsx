@@ -1,20 +1,14 @@
-import { log } from '../utils/logger';
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import {
   Camera,
   Layers,
   Settings,
   PlusCircle,
   ArrowUpDown,
-  Cloud,
-  HardDrive,
   Users,
   LogOut,
   ChevronDown,
   Sparkles,
-  FileSpreadsheet,
-  UploadCloud,
-  Smartphone,
   Languages,
 } from 'lucide-react';
 import { AuthUser } from '../types';
@@ -54,14 +48,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   isSyncingDrive = false,
   isScanningEbooks = false,
   hasLinkedSpreadsheet = true,
-  spreadsheetInfo,
   pendingPaperAiCount = 0,
-  onSwitchToCloud,
   onGoogleSignIn,
   onGoogleLogout,
 }) => {
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
-  const [isMigratingToCloud, setIsMigratingToCloud] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
 
   type LibraryOperation = 'paper' | 'ebook' | 'both';
@@ -105,23 +96,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const handleCloudUpload = async () => {
-    if (isMigratingToCloud) return;
-    setIsMigratingToCloud(true);
-    try {
-      if (onSwitchToCloud) {
-        await onSwitchToCloud();
-      } else if (onGoogleSignIn) {
-        await onGoogleSignIn();
-      }
-    } catch (err) {
-      log.error('Error migrating to Cloud:', err);
-    } finally {
-      setIsMigratingToCloud(false);
-    }
-  };
-
-  const bookcaseName = spreadsheetInfo?.name || 'Kho Sách Online';
   const statusLabel = activeOperation === 'both'
     ? 'Đang cập nhật 2 kho'
     : activeOperation === 'paper'

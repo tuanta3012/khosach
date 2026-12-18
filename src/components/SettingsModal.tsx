@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, type FC } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
@@ -16,14 +16,8 @@ import {
   Square,
   ArrowRight,
   CheckCheck,
-  Key,
   ExternalLink,
-  Plus,
   Trash2,
-  Sliders,
-  Filter,
-  AlertTriangle,
-  ArrowUpCircle,
   Pencil,
   FolderOpen,
 } from 'lucide-react';
@@ -33,7 +27,6 @@ import {
   EbookRecord,
   BookDeleteFailure,
   AuthUser,
-  BookSource,
   EbookRefreshProgress,
   NormalizeFieldKey,
   NORMALIZE_FIELD_OPTIONS,
@@ -168,7 +161,7 @@ interface SettingsModalProps {
   spreadsheetInfo?: SpreadsheetInfo | null;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+export const SettingsModal: FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   settings,
@@ -186,12 +179,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onBatchDeleteBooks,
   onClearLocalBooksOnly,
   isAutoNormalizing = false,
-  appMode = 'offline',
-  onSwitchMode,
-  onOpenFamilyShare,
   currentUser,
-  onGoogleSignIn,
-  onGoogleLogout,
   initialExpandKeySection = false,
   spreadsheetInfo,
 }) => {

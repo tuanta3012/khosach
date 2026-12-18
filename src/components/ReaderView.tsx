@@ -78,7 +78,6 @@ import {
   readOfflineAudioChunk,
   runAudioBookDownload,
   toAudioBookVoiceConfig,
-  voiceConfigToReaderTtsSettings,
   type AudioBookAvailabilityStatus,
   type AudioBookChunkEntry,
   type AudioBookDownloadProgressSnapshot,
@@ -93,7 +92,6 @@ import {
   type AudioBookCompressionMode,
 } from '../services/audioPackager';
 import { log } from '../utils/logger';
-import { recordNetworkActivity } from '../services/networkService';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
   createChunkNavigationCoordinator,
@@ -133,7 +131,7 @@ const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
 ];
 
 type TtsPlayerStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'error' | 'finished';
-type TtsVoiceRole = 'singleVoice' | 'narratorVoice' | 'character1Voice' | 'character2Voice';
+type TtsVoiceRole = 'singleVoice' | 'narratorVoice' | 'character1Voice';
 
 const PRESET_SHORT_LABELS: Record<string, string> = {
   literature: 'Tiểu thuyết',
@@ -1429,7 +1427,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         const engine = engineRef.current;
         if (engine) {
-          await runProgrammaticNavigation(() => engine.goTo(chunk.locator));
+          await runProgrammaticNavigation(() => engine.goTo(chunk.locator)).catch((error: unknown) => {
+            log.warn('[Reader TTS] Không thể điều hướng tới vị trí chunk:', error);
+          });
         }
       }
     });
@@ -1496,6 +1496,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     chunk?: PreparedReaderChunk,
     unit?: PreparedReaderUnit,
     offlineChunk?: AudioBookChunkEntry,
+    copyrightRewrite = false,
   ) => {
     if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
       return;
@@ -1552,7 +1553,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!chunk || !unit) {
       return;
     }
-    const spokenOffset = Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
+    const spokenOffset = copyrightRewrite
+      ? Math.min(chunk.endOffset, Math.max(chunk.startOffset,
+          Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction)))
+      : Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
     if (
       lastSyncedOffsetRef.current >= 0 &&
       Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 120 &&
@@ -1606,6 +1610,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       startFraction?: number;
       base64?: string;
       preAssignedPlaybackId?: string;
+      isCopyrightRewrite?: boolean;
     },
   ): Promise<void> => {
     if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
@@ -1708,6 +1713,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   context?.chunk,
                   context?.unit,
                   context?.offlineChunk,
+                  context?.isCopyrightRewrite,
                 );
               }),
               await BackgroundReaderAudio.addListener('playbackEnded', (event) => {
@@ -1826,6 +1832,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           context?.chunk,
           context?.unit,
           context?.offlineChunk,
+          context?.isCopyrightRewrite,
         );
       };
       const handleEnded = () => {
@@ -2039,6 +2046,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 undefined,
                 undefined,
                 currentChunk,
+                currentChunk?.isCopyrightRewrite,
               );
             }),
             await BackgroundReaderAudio.addListener('queueNeedChunk', (event) => {
@@ -2184,8 +2192,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
         }
 
-        const scriptsPromise = ensureOfflineScriptsLoaded(manifest);
-
         let audioBlob: Blob | null = null;
         let audioBase64: string | undefined;
         let isOfflineSource = false;
@@ -2228,28 +2234,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             throw new Error(`Đã tải đủ đoạn offline nhưng không tìm thấy tệp hoặc cache cho đoạn ${chunk.index + 1}. Không gọi online TTS ở chế độ offline.`);
           }
 
-          const scripts = await scriptsPromise;
-          if (controller.signal.aborted) return;
-          const chunkText = (scripts?.[chunk.index] || '').trim();
-          if (!chunkText) {
-            offlineChunkIndexRef.current = index + 1;
-            continue;
-          }
-          const synthSettings = voiceConfigToReaderTtsSettings(
-            manifest.voiceConfig,
-            getEffectiveTtsSettings(ttsSettings),
-          );
-          const synthResult = await trackTtsChunkDownload(
-            generateReaderTtsAudio(
-              chunkText,
-              synthSettings,
-              controller.signal,
-              { bookId: resolvedBookId, chunkIndex: chunk.index },
-            ),
-            chunkText,
-            label,
-          );
-          audioBlob = synthResult.blob;
+          log.info('[Reader TTS] Manifest partial: bỏ qua chunk chưa tải offline thay vì chuyển sang TTS online.', {
+            bookId: manifest.bookId,
+            chunkIndex: chunk.index,
+          });
+          offlineChunkIndexRef.current = index + 1;
+          continue;
         }
 
         if (controller.signal.aborted) return;
@@ -2308,6 +2298,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           startTimeSec: startSec,
           startFraction,
           base64: audioBase64,
+          isCopyrightRewrite: chunk.isCopyrightRewrite,
         });
         if (controller.signal.aborted) return;
         offlineChunkIndexRef.current = index + 1;
@@ -2493,6 +2484,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           unit,
           preAssignedPlaybackId: currentPlaybackId,
           base64: chunkAudioEntry.preQueuedBase64,
+          isCopyrightRewrite: audio.isCopyrightRewrite,
         });
         if (controller.signal.aborted) return;
         const next = await nextChunkPromise;
@@ -2642,6 +2634,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     try {
       const manifest = offlineManifestRef.current;
       if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+        const hasOfflineAudio = manifest.chunks.some((entry) =>
+          entry.status === 'done' && Boolean(entry.filePath),
+        );
+        if (!hasOfflineAudio) {
+          log.info('[Reader TTS] Manifest offline không có chunk audio khả dụng; không chuyển sang nghe online.', {
+            bookId: manifest.bookId,
+            completedChunks: manifest.completedChunks,
+          });
+          updateTtsPlayerState('paused', 'Chưa có đoạn AudioBook offline sẵn sàng. Hãy tải AudioBook trước.');
+          return;
+        }
         if (shouldReanchorFromViewport) {
           const [anchor, scripts] = await Promise.all([
             engineRef.current?.getCurrentAnchorPosition?.(),
@@ -4445,13 +4448,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const dialogueVoices = [
           draftTtsSettings.narratorVoice,
           draftTtsSettings.character1Voice,
-          draftTtsSettings.character2Voice,
         ];
         const unavailableVoiceIds = draftTtsSettings.mode === 'dialogue'
           ? dialogueVoices.filter((voiceId, index) => dialogueVoices.indexOf(voiceId) !== index ||
               (currentRole === 'narratorVoice' && index !== 0) ||
-              (currentRole === 'character1Voice' && index !== 1) ||
-              (currentRole === 'character2Voice' && index !== 2))
+              (currentRole === 'character1Voice' && index !== 1))
           : [];
         const filteredVoices = READER_TTS_VOICES.filter(
           (voice) => activeGenderTab === 'all' || voice.gender === activeGenderTab,
@@ -4460,7 +4461,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const selectedVoice = READER_TTS_VOICES.find((voice) => voice.id === selectedVoiceId);
         const presetVoiceSummary = draftTtsSettings.mode === 'single'
           ? `${selectedVoice?.name || draftTtsSettings.singleVoice} (${selectedVoice?.gender === 'male' ? 'Nam' : 'Nữ'})${selectedVoice?.bestFor ? ` · ${selectedVoice.bestFor}` : ''}`
-          : `Dẫn: ${draftTtsSettings.narratorVoice} · NV1: ${draftTtsSettings.character1Voice} · NV2: ${draftTtsSettings.character2Voice}`;
+          : `Dẫn: ${draftTtsSettings.narratorVoice} · Nhân vật chính: ${draftTtsSettings.character1Voice}`;
         const palette = theme === 'dark'
           ? {
               panel: 'bg-slate-900 text-slate-100',
@@ -4579,11 +4580,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
 
                 {draftTtsSettings.mode === 'dialogue' && (
-                  <div className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${palette.raised}`}>
+                  <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
                     {([
                       { key: 'narratorVoice' as const, label: 'Dẫn chuyện', voiceId: draftTtsSettings.narratorVoice },
-                      { key: 'character1Voice' as const, label: 'Nhân vật 1', voiceId: draftTtsSettings.character1Voice },
-                      { key: 'character2Voice' as const, label: 'Nhân vật 2', voiceId: draftTtsSettings.character2Voice },
+                      { key: 'character1Voice' as const, label: 'Nhân vật chính', voiceId: draftTtsSettings.character1Voice },
                     ]).map((role) => {
                       const roleVoice = READER_TTS_VOICES.find((voice) => voice.id === role.voiceId);
                       const active = activeVoiceRole === role.key;
@@ -4616,9 +4616,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       {draftTtsSettings.mode === 'dialogue'
                         ? activeVoiceRole === 'narratorVoice'
                           ? 'Giọng dẫn chuyện'
-                          : activeVoiceRole === 'character1Voice'
-                            ? 'Giọng nhân vật 1'
-                            : 'Giọng nhân vật 2'
+                          : 'Giọng nhân vật chính'
                         : 'Giọng đọc'}
                     </span>
                     <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
@@ -4793,12 +4791,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             : commonVoiceConfig;
         const narratorObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.narratorVoice);
         const char1VoiceId = displayVoiceConfig.character1Voice || displayVoiceConfig.characterVoice;
-        const char2VoiceId = displayVoiceConfig.character2Voice || '';
         const char1Obj = READER_TTS_VOICES.find((v) => v.id === char1VoiceId);
-        const char2Obj = char2VoiceId ? READER_TTS_VOICES.find((v) => v.id === char2VoiceId) : undefined;
         const singleObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.singleVoice);
         const voiceSummary = displayVoiceConfig.mode === 'dialogue'
-          ? `Hội thoại · Dẫn: ${narratorObj?.name || displayVoiceConfig.narratorVoice} · NV1: ${char1Obj?.name || char1VoiceId}${char2VoiceId ? ` · NV2: ${char2Obj?.name || char2VoiceId}` : ''}`
+          ? `Hội thoại · Dẫn: ${narratorObj?.name || displayVoiceConfig.narratorVoice} · Nhân vật chính: ${char1Obj?.name || char1VoiceId}`
           : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
         const activePreset = getAudioBookCompressionPreset(audioBookCompressionMode);
         const compressionModes: AudioBookCompressionMode[] = ['light', 'medium', 'max'];

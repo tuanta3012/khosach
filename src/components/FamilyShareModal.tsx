@@ -1,8 +1,8 @@
 import { log } from '../utils/logger';
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { 
-  X, Users, UserPlus, Trash2, ExternalLink, Loader2, 
-  Mail, RefreshCw, Eye, Edit3, Crown, LogOut, ChevronDown
+  X, Users, UserPlus, Trash2, Loader2,
+  Mail, RefreshCw, LogOut, ChevronDown
 } from 'lucide-react';
 import { 
   FamilyMember, 

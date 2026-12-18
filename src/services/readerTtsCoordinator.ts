@@ -1305,7 +1305,7 @@ export class TtsApiCoordinator {
     onKeySelected?: (key: string, model: string) => void;
     execute: (key: string, model: string, attempt: number, state: TtsChannelState) => Promise<T>;
   }): Promise<{ result: T; model: string; key: string }> {
-    const { keys, models, estimatedTokens, signal, requestId, execute } = params;
+    const { models, estimatedTokens, signal, requestId, execute } = params;
     const resolveKeys = () => [...new Set(typeof params.keys === 'function' ? params.keys() : params.keys)];
     let uniqueKeys = resolveKeys();
     const priority = params.priority || 'normal';

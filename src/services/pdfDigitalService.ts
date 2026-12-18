@@ -10,7 +10,6 @@ import {
   PdfExportRenderMode,
   PdfExtractedAsset,
   PdfFigureBox,
-  PdfParsedPage,
   PdfProcessingMode,
   PdfTranslatedBlock,
   PdfTranslationUnit,

@@ -486,8 +486,7 @@ export function evaluateDraftItem(
 export async function processSheetRows(
   sheetRows: any[][],
   sheetName: string,
-  existingBooks: BookRecord[],
-  forceAi = false
+  existingBooks: BookRecord[]
 ): Promise<{
   items: ImportedBookItem[];
   mapping: ColumnMapping;
@@ -642,8 +641,7 @@ export async function processSheetRows(
 export async function processParsedSheetsToStaging(
   sheets: ParsedSheet[],
   existingBooks: BookRecord[] = [],
-  sourceType: 'EXCEL' | 'SHEET' | 'IMAGE',
-  forceAi = false
+  sourceType: 'EXCEL' | 'SHEET' | 'IMAGE'
 ): Promise<ImportScanResult> {
   const allItems: ImportedBookItem[] = [];
   const sheetSummaries: SheetSummaryInfo[] = [];
@@ -657,8 +655,7 @@ export async function processParsedSheetsToStaging(
     const { items, mapping, mappingDesc, isAiAssisted } = await processSheetRows(
       sheet.rows,
       sheet.name,
-      existingBooks,
-      forceAi
+      existingBooks
     );
     if (!firstMapping) firstMapping = mapping;
     if (isAiAssisted) anyAiAssisted = true;

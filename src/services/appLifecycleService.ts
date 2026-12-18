@@ -1,7 +1,7 @@
 import { log } from '../utils/logger';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
-import { isGoogleTokenValid, trySilentRefresh, getAccessToken } from './googleAuthService';
+import { isGoogleTokenValid, trySilentRefresh } from './googleAuthService';
 
 export interface AppResumeCallback {
   onTokenRefreshed?: (newToken: string) => void;

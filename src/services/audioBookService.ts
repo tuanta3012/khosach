@@ -19,7 +19,8 @@ import {
   READER_TTS_STYLE_PRESETS,
   generateReaderTtsAudio,
   createReaderTtsAudioCacheKey,
-  formatAudioBookChunkCacheKey,
+  readReaderTtsCachedAudio,
+  createRequestId,
   type ReaderAudioResult,
   type ReaderTtsSettings,
 } from './readerTtsService';
@@ -93,6 +94,8 @@ export interface AudioBookChunkEntry {
   compressionFallbackReason?: string;
   primaryCacheKey?: string;
   isCopyrightRewrite?: boolean;
+  rewriteSourceCharStart?: number;
+  rewriteSourceCharEnd?: number;
 }
 
 export interface AudioBookChunkSourceSpan {
@@ -595,6 +598,16 @@ export function mapAudioBookChunkFractionToSource(
     span.sourceEnd,
     Math.max(span.sourceStart, span.sourceStart + chunkOffset - span.chunkStart),
   );
+  if (chunk.isCopyrightRewrite) {
+    const rewriteStart = chunk.rewriteSourceCharStart ?? span.sourceStart;
+    const rewriteEnd = chunk.rewriteSourceCharEnd ?? span.sourceEnd;
+    const boundedOffset = Math.min(rewriteEnd, Math.max(rewriteStart, spanOffset));
+    return {
+      spineIndex: span.spineIndex,
+      charOffset: Math.round(boundedOffset),
+      chapterTextLength: span.chapterTextLength,
+    };
+  }
   return {
     spineIndex: span.spineIndex,
     charOffset: Math.round(spanOffset),
@@ -755,6 +768,14 @@ export async function inspectAudioBookPackage(
       ...(typeof chunk.compressionFallbackReason === 'string' && chunk.compressionFallbackReason
         ? { compressionFallbackReason: chunk.compressionFallbackReason }
         : {}),
+      ...(chunk.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+      ...(typeof chunk.rewriteSourceCharStart === 'number'
+        ? { rewriteSourceCharStart: chunk.rewriteSourceCharStart }
+        : {}),
+      ...(typeof chunk.rewriteSourceCharEnd === 'number'
+        ? { rewriteSourceCharEnd: chunk.rewriteSourceCharEnd }
+        : {}),
+      ...(typeof chunk.primaryCacheKey === 'string' ? { primaryCacheKey: chunk.primaryCacheKey } : {}),
     }));
     const manifest: AudioBookManifest = recalculateManifestSummary({
       version: 1,
@@ -1113,7 +1134,18 @@ export async function runAudioBookDownload(
       hasUnsavedManifestChanges = false;
     } else {
       if (!hasMatchingVoiceConfig) {
+        for (const chunk of manifest.chunks) {
+          if (chunk.status === 'done' && chunk.filePath) {
+            await storage.deleteFile(params.folderUri, manifest.bookDir, chunk.filePath);
+          }
+        }
         manifest.voiceConfig = { ...params.voiceConfig };
+        manifest.chunks = manifest.chunks.map((chunk) => ({
+          ...chunk,
+          status: 'pending',
+          filePath: '',
+          durationMs: 0,
+        }));
         manifestMutationRevision += 1;
         hasUnsavedManifestChanges = true;
         await saveAudioBookManifest(params.folderUri, manifest, storage);
@@ -1321,22 +1353,53 @@ export async function runAudioBookDownload(
             continue;
           }
 
-          const synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
-            priority: 'background',
-            bookId: manifest!.bookId,
-            chunkIndex,
-            onModelSelected: (selectedModel) => {
-              currentActiveModel = selectedModel;
-              emitSnapshot(
-                'downloading',
-                currentChunkIndex(),
-                `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
-                selectedModel,
-              );
-            },
-          });
+          const primaryCacheKey = await createReaderTtsAudioCacheKey(
+            chunkText,
+            activeTtsSettings,
+            PRIMARY_TTS_MODEL,
+            'online',
+          );
+          const cachedOnlineBlob = await readReaderTtsCachedAudio(
+            primaryCacheKey,
+            createRequestId(),
+            PRIMARY_TTS_MODEL,
+            workersController.signal,
+            manifest!.bookId,
+          ).catch(() => null);
+          let synthResult: ReaderAudioResult;
+          if (cachedOnlineBlob) {
+            synthResult = { blob: cachedOnlineBlob, model: PRIMARY_TTS_MODEL, cached: true };
+            currentActiveModel = PRIMARY_TTS_MODEL;
+            log.tts('audiobook.cache-hit', {
+              bookId: manifest!.bookId,
+              chunkIndex,
+              cacheKeyPrefix: primaryCacheKey.slice(0, 10),
+              voiceConfig: manifest!.voiceConfig,
+            });
+            emitSnapshot(
+              'downloading',
+              currentChunkIndex(),
+              `Tái sử dụng cache online · ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+              PRIMARY_TTS_MODEL,
+            );
+          } else {
+            synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
+              priority: 'background',
+              bookId: manifest!.bookId,
+              chunkIndex,
+              onModelSelected: (selectedModel) => {
+                currentActiveModel = selectedModel;
+                emitSnapshot(
+                  'downloading',
+                  currentChunkIndex(),
+                  `Đang tải ${activeChunkIndices.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+                  selectedModel,
+                );
+              },
+            });
+            recordNetworkActivity();
+          }
           currentActiveModel = synthResult.model;
-          recordNetworkActivity();
           if (params.signal.aborted || workersController.signal.aborted) {
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
@@ -1360,13 +1423,6 @@ export async function runAudioBookDownload(
             packaged.mimeType,
           );
 
-          const primaryCacheKey = await createReaderTtsAudioCacheKey(
-            chunkText,
-            activeTtsSettings,
-            PRIMARY_TTS_MODEL,
-            'online',
-          );
-
           manifestMutationRevision += 1;
           hasUnsavedManifestChanges = true;
           const nextEntry: AudioBookChunkEntry = {
@@ -1376,7 +1432,13 @@ export async function runAudioBookDownload(
             durationMs: packaged.durationMs,
             modelUsed: synthResult.model,
             primaryCacheKey,
-            ...(synthResult.isCopyrightRewrite ? { isCopyrightRewrite: true } : {}),
+            ...(synthResult.isCopyrightRewrite
+              ? {
+                  isCopyrightRewrite: true,
+                  rewriteSourceCharStart: entry.charStart,
+                  rewriteSourceCharEnd: entry.charEnd,
+                }
+              : {}),
             ...(packaged.extension === 'wav' && packaged.fallbackReason
               ? { compressionFallbackReason: packaged.fallbackReason }
               : {}),
@@ -1421,6 +1483,15 @@ export async function runAudioBookDownload(
             return;
           }
           if (error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error)) {
+            log.tts('audiobook.copyright.detected', {
+              isCopyrightRetry: true,
+              status: 400,
+              bookId: manifest!.bookId,
+              chunkIndex,
+              model: (error as { model?: string })?.model || currentActiveModel,
+              completedChunks: manifest!.completedChunks,
+              totalChunks: manifest!.totalChunks,
+            });
             if (!firstWorkerError) {
               firstWorkerError = error;
               failedChunkIndex = chunkIndex;

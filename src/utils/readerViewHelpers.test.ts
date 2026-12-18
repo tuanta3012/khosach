@@ -91,7 +91,9 @@ test('createChunkNavigationCoordinator coalesces rapid taps within debounce wind
   assert.equal(coordinator.isLatest(intent4), true);
 
   // Fire debounced commit
-  scheduledFn?.();
+  const scheduledCommit = scheduledFn as unknown as (() => void) | null;
+  assert.equal(typeof scheduledCommit, 'function');
+  (scheduledCommit as () => void)();
   assert.deepEqual(committed, [{ intentId: intent4, netDelta: 2, wasPlaying: true }]);
 
   // Invalidate mid-flight async step marks intent4 stale

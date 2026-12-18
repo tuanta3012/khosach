@@ -74,7 +74,6 @@ if (Capacitor.isNativePlatform()) {
 
 // Cache access token trong memory & trạng thái single-flight chống gọi trùng khi cold start/resume
 let cachedAccessToken: string | null = null;
-let isSigningIn = false;
 let silentRefreshInFlightPromise: Promise<string | null> | null = null;
 let lastSilentRefreshAttemptAt = 0;
 let lastSilentRefreshResult: string | null = null;
@@ -571,7 +570,6 @@ export const googleSignIn = async (): Promise<{
   isIframeRedirect?: boolean;
 } | null> => {
   try {
-    isSigningIn = true;
     let firebaseUser: User;
     let accessToken = '';
 
@@ -673,8 +671,6 @@ export const googleSignIn = async (): Promise<{
     }
     log.error('[GoogleAuth] Lỗi đăng nhập:', error);
     throw error;
-  } finally {
-    isSigningIn = false;
   }
 };
 

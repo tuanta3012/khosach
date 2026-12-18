@@ -2,9 +2,9 @@ import { log } from '../utils/logger';
 import React, { useState, useRef, useEffect } from 'react';
 import { 
   X, Upload, FileSpreadsheet, Download, 
-  Loader2, Sparkles, RefreshCw, AlertTriangle, 
+  Loader2, RefreshCw, AlertTriangle,
   Trash2, Edit3, Check, CheckSquare, Square,
-  Cloud, Plus, ExternalLink, Table, Eye, CheckCircle2
+  Cloud, Plus, ExternalLink, CheckCircle2
 } from 'lucide-react';
 import { BookRecord } from '../types';
 import { useToast } from '../context/ToastContext';
@@ -16,16 +16,12 @@ import type {
 import { getAccessToken, googleSignIn } from '../services/googleAuthService';
 import { 
   fetchUserSpreadsheetsFromDrive,
-  fetchBooksFromGoogleSheet,
   deleteDriveSpreadsheet, 
   SpreadsheetInfo,
   checkSpreadsheetStatusOnDrive,
   removeKnownSpreadsheet,
-  saveKnownSpreadsheet,
-  tagSpreadsheetAsAppCreated,
   getKnownSpreadsheets
 } from '../services/driveSyncService';
-import { getLocalStorageHealth } from '../utils/localBooksStorage';
 import {
   getCategoryDisplayValue,
   getMetadataDisplayValue,
@@ -84,8 +80,6 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
   const [lastSyncTime, setLastSyncTime] = useState<string>(() => {
     return localStorage.getItem('last_drive_sync_time') || '';
   });
-
-  const storageHealth = getLocalStorageHealth();
 
   const handleDirectGoogleLogin = async () => {
     setIsLoggingInGoogle(true);

@@ -37,6 +37,7 @@ import {
   updateMovingAvgDurationMs,
   voiceConfigToReaderTtsSettings,
   type AudioBookManifest,
+  type AudioBookChunkEntry,
   type AudioBookVoiceConfig,
   type AudioBookDownloadProgressSnapshot,
 } from './audioBookService';
@@ -1179,6 +1180,40 @@ test('cross-chapter audiobook chunks map playback fractions to the corresponding
   );
   assert.equal(midpoint.spineIndex, 5);
   assert.ok(midpoint.charOffset > 0);
+});
+
+test('copyright rewrite chunks stay synchronized within their original source chunk bounds', () => {
+  const chunk: AudioBookChunkEntry = {
+    index: 3,
+    chapterIndex: 0,
+    spineIndex: 2,
+    cfiOrAnchor: 'chapter-2',
+    charStart: 100,
+    charEnd: 300,
+    chapterTextLength: 500,
+    sourceSpans: [{
+      chapterIndex: 0,
+      spineIndex: 2,
+      sourceStart: 100,
+      sourceEnd: 300,
+      chunkStart: 0,
+      chunkEnd: 200,
+      chapterTextLength: 500,
+    }],
+    durationMs: 1000,
+    status: 'done',
+    filePath: 'chunk_0003.ogg',
+    isCopyrightRewrite: true,
+    rewriteSourceCharStart: 100,
+    rewriteSourceCharEnd: 300,
+  };
+
+  for (const fraction of [0, 0.25, 0.5, 0.75, 1]) {
+    const position = mapAudioBookChunkFractionToSource(chunk, fraction, 80);
+    assert.equal(position.spineIndex, 2);
+    assert.ok(position.charOffset >= 100);
+    assert.ok(position.charOffset <= 300);
+  }
 });
 
 test('mapViewportAnchorToManifestChunk scales proportional DOM textLength drift and clamps tail offsets', () => {

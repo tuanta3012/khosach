@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import { BookRecord, ConsensusRule, RuleType } from '../types';
+import { BookRecord, ConsensusRule } from '../types';
 import { canonicalizeVolume, removeVietnameseTones } from '../utils/fuzzyMatcher';
 import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } from './driveSyncService';
 import { CURRENT_APP_VERSION } from '../version';

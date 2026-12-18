@@ -1,4 +1,4 @@
-import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { useKeepScreenAwake } from './hooks/useKeepScreenAwake';
@@ -78,19 +78,15 @@ import {
   initAuth,
   getAccessToken,
   isGoogleTokenValid,
-  clearExpiredGoogleSession,
   handleTokenErrorAndReauthorize,
 } from './services/googleAuthService';
 import { setupNetworkRecoveryListener } from './services/networkService';
 import { setupAppLifecycleListener } from './services/appLifecycleService';
 import {
-  findOrCreateLibrarySpreadsheet,
   createNewLibrarySpreadsheet,
   syncBooksTwoWay,
-  saveBooksToGoogleSheet,
   determineCurrentUserRole,
   synchronizeDrivePermissionsWithJsonMembers,
-  autoDiscoverSharedSpreadsheets,
   autoDiscoverCentralVault,
   tagSpreadsheetAsAppCreated,
   updateSheetConfigStatus,
@@ -98,7 +94,6 @@ import {
   fetchFamilyMembers,
   unlinkWorkspace,
   SpreadsheetInfo,
-  verifySpreadsheetWriteAccess,
   checkSpreadsheetStatusOnDrive,
   removeKnownSpreadsheet,
   saveKnownSpreadsheet,
@@ -138,12 +133,11 @@ import {
   updatePendingProposalCovers,
   upsertPendingTitleAuthorProposals,
 } from './utils/pendingReviewStorage';
-import { checkAndHandleFirstLaunch, deepClearAllApplicationData } from './utils/cleanSlateService';
+import { checkAndHandleFirstLaunch } from './utils/cleanSlateService';
 import { syncStartupCloudRulesOnce } from './services/curationLearningService';
 import { 
   consumeAssignedFileForMember, 
   publishAssignedFilesForMembers,
-  publishAssignedFile,
 } from './services/firebaseShareRelayService';
 import { log } from './utils/logger';
 import { normalizeInterruptedJobsOnStartup } from './services/epubCheckpointDb';
@@ -1224,7 +1218,7 @@ export default function App() {
 
   // LẮNG NGHE PHÍM CỨNG VÀ CỬ CHỈ BACK CỦA HỆ ĐIỀU HÀNH ANDROID (CAPACITOR)
   useEffect(() => {
-    const unbind = setupBackButtonListener((exitApp) => {
+    const unbind = setupBackButtonListener(() => {
       showToast('Nhấn lần nữa để thoát ứng dụng', 'info');
     });
     return unbind;
@@ -1897,6 +1891,7 @@ export default function App() {
           return finalBooks;
         } catch (err: any) {
           driveSyncOutcomeRef.current = 'failed';
+          if (!sheetInfo) return currentBooks;
           const errMsg = err?.message || String(err);
           const isNetworkErr =
             errMsg.includes('Failed to fetch') ||

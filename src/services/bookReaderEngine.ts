@@ -243,7 +243,10 @@ interface IndexedDocumentText {
   points: Array<TextPoint | null>;
 }
 
-function indexDocumentText(document: Document, partLabelPrefix?: string | null): IndexedDocumentText {
+function indexDocumentText(document: Document | null | undefined, partLabelPrefix?: string | null): IndexedDocumentText {
+  if (!document) {
+    return { text: '', points: [] };
+  }
   let rawText = '';
   const rawPoints: Array<TextPoint | null> = [];
   const root = document.body || document.querySelector('body') || document.documentElement;
@@ -944,6 +947,21 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   async goTo(locator: string): Promise<void> {
+    try {
+      await this.goToInternal(locator);
+    } catch (error) {
+      log.warn('[ReaderEngine] Điều hướng EPUB không thành công:', error);
+      const fallback = locator.trim();
+      if (!fallback) return;
+      try {
+        await this.rendition?.display(fallback);
+      } catch (fallbackError) {
+        log.warn('[ReaderEngine] Không thể dùng locator dự phòng:', fallbackError);
+      }
+    }
+  }
+
+  private async goToInternal(locator: string): Promise<void> {
     const rendition = this.rendition;
     const book = this.book;
     if (!rendition || !book || this.destroyed) return;
@@ -956,7 +974,7 @@ class EpubReaderEngine implements BookReaderEngine {
     try {
       const isCfi = /^epubcfi\(/i.test(trimmed);
       let fragment = '';
-      let targetSection: ReturnType<Book['spine']['get']> = null;
+      let targetSection: ReturnType<Book['spine']['get']> | null = null;
 
       if (isCfi) {
         targetSection = book.spine.get(trimmed);
@@ -1817,7 +1835,7 @@ class EpubReaderEngine implements BookReaderEngine {
     return null;
   }
 
-  private findSpineSection(pathPart: string): ReturnType<Book['spine']['get']> {
+  private findSpineSection(pathPart: string): ReturnType<Book['spine']['get']> | null {
     const book = this.book;
     if (!book) return null;
 

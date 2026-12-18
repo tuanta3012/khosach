@@ -10,12 +10,11 @@ import {
   Layers,
   Loader2,
   RefreshCw,
-  XCircle,
   Square,
   Key,
 } from 'lucide-react';
 import { BookRecord, DraftBookItem } from '../types';
-import { flagDuplicateDrafts, checkDuplicateBook } from '../utils/fuzzyMatcher';
+import { flagDuplicateDrafts } from '../utils/fuzzyMatcher';
 import {
   scanImages,
   enrichBook,
