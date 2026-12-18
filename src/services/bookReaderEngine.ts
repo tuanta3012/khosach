@@ -1283,9 +1283,9 @@ class EpubReaderEngine implements BookReaderEngine {
         if (startIndex < 0) startIndex = visibleView.section.index;
         if (!startCfi && visibleView.contents?.document) {
           const doc = visibleView.contents.document;
-          const root = doc.body || doc.querySelector('body') || doc.documentElement;
+          const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
           const section = book.spine.get(visibleView.section.index);
-          if (root && section) {
+          if (root && section && doc) {
             const initialRange = doc.createRange();
             initialRange.selectNodeContents(root);
             initialRange.collapse(true);
@@ -1357,7 +1357,7 @@ class EpubReaderEngine implements BookReaderEngine {
       const partLabel = pendingPartLabel ?? await this.resolvePrecedingPartLabel(candidateIndex);
       pendingPartLabel = null;
 
-      const root = doc.body || doc.querySelector('body') || doc.documentElement;
+      const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
       if (!root) continue;
 
       if (!range) {
@@ -1437,7 +1437,7 @@ class EpubReaderEngine implements BookReaderEngine {
         : await this.resolvePrecedingPartLabel(candidateIndex);
       pendingPartLabel = null;
 
-      const root = doc.body || doc.querySelector('body') || doc.documentElement;
+      const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
       if (!root) continue;
 
       const range = doc.createRange();
@@ -1803,16 +1803,22 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   private async resolvePrecedingPartLabel(sectionIndex: number): Promise<string | null> {
-    for (let idx = sectionIndex - 1; idx >= Math.max(0, sectionIndex - 3); idx -= 1) {
-      const prevEval = await this.evaluateSpineSection(idx);
-      if (!prevEval) break;
-      if (prevEval.decision === 'part-divider') {
-        return prevEval.partLabel || prevEval.title || null;
+    try {
+      if (this.destroyed || !this.book || !this.book.spine) return null;
+      for (let idx = sectionIndex - 1; idx >= Math.max(0, sectionIndex - 3); idx -= 1) {
+        const prevEval = await this.evaluateSpineSection(idx);
+        if (!prevEval) break;
+        if (prevEval.decision === 'part-divider') {
+          return prevEval.partLabel || prevEval.title || null;
+        }
+        if (prevEval.decision === 'skip' && prevEval.reason === 'empty') {
+          continue;
+        }
+        break;
       }
-      if (prevEval.decision === 'skip' && prevEval.reason === 'empty') {
-        continue;
-      }
-      break;
+    } catch (error) {
+      log.warn('[Reader] Bỏ qua lỗi giải quyết nhãn phần trước:', error);
+      return null;
     }
     return null;
   }
@@ -2466,6 +2472,7 @@ class EpubReaderEngine implements BookReaderEngine {
     let timeoutId = 0;
     let resizeObserver: ResizeObserver | null = null;
     let repinRaf = 0;
+    let observerRaf = 0;
 
     const cleanupPin = () => {
       if (!active) return;
@@ -2474,6 +2481,7 @@ class EpubReaderEngine implements BookReaderEngine {
         this.cancelActivePin = null;
       }
       if (repinRaf) window.cancelAnimationFrame(repinRaf);
+      if (observerRaf) window.cancelAnimationFrame(observerRaf);
       if (timeoutId) window.clearTimeout(timeoutId);
       resizeObserver?.disconnect();
       resizeObserver = null;
@@ -2522,19 +2530,24 @@ class EpubReaderEngine implements BookReaderEngine {
     doc.addEventListener('wheel', onUserInteract, { once: true, passive: true });
     doc.addEventListener('keydown', onUserInteract, { once: true, passive: true });
 
-    if (typeof ResizeObserver !== 'undefined' && view.element.isConnected) {
+    if (typeof ResizeObserver !== 'undefined' && view.element?.isConnected) {
       let lastWidth = Math.round(view.element.clientWidth);
       let lastHeight = Math.round(view.element.clientHeight);
       resizeObserver = new ResizeObserver((entries) => {
-        const entry = entries[entries.length - 1];
-        const nextWidth = Math.round(entry?.contentRect?.width ?? view.element.clientWidth);
-        const nextHeight = Math.round(entry?.contentRect?.height ?? view.element.clientHeight);
-        if (Math.abs(nextWidth - lastWidth) <= 1 && Math.abs(nextHeight - lastHeight) <= 1) {
-          return;
-        }
-        lastWidth = nextWidth;
-        lastHeight = nextHeight;
-        scheduleRepin();
+        if (observerRaf) window.cancelAnimationFrame(observerRaf);
+        observerRaf = window.requestAnimationFrame(() => {
+          observerRaf = 0;
+          if (!active || !view.element?.isConnected) return;
+          const entry = entries[entries.length - 1];
+          const nextWidth = Math.round(entry?.contentRect?.width ?? view.element.clientWidth);
+          const nextHeight = Math.round(entry?.contentRect?.height ?? view.element.clientHeight);
+          if (Math.abs(nextWidth - lastWidth) <= 1 && Math.abs(nextHeight - lastHeight) <= 1) {
+            return;
+          }
+          lastWidth = nextWidth;
+          lastHeight = nextHeight;
+          scheduleRepin();
+        });
       });
       resizeObserver.observe(view.element);
     }
@@ -2543,7 +2556,7 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   private applyThemeToDocument(contentDocument: Document): void {
-    if (this.appliedDocumentThemes.get(contentDocument) === this.theme) {
+    if (!contentDocument || this.appliedDocumentThemes.get(contentDocument) === this.theme) {
       return;
     }
     this.appliedDocumentThemes.set(contentDocument, this.theme);
@@ -2552,7 +2565,9 @@ class EpubReaderEngine implements BookReaderEngine {
       : this.theme === 'sepia'
         ? { background: '#f4ecd8', color: '#433b2c' }
         : { background: '#ffffff', color: '#0f172a' };
-    for (const element of [contentDocument.documentElement, contentDocument.body]) {
+    const docRoot = contentDocument.documentElement;
+    const docBody = contentDocument.body;
+    for (const element of [docRoot, docBody]) {
       if (!element) continue;
       element.style.setProperty('background-color', colors.background, 'important');
       element.style.setProperty('color', colors.color, 'important');

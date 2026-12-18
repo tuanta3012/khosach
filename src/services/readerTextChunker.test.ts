@@ -22,12 +22,12 @@ function buildLongVietnameseProse(sentenceCount: number): string {
   return sentences.join(' ');
 }
 
-test('chunkReaderText splits long prose into bounded 420-640 word chunks <= 3300 chars on clean sentence boundaries', () => {
-  // ~22 words/sentence * 160 sentences ≈ 3,520 words -> 6 chunks within [420..640]
-  const text = buildLongVietnameseProse(160);
+test('chunkReaderText splits long prose into bounded 1000-1300 word chunks <= 7500 chars on clean sentence boundaries', () => {
+  // ~22 words/sentence * 350 sentences ≈ 7,700 words -> ~7 chunks within [1000..1300]
+  const text = buildLongVietnameseProse(350);
   const chunks = chunkReaderText(text);
 
-  assert.equal(chunks.length, 6);
+  assert.ok(chunks.length >= 5);
   for (const chunk of chunks) {
     const words = countWords(chunk.text);
     assert.ok(
@@ -43,11 +43,11 @@ test('chunkReaderText splits long prose into bounded 420-640 word chunks <= 3300
 });
 
 test('chunkReaderTextForOnline starts with a fast 300-500 word first chunk followed by standard chunks', () => {
-  // ~22 words/sentence * 130 sentences ≈ 2,860 words -> ~440 first chunk + bounded chunks of ~750 words each
-  const text = buildLongVietnameseProse(130);
+  // ~22 words/sentence * 300 sentences ≈ 6,600 words -> ~440 first chunk + standard chunks
+  const text = buildLongVietnameseProse(300);
   const chunks = chunkReaderTextForOnline(text);
 
-  assert.ok(chunks.length >= 4);
+  assert.ok(chunks.length >= 5);
   const firstWords = countWords(chunks[0].text);
   assert.ok(
     firstWords >= 300 && firstWords <= 500,

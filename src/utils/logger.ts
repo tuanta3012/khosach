@@ -273,6 +273,14 @@ console.error = (message?: any, ...optionalParams: any[]) => {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('error', (event) => {
+    const msg = typeof event.message === 'string' ? event.message : '';
+    if (
+      msg.includes('ResizeObserver loop completed with undelivered notifications') ||
+      msg.includes('ResizeObserver loop limit exceeded')
+    ) {
+      event.stopImmediatePropagation?.();
+      return;
+    }
     appendLog('ERROR', '[GlobalError] Lỗi JavaScript không xác định.', event.message, {
       filename: event.filename,
       line: event.lineno,
@@ -280,6 +288,17 @@ if (typeof window !== 'undefined') {
     }, event.error);
   });
   window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason;
+    const msg = reason instanceof Error ? reason.message : String(reason || '');
+    if (
+      msg.includes('ResizeObserver loop') ||
+      reason?.name === 'AbortError' ||
+      msg.includes('Đã hủy yêu cầu đọc sách') ||
+      msg.includes('Đã tạm dừng tải AudioBook')
+    ) {
+      event.preventDefault?.();
+      return;
+    }
     appendLog('ERROR', '[UnhandledRejection] Promise bị từ chối nhưng không được xử lý.', event.reason);
   });
   window.addEventListener('pagehide', flushLogsToStorage);

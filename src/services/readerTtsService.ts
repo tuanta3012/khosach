@@ -3058,6 +3058,9 @@ function extractDialogueSegments(data: unknown): ReaderDialogueSegment[] {
 }
 
 function responseToAudioBlob(data: unknown): Blob {
+  if (!data || typeof data !== 'object') {
+    throw new Error('Gemini TTS không trả về dữ liệu âm thanh hợp lệ (phản hồi rỗng).');
+  }
   const response = data as {
     audioData?: unknown;
     audioMimeType?: unknown;
@@ -3110,6 +3113,7 @@ async function postReaderApi(
   signal?: AbortSignal,
 ): Promise<ApiResponse> {
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  const safeBody = body && typeof body === 'object' ? body : {};
   const serverKey = isServerKeyToken(apiKey);
   const apiBase = getGeminiApiBaseUrl();
   const isSegmentPath = path.endsWith('/segment');
@@ -3121,19 +3125,19 @@ async function postReaderApi(
   try {
     if (Capacitor.isNativePlatform() && (!serverKey && !apiBase)) {
       const url = isTextGenerationPath
-        ? `https://generativelanguage.googleapis.com/v1beta/models/${String(body.model)}:generateContent`
+        ? `https://generativelanguage.googleapis.com/v1beta/models/${String(safeBody.model || PRIMARY_TTS_MODEL)}:generateContent`
         : 'https://generativelanguage.googleapis.com/v1beta/interactions';
       let nativeData: Record<string, unknown>;
       if (isGeneratePath) {
         const rawConfig =
-          body.config && typeof body.config === 'object' && !Array.isArray(body.config)
-            ? (body.config as Record<string, unknown>)
+          safeBody.config && typeof safeBody.config === 'object' && !Array.isArray(safeBody.config)
+            ? (safeBody.config as Record<string, unknown>)
             : {};
         const { systemInstruction: rawSystemInstruction, ...generationConfig } = rawConfig;
         const contentsPayload =
-          typeof body.contents === 'string'
-            ? [{ parts: [{ text: body.contents }] }]
-            : body.contents;
+          typeof safeBody.contents === 'string'
+            ? [{ parts: [{ text: safeBody.contents }] }]
+            : safeBody.contents;
         nativeData = {
           ...(typeof rawSystemInstruction === 'string' && rawSystemInstruction.trim()
             ? { systemInstruction: { parts: [{ text: rawSystemInstruction }] } }
@@ -3144,17 +3148,17 @@ async function postReaderApi(
       } else if (isSegmentPath) {
         nativeData = {
           systemInstruction: {
-            parts: [{ text: String(body.systemInstruction) }],
+            parts: [{ text: String(safeBody.systemInstruction || '') }],
           },
-          contents: [{ parts: [{ text: String(body.prompt) }] }],
-          generationConfig: body.generationConfig,
+          contents: [{ parts: [{ text: String(safeBody.prompt || '') }] }],
+          generationConfig: safeBody.generationConfig,
         };
       } else {
         nativeData = {
-          model: body.model,
-          input: [{ type: 'user_input', content: body.content }],
+          model: safeBody.model || PRIMARY_TTS_MODEL,
+          input: [{ type: 'user_input', content: safeBody.content }],
           response_format: { type: 'audio' },
-          generation_config: { speech_config: body.speechConfig },
+          generation_config: { speech_config: safeBody.speechConfig },
         };
       }
       const response = await awaitWithAbortSignal(CapacitorHttp.post({

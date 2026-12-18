@@ -2822,13 +2822,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         void runOfflineManifestPlaylist(controller, {
           skipInitialEpubSync: shouldReanchorFromViewport,
+        }).catch((err) => {
+          if (!controller.signal.aborted) {
+            log.error('[ReaderView] Lỗi không xử lý trong runOfflineManifestPlaylist:', err);
+          }
         });
         return;
       }
 
       if (!ttsUnitsRef.current.length) {
         const engine = engineRef.current;
-        const source = await engine?.getCurrentTextUnit();
+        const source = await engine?.getCurrentTextUnit().catch(() => null);
         if (controller.signal.aborted) return;
         if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
         const savedTts = ttsPositionRef.current;
@@ -2842,7 +2846,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
       }
       if (controller.signal.aborted) return;
-      void runTtsPlaylist(controller);
+      void runTtsPlaylist(controller).catch((err) => {
+        if (!controller.signal.aborted) {
+          log.error('[ReaderView] Lỗi không xử lý trong runTtsPlaylist:', err);
+        }
+      });
     } catch (error) {
       if (isCopyrightFallbackAbort(error)) {
         const message =
@@ -2998,7 +3006,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         clearTtsAudio();
         const controller = new AbortController();
         speechAbortRef.current = controller;
-        void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true });
+        void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true }).catch((err) => {
+          if (!controller.signal.aborted) {
+            log.error('[ReaderView] Lỗi không xử lý trong runOfflineManifestPlaylist:', err);
+          }
+        });
       } else if (statusNow === 'finished' || statusNow === 'error') {
         updateTtsPlayerState('idle', 'Đã đồng bộ theo trang mới — bấm Phát để nghe.');
       }
@@ -3059,7 +3071,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const controller = new AbortController();
         speechAbortRef.current = controller;
         updateTtsPlayerState('loading', 'Đang chuyển tới đoạn đang đọc…');
-        void runTtsPlaylist(controller);
+        void runTtsPlaylist(controller).catch((err) => {
+          if (!controller.signal.aborted) {
+            log.error('[ReaderView] Lỗi không xử lý trong runTtsPlaylist:', err);
+          }
+        });
         return;
       }
     }
@@ -3226,13 +3242,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             if (committedWasPlaying && isCurrentIntent()) {
               const controller = new AbortController();
               speechAbortRef.current = controller;
-              void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true });
+              void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true }).catch((err) => {
+                if (!controller.signal.aborted) {
+                  log.error('[ReaderView] Lỗi không xử lý trong runOfflineManifestPlaylist:', err);
+                }
+              });
             }
             return;
           }
 
           if (!ttsUnitsRef.current.length) {
-            const source = await engineRef.current?.getCurrentTextUnit();
+            const source = await engineRef.current?.getCurrentTextUnit().catch(() => null);
             if (!isCurrentIntent()) return;
             if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
             const savedTts = ttsPositionRef.current;
