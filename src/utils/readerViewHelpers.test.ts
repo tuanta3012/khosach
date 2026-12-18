@@ -249,4 +249,16 @@ test('resolveOnlineSyncAction keeps current playlist for same chunk/gap and jump
     }),
     { action: 'reprepare' },
   );
+
+  // Reflow / fullscreen shift up to 420 chars keeps current chunk instead of aborting
+  assert.deepEqual(
+    resolveOnlineSyncAction({
+      units: [unit],
+      cursor: { unitIndex: 0, chunkIndex: 0 },
+      anchor: { spineIndex: 1, charOffset: 860 },
+      toleranceChars: 420,
+    }),
+    { action: 'keep', reason: 'within-active-chunk' },
+  );
 });
+

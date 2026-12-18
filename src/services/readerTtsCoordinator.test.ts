@@ -1236,6 +1236,73 @@ test('wakes acquireKeySlot waiter immediately when anyBusy slot finishes despite
   coordinator.releaseKeySlot(nextSlot);
 });
 
+test('tracks concurrent pending dispatches in model.primary.start events without breaking getKeyPoolAvailability', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const startEvents: Array<{ requestId?: unknown; availableKeysCount?: unknown; activeConcurrency?: unknown }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    random: () => 0,
+    onEvent: (event, details) => {
+      if (event === 'model.primary.start') {
+        startEvents.push(details);
+      }
+    },
+  });
+  const keys = ['k1', 'k2', 'k3', 'k4'];
+  assert.equal(coordinator.getKeyPoolAvailability(keys, PRIMARY_TTS_MODEL, 500).availableKeysCount, 4);
+
+  const [r1, r2, r3] = await Promise.all([
+    coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 500,
+      requestId: 'req-1',
+      execute: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return 'ok-1';
+      },
+    }),
+    coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 500,
+      requestId: 'req-2',
+      execute: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return 'ok-2';
+      },
+    }),
+    coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 500,
+      requestId: 'req-3',
+      execute: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return 'ok-3';
+      },
+    }),
+  ]);
+
+  assert.equal(r1.result, 'ok-1');
+  assert.equal(r2.result, 'ok-2');
+  assert.equal(r3.result, 'ok-3');
+  assert.deepEqual(
+    startEvents.map((e) => ({ available: e.availableKeysCount, active: e.activeConcurrency })),
+    [
+      { available: 4, active: 0 },
+      { available: 3, active: 1 },
+      { available: 2, active: 2 },
+    ],
+  );
+  // Pending reservation counter cleared completely after requests complete
+  assert.equal(coordinator.getKeyPoolAvailability(keys, PRIMARY_TTS_MODEL, 500).availableKeysCount, 4);
+  assert.equal(coordinator.getActiveRequestCount(PRIMARY_TTS_MODEL), 0);
+});
+
+
 
 
 

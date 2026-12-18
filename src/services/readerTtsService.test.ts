@@ -5,8 +5,12 @@ import {
   buildCopyrightRewritePrompt,
   buildReaderDialogueSystemInstruction,
   computeChunkTextHash,
+  COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO,
+  COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO,
+  COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH,
   COPYRIGHT_REWRITE_MAX_WORD_RATIO,
   COPYRIGHT_REWRITE_MIN_WORD_RATIO,
+  COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO,
   COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION,
   COPYRIGHT_REWRITE_TEMPERATURE,
   CopyrightRetryFailedError,
@@ -22,6 +26,7 @@ import {
   rewriteChunkForTtsCopyrightRetry,
   splitTextIntoBalancedHalves,
   validateRewrittenChunkText,
+  validateRewrittenDialogueSegments,
   type ReaderTtsSettings,
 } from './readerTtsService';
 import {
@@ -214,7 +219,7 @@ function makeSourceVietnameseChunk(wordCount = 30): string {
   return `${words.join(' ')}.`;
 }
 
-test('validateRewrittenChunkText strips triple quotes and enforces 0.65..1.25 word ratio guardrail', () => {
+test('validateRewrittenChunkText strips triple quotes and enforces 0.65..1.18 word ratio guardrail', () => {
   const source = makeSourceVietnameseChunk(20);
   const validWithQuotes = `"""\n${makeSourceVietnameseChunk(18)}\n"""`;
   const validResult = validateRewrittenChunkText(source, validWithQuotes);
@@ -227,11 +232,14 @@ test('validateRewrittenChunkText strips triple quotes and enforces 0.65..1.25 wo
   assert.equal(shortResult.valid, false);
   assert.equal(shortResult.reason, 'excessive_truncation');
   assert.ok(COPYRIGHT_REWRITE_MIN_WORD_RATIO === 0.65);
-  assert.ok(COPYRIGHT_REWRITE_MAX_WORD_RATIO === 1.25);
-  assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(24)).valid, true);
+  assert.ok(COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO === 1.18);
+  assert.ok(COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO === 1.38);
+  assert.ok(COPYRIGHT_REWRITE_MAX_WORD_RATIO === 1.18);
+  assert.ok(COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH === 1);
+  assert.equal(validateRewrittenChunkText(source, makeSourceVietnameseChunk(23)).valid, true);
 
-  // Over-expanded output (> 1.25x source word count) must be rejected cleanly
-  const bloated = makeSourceVietnameseChunk(30); // ratio = 1.50 > 1.25
+  // Over-expanded output (> 1.18x source word count) must be rejected cleanly
+  const bloated = makeSourceVietnameseChunk(28); // ratio = 1.40 > 1.18
   const bloatedResult = validateRewrittenChunkText(source, bloated);
   assert.equal(bloatedResult.valid, false);
   assert.equal(bloatedResult.reason, 'excessive_expansion');
@@ -320,7 +328,7 @@ test('Step B1: 3.8-flash-tts 400 copyright rewrites via 3.5 immediately, then sy
   assert.equal(replay.blob.type, 'audio/ogg; codecs=opus');
 });
 
-test('Step B2: 400 copyright rewrites via 3.5-flash-lite (temp 0.75), then synthesizes once via lite TTS', async () => {
+test('Step B2: 400 copyright rewrites via 3.5-flash-lite (temp 0.3), then synthesizes once via lite TTS', async () => {
   let now = Date.parse('2026-12-10T10:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryCoordinatorStorage(),
@@ -380,12 +388,13 @@ test('Step B2: 400 copyright rewrites via 3.5-flash-lite (temp 0.75), then synth
   );
   const rewriteCall = apiTrace[1].body as {
     contents: string;
-    config: { systemInstruction: string; temperature: number };
+    config: { systemInstruction: string; temperature: number; maxOutputTokens: number };
   };
-  assert.equal(rewriteCall.contents, buildCopyrightRewritePrompt(sourceText));
+  assert.equal(rewriteCall.contents, buildCopyrightRewritePrompt(sourceText, 20));
   assert.equal(rewriteCall.config.systemInstruction, COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION);
   assert.equal(rewriteCall.config.temperature, COPYRIGHT_REWRITE_TEMPERATURE);
-  assert.equal(COPYRIGHT_REWRITE_TEMPERATURE, 0.75);
+  assert.equal(COPYRIGHT_REWRITE_TEMPERATURE, 0.3);
+  assert.ok(rewriteCall.config.maxOutputTokens > 0);
 });
 
 test('Step B2 skips redundant B1 retry when initial attempt already ran on 3.8-flash-lite-tts', async () => {
@@ -757,6 +766,241 @@ test('cache keys isolate unitId, splitDepth, subIndex, rewriteVersion, and textH
     singleVoice: 'Charon',
   });
   assert.notEqual(abKey1, abKey2);
+
+  // Isolate presetId, stylePrompt, mode, and model strictly
+  const abDiffPreset = formatAudioBookChunkCacheKey({
+    bookId: 'b1',
+    unitId: 'u1',
+    chunkIndex: 0,
+    parentChunkIndex: 0,
+    splitDepth: 0,
+    subIndex: 0,
+    rewriteVersion: 0,
+    textHash: hashA,
+    singleVoice: 'Charon',
+    presetId: 'detective',
+    styleHash: 'aaa111',
+    model: PRIMARY_TTS_MODEL,
+  });
+  const abDiffStyle = formatAudioBookChunkCacheKey({
+    bookId: 'b1',
+    unitId: 'u1',
+    chunkIndex: 0,
+    parentChunkIndex: 0,
+    splitDepth: 0,
+    subIndex: 0,
+    rewriteVersion: 0,
+    textHash: hashA,
+    singleVoice: 'Charon',
+    presetId: 'detective',
+    styleHash: 'bbb222',
+    model: PRIMARY_TTS_MODEL,
+  });
+  const abDiffModel = formatAudioBookChunkCacheKey({
+    bookId: 'b1',
+    unitId: 'u1',
+    chunkIndex: 0,
+    parentChunkIndex: 0,
+    splitDepth: 0,
+    subIndex: 0,
+    rewriteVersion: 0,
+    textHash: hashA,
+    singleVoice: 'Charon',
+    presetId: 'detective',
+    styleHash: 'aaa111',
+    model: FALLBACK_TTS_MODEL,
+  });
+  assert.equal(new Set([abDiffPreset, abDiffStyle, abDiffModel]).size, 3);
 });
+
+test('3-layer anti-expansion: excessive_expansion runs compress-rewrite then auto-trim before calling TTS', async () => {
+  const sourceSentences = Array.from({ length: 10 }, (_, idx) => `Câu gốc số ${idx + 1} có độ dài vừa phải.`);
+  const sourceText = sourceSentences.join(' ');
+  const bloatedSentences = Array.from(
+    { length: 16 },
+    (_, idx) => `Đây là câu mở rộng hơi dài số ${idx + 1} làm tăng số từ lên quá ngưỡng.`,
+  );
+  const bloatedText = bloatedSentences.join(' ');
+  const compressedOkText = Array.from({ length: 9 }, (_, idx) => `Câu rút gọn số ${idx + 1} vừa khít gốc.`).join(' ');
+
+  // Layer 1: compress-rewrite succeeds (<= 1.0x) and proceeds straight to TTS
+  {
+    const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
+    let generateCalls = 0;
+    let ttsTextSent = '';
+    const res = await generateReaderTtsAudio(sourceText, singleSettings, undefined, {
+      forceRewriteOnStart: true,
+      splitDepth: 1,
+      subIndex: 0,
+      deps: {
+        coordinator,
+        getKeys: () => ['k1', 'k2'],
+        readCache: async () => null,
+        writeCache: async () => true,
+        compressBlob: async (blob) => ({ blob, compressionAttempted: true }),
+        postApi: async (path, body) => {
+          if (path === '/api/gemini/generate') {
+            generateCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              data: { text: generateCalls === 1 ? bloatedText : compressedOkText },
+            };
+          }
+          ttsTextSent = ((body.content as Array<{ text?: string }>)?.[0]?.text) || '';
+          return {
+            ok: true,
+            status: 200,
+            data: { audioData: makeValidPcmWavBytes(180).toString('base64'), audioMimeType: 'audio/wav' },
+          };
+        },
+      },
+    });
+    assert.equal(generateCalls, 2);
+    assert.equal(ttsTextSent, compressedOkText);
+    assert.equal(res.isCopyrightRewrite, true);
+  }
+
+  // Layer 2: compress-rewrite STILL above threshold -> deterministic auto-trim cuts to <= 1.15x and calls TTS
+  {
+    const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
+    let generateCalls = 0;
+    let ttsTextSent = '';
+    const res = await generateReaderTtsAudio(sourceText, singleSettings, undefined, {
+      forceRewriteOnStart: true,
+      splitDepth: 1,
+      subIndex: 1,
+      deps: {
+        coordinator,
+        getKeys: () => ['k1', 'k2'],
+        readCache: async () => null,
+        writeCache: async () => true,
+        compressBlob: async (blob) => ({ blob, compressionAttempted: true }),
+        postApi: async (path, body) => {
+          if (path === '/api/gemini/generate') {
+            generateCalls += 1;
+            return {
+              ok: true,
+              status: 200,
+              data: { text: bloatedText },
+            };
+          }
+          ttsTextSent = ((body.content as Array<{ text?: string }>)?.[0]?.text) || '';
+          return {
+            ok: true,
+            status: 200,
+            data: { audioData: makeValidPcmWavBytes(180).toString('base64'), audioMimeType: 'audio/wav' },
+          };
+        },
+      },
+    });
+    assert.equal(generateCalls, 2);
+    const trimmedGuardrail = validateRewrittenChunkText(sourceText, ttsTextSent);
+    assert.equal(trimmedGuardrail.valid, true);
+    assert.ok(trimmedGuardrail.ratio <= COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO + 0.02);
+    assert.equal(res.isCopyrightRewrite, true);
+  }
+});
+
+test('dialogue anti-expansion strips JSON/speaker overhead and falls back once to single voice on persistent guardrail fail', async () => {
+  const shortDialogueSource = 'Câu thoại thứ nhất diễn tả sự việc rõ ràng. Câu thoại thứ hai ngắn gọn.';
+  const sourceText = Array.from({ length: 10 }, (_, idx) => `Câu thoại thứ ${idx + 1} diễn tả sự việc.`).join(' ');
+  const singleRes = makeSourceVietnameseChunk(75);
+  assert.equal(
+    validateRewrittenDialogueSegments(shortDialogueSource, [
+      { speaker: 'Narrator', text: '[Narrator]: Câu thoại thứ nhất diễn tả sự việc rõ ràng.' },
+      { speaker: 'Character1', text: 'Character 1 - Câu thoại thứ hai ngắn gọn.' },
+    ]).valid,
+    true,
+  );
+
+  // Persistent empty/truncation in dialogue rewrite triggers 1-time single fallback -> TTS succeeds
+  const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
+  let ttsCalls = 0;
+  let generateCalls = 0;
+  const result = await generateReaderTtsAudio(sourceText, settings, undefined, {
+    forceRewriteOnStart: true,
+    splitDepth: 1,
+    deps: {
+      coordinator,
+      getKeys: () => ['k1'],
+      readCache: async () => null,
+      writeCache: async () => true,
+      compressBlob: async (blob) => ({ blob, compressionAttempted: true }),
+      postApi: async (path, _body) => {
+        if (path === '/api/gemini/generate') {
+          generateCalls += 1;
+          // Call 1 is dialogue JSON (truncated -> guardrail_failed); Call 2 is single fallback rewrite
+          if (generateCalls === 1) {
+            return { ok: true, status: 200, data: { segments: [{ speaker: 'Narrator', text: 'Quá ngắn.' }] } };
+          }
+          return { ok: true, status: 200, data: { text: singleRes } };
+        }
+        ttsCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          data: { audioData: makeValidPcmWavBytes(160).toString('base64'), audioMimeType: 'audio/wav' },
+        };
+      },
+    },
+  });
+  assert.equal(generateCalls, 2);
+  assert.equal(ttsCalls, 1);
+  assert.equal(result.isCopyrightRewrite, true);
+});
+
+test('online mode enforces strict maxSplitDepth = 1 and never recurses to depth 2', async () => {
+  const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
+  const sentences = Array.from({ length: 16 }, (_, idx) => `Câu truyện dài số ${idx + 1} có nội dung liên tục.`);
+  const sourceText = sentences.join(' ');
+  const halves = splitTextIntoBalancedHalves(sourceText);
+  assert.ok(halves);
+  let rewriteCount = 0;
+  let splitTtsAttempts = 0;
+
+  await assert.rejects(
+    () =>
+      generateReaderTtsAudio(sourceText, singleSettings, undefined, {
+        enableCopyrightSplitFallback: true,
+        maxSplitDepth: 5, // Must still clamp to COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH = 1
+        deps: {
+          coordinator,
+          getKeys: () => ['k1', 'k2'],
+          readCache: async () => null,
+          writeCache: async () => true,
+          postApi: async (path, body) => {
+            if (path === '/api/gemini/generate') {
+              rewriteCount += 1;
+              const prompt = String(body.contents || '');
+              return {
+                ok: true,
+                status: 200,
+                data: { text: prompt.includes(sentences[0]) ? halves[0] : halves[1] },
+              };
+            }
+            const ttsText = ((body.content as Array<{ text?: string }>)?.[0]?.text) || '';
+            if (ttsText !== sourceText) {
+              splitTtsAttempts += 1;
+              if (splitTtsAttempts === 1) {
+                return {
+                  ok: true,
+                  status: 200,
+                  data: { audioData: makeValidPcmWavBytes(160).toString('base64'), audioMimeType: 'audio/wav' },
+                };
+              }
+            }
+            throw classifyTtsApiError(400, { error: 'RECITATION', copyrightRecitation: true });
+          },
+        },
+      }),
+    (err: unknown) => err instanceof CopyrightRetryFailedError,
+  );
+
+  // Depth 1 produces 2 halves -> 2 rewrites + 2 split TTS attempts, never depth 2
+  assert.equal(rewriteCount, 2);
+  assert.equal(splitTtsAttempts, 2);
+});
+
 
 

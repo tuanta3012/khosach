@@ -136,7 +136,7 @@ function openDatabase(): Promise<IDBDatabase> {
   }
 
   const startedAt = Date.now();
-  log.info('[ReaderProgress] database.open event=start');
+  log.debug('[ReaderProgress] database.open event=start');
   databasePromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
@@ -155,7 +155,7 @@ function openDatabase(): Promise<IDBDatabase> {
         database.close();
         databasePromise = null;
       };
-      log.info(`[ReaderProgress] database.open event=success durationMs=${Date.now() - startedAt}`);
+      log.debug(`[ReaderProgress] database.open event=success durationMs=${Date.now() - startedAt}`);
       resolve(database);
     };
     request.onerror = () => {
@@ -203,7 +203,7 @@ function notifyReaderRecentUpdated(): void {
 
 export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {
   const startedAt = Date.now();
-  log.info('[ReaderProgress] load event=start');
+  log.debug('[ReaderProgress] load event=start');
   const database = await openDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readonly');
@@ -211,10 +211,10 @@ export async function loadReaderProgress(fileKey: string): Promise<ReaderProgres
     request.onsuccess = () => {
       const value: unknown = request.result;
       if (value === undefined) {
-        log.info(`[ReaderProgress] load event=success found=false durationMs=${Date.now() - startedAt}`);
+        log.debug(`[ReaderProgress] load event=success found=false durationMs=${Date.now() - startedAt}`);
         resolve(null);
       } else if (isReaderProgress(value, fileKey)) {
-        log.info(`[ReaderProgress] load event=success found=true durationMs=${Date.now() - startedAt}`);
+        log.debug(`[ReaderProgress] load event=success found=true durationMs=${Date.now() - startedAt}`);
         resolve(value);
       } else {
         log.warn('[Reader] Bỏ qua vị trí đọc đã lưu không hợp lệ.');
@@ -308,9 +308,30 @@ export async function recordReaderOpened(
   });
 }
 
-export async function saveReaderProgress(progress: ReaderProgress): Promise<void> {
+export const READER_PROGRESS_SAVE_COALESCE_MS = 350;
+
+const lastSavedFingerprintByFileKey = new Map<string, string>();
+const pendingProgressSavesByFileKey = new Map<string, {
+  progress: ReaderProgress;
+  fingerprint: string;
+  resolvers: Array<() => void>;
+  rejectors: Array<(error: unknown) => void>;
+}>();
+const progressSaveTimersByFileKey = new Map<string, ReturnType<typeof setTimeout>>();
+
+function buildProgressFingerprint(progress: ReaderProgress): string {
+  return [
+    progress.format,
+    progress.locator,
+    String(Math.round(progress.progress * 10_000)),
+    progress.tts?.locator || '',
+    String(progress.tts?.offset ?? -1),
+  ].join('|');
+}
+
+async function persistReaderProgressImmediate(progress: ReaderProgress, fingerprint: string): Promise<void> {
   const startedAt = Date.now();
-  log.info('[ReaderProgress] save event=start');
+  log.debug('[ReaderProgress] save event=start');
   const database = await openDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
@@ -330,7 +351,8 @@ export async function saveReaderProgress(progress: ReaderProgress): Promise<void
       reject(request.error || new Error('Không thể lưu vị trí đọc.'));
     };
     transaction.oncomplete = () => {
-      log.info(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
+      lastSavedFingerprintByFileKey.set(progress.fileKey, fingerprint);
+      log.debug(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
       updateLibraryJsonProgress(progress.fileKey, {
         locator: progress.locator,
         progress: progress.progress,
@@ -350,6 +372,74 @@ export async function saveReaderProgress(progress: ReaderProgress): Promise<void
       log.error(`[ReaderProgress] save event=abort durationMs=${Date.now() - startedAt}`, error);
       reject(error);
     };
+  });
+}
+
+export async function flushPendingReaderProgressSave(fileKey?: string): Promise<void> {
+  const targets = fileKey
+    ? [fileKey]
+    : [...new Set([
+        ...pendingProgressSavesByFileKey.keys(),
+        ...progressSaveTimersByFileKey.keys(),
+      ])];
+  await Promise.all(targets.map(async (key) => {
+    const timer = progressSaveTimersByFileKey.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      progressSaveTimersByFileKey.delete(key);
+    }
+    const pending = pendingProgressSavesByFileKey.get(key);
+    if (!pending) return;
+    pendingProgressSavesByFileKey.delete(key);
+    try {
+      await persistReaderProgressImmediate(pending.progress, pending.fingerprint);
+      for (const resolve of pending.resolvers) resolve();
+    } catch (error) {
+      for (const reject of pending.rejectors) reject(error);
+    }
+  }));
+}
+
+export async function saveReaderProgress(
+  progress: ReaderProgress,
+  options?: { immediate?: boolean },
+): Promise<void> {
+  const fingerprint = buildProgressFingerprint(progress);
+  const hasPending = pendingProgressSavesByFileKey.has(progress.fileKey);
+  if (!options?.immediate && !hasPending && lastSavedFingerprintByFileKey.get(progress.fileKey) === fingerprint) {
+    return;
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const existing = pendingProgressSavesByFileKey.get(progress.fileKey);
+    if (existing) {
+      existing.progress = progress;
+      existing.fingerprint = fingerprint;
+      existing.resolvers.push(resolve);
+      existing.rejectors.push(reject);
+    } else {
+      pendingProgressSavesByFileKey.set(progress.fileKey, {
+        progress,
+        fingerprint,
+        resolvers: [resolve],
+        rejectors: [reject],
+      });
+    }
+
+    if (options?.immediate) {
+      void flushPendingReaderProgressSave(progress.fileKey);
+      return;
+    }
+
+    const prevTimer = progressSaveTimersByFileKey.get(progress.fileKey);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+    }
+    const timer = setTimeout(() => {
+      progressSaveTimersByFileKey.delete(progress.fileKey);
+      void flushPendingReaderProgressSave(progress.fileKey);
+    }, READER_PROGRESS_SAVE_COALESCE_MS);
+    progressSaveTimersByFileKey.set(progress.fileKey, timer);
   });
 }
 

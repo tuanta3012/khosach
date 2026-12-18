@@ -22,12 +22,12 @@ function buildLongVietnameseProse(sentenceCount: number): string {
   return sentences.join(' ');
 }
 
-test('chunkReaderText splits long prose into bounded 650-850 word chunks <= 4500 chars on clean sentence boundaries', () => {
-  // ~22 words/sentence * 160 sentences ≈ 3,520 words -> 5 chunks within [650..850]
+test('chunkReaderText splits long prose into bounded 420-640 word chunks <= 3300 chars on clean sentence boundaries', () => {
+  // ~22 words/sentence * 160 sentences ≈ 3,520 words -> 6 chunks within [420..640]
   const text = buildLongVietnameseProse(160);
   const chunks = chunkReaderText(text);
 
-  assert.equal(chunks.length, 5);
+  assert.equal(chunks.length, 6);
   for (const chunk of chunks) {
     const words = countWords(chunk.text);
     assert.ok(

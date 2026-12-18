@@ -22,10 +22,12 @@ import {
   estimateRemainingDownloadMs,
   extractChunkTextHintAtFraction,
   findNormalizedExcerptMatchOffset,
+  formatAudioBookChunkEntryId,
   formatAudioBookChunkFileName,
   formatEtaVietnamese,
   getAudioBookAvailability,
   inspectAudioBookPackage,
+  MAX_AUDIOBOOK_SPLIT_DEPTH,
   mapSpineOffsetToManifestChunk,
   mapViewportAnchorToManifestChunk,
   readOfflineAudioChunk,
@@ -788,15 +790,17 @@ test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> 
       storage,
       packager: new AudioPackager(null),
       maxConcurrency: 2,
-      synthesizeChunk: async (text, _settings, signal, options) => {
+      synthesizeChunk: async (_text, _settings, signal, options) => {
         callOptions.push({
           splitDepth: options?.splitDepth,
           subIndex: options?.subIndex,
           forceRewriteOnStart: options?.forceRewriteOnStart,
           skipWholeChunkRewriteOn400: options?.skipWholeChunkRewriteOn400,
         });
-        // Sibling non-blocked chunk stays alive & finishes even while chunk 0 splits and pauses at depth 2
-        if (!text.includes('Câu bản quyền')) {
+        const isTargetChunkZero =
+          options?.entryId === 'c0000' || Boolean(options?.entryId?.startsWith('c0000_'));
+        // Sibling non-blocked chunk stays alive & finishes even while chunk 0 splits once (maxSplitDepth = 1)
+        if (!isTargetChunkZero) {
           signal?.addEventListener('abort', () => {
             siblingSignalAborted = true;
           }, { once: true });
@@ -808,40 +812,47 @@ test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> 
         if ((options?.splitDepth ?? 0) === 0) {
           throw copyrightError;
         }
-        // Depth 1, subIndex 0 succeeds via forceRewriteOnStart; Depth 1, subIndex 1 hits 400 again -> splits to depth 2
+        // Depth 1, subIndex 0 succeeds via forceRewriteOnStart; Depth 1, subIndex 1 hits 400 -> paused_400 directly (NO depth 2)
         if (options?.splitDepth === 1 && options?.subIndex === 0) {
           return { blob: makeStereoWavBlob(200, 24_000), model: 'mock-tts', cached: false, isCopyrightRewrite: true };
         }
-        // Depth 1 subIndex 1 and Depth 2 always fail 400 -> must pause only failing sub-chunk cleanly
         throw copyrightError;
       },
     });
 
-    // Must NOT abort sibling worker or emit audiobook.queue.aborted
+    // Must enforce MAX_AUDIOBOOK_SPLIT_DEPTH = 1 and NOT abort sibling worker
+    assert.equal(MAX_AUDIOBOOK_SPLIT_DEPTH, 1);
     assert.equal(siblingSignalAborted, false);
     assert.equal(siblingCompleted, true);
     const logsText = getStoredLogsText();
     assert.equal(logsText.includes('audiobook.queue.aborted'), false);
     assert.match(logsText, /audiobook\.copyright\.split/);
 
-    // Split sub-chunks must be dispatched with forceRewriteOnStart=true (no raw TTS retry on halves)
+    // Split sub-chunks must be dispatched ONLY at depth 1 with forceRewriteOnStart=true (no depth 2 recursion, no raw TTS retry on halves)
     const splitCalls = callOptions.filter((c) => (c.splitDepth ?? 0) >= 1);
-    assert.ok(splitCalls.length >= 3);
-    assert.ok(splitCalls.every((c) => c.forceRewriteOnStart === true));
+    assert.equal(splitCalls.length, 2);
+    assert.ok(splitCalls.every((c) => c.splitDepth === 1 && c.forceRewriteOnStart === true));
     assert.ok(callOptions.filter((c) => (c.splitDepth ?? 0) === 0).every((c) => c.skipWholeChunkRewriteOn400 === true));
 
-    // Returned manifest preserves 'done' chunks and marks depth-2 failure as 'paused_400'
+    // Returned manifest preserves 'done' chunks, immutable entryId/parentEntryId, and marks depth-1 s1 as 'paused_400'
     assert.ok(resultManifest.chunks.some((c) => c.status === 'done'));
     const paused400 = resultManifest.chunks.filter((c) => c.status === 'paused_400');
-    assert.ok(paused400.length >= 1);
-    assert.ok(paused400.some((c) => (c.splitDepth ?? 0) === 2));
+    assert.equal(paused400.length, 1);
+    assert.equal(paused400[0].splitDepth, 1);
+    assert.equal(paused400[0].subIndex, 1);
+    assert.equal(paused400[0].entryId, 'c0000_d1_s1');
+    assert.equal(paused400[0].parentEntryId, 'c0000');
 
-    // Manifest and scripts.json stay strictly aligned 1:1
+    // Manifest and scripts.json stay strictly aligned 1:1 with sequential index 0..totalChunks-1
     const savedScripts = JSON.parse(
       (await storage.readTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE)) || '[]',
     ) as string[];
     assert.equal(resultManifest.chunks.length, savedScripts.length);
     assert.equal(resultManifest.totalChunks, savedScripts.length);
+    assert.deepEqual(
+      resultManifest.chunks.map((c) => c.index),
+      Array.from({ length: resultManifest.totalChunks }, (_, idx) => idx),
+    );
 
     // Final progress snapshot is 'paused_needs_retry' (NOT 'error')
     const lastSnapshot = snapshots[snapshots.length - 1];
@@ -1851,6 +1862,170 @@ test('mapViewportAnchorToManifestChunk snaps inter-chunk gaps cleanly and handle
   assert.equal(reverseMid.spineIndex, 2);
   assert.ok(reverseMid.charOffset >= 310 && reverseMid.charOffset <= 600);
 });
+
+test('runAudioBookDownload synchronizes entryId, live chunkIndex, bounded OGG queue (<=2) and skipCompression without duplicate compression', async () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>([['gemini_api_keys_v1', JSON.stringify(['key-1', 'key-2', 'key-3'])]]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    },
+  });
+  try {
+    const storage = new MemoryAudioBookStorage();
+    const chText = (label: string) => Array.from({ length: 60 }, (_, i) => `${label} câu số ${i + 1} mượt mà.`).join(' ');
+    const blueprint = buildBlueprintFromExtractedChapters({
+      bookId: 'book-live-sync-ogg',
+      bookTitle: 'Đồng bộ ID và nén OGG',
+      sourceFilePath: 'sync.epub',
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      chapters: [
+        { ...makeSampleChapters()[0], text: chText('Đoạn đầu bản quyền'), wordCount: 540 },
+        { ...makeSampleChapters()[1], text: chText('Đoạn hai an toàn'), wordCount: 540 },
+        { ...makeSampleChapters()[1], chapterIndex: 2, spineIndex: 3, href: 'ch3.xhtml', text: chText('Đoạn ba an toàn'), wordCount: 540 },
+      ],
+    });
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+    await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+    let activeCompressions = 0;
+    let maxConcurrentCompressions = 0;
+    const boundedMockCompressor: AudioCompressor = {
+      name: 'mock-bounded-opus',
+      async compress(input) {
+        activeCompressions += 1;
+        maxConcurrentCompressions = Math.max(maxConcurrentCompressions, activeCompressions);
+        await new Promise((r) => setTimeout(r, 15));
+        activeCompressions -= 1;
+        const oggHeader = new Uint8Array(24);
+        oggHeader.set([0x4f, 0x67, 0x67, 0x53], 0);
+        return {
+          blob: new Blob([oggHeader], { type: 'audio/ogg' }),
+          base64: uint8ArrayToBase64(oggHeader),
+          mimeType: 'audio/ogg',
+          extension: 'ogg',
+          durationMs: input.durationMs,
+          sizeBytes: oggHeader.byteLength,
+          audioFormat: {
+            container: 'ogg',
+            mimeType: 'audio/ogg',
+            codec: 'opus',
+            channels: 1,
+            sampleRate: input.sampleRate,
+            bitrateKbps: input.targetBitrateKbps,
+          },
+        };
+      },
+    };
+
+    const packager = new AudioPackager(boundedMockCompressor);
+    const skipCompressionFlags: Array<boolean | undefined> = [];
+    const liveIndicesObservedAfterSplit: Array<{ entryId?: string; before: number; after?: number; total?: number }> = [];
+
+    const completed = await runAudioBookDownload({
+      folderUri: 'tree://root',
+      bookId: blueprint.manifest.bookId,
+      bookTitle: blueprint.manifest.bookTitle,
+      sourceFilePath: blueprint.manifest.sourceFilePath,
+      bookDir: blueprint.manifest.bookDir,
+      voiceConfig: DEFAULT_VOICE_CONFIG,
+      existingManifest: blueprint.manifest,
+      signal: new AbortController().signal,
+      onProgress: () => undefined,
+      storage,
+      packager,
+      maxConcurrency: 3,
+      synthesizeChunk: async (_text, _settings, _signal, options) => {
+        skipCompressionFlags.push(options?.skipCompression);
+        if (options?.entryId === 'c0000' && (options?.splitDepth ?? 0) === 0) {
+          await new Promise((r) => setTimeout(r, 10));
+          throw Object.assign(new Error('RECITATION'), { status: 400 });
+        }
+        // Sibling worker waits long enough for chunk 0 split to shift chunk indices +1
+        if (options?.entryId === 'c0001') {
+          const beforeIdx = options?.chunkIndex ?? -1;
+          await new Promise((r) => setTimeout(r, 40));
+          liveIndicesObservedAfterSplit.push({
+            entryId: options?.entryId,
+            before: beforeIdx,
+            after: options?.getChunkIndex?.(),
+            total: options?.getTotalChunks?.(),
+          });
+        }
+        return {
+          blob: makeStereoWavBlob(1200, 24_000),
+          model: 'mock-tts',
+          cached: false,
+        };
+      },
+    });
+
+    // 1. skipCompression was always true -> no double compression inside synthesize
+    assert.ok(skipCompressionFlags.length > 0 && skipCompressionFlags.every((flag) => flag === true));
+    // 2. Bounded compression queue never exceeded 2 concurrent jobs despite maxConcurrency=3
+    assert.ok(maxConcurrentCompressions >= 1 && maxConcurrentCompressions <= 2);
+    // 3. Live chunkIndex & totalChunks updated immediately when chunk 0 split shifted chunk 1 -> 2
+    assert.equal(liveIndicesObservedAfterSplit.length, 1);
+    assert.equal(liveIndicesObservedAfterSplit[0].entryId, 'c0001');
+    assert.equal(liveIndicesObservedAfterSplit[0].before, 1);
+    assert.equal(liveIndicesObservedAfterSplit[0].after, 2);
+    assert.equal(liveIndicesObservedAfterSplit[0].total, completed.totalChunks);
+    assert.equal(completed.chunks[0].entryId, 'c0000_d1_s0');
+    assert.equal(completed.chunks[1].entryId, 'c0000_d1_s1');
+    assert.equal(completed.chunks[2].entryId, 'c0001');
+    assert.equal(formatAudioBookChunkEntryId(1, 0, 0), 'c0001');
+  } finally {
+    clearStoredLogs();
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+});
+
+test('mapViewportAnchorToManifestChunk and mapAudioBookChunkFractionToSource stay proportional on short chunk 0 vs longer chunk 1', () => {
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-short-first',
+    bookTitle: 'Chunk đầu ngắn',
+    sourceFilePath: 'short0.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 1,
+        href: 'ch1.xhtml',
+        locator: 'ch1.xhtml',
+        title: 'Mở đầu',
+        // ~400 words short chunk followed by ~1,000 words chunk
+        text: 'Đây là đoạn mở đầu ngắn gọn đọc nhanh trong phần giới thiệu. '.repeat(35) +
+          'Còn đây là nội dung chính dài hơn nhiều nằm ở phần tiếp theo của chương một. '.repeat(65),
+        wordCount: 1500,
+      },
+    ],
+  });
+  const ch0 = blueprint.manifest.chunks[0];
+  const mapped0 = mapViewportAnchorToManifestChunk(
+    blueprint.manifest,
+    { spineIndex: 1, charOffset: Math.floor((ch0.charStart + ch0.charEnd) / 2), textLength: ch0.chapterTextLength },
+    blueprint.scripts,
+  );
+  assert.ok(mapped0);
+  assert.equal(mapped0.chunk.index, 0);
+  assert.ok(mapped0.intraChunkFraction > 0.35 && mapped0.intraChunkFraction < 0.65);
+
+  const reverse = mapAudioBookChunkFractionToSource(
+    ch0,
+    0.5,
+    blueprint.scripts[0].length,
+  );
+  assert.equal(reverse.spineIndex, 1);
+  assert.ok(reverse.charOffset > ch0.charStart && reverse.charOffset < ch0.charEnd);
+});
+
 
 
 

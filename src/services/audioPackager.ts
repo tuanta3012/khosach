@@ -466,31 +466,52 @@ export function normalizeWavBytesToCompactMono(
   return { isPcmWav: true, isWavContainer: true, channels: 1, ...normalized };
 }
 
+const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 2;
+
 class AndroidAudioCompressor implements AudioCompressor {
   readonly name = 'android-mediacodec-audio';
-  readonly maxConcurrent = 1;
-  private compressionQueue: Promise<void> = Promise.resolve();
+  readonly maxConcurrent: number;
+  private activeCount = 0;
+  private readonly waiters: Array<() => void> = [];
 
-  private async runSerialized<T>(
+  constructor(maxConcurrent = DEFAULT_ANDROID_COMPRESSION_CONCURRENCY) {
+    this.maxConcurrent = Math.max(1, Math.min(2, Math.floor(maxConcurrent)));
+  }
+
+  private async runBounded<T>(
     signal: AbortSignal | undefined,
-    task: () => Promise<T>,
+    task: (queueWaitMs: number) => Promise<T>,
   ): Promise<T> {
     if (signal?.aborted) {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
-    const previous = this.compressionQueue;
-    let releaseCurrent!: () => void;
-    this.compressionQueue = new Promise<void>((resolve) => {
-      releaseCurrent = resolve;
-    });
+    const waitStartedAt = Date.now();
+    if (this.activeCount >= this.maxConcurrent) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(grantSlot);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new DOMException('Đã hủy nén âm thanh.', 'AbortError'));
+        };
+        const grantSlot = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.waiters.push(grantSlot);
+      });
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
+    }
+    this.activeCount += 1;
+    const queueWaitMs = Date.now() - waitStartedAt;
     try {
-      await awaitWithAbortSignal(previous, signal);
-      if (signal?.aborted) {
-        throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
-      }
-      return await task();
+      return await task(queueWaitMs);
     } finally {
-      releaseCurrent();
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      const nextWaiter = this.waiters.shift();
+      nextWaiter?.();
     }
   }
 
@@ -565,7 +586,7 @@ class AndroidAudioCompressor implements AudioCompressor {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
 
-    return this.runSerialized(input.signal, async () => {
+    return this.runBounded(input.signal, async (queueWaitMs) => {
       const compressionStartedAt = Date.now();
       const wavBase64 = uint8ArrayToBase64(input.wavBytes);
       const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
@@ -599,7 +620,7 @@ class AndroidAudioCompressor implements AudioCompressor {
           );
           const opusElapsedMs = Date.now() - compressionStartedAt;
           if (opusElapsedMs > 10_000) {
-            log.warn(`[AudioPackager] Nén Opus OGG chậm (${opusElapsedMs}ms, ${input.wavBytes.byteLength} bytes).`);
+            log.warn(`[AudioPackager] Nén Opus OGG chậm (${opusElapsedMs}ms, queueWaitMs=${queueWaitMs}, ${input.wavBytes.byteLength} bytes).`);
           }
           return packagedOpus;
         } catch (opusError) {
@@ -648,7 +669,7 @@ class AndroidAudioCompressor implements AudioCompressor {
         );
         const aacElapsedMs = Date.now() - aacStartedAt;
         if (aacElapsedMs > 10_000) {
-          log.warn(`[AudioPackager] Nén AAC M4A chậm (${aacElapsedMs}ms, ${input.wavBytes.byteLength} bytes).`);
+          log.warn(`[AudioPackager] Nén AAC M4A chậm (${aacElapsedMs}ms, queueWaitMs=${queueWaitMs}, ${input.wavBytes.byteLength} bytes).`);
         }
         return packagedAac;
       } finally {
@@ -694,9 +715,15 @@ export class AudioPackager {
       this.compressor.name === 'android-mediacodec-audio' ||
       this.compressor.name === 'android-mediacodec-aac';
     if (isDefaultOrNoCompressor) {
-      const cachedPackaged = packagedBlobCache.get(sourceBlob)?.get(cacheKey);
+      const cachedMap = packagedBlobCache.get(sourceBlob);
+      const cachedPackaged = cachedMap?.get(cacheKey);
       if (cachedPackaged) {
         return cachedPackaged;
+      }
+      // If blob was already packaged into matching OGG/Opus or M4A/AAC container, return without re-compressing
+      if (sourceBlob.type.toLowerCase().includes('ogg') && targetCodec === 'opus' && cachedMap?.size) {
+        const existingOgg = Array.from(cachedMap.values()).find((item) => item.extension === 'ogg');
+        if (existingOgg) return existingOgg;
       }
     }
     const isAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';

@@ -43,12 +43,12 @@ export interface ChapterChunkSourceSpan {
   chapterTextLength: number;
 }
 
-export const READER_CHUNK_MIN_LENGTH = 2600;
-export const READER_CHUNK_TARGET_LENGTH = 3600;
-export const READER_CHUNK_MAX_LENGTH = 4500;
-export const READER_CHUNK_MIN_WORDS = 560;
-export const READER_CHUNK_TARGET_WORDS = 720;
-export const READER_CHUNK_MAX_WORDS = 850;
+export const READER_CHUNK_MIN_LENGTH = 2000;
+export const READER_CHUNK_TARGET_LENGTH = 2600;
+export const READER_CHUNK_MAX_LENGTH = 3300;
+export const READER_CHUNK_MIN_WORDS = 420;
+export const READER_CHUNK_TARGET_WORDS = 540;
+export const READER_CHUNK_MAX_WORDS = 640;
 
 function countWordsFrom(text: string, start: number): number {
   const words = /\S+/g;
@@ -298,11 +298,11 @@ function chunkChapterTextBalanced(
           chunkMaxWords,
           Math.max(
             chunkMinWords,
-            Math.min(targetWords, Math.ceil(remainingWords / chunksLeft)),
+            Math.ceil(remainingWords / chunksLeft),
           ),
         );
         const targetCharacters = Math.min(
-          targetLength,
+          maxLength,
           Math.max(minLength, Math.ceil(remainingCharacters / chunksLeft)),
         );
         let bestBalancedEnd = -1;

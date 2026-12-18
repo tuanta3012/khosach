@@ -415,6 +415,7 @@ export class TtsApiCoordinator {
   private keyProvider?: () => string[];
   private store: TtsQuotaStore | null = null;
   private readonly modelTransientOverloadUntil = new Map<string, number>();
+  private readonly pendingDispatchesByModel = new Map<string, number>();
   private readonly laneWaiters: Array<{
     model: string;
     priority: GeminiRequestPriority;
@@ -936,6 +937,7 @@ export class TtsApiCoordinator {
     excludedKeys: ReadonlySet<string> = new Set(),
     priority: GeminiRequestPriority = 'normal',
     requestId?: string,
+    onAcquired?: () => void,
   ): Promise<ApiKeySlot | null> {
     const resolveKeys = () => [
       ...new Set((typeof keys === 'function' ? keys() : keys || this.keyProvider?.() || []).filter(Boolean)),
@@ -1005,6 +1007,7 @@ export class TtsApiCoordinator {
         const reservedTokens = Math.min(Math.max(1, estimatedTokens), limits.tpmLimit);
         this.reserveRpmTpm(selected.key, model, estimatedTokens, now);
         selected.state.inFlight += 1;
+        onAcquired?.();
         store.lastDispatchAt = store.lastDispatchAt || {};
         store.dispatchJitterMs = store.dispatchJitterMs || {};
         store.lastDispatchAt[model] = now;
@@ -1376,6 +1379,16 @@ export class TtsApiCoordinator {
         continue;
       }
       const initialAvailability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens);
+      const adjustPendingDispatch = (delta: number) => {
+        const next = Math.max(0, (this.pendingDispatchesByModel.get(model) || 0) + delta);
+        if (next === 0) this.pendingDispatchesByModel.delete(model);
+        else this.pendingDispatchesByModel.set(model, next);
+      };
+      const pendingBeforeStart = this.pendingDispatchesByModel.get(model) || 0;
+      const startAvailableKeysCount = Math.max(0, initialAvailability.availableKeysCount - pendingBeforeStart);
+      const startActiveConcurrency = this.getActiveRequestCount(model) + pendingBeforeStart;
+      let hasPendingDispatch = true;
+      adjustPendingDispatch(1);
 
       const treatAsFallback = modelIndex > 0 || Boolean(params.isFallbackModel) || (model === FALLBACK_TTS_MODEL && models.length === 1);
       if (treatAsFallback) {
@@ -1385,19 +1398,20 @@ export class TtsApiCoordinator {
           previousModel: modelIndex > 0 ? models[modelIndex - 1] : PRIMARY_TTS_MODEL,
           reason: fallbackReason,
           totalKeys: uniqueKeys.length,
-          availableKeysCount: initialAvailability.availableKeysCount,
-          activeConcurrency: this.getActiveRequestCount(model),
+          availableKeysCount: startAvailableKeysCount,
+          activeConcurrency: startActiveConcurrency,
         });
       } else {
         this.onEvent?.('model.primary.start', {
           requestId,
           model,
           totalKeys: uniqueKeys.length,
-          availableKeysCount: initialAvailability.availableKeysCount,
-          activeConcurrency: this.getActiveRequestCount(model),
+          availableKeysCount: startAvailableKeysCount,
+          activeConcurrency: startActiveConcurrency,
         });
       }
 
+      try {
       while (true) {
         if (signal?.aborted) {
           throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
@@ -1416,6 +1430,10 @@ export class TtsApiCoordinator {
         );
 
         if (eligibleKeys.length === 0) {
+          if (hasPendingDispatch) {
+            adjustPendingDispatch(-1);
+            hasPendingDispatch = false;
+          }
           this.updateModelRpdBlock(model, uniqueKeys, now, requestId);
           const allRpdBlocked = uniqueKeys.length > 0 &&
             uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, now));
@@ -1441,16 +1459,34 @@ export class TtsApiCoordinator {
           break;
         }
 
+        if (!hasPendingDispatch) {
+          adjustPendingDispatch(1);
+          hasPendingDispatch = true;
+        }
         const availability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens, now);
-        const slot = await this.acquireKeySlot(
-          model,
-          effectiveTokens,
-          signal,
-          resolveKeys,
-          new Set([...excludedKeys, ...permanentlyExcluded, ...roundFailed]),
-          priority,
-          requestId,
-        );
+        let slot: ApiKeySlot | null;
+        try {
+          slot = await this.acquireKeySlot(
+            model,
+            effectiveTokens,
+            signal,
+            resolveKeys,
+            new Set([...excludedKeys, ...permanentlyExcluded, ...roundFailed]),
+            priority,
+            requestId,
+            () => {
+              if (hasPendingDispatch) {
+                adjustPendingDispatch(-1);
+                hasPendingDispatch = false;
+              }
+            },
+          );
+        } finally {
+          if (hasPendingDispatch) {
+            adjustPendingDispatch(-1);
+            hasPendingDispatch = false;
+          }
+        }
         if (!slot) {
           const checkNow = this.now();
           const nonExcludedKeys = uniqueKeys.filter((key) => !excludedKeys.has(key));
@@ -1567,6 +1603,12 @@ export class TtsApiCoordinator {
         }
 
         if (shouldTryFallback) break;
+      }
+      } finally {
+        if (hasPendingDispatch) {
+          adjustPendingDispatch(-1);
+          hasPendingDispatch = false;
+        }
       }
 
       if (!shouldTryFallback) break;

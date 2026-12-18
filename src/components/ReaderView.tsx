@@ -50,6 +50,7 @@ import {
   blobToBase64,
   chunkReaderText,
   computeChunkTextHash,
+  computeTtsStylePromptHash,
   createRequestId,
   formatAudioBookChunkCacheKey,
   generateReaderTtsAudio,
@@ -60,6 +61,7 @@ import {
 } from '../services/readerTtsService';
 import { chunkReaderTextForOnline, type ReaderTextChunk } from '../services/readerTextChunker';
 import {
+  FALLBACK_TTS_MODEL,
   isAbortLikeError,
   formatTtsModelName,
   PRIMARY_TTS_MODEL,
@@ -77,6 +79,7 @@ import {
   mapAudioBookChunkFractionToSource,
   mapViewportAnchorToManifestChunk,
   readOfflineAudioChunk,
+  resolveAudioBookChunkUnitId,
   runAudioBookDownload,
   toAudioBookVoiceConfig,
   type AudioBookAvailabilityStatus,
@@ -235,6 +238,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const programmaticNavUntilRef = useRef(0);
   const uiTransitionSuppressSyncUntilRef = useRef(0);
   const controlsTransitionUntilRef = useRef(0);
+  const lastUiLayoutTransitionAtRef = useRef(0);
   const contentGestureStartRef = useRef<{ x: number; y: number } | null>(null);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
@@ -385,8 +389,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       userSyncTimerRef.current = null;
     }
     const now = Date.now();
-    uiTransitionSuppressSyncUntilRef.current = now + 1600;
-    controlsTransitionUntilRef.current = now + 650;
+    uiTransitionSuppressSyncUntilRef.current = now + 2200;
+    controlsTransitionUntilRef.current = now + 900;
+    lastUiLayoutTransitionAtRef.current = now;
     setControlsVisible(next);
   };
 
@@ -1006,7 +1011,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             progress: latestLocationRef.current.progress,
             updatedAt: Date.now(),
             ...(ttsPositionRef.current ? { tts: ttsPositionRef.current } : {}),
-          }).catch(reportSaveError);
+          }, { immediate: true }).catch(reportSaveError);
         }
       }
       destroyReaderEngineSafely(engine, 'đóng màn hình');
@@ -1049,10 +1054,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
+        const now = Date.now();
         uiTransitionSuppressSyncUntilRef.current = Math.max(
           uiTransitionSuppressSyncUntilRef.current,
-          Date.now() + 1500,
+          now + 2000,
         );
+        lastUiLayoutTransitionAtRef.current = now;
         engineRef.current?.resize?.();
       });
     });
@@ -2299,7 +2306,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (controller.signal.aborted) return;
 
         if (!audioBlob) {
-          // Tier 2: Check IndexedDB cache via exact primaryCacheKey or scoped key
+          // Tier 2: Check IndexedDB cache via exact primaryCacheKey or v3 scoped key
           if (chunk.primaryCacheKey) {
             const cachedPrimaryBlob = await readReaderTtsCachedAudio(
               chunk.primaryCacheKey,
@@ -2308,38 +2315,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               controller.signal,
               manifest.bookId,
             ).catch(() => null);
-            if (cachedPrimaryBlob) {
+            if (cachedPrimaryBlob && cachedPrimaryBlob.size > 0) {
               audioBlob = cachedPrimaryBlob;
               isOfflineSource = true;
             }
           }
           if (!audioBlob) {
             const chunkScript = offlineScriptsRef.current?.[chunk.index] || '';
-            const scopedAliasKey = formatAudioBookChunkCacheKey({
-              bookId: manifest.bookId,
-              chunkIndex: chunk.index,
-              parentChunkIndex: chunk.parentChunkIndex ?? chunk.index,
-              splitDepth: chunk.splitDepth ?? 0,
-              subIndex: chunk.subIndex ?? 0,
-              rewriteVersion: chunk.rewriteVersion ?? 0,
-              textHash: chunk.textHash || (chunkScript ? computeChunkTextHash(chunkScript) : undefined),
-              mode: manifest.voiceConfig.mode,
-              singleVoice: manifest.voiceConfig.singleVoice,
-              narratorVoice: manifest.voiceConfig.narratorVoice,
-              character1Voice: manifest.voiceConfig.character1Voice || manifest.voiceConfig.characterVoice,
-              character2Voice: manifest.voiceConfig.character2Voice,
-              cachePurpose: 'online',
-            });
-            const cachedAliasBlob = await readReaderTtsCachedAudio(
-              scopedAliasKey,
-              createRequestId(),
-              chunk.modelUsed || PRIMARY_TTS_MODEL,
-              controller.signal,
-              manifest.bookId,
-            ).catch(() => null);
-            if (cachedAliasBlob) {
-              audioBlob = cachedAliasBlob;
-              isOfflineSource = true;
+            const resolvedStyleHash = (await computeTtsStylePromptHash(manifest.voiceConfig)).slice(0, 12);
+            const candidateModels = chunk.modelUsed
+              ? [chunk.modelUsed]
+              : (chunk.splitDepth ?? 0) > 0
+                ? [FALLBACK_TTS_MODEL]
+                : [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL];
+            for (const candidateModel of candidateModels) {
+              const scopedAliasKey = formatAudioBookChunkCacheKey({
+                bookId: manifest.bookId,
+                unitId: resolveAudioBookChunkUnitId(chunk),
+                chunkIndex: chunk.index,
+                parentChunkIndex: chunk.parentChunkIndex ?? chunk.index,
+                splitDepth: chunk.splitDepth ?? 0,
+                subIndex: chunk.subIndex ?? 0,
+                rewriteVersion: chunk.rewriteVersion ?? 0,
+                textHash: chunk.textHash || (chunkScript ? computeChunkTextHash(chunkScript) : undefined),
+                mode: manifest.voiceConfig.mode,
+                singleVoice: manifest.voiceConfig.singleVoice,
+                narratorVoice: manifest.voiceConfig.narratorVoice,
+                character1Voice: manifest.voiceConfig.character1Voice || manifest.voiceConfig.characterVoice,
+                character2Voice: manifest.voiceConfig.character2Voice,
+                presetId: manifest.voiceConfig.presetId,
+                styleHash: resolvedStyleHash,
+                model: candidateModel,
+                cachePurpose: 'online',
+              });
+              const cachedAliasBlob = await readReaderTtsCachedAudio(
+                scopedAliasKey,
+                createRequestId(),
+                candidateModel,
+                controller.signal,
+                manifest.bookId,
+              ).catch(() => null);
+              if (cachedAliasBlob && cachedAliasBlob.size > 0) {
+                audioBlob = cachedAliasBlob;
+                isOfflineSource = true;
+                break;
+              }
             }
           }
         }
@@ -2856,6 +2876,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const wasPlaying = statusNow === 'playing' || statusNow === 'loading';
     const isPaused = statusNow === 'paused';
     const manifest = offlineManifestRef.current;
+    const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
     if (format === 'epub' && manifest && manifest.chunks.length > 0) {
       const [anchor, scripts] = await Promise.all([
@@ -2878,22 +2899,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ? playbackProgressRef.current.currentTime
           : pendingStartTimeSecRef.current;
 
-      if (
-        wasPlaying &&
-        mapped.chunk.index === currentIdx &&
-        (
-          (chunkDurSec > 0 && Math.abs(targetStartSec - activePlaySec) < 2.8) ||
-          (lastSyncedOffsetRef.current >= 0 && Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 220)
-        )
-      ) {
+      if (recentUiLayoutTransition && !manualActionInFlightRef.current && (wasPlaying || isPaused)) {
         return;
       }
 
       if (
         wasPlaying &&
         mapped.chunk.index === currentIdx &&
+        (
+          (chunkDurSec > 0 && Math.abs(targetStartSec - activePlaySec) < 3.5) ||
+          (lastSyncedOffsetRef.current >= 0 && Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 320)
+        )
+      ) {
+        return;
+      }
+
+      const hasLivePlayback =
+        isNativeBackgroundAudio ? nativePlaybackIdRef.current !== null : speechAudioRef.current !== null;
+
+      if (
+        wasPlaying &&
+        mapped.chunk.index === currentIdx &&
         chunkDurSec > 0 &&
-        (isNativeBackgroundAudio ? nativePlaybackIdRef.current !== null : speechAudioRef.current !== null)
+        hasLivePlayback
       ) {
         lastSyncedOffsetRef.current = anchor.charOffset;
         ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
@@ -2905,8 +2933,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         !wasPlaying &&
         mapped.chunk.index === currentIdx &&
         lastSyncedOffsetRef.current >= 0 &&
-        Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 180
+        Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 280
       ) {
+        return;
+      }
+
+      if (
+        isPaused &&
+        mapped.chunk.index === currentIdx &&
+        !pausedAudioStaleRef.current &&
+        hasLivePlayback
+      ) {
+        pendingStartTimeSecRef.current = targetStartSec;
+        pendingStartFractionRef.current = mapped.intraChunkFraction;
+        ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
+        lastSyncedOffsetRef.current = anchor.charOffset;
+        if (chunkDurSec > 0) {
+          await seekActiveAudioInPlace(targetStartSec);
+        }
         return;
       }
 
@@ -2962,6 +3006,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     if (!wasPlaying && !isPaused) return;
+    if (recentUiLayoutTransition && !manualActionInFlightRef.current) return;
 
     const anchor = format === 'epub'
       ? await engine.getCurrentAnchorPosition?.().catch(() => null)
@@ -2988,7 +3033,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             locator: currentUnit.locator,
           }
         : null,
-      toleranceChars: 220,
+      toleranceChars: 420,
     });
 
     if (syncOutcome.action === 'keep') {
