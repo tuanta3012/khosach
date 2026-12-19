@@ -32,6 +32,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -253,6 +254,36 @@ public class EbookFolderPickerPlugin extends Plugin {
         return directory;
     }
 
+    private static String normalizeSegmentKey(String raw) {
+        if (raw == null) return "";
+        return Normalizer.normalize(raw.trim(), Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+    }
+
+    private DocumentFile findChildDirectoryFlexible(DocumentFile parent, String name, boolean create) {
+        if (parent == null || !parent.isDirectory()) {
+            throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+        }
+        DocumentFile directory = parent.findFile(name);
+        if (directory != null && directory.isDirectory()) return directory;
+        if (directory != null) throw new IllegalStateException("'" + name + "' tồn tại nhưng không phải là thư mục.");
+        String targetKey = normalizeSegmentKey(name);
+        if (!targetKey.isEmpty()) {
+            DocumentFile[] children = parent.listFiles();
+            if (children != null) {
+                for (DocumentFile child : children) {
+                    if (child == null || !child.isDirectory() || child.getName() == null) continue;
+                    if (targetKey.equals(normalizeSegmentKey(child.getName()))) {
+                        return child;
+                    }
+                }
+            }
+        }
+        if (!create) return null;
+        directory = parent.createDirectory(name);
+        if (directory == null) throw new IllegalStateException("Không thể tạo thư mục '" + name + "'.");
+        return directory;
+    }
+
     private static String validateAudioBookSegment(String raw, String label) {
         if (raw == null) {
             throw new IllegalArgumentException("Thiếu " + label + ".");
@@ -363,8 +394,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                 String fileName = validateAudioBookSegment(rawFileName, "tên tệp AudioBook");
                 synchronized (getFolderMutationLock(uriValue)) {
                     DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", false);
-                    DocumentFile bookFolder = audioRoot == null ? null : getOrCreateDirectory(audioRoot, bookDir, false);
+                    DocumentFile audioRoot = findChildDirectoryFlexible(root, "AudioBook", false);
+                    DocumentFile bookFolder = audioRoot == null ? null : findChildDirectoryFlexible(audioRoot, bookDir, false);
                     DocumentFile target = bookFolder == null ? null : bookFolder.findFile(fileName);
                     JSObject response = new JSObject();
                     if (target == null || !target.isFile()) {
@@ -401,7 +432,8 @@ public class EbookFolderPickerPlugin extends Plugin {
     public void scanAudioBookPackages(PluginCall call) {
         String uriValue = call.getString("uri");
         JSArray bookDirs = call.getArray("bookDirs");
-        if (uriValue == null || uriValue.isEmpty() || bookDirs == null) {
+        boolean scanAll = Boolean.TRUE.equals(call.getBoolean("scanAll", false));
+        if (uriValue == null || uriValue.isEmpty() || (!scanAll && bookDirs == null)) {
             call.reject("Thiếu thư mục gốc hoặc danh sách gói AudioBook.");
             return;
         }
@@ -413,53 +445,55 @@ public class EbookFolderPickerPlugin extends Plugin {
                     if (root == null || !root.isDirectory()) {
                         throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
                     }
-                    DocumentFile audioRoot = root.findFile("AudioBook");
-                    if (audioRoot != null && !audioRoot.isDirectory()) {
-                        throw new IllegalStateException("AudioBook tồn tại nhưng không phải là thư mục.");
+                    DocumentFile audioRoot = findChildDirectoryFlexible(root, "AudioBook", false);
+
+                    Map<String, DocumentFile> dirByExactName = new HashMap<>();
+                    Map<String, DocumentFile> dirByNormalizedKey = new HashMap<>();
+                    List<DocumentFile> allBookFolders = new ArrayList<>();
+                    if (audioRoot != null && audioRoot.isDirectory()) {
+                        DocumentFile[] entries = audioRoot.listFiles();
+                        if (entries != null) {
+                            for (DocumentFile entry : entries) {
+                                if (entry == null || !entry.isDirectory() || entry.getName() == null) continue;
+                                String entryName = entry.getName();
+                                dirByExactName.put(entryName, entry);
+                                String normKey = normalizeSegmentKey(entryName);
+                                if (!dirByNormalizedKey.containsKey(normKey)) {
+                                    dirByNormalizedKey.put(normKey, entry);
+                                }
+                                allBookFolders.add(entry);
+                            }
+                        }
                     }
 
                     List<JSObject> packages = new ArrayList<>();
-                    for (int index = 0; index < bookDirs.length(); index++) {
-                        String bookDir = validateAudioBookSegment(
-                            bookDirs.optString(index, ""),
-                            "tên thư mục AudioBook"
-                        );
-                        DocumentFile bookFolder = audioRoot == null ? null : audioRoot.findFile(bookDir);
-                        if (bookFolder != null && !bookFolder.isDirectory()) {
-                            throw new IllegalStateException("Gói AudioBook '" + bookDir + "' không phải là thư mục.");
-                        }
-
-                        List<JSObject> files = new ArrayList<>();
-                        String manifestContent = null;
-                        if (bookFolder != null) {
-                            for (DocumentFile file : bookFolder.listFiles()) {
-                                if (!file.isFile() || file.getName() == null) continue;
-                                JSObject fileEntry = new JSObject();
-                                fileEntry.put("fileName", file.getName());
-                                fileEntry.put("sizeBytes", Math.max(0, file.length()));
-                                files.add(fileEntry);
-                                if ("manifest.json".equals(file.getName())) {
-                                    if (file.length() > 10_000_000) {
-                                        throw new IllegalStateException("Manifest AudioBook vượt quá dung lượng cho phép.");
-                                    }
-                                    try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
-                                        if (input == null) {
-                                            throw new IllegalStateException("Không thể đọc manifest AudioBook.");
-                                        }
-                                        manifestContent = new String(
-                                            readAllBytes(input),
-                                            StandardCharsets.UTF_8
-                                        );
-                                    }
-                                }
+                    if (scanAll) {
+                        for (DocumentFile bookFolder : allBookFolders) {
+                            String realDirName = bookFolder.getName();
+                            if (realDirName == null || realDirName.trim().isEmpty()) continue;
+                            JSObject packageEntry = readAudioBookPackageEntry(bookFolder, realDirName);
+                            if (packageEntry.has("manifestContent")) {
+                                packages.add(packageEntry);
                             }
                         }
-
-                        JSObject packageEntry = new JSObject();
-                        packageEntry.put("bookDir", bookDir);
-                        packageEntry.put("files", JSArray.from(files.toArray(new JSObject[0])));
-                        if (manifestContent != null) packageEntry.put("manifestContent", manifestContent);
-                        packages.add(packageEntry);
+                    } else if (bookDirs != null) {
+                        for (int index = 0; index < bookDirs.length(); index++) {
+                            String requestedDir = validateAudioBookSegment(
+                                bookDirs.optString(index, ""),
+                                "tên thư mục AudioBook"
+                            );
+                            DocumentFile bookFolder = dirByExactName.get(requestedDir);
+                            if (bookFolder == null) {
+                                bookFolder = dirByNormalizedKey.get(normalizeSegmentKey(requestedDir));
+                            }
+                            if (bookFolder != null && !bookFolder.isDirectory()) {
+                                throw new IllegalStateException("Gói AudioBook '" + requestedDir + "' không phải là thư mục.");
+                            }
+                            String resolvedDirName = bookFolder != null && bookFolder.getName() != null
+                                ? bookFolder.getName()
+                                : requestedDir;
+                            packages.add(readAudioBookPackageEntry(bookFolder, resolvedDirName));
+                        }
                     }
 
                     JSObject response = new JSObject();
@@ -470,6 +504,43 @@ public class EbookFolderPickerPlugin extends Plugin {
                 call.reject("Không thể quét thư mục AudioBook.", error);
             }
         });
+    }
+
+    private JSObject readAudioBookPackageEntry(DocumentFile bookFolder, String bookDirName) throws Exception {
+        List<JSObject> files = new ArrayList<>();
+        String manifestContent = null;
+        if (bookFolder != null && bookFolder.isDirectory()) {
+            DocumentFile[] children = bookFolder.listFiles();
+            if (children != null) {
+                for (DocumentFile file : children) {
+                    if (file == null || !file.isFile() || file.getName() == null) continue;
+                    String fileName = file.getName();
+                    JSObject fileEntry = new JSObject();
+                    fileEntry.put("fileName", fileName);
+                    fileEntry.put("sizeBytes", Math.max(0, file.length()));
+                    files.add(fileEntry);
+                    if ("manifest.json".equals(fileName)) {
+                        if (file.length() > 10_000_000) {
+                            throw new IllegalStateException("Manifest AudioBook vượt quá dung lượng cho phép.");
+                        }
+                        try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
+                            if (input == null) {
+                                throw new IllegalStateException("Không thể đọc manifest AudioBook.");
+                            }
+                            manifestContent = new String(
+                                readAllBytes(input),
+                                StandardCharsets.UTF_8
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        JSObject packageEntry = new JSObject();
+        packageEntry.put("bookDir", bookDirName);
+        packageEntry.put("files", JSArray.from(files.toArray(new JSObject[0])));
+        if (manifestContent != null) packageEntry.put("manifestContent", manifestContent);
+        return packageEntry;
     }
 
     @PluginMethod
@@ -504,8 +575,8 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                 synchronized (getFolderMutationLock(uriValue)) {
                     DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", true);
-                    DocumentFile bookFolder = getOrCreateDirectory(audioRoot, bookDir, true);
+                    DocumentFile audioRoot = findChildDirectoryFlexible(root, "AudioBook", true);
+                    DocumentFile bookFolder = findChildDirectoryFlexible(audioRoot, bookDir, true);
                     writeDocumentBytesAtomic(bookFolder, fileName, resolvedMime, payload);
                 }
 
@@ -538,8 +609,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                 boolean deleted = false;
                 synchronized (getFolderMutationLock(uriValue)) {
                     DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", false);
-                    DocumentFile bookFolder = audioRoot == null ? null : audioRoot.findFile(bookDir);
+                    DocumentFile audioRoot = findChildDirectoryFlexible(root, "AudioBook", false);
+                    DocumentFile bookFolder = audioRoot == null ? null : findChildDirectoryFlexible(audioRoot, bookDir, false);
                     if (bookFolder != null && bookFolder.exists()) {
                         deleted = deleteDocumentTree(bookFolder);
                         if (!deleted) {
@@ -577,8 +648,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                 boolean deleted = false;
                 synchronized (getFolderMutationLock(uriValue)) {
                     DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile audioRoot = getOrCreateDirectory(root, "AudioBook", false);
-                    DocumentFile bookFolder = audioRoot == null ? null : getOrCreateDirectory(audioRoot, bookDir, false);
+                    DocumentFile audioRoot = findChildDirectoryFlexible(root, "AudioBook", false);
+                    DocumentFile bookFolder = audioRoot == null ? null : findChildDirectoryFlexible(audioRoot, bookDir, false);
                     DocumentFile target = bookFolder == null ? null : bookFolder.findFile(fileName);
                     if (target != null && target.exists()) {
                         if (!target.isFile() || !target.delete()) {

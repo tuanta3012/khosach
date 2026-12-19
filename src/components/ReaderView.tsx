@@ -77,13 +77,13 @@ import {
   extractChunkTextHintAtFraction,
   formatEtaVietnamese,
   getAudioBookAvailability,
-  inspectAudioBookPackage,
   loadOrRebuildAudioBookScripts,
   mapAudioBookChunkFractionToSource,
   mapViewportAnchorToManifestChunk,
   readCachedAudioBookManifest,
   readOfflineAudioChunk,
   resolveAudioBookChunkUnitId,
+  resolveAudioBookPackage,
   runAudioBookDownload,
   skipPaused400Chunk,
   toAudioBookVoiceConfig,
@@ -232,6 +232,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     () => (format === 'epub' ? sanitizeAudioBookFolderName(safeTitle, resolvedBookId) : ''),
     [format, resolvedBookId, safeTitle],
   );
+  const resolvedAudioBookDirRef = useRef<string>(audioBookDir);
+  useEffect(() => {
+    resolvedAudioBookDirRef.current = audioBookDir;
+  }, [audioBookDir]);
   const fileKey = useMemo(() => JSON.stringify([folderUri || '', filePath]), [folderUri, filePath]);
   const contentRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<BookReaderEngine | null>(null);
@@ -1006,9 +1010,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               manifest: cachedManifest,
             });
           }
-          void inspectAudioBookPackage(folderUri, audioBookDir, undefined, false).then((fastInspection) => {
+          const lookupTarget = {
+            bookId: resolvedBookId,
+            bookTitle: safeTitle,
+            filePath,
+            expectedBookDir: audioBookDir,
+          };
+          void resolveAudioBookPackage(folderUri, lookupTarget, undefined, false).then((fastInspection) => {
             if (cancelled) return;
+            const activeDir = fastInspection.manifest ? fastInspection.bookDir : audioBookDir;
             if (fastInspection.manifest) {
+              resolvedAudioBookDirRef.current = fastInspection.bookDir;
               offlineManifestRef.current = fastInspection.manifest;
               setAudioBookManifest(fastInspection.manifest);
               setAudioBookAvailability(fastInspection.status);
@@ -1047,10 +1059,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 void syncAudioToReaderRef.current();
               }
             }
-            return inspectAudioBookPackage(folderUri, audioBookDir);
+            return resolveAudioBookPackage(folderUri, { ...lookupTarget, expectedBookDir: activeDir }, undefined, true);
           }).then((inspection) => {
             if (!inspection) return;
             if (cancelled) return;
+            if (inspection.manifest) {
+              resolvedAudioBookDirRef.current = inspection.bookDir;
+            }
             offlineManifestRef.current = inspection.manifest;
             setAudioBookManifest(inspection.manifest);
             setAudioBookAvailability(inspection.status);
@@ -3207,8 +3222,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       let manifest = offlineManifestRef.current;
       if (format === 'epub' && audioBookDir && !manifest) {
         try {
-          const inspection = await inspectAudioBookPackage(folderUri, audioBookDir, undefined, false);
+          const inspection = await resolveAudioBookPackage(
+            folderUri,
+            {
+              bookId: resolvedBookId,
+              bookTitle: safeTitle,
+              filePath,
+              expectedBookDir: resolvedAudioBookDirRef.current || audioBookDir,
+            },
+            undefined,
+            false,
+          );
           if (inspection.manifest) {
+            resolvedAudioBookDirRef.current = inspection.bookDir;
             offlineManifestRef.current = inspection.manifest;
             manifest = inspection.manifest;
             setAudioBookManifest(inspection.manifest);
@@ -3979,7 +4005,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         bookId: resolvedBookId,
         bookTitle: safeTitle,
         sourceFilePath: filePath,
-        bookDir: audioBookDir,
+        bookDir: offlineManifestRef.current?.bookDir || resolvedAudioBookDirRef.current || audioBookDir,
         epubBuffer: sourceEpubBuffer,
         onSourceBufferReturned: (buffer) => {
           if (epubBufferRef.current === sourceEpubBuffer) {
@@ -4116,15 +4142,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const handleDeleteAudioBook = async () => {
-    if (!audioBookDir) return;
+    const activeBookDir = offlineManifestRef.current?.bookDir || resolvedAudioBookDirRef.current || audioBookDir;
+    if (!activeBookDir) return;
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
       cancelTtsSession(false, 'paused', 'Đã tạm dừng để xóa gói offline.');
     }
     try {
-      await deleteAudioBookPackageData(folderUri, audioBookDir);
-      deleteCachedAudioBookManifest(folderUri, audioBookDir);
+      await deleteAudioBookPackageData(folderUri, activeBookDir);
+      deleteCachedAudioBookManifest(folderUri, activeBookDir);
+      if (audioBookDir && audioBookDir !== activeBookDir) {
+        deleteCachedAudioBookManifest(folderUri, audioBookDir);
+      }
       offlineManifestRef.current = null;
       offlineScriptsRef.current = null;
       offlineChunkIndexRef.current = 0;

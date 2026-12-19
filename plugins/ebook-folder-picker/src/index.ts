@@ -110,7 +110,8 @@ export interface EbookFolderPickerPlugin {
   }): Promise<AudioBookFileReadResult>;
   scanAudioBookPackages(options: {
     uri: string;
-    bookDirs: string[];
+    bookDirs?: string[];
+    scanAll?: boolean;
   }): Promise<{ packages: AudioBookPackageScan[] }>;
   writeAudioBookFile(options: {
     uri: string;

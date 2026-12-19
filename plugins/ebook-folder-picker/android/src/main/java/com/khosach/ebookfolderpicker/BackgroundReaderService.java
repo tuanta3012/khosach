@@ -1384,8 +1384,8 @@ public class BackgroundReaderService extends Service {
 
         try {
             DocumentFile root = DocumentFile.fromTreeUri(getApplicationContext(), Uri.parse(folderUriStr));
-            DocumentFile audioRoot = root != null ? root.findFile("AudioBook") : null;
-            DocumentFile bookFolder = audioRoot != null && audioRoot.isDirectory() ? audioRoot.findFile(bookDir) : null;
+            DocumentFile audioRoot = findDocumentDirFlexible(root, "AudioBook");
+            DocumentFile bookFolder = audioRoot != null ? findDocumentDirFlexible(audioRoot, bookDir) : null;
             if (bookFolder != null && bookFolder.isDirectory()) {
                 DocumentFile[] files = bookFolder.listFiles();
                 if (files != null) {
@@ -1402,6 +1402,32 @@ public class BackgroundReaderService extends Service {
         return map;
     }
 
+    private static String normalizeDirKey(String raw) {
+        if (raw == null) return "";
+        return java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFC)
+            .toLowerCase(java.util.Locale.ROOT);
+    }
+
+    @Nullable
+    private DocumentFile findDocumentDirFlexible(@Nullable DocumentFile parent, @Nullable String targetName) {
+        if (parent == null || !parent.isDirectory() || targetName == null || targetName.trim().isEmpty()) {
+            return null;
+        }
+        DocumentFile exact = parent.findFile(targetName);
+        if (exact != null && exact.isDirectory()) return exact;
+        String targetKey = normalizeDirKey(targetName);
+        DocumentFile[] children = parent.listFiles();
+        if (children != null) {
+            for (DocumentFile child : children) {
+                if (child == null || !child.isDirectory() || child.getName() == null) continue;
+                if (targetKey.equals(normalizeDirKey(child.getName()))) {
+                    return child;
+                }
+            }
+        }
+        return null;
+    }
+
     @Nullable
     private String findChildDirectoryId(Uri treeUri, String parentDocId, String targetName) {
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
@@ -1410,21 +1436,28 @@ public class BackgroundReaderService extends Service {
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE
         };
+        String targetKey = normalizeDirKey(targetName);
+        String normalizedFallbackId = null;
         try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
             if (cursor == null) return null;
             int docIdIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
             int nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
             int mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE);
             while (cursor.moveToNext()) {
-                if (
-                    targetName.equals(cursor.getString(nameIdx)) &&
-                    DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(mimeIdx))
-                ) {
-                    return cursor.getString(docIdIdx);
+                if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(mimeIdx))) {
+                    continue;
+                }
+                String name = cursor.getString(nameIdx);
+                String docId = cursor.getString(docIdIdx);
+                if (targetName.equals(name)) {
+                    return docId;
+                }
+                if (normalizedFallbackId == null && targetKey.equals(normalizeDirKey(name))) {
+                    normalizedFallbackId = docId;
                 }
             }
         }
-        return null;
+        return normalizedFallbackId;
     }
 
     private File copyUriToCacheTempFile(Uri fileUri, String fileName) throws Exception {

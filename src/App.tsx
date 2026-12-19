@@ -4119,14 +4119,22 @@ export default function App() {
         onOpenEbook={(filePath) => {
           if (!editingBook) return;
           const selection = loadLocalEbookSelection();
-          const normalizedFilePath = filePath.replace(/\\/g, '/').toLocaleLowerCase();
-          const ebook = ebookBooks.find((item) =>
-            `${selection.folderName}/${item.filePath}`
-              .replace(/\\/g, '/')
-              .toLocaleLowerCase() === normalizedFilePath,
-          );
+          const normalizePortable = (value: string) =>
+            value.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\.?\//, '').normalize('NFC').trim().toLocaleLowerCase();
+          const stripRoot = (value: string) => {
+            const idx = value.indexOf('/');
+            return idx > 0 && idx < value.length - 1 ? value.slice(idx + 1) : value;
+          };
+          const normalizedFilePath = normalizePortable(filePath);
+          const strippedFilePath = stripRoot(normalizedFilePath);
+          const ebook =
+            ebookBooks.find((item) => item.id === editingBook.id) ||
+            ebookBooks.find((item) => item.pairedBookId && item.pairedBookId === editingBook.id) ||
+            ebookBooks.find((item) => normalizePortable(`${selection.folderName}/${item.filePath}`) === normalizedFilePath) ||
+            ebookBooks.find((item) => normalizePortable(item.filePath) === strippedFilePath) ||
+            ebookBooks.find((item) => stripRoot(normalizePortable(item.filePath)) === strippedFilePath);
           setReaderFile({
-            title: editingBook.title,
+            title: ebook?.title || editingBook.title,
             filePath,
             folderUri: selection.folderUri,
             ebookId: ebook?.id,

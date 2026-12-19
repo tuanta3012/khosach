@@ -32,6 +32,7 @@ import {
   mapViewportAnchorToManifestChunk,
   readOfflineAudioChunk,
   reconcileEbookAudioBookStatus,
+  resolveAudioBookPackage,
   runAudioBookDownload,
   toAudioBookVoiceConfig,
   isVoiceConfigEqual,
@@ -2386,6 +2387,103 @@ test('runAudioBookDownload batches manifest checkpoint writes every 4 chunks and
   assert.equal(manifestWritesAtSynthCall[0]?.completedChunks, 4);
   assert.equal(manifestWritesAtSynthCall[manifestWritesAtSynthCall.length - 1]?.completedChunks, completed.totalChunks);
 });
+
+test('resolveAudioBookPackage and reconcileEbookAudioBookStatus match copied AudioBook packages across devices', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const device1BookId = 'ebook_0131dea3-d8fb-45ee-aa20-45fdf4920af5';
+  const device1BookDir = sanitizeAudioBookFolderName('Tắt đèn', device1BookId);
+  const nfdCopiedBookDir = device1BookDir.normalize('NFD');
+  const manifest: AudioBookManifest = {
+    version: 1,
+    chunkingPlanVersion: 2,
+    bookId: device1BookId,
+    bookTitle: 'Tắt đèn',
+    sourceFilePath: 'eBooks/Tắt Đèn - Ngô Tất Tố.epub',
+    bookDir: device1BookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    totalChunks: 1,
+    completedChunks: 1,
+    avgChunkDurationMs: 423160,
+    audioFormat: {
+      container: 'ogg',
+      mimeType: 'audio/ogg',
+      codec: 'opus',
+      channels: 1,
+      sampleRate: 24000,
+      bitrateKbps: 16,
+    },
+    createdAt: 1000,
+    updatedAt: 2000,
+    chunks: [
+      {
+        index: 0,
+        chapterIndex: 0,
+        spineIndex: 2,
+        cfiOrAnchor: 'OEBPS/1.html',
+        charStart: 0,
+        charEnd: 100,
+        chapterTextLength: 100,
+        durationMs: 423160,
+        status: 'done',
+        filePath: 'chunk_000.ogg',
+      },
+    ],
+  };
+
+  await storage.writeTextFile('tree://phone2', nfdCopiedBookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(manifest));
+  await storage.writeBinaryFile('tree://phone2', nfdCopiedBookDir, 'chunk_000.ogg', 'AAAA', 'audio/ogg');
+
+  let scanAllCalls = 0;
+  const portableStorage: AudioBookStorageBackend = {
+    readTextFile: (folderUri, bookDir, fileName) => storage.readTextFile(folderUri, bookDir, fileName),
+    writeTextFile: (folderUri, bookDir, fileName, text) => storage.writeTextFile(folderUri, bookDir, fileName, text),
+    readBinaryFile: (folderUri, bookDir, fileName) => storage.readBinaryFile(folderUri, bookDir, fileName),
+    writeBinaryFile: (folderUri, bookDir, fileName, base64, mimeType) =>
+      storage.writeBinaryFile(folderUri, bookDir, fileName, base64, mimeType),
+    scanPackages: (folderUri, bookDirs) => storage.scanPackages(folderUri, bookDirs),
+    scanAllPackages: async (folderUri) => {
+      scanAllCalls += 1;
+      return storage.scanPackages(folderUri, [nfdCopiedBookDir]);
+    },
+    deleteFile: (folderUri, bookDir, fileName) => storage.deleteFile(folderUri, bookDir, fileName),
+    deletePackage: (folderUri, bookDir) => storage.deletePackage(folderUri, bookDir),
+  };
+
+  // Phone 2 has a different bookId, renamed root folder, and capitalized title
+  const device2Book: EbookRecord = {
+    id: 'ebook_99999999-aaaa-bbbb-cccc-111111111111',
+    title: 'Tắt Đèn',
+    author: 'Ngô Tất Tố',
+    publisher: '',
+    category: 'Văn học',
+    summary: '',
+    filePath: 'KhoEbookCopy/Tắt Đèn - Ngô Tất Tố.epub',
+    format: 'epub',
+    fileAvailable: true,
+    hasAudioBook: false,
+  };
+
+  const reconciled = await reconcileEbookAudioBookStatus([device2Book], 'tree://phone2', portableStorage);
+  assert.equal(scanAllCalls, 1);
+  assert.equal(reconciled[0].hasAudioBook, true);
+
+  const resolved = await resolveAudioBookPackage(
+    'tree://phone2',
+    {
+      bookId: device2Book.id,
+      bookTitle: device2Book.title,
+      filePath: device2Book.filePath,
+      expectedBookDir: sanitizeAudioBookFolderName(device2Book.title, device2Book.id),
+    },
+    portableStorage,
+    true,
+  );
+  assert.equal(resolved.status, 'complete');
+  assert.equal(resolved.bookDir, nfdCopiedBookDir);
+  assert.equal(resolved.manifest?.completedChunks, 1);
+  assert.equal(resolved.manifest?.bookDir, nfdCopiedBookDir);
+});
+
 
 
 

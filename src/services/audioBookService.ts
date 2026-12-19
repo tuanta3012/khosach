@@ -376,38 +376,198 @@ export function getAudioBookAvailability(manifest: AudioBookManifest | null): Au
   return 'partial';
 }
 
-export function isAudioBookPackageComplete(
-  packageScan: AudioBookPackageScan | undefined,
-  expectedBookId: string,
-): boolean {
-  if (!packageScan?.manifestContent) return false;
+export interface AudioBookLookupTarget {
+  bookId?: string;
+  bookTitle?: string;
+  filePath?: string;
+  expectedBookDir?: string;
+}
+
+interface ParsedScannedAudioBook {
+  scan: AudioBookPackageScan;
+  bookDir: string;
+  bookDirKey: string;
+  bookId: string;
+  bookTitle: string;
+  titleKey: string;
+  sourcePathKey: string;
+  sourceRelPathKey: string;
+  sourceBasenameKey: string;
+  isComplete: boolean;
+  doneCount: number;
+  updatedAt: number;
+}
+
+function normalizePortableKey(value: string | undefined): string {
+  if (!value) return '';
+  return value.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+}
+
+function normalizePortableEbookPath(value: string | undefined): string {
+  if (!value) return '';
+  return value
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\.?\//, '')
+    .normalize('NFC')
+    .trim()
+    .toLocaleLowerCase();
+}
+
+function stripRootFolderSegment(normalizedPath: string): string {
+  const slashIndex = normalizedPath.indexOf('/');
+  if (slashIndex <= 0 || slashIndex >= normalizedPath.length - 1) return normalizedPath;
+  return normalizedPath.slice(slashIndex + 1);
+}
+
+function extractPortableBasename(normalizedPath: string): string {
+  const slashIndex = normalizedPath.lastIndexOf('/');
+  return slashIndex >= 0 ? normalizedPath.slice(slashIndex + 1) : normalizedPath;
+}
+
+function parseScannedAudioBook(packageScan: AudioBookPackageScan): ParsedScannedAudioBook | null {
+  if (!packageScan?.manifestContent) return null;
   try {
-    const manifest: unknown = JSON.parse(packageScan.manifestContent);
-    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
-    const value = manifest as { bookId?: unknown; totalChunks?: unknown; chunks?: unknown };
-    if (
-      value.bookId !== expectedBookId ||
-      !Array.isArray(value.chunks) ||
-      value.chunks.length === 0 ||
-      value.totalChunks !== value.chunks.length
-    ) return false;
+    const raw: unknown = JSON.parse(packageScan.manifestContent);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const value = raw as {
+      bookId?: unknown;
+      bookTitle?: unknown;
+      sourceFilePath?: unknown;
+      totalChunks?: unknown;
+      updatedAt?: unknown;
+      chunks?: unknown;
+    };
+    if (!Array.isArray(value.chunks) || value.chunks.length === 0) return null;
 
     const existingAudioFiles = new Set(
       packageScan.files
         .filter((file) => file.sizeBytes > 0)
         .map((file) => file.fileName),
     );
-    return value.chunks.every((chunk) => {
+    let doneCount = 0;
+    const allChunksDoneWithFiles = value.chunks.every((chunk) => {
       if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) return false;
       const entry = chunk as { status?: unknown; filePath?: unknown };
-      return entry.status === 'done' &&
+      const ok =
+        entry.status === 'done' &&
         typeof entry.filePath === 'string' &&
         entry.filePath.length > 0 &&
         existingAudioFiles.has(entry.filePath);
+      if (ok) doneCount += 1;
+      return ok;
     });
+    const isComplete = value.totalChunks === value.chunks.length && allChunksDoneWithFiles;
+    const sourcePathKey = normalizePortableEbookPath(
+      typeof value.sourceFilePath === 'string' ? value.sourceFilePath : '',
+    );
+    const bookTitle = typeof value.bookTitle === 'string' ? value.bookTitle : '';
+    return {
+      scan: packageScan,
+      bookDir: packageScan.bookDir,
+      bookDirKey: normalizePortableKey(packageScan.bookDir),
+      bookId: typeof value.bookId === 'string' ? value.bookId : '',
+      bookTitle,
+      titleKey: normalizePortableKey(bookTitle),
+      sourcePathKey,
+      sourceRelPathKey: stripRootFolderSegment(sourcePathKey),
+      sourceBasenameKey: extractPortableBasename(sourcePathKey),
+      isComplete,
+      doneCount,
+      updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
+    };
   } catch {
-    return false;
+    return null;
   }
+}
+
+function compareParsedPackages(a: ParsedScannedAudioBook, b: ParsedScannedAudioBook): number {
+  if (a.isComplete !== b.isComplete) return a.isComplete ? -1 : 1;
+  if (a.doneCount !== b.doneCount) return b.doneCount - a.doneCount;
+  return b.updatedAt - a.updatedAt;
+}
+
+function buildParsedPackageIndex(parsedPackages: ParsedScannedAudioBook[]) {
+  const byDir = new Map<string, ParsedScannedAudioBook[]>();
+  const byBookId = new Map<string, ParsedScannedAudioBook[]>();
+  const bySourcePath = new Map<string, ParsedScannedAudioBook[]>();
+  const bySourceRelPath = new Map<string, ParsedScannedAudioBook[]>();
+  const byBasename = new Map<string, ParsedScannedAudioBook[]>();
+
+  const push = (map: Map<string, ParsedScannedAudioBook[]>, key: string, item: ParsedScannedAudioBook) => {
+    if (!key) return;
+    const list = map.get(key);
+    if (list) list.push(item);
+    else map.set(key, [item]);
+  };
+
+  for (const pkg of parsedPackages) {
+    push(byDir, pkg.bookDirKey, pkg);
+    push(byBookId, pkg.bookId, pkg);
+    push(bySourcePath, pkg.sourcePathKey, pkg);
+    push(bySourceRelPath, pkg.sourceRelPathKey, pkg);
+    push(byBasename, pkg.sourceBasenameKey, pkg);
+  }
+  return { byDir, byBookId, bySourcePath, bySourceRelPath, byBasename };
+}
+
+function pickBestMatchingPackage(
+  index: ReturnType<typeof buildParsedPackageIndex>,
+  target: AudioBookLookupTarget,
+): ParsedScannedAudioBook | null {
+  const pickBest = (candidates: ParsedScannedAudioBook[] | undefined): ParsedScannedAudioBook | null => {
+    if (!candidates || candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    return [...candidates].sort(compareParsedPackages)[0];
+  };
+
+  const dirKey = normalizePortableKey(target.expectedBookDir);
+  if (dirKey) {
+    const dirCandidates = index.byDir.get(dirKey);
+    const exactMatch = pickBest(dirCandidates);
+    if (exactMatch) return exactMatch;
+  }
+
+  if (target.bookId) {
+    const idMatch = pickBest(index.byBookId.get(target.bookId));
+    if (idMatch) return idMatch;
+  }
+
+  const normalizedTargetPath = normalizePortableEbookPath(target.filePath);
+  if (normalizedTargetPath) {
+    const fullPathMatch = pickBest(index.bySourcePath.get(normalizedTargetPath));
+    if (fullPathMatch) return fullPathMatch;
+
+    const relTargetPath = stripRootFolderSegment(normalizedTargetPath);
+    if (relTargetPath) {
+      const relPathMatch = pickBest(index.bySourceRelPath.get(relTargetPath));
+      if (relPathMatch) return relPathMatch;
+      const crossMatch = pickBest(index.bySourcePath.get(relTargetPath));
+      if (crossMatch) return crossMatch;
+    }
+
+    const basename = extractPortableBasename(normalizedTargetPath);
+    const baseCandidates = basename ? index.byBasename.get(basename) : undefined;
+    if (baseCandidates && baseCandidates.length === 1) {
+      const candidate = baseCandidates[0];
+      const targetTitleKey = normalizePortableKey(target.bookTitle);
+      if (!targetTitleKey || !candidate.titleKey || candidate.titleKey === targetTitleKey) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function isAudioBookPackageComplete(
+  packageScan: AudioBookPackageScan | undefined,
+  expectedBookId: string,
+): boolean {
+  if (!packageScan?.manifestContent) return false;
+  const parsed = parseScannedAudioBook(packageScan);
+  if (!parsed) return false;
+  return parsed.bookId === expectedBookId && parsed.isComplete;
 }
 
 export async function reconcileEbookAudioBookStatus(
@@ -417,10 +577,29 @@ export async function reconcileEbookAudioBookStatus(
 ): Promise<EbookRecord[]> {
   if (books.length === 0) return books;
   const bookDirs = books.map((book) => sanitizeAudioBookFolderName(book.title, book.id));
+
+  if (typeof storage.scanAllPackages === 'function') {
+    const allScanned = await storage.scanAllPackages(folderUri);
+    const parsedPackages = allScanned
+      .map(parseScannedAudioBook)
+      .filter((item): item is ParsedScannedAudioBook => item !== null);
+    const index = buildParsedPackageIndex(parsedPackages);
+    return books.map((book, idx) => {
+      const matched = pickBestMatchingPackage(index, {
+        bookId: book.id,
+        bookTitle: book.title,
+        filePath: book.filePath,
+        expectedBookDir: bookDirs[idx],
+      });
+      const hasAudioBook = Boolean(matched?.isComplete);
+      return book.hasAudioBook === hasAudioBook ? book : { ...book, hasAudioBook };
+    });
+  }
+
   const scannedPackages = await storage.scanPackages(folderUri, bookDirs);
   const packagesByDir = new Map(scannedPackages.map((packageScan) => [packageScan.bookDir, packageScan]));
-  return books.map((book, index) => {
-    const hasAudioBook = isAudioBookPackageComplete(packagesByDir.get(bookDirs[index]), book.id);
+  return books.map((book, idx) => {
+    const hasAudioBook = isAudioBookPackageComplete(packagesByDir.get(bookDirs[idx]), book.id);
     return book.hasAudioBook === hasAudioBook ? book : { ...book, hasAudioBook };
   });
 }
@@ -1196,6 +1375,64 @@ export async function inspectAudioBookPackage(
   } catch (error) {
     log.warn('[AudioBook] Không thể đọc manifest.json:', error);
     return { status: 'none', bookDir, manifest: null };
+  }
+}
+
+export async function resolveAudioBookPackage(
+  folderUri: string | undefined,
+  target: AudioBookLookupTarget,
+  storage: AudioBookStorageBackend = defaultAudioBookStorage,
+  verifyPhysicalFiles = true,
+): Promise<AudioBookInspectionResult> {
+  const expectedDir = target.expectedBookDir || '';
+  if (expectedDir) {
+    const direct = await inspectAudioBookPackage(folderUri, expectedDir, storage, verifyPhysicalFiles);
+    if (direct.manifest) {
+      return direct;
+    }
+  }
+
+  if (typeof storage.scanAllPackages !== 'function') {
+    return { status: 'none', bookDir: expectedDir, manifest: null };
+  }
+
+  try {
+    const allScanned = await storage.scanAllPackages(folderUri);
+    const parsedPackages = allScanned
+      .map(parseScannedAudioBook)
+      .filter((item): item is ParsedScannedAudioBook => item !== null);
+    if (parsedPackages.length === 0) {
+      return { status: 'none', bookDir: expectedDir, manifest: null };
+    }
+    const index = buildParsedPackageIndex(parsedPackages);
+    const matched = pickBestMatchingPackage(index, target);
+    if (!matched) {
+      return { status: 'none', bookDir: expectedDir, manifest: null };
+    }
+
+    const inspected = await inspectAudioBookPackage(
+      folderUri,
+      matched.bookDir,
+      storage,
+      verifyPhysicalFiles,
+    );
+    if (inspected.manifest) {
+      if (inspected.manifest.bookDir !== matched.bookDir) {
+        inspected.manifest = { ...inspected.manifest, bookDir: matched.bookDir };
+        writeCachedAudioBookManifest(folderUri, inspected.manifest);
+      }
+      log.info('[AudioBook] Đã tự nhận diện gói AudioBook chia sẻ qua đường dẫn di động:', {
+        expectedBookDir: expectedDir,
+        resolvedBookDir: matched.bookDir,
+        manifestBookId: inspected.manifest.bookId,
+        targetBookId: target.bookId || '',
+        sourceFilePath: inspected.manifest.sourceFilePath,
+      });
+    }
+    return inspected;
+  } catch (error) {
+    log.warn('[AudioBook] Không thể quét dự phòng gói AudioBook đa thiết bị:', error);
+    return { status: 'none', bookDir: expectedDir, manifest: null };
   }
 }
 
