@@ -725,7 +725,7 @@ public class BackgroundReaderService extends Service {
             ? item.subtitle
             : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
         playFileInternal(playbackId, tempFilePath, currentTitle, resolvedSubtitle, startTimeMs, item.durationMs);
-        onQueueItemPlaybackRequested(item, playbackId, epoch, emitQueueChunkStarted);
+        onQueueItemPlaybackRequested(item, playbackId, resolvedSubtitle, epoch, emitQueueChunkStarted);
     }
 
     private void startQueueItemPlayback(
@@ -741,12 +741,13 @@ public class BackgroundReaderService extends Service {
             ? item.subtitle
             : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
         playContentUriInternal(playbackId, fileUri, currentTitle, resolvedSubtitle, startTimeMs, item.durationMs);
-        onQueueItemPlaybackRequested(item, playbackId, epoch, emitQueueChunkStarted);
+        onQueueItemPlaybackRequested(item, playbackId, resolvedSubtitle, epoch, emitQueueChunkStarted);
     }
 
     private void onQueueItemPlaybackRequested(
         OfflineQueueItem item,
         String playbackId,
+        String resolvedSubtitle,
         long epoch,
         boolean emitQueueChunkStarted
     ) {
