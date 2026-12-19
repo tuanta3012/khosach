@@ -2947,9 +2947,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     try {
       let manifest = offlineManifestRef.current;
-      if (format === 'epub' && audioBookDir) {
+      if (format === 'epub' && audioBookDir && !manifest) {
         try {
-          const inspection = await inspectAudioBookPackage(folderUri, audioBookDir);
+          const inspection = await inspectAudioBookPackage(folderUri, audioBookDir, undefined, false);
           if (inspection.manifest) {
             offlineManifestRef.current = inspection.manifest;
             manifest = inspection.manifest;
@@ -2987,13 +2987,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
         if (shouldReanchorFromViewport) {
-          const [anchor, scripts] = await Promise.all([
-            engineRef.current?.getCurrentAnchorPosition?.(),
-            ensureOfflineScriptsLoaded(manifest),
-          ]);
+          const anchor = await engineRef.current?.getCurrentAnchorPosition?.();
           if (controller.signal.aborted) return;
           if (anchor) {
-            const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, scripts);
+            const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
             if (mapped) {
               offlineChunkIndexRef.current = mapped.chunk.index;
               pendingStartFractionRef.current = mapped.intraChunkFraction;
@@ -3008,6 +3005,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
             }
           }
+          void ensureOfflineScriptsLoaded(manifest).catch((error) => {
+            log.warn('[Reader TTS] Không thể nạp script audiobook nền để đồng bộ chi tiết:', error);
+          });
         }
         void runOfflineManifestPlaylist(controller, {
           skipInitialEpubSync: shouldReanchorFromViewport,
@@ -3076,13 +3076,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
     if (format === 'epub' && manifest && manifest.chunks.length > 0) {
-      const [anchor, scripts] = await Promise.all([
-        engine.getCurrentAnchorPosition?.(),
-        ensureOfflineScriptsLoaded(manifest),
-      ]);
+      const anchor = await engine.getCurrentAnchorPosition?.();
       if (!anchor) return;
-      const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, scripts);
+      const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
       if (!mapped) return;
+      if (!offlineScriptsRef.current) {
+        void ensureOfflineScriptsLoaded(manifest).catch((error) => {
+          log.warn('[Reader TTS] Không thể nạp script audiobook nền để đồng bộ chi tiết:', error);
+        });
+      }
 
       const chunkDurSec = mapped.chunk.durationMs > 0 ? mapped.chunk.durationMs / 1000 : 0;
       const targetStartSec =

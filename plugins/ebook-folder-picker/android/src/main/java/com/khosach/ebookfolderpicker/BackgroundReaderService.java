@@ -646,7 +646,6 @@ public class BackgroundReaderService extends Service {
         final String reqFolderUri = queueFolderUri;
         final String reqBookDir = queueBookDir;
         ioExecutor.execute(() -> {
-            File tempFile = null;
             try {
                 if (queueEpoch.get() != epoch) return;
                 Uri fileUri = resolveSafAudioFileUri(reqFolderUri, reqBookDir, item.filePath);
@@ -670,20 +669,17 @@ public class BackgroundReaderService extends Service {
                     });
                     return;
                 }
-                tempFile = copyUriToCacheTempFile(fileUri, item.filePath);
                 if (queueEpoch.get() != epoch) {
-                    deleteFileQuietly(tempFile);
                     return;
                 }
-                final File finalTempFile = tempFile;
+                final Uri finalFileUri = fileUri;
                 mainHandler.post(() -> {
                     if (queueEpoch.get() != epoch || !reqSessionId.equals(queueSessionId)) {
-                        deleteFileQuietly(finalTempFile);
                         return;
                     }
                     startQueueItemPlayback(
                         item,
-                        finalTempFile.getAbsolutePath(),
+                        finalFileUri,
                         playbackId,
                         startTimeMs,
                         epoch,
@@ -691,7 +687,6 @@ public class BackgroundReaderService extends Service {
                     );
                 });
             } catch (Exception error) {
-                deleteFileQuietly(tempFile);
                 Log.w(TAG, "Failed to load offline SAF chunk " + item.filePath, error);
                 mainHandler.post(() -> {
                     if (queueEpoch.get() != epoch || !reqSessionId.equals(queueSessionId)) return;
@@ -730,6 +725,31 @@ public class BackgroundReaderService extends Service {
             ? item.subtitle
             : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
         playFileInternal(playbackId, tempFilePath, currentTitle, resolvedSubtitle, startTimeMs, item.durationMs);
+        onQueueItemPlaybackRequested(item, playbackId, epoch, emitQueueChunkStarted);
+    }
+
+    private void startQueueItemPlayback(
+        OfflineQueueItem item,
+        Uri fileUri,
+        String playbackId,
+        int startTimeMs,
+        long epoch,
+        boolean emitQueueChunkStarted
+    ) {
+        if (queueEpoch.get() != epoch) return;
+        String resolvedSubtitle = !item.subtitle.isEmpty()
+            ? item.subtitle
+            : "Đoạn " + (item.index + 1) + "/" + queueItems.size();
+        playContentUriInternal(playbackId, fileUri, currentTitle, resolvedSubtitle, startTimeMs, item.durationMs);
+        onQueueItemPlaybackRequested(item, playbackId, epoch, emitQueueChunkStarted);
+    }
+
+    private void onQueueItemPlaybackRequested(
+        OfflineQueueItem item,
+        String playbackId,
+        long epoch,
+        boolean emitQueueChunkStarted
+    ) {
         if (emitQueueChunkStarted) {
             Listener activeListener = listener;
             if (activeListener != null) {
@@ -815,6 +835,29 @@ public class BackgroundReaderService extends Service {
         int startTimeMs,
         long knownDurationMs
     ) {
+        playMediaSource(playbackId, filePath, null, title, subtitle, startTimeMs, knownDurationMs);
+    }
+
+    private void playContentUriInternal(
+        String playbackId,
+        Uri fileUri,
+        String title,
+        String subtitle,
+        int startTimeMs,
+        long knownDurationMs
+    ) {
+        playMediaSource(playbackId, null, fileUri, title, subtitle, startTimeMs, knownDurationMs);
+    }
+
+    private void playMediaSource(
+        String playbackId,
+        String filePath,
+        Uri fileUri,
+        String title,
+        String subtitle,
+        int startTimeMs,
+        long knownDurationMs
+    ) {
         if (title != null && !title.trim().isEmpty()) {
             currentTitle = title.trim();
         }
@@ -830,7 +873,7 @@ public class BackgroundReaderService extends Service {
 
         releasePlayerAndTempFile();
         currentPlaybackId = playbackId != null ? playbackId : "";
-        currentFilePath = filePath != null ? filePath : "";
+        currentFilePath = fileUri == null && filePath != null ? filePath : "";
         lastDurationMs = Math.max(0L, knownDurationMs);
         publishSnapshotOnMain();
 
@@ -844,7 +887,11 @@ public class BackgroundReaderService extends Service {
                     .build()
             );
             player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
-            player.setDataSource(currentFilePath);
+            if (fileUri != null) {
+                player.setDataSource(getApplicationContext(), fileUri);
+            } else {
+                player.setDataSource(currentFilePath);
+            }
             player.setOnPreparedListener(prepared -> {
                 if (mediaPlayer != prepared) {
                     try {
