@@ -64,13 +64,18 @@ export const TOC_LINE_REGEX =
 export const METADATA_LINE_REGEX =
   /^[ \t]*(?:(?:tác\s*giả|author)\s*[:.\-–—]\s*.{1,60}|(?:nhà\s*xuất\s*bản|nxb|xuất\s*bản\s*bởi|nxb\b)\s*[:.\-–—]?\s*.{1,60}|(?:chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|biên\s*tập\s*viên|trình\s*bày\s*bìa|chế\s*bản|bản\s*quyền\s*thuộc\s*về|in\s*tại|giấy\s*phép\s*xuất\s*bản|isbn\b)\b.*)$/i;
 
-const DECORATIVE_DIVIDER_LINE_REGEX = /^[ \t]*(?:[*•·♦~_=—–\-+◈❖✧✦]{1}[ \t]*){3,}[ \t]*$/;
-const INLINE_DECORATIVE_DIVIDER_REGEX = /[ \t]*(?:\*[ \t]*){3,}[ \t]*|[ \t]*(?:[•·♦❖✧✦][ \t]*){3,}[ \t]*/g;
+const DECORATIVE_DIVIDER_LINE_REGEX = /^[ \t]*(?:[.*…•·♦~_=—–\-+◈❖✧✦][ \t]*){3,}[ \t]*$/;
+const INLINE_DECORATIVE_DIVIDER_REGEX =
+  /(^|[ \t])(?:(?:\*[ \t]*){3,}|(?:\.[ \t]*){5,}|(?:…[ \t]*){2,}|(?:[\-—–_=~+][ \t]*){4,}|(?:[•·♦❖✧✦][ \t]*){3,})(?=$|[ \t])/gm;
 const STANDALONE_PAGE_NUMBER_REGEX =
   /^\s*(?:[-–—|•·[\](]?\s*\d{1,5}\s*[-–—|•·[\])]?|(?:trang|page|tr\.?|pg\.?|p\.?)\s*\d{1,5}(?:\s*(?:\/|trên|of)\s*\d{1,5})?|\d{1,5}\s*\/\s*\d{1,5})\s*$/i;
 const RAW_URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`[\]]*[^\s<>"{}|\\^`[\].,;:!?)]/gi;
 const INLINE_FOOTNOTE_REF_REGEX = /(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\))/g;
 const SUPERSCRIPT_DIGIT_REGEX = /[\u00B2\u00B3\u00B9\u2070\u2074-\u2079]+/g;
+
+export function hasSpeakableCharacters(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text);
+}
 
 export const TRAILING_NOTE_HEADING_REGEX =
   /^(?:chú\s*thích(?:\s*(?:cuối\s*chương|của\s*(?:người\s*dịch|dịch\s*giả|biên\s*tập|tác\s*giả)))?|chú\s*giải|ghi\s*chú(?:\s*cuối\s*chương)?|footnotes?|endnotes?|chapter\s*notes?|notes?)\s*[:.\-–—]?$/i;
@@ -431,6 +436,18 @@ export function normalizeForSpeechWithMap<T>(
   state = applyMappedReplacement(state, RAW_URL_REGEX, () => '');
   state = applyMappedReplacement(state, INLINE_FOOTNOTE_REF_REGEX, () => '');
   state = applyMappedReplacement(state, SUPERSCRIPT_DIGIT_REGEX, () => '');
+
+  // Xóa divider trước khi chuẩn hóa dấu chấm, nếu không các dải chấm sẽ thành dấu ba chấm có thể bị đọc thành lời.
+  state = normalizeMappedLines(state.text, state.points, (lines) =>
+    lines.flatMap((line) => isDecorativeLine(line.text)
+      ? [{ text: '', points: [] }, { text: '', points: [] }]
+      : [line]),
+  );
+  state = applyMappedReplacement(
+    state,
+    INLINE_DECORATIVE_DIVIDER_REGEX,
+    (_all, leadingWhitespace = '') => `${leadingWhitespace}\n\n`,
+  );
 
   // 3. Dọn khoảng trắng thừa bên trong ngoặc kép cong rồi chuẩn hóa ngoặc kép & dấu ba chấm
   state = applyMappedReplacement(state, /([“„«])[ \t]+/g, (_all, q: string) => q);
@@ -1292,6 +1309,7 @@ export const TextSanitizer = {
   normalizeHeadingCase,
   normalizeForSpeech,
   normalizeForSpeechWithMap,
+  hasSpeakableCharacters,
   sanitizeForRadioNarration,
   shouldIgnoreEpubElement,
   isEpubBlockTag,

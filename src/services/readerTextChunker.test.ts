@@ -63,3 +63,8 @@ test('chunkReaderTextForOnline starts with a fast 300-500 word first chunk follo
     );
   }
 });
+
+test('reader chunkers omit punctuation-only chunks', () => {
+  assert.deepEqual(chunkReaderText('-----'), []);
+  assert.deepEqual(chunkReaderTextForOnline('………'), []);
+});

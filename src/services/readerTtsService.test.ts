@@ -98,6 +98,34 @@ test('falls back to the narrator as a single speaker when dialogue has fewer tha
   assert.equal(resolved.segments.length, 1);
 });
 
+test('drops punctuation-only dialogue segments and blocks TTS requests without letters or numbers', async () => {
+  const resolved = resolveReaderTtsDialogue(
+    [
+      { speaker: 'Narrator', text: '*****' },
+      { speaker: 'Character1', text: '—' },
+      { speaker: 'Character2', text: 'Xin chào.' },
+    ],
+    settings,
+    'Xin chào.',
+  );
+  assert.equal(resolved.segments.length, 1);
+  assert.equal(resolved.segments[0].text, 'Xin chào.');
+
+  let apiCalls = 0;
+  await assert.rejects(
+    generateReaderTtsAudio('!!!', settings, undefined, {
+      deps: {
+        postApi: async () => {
+          apiCalls += 1;
+          throw new Error('TTS API must not be called for punctuation-only input');
+        },
+      },
+    }),
+    /Không có nội dung chứa chữ hoặc số để đọc/,
+  );
+  assert.equal(apiCalls, 0);
+});
+
 test('falls back to single voice when dialogue roles would use duplicate voices', () => {
   const resolved = resolveReaderTtsDialogue(
     [

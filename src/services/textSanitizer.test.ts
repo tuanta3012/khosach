@@ -142,6 +142,38 @@ test('normalizeForSpeechWithMap maintains source offset alignment for Unified Re
   assert.equal(normalized.points[cleanedOffset], originalOffset);
 });
 
+test('decorative divider runs are removed before ellipses normalize without damaging prose or page maps', () => {
+  const raw = [
+    'Anh nói… rồi tiếp tục.',
+    '.......................',
+    '………',
+    '-----',
+    '*****',
+    'Chuyện thứ nhất.',
+    'Câu dùng dấu ba chấm... rồi nối tiếp.',
+    'Câu giữa ----- vẫn đọc được.',
+  ].join('\n');
+  const sourcePoints = Array.from({ length: raw.length }, (_, index) => index);
+  const normalized = normalizeForSpeechWithMap(raw, sourcePoints);
+
+  assert.equal(normalized.points.length, normalized.text.length);
+  assert.equal(normalized.text.includes('.......................'), false);
+  assert.equal(normalized.text.includes('………'), false);
+  assert.equal(normalized.text.includes('-----'), false);
+  assert.equal(normalized.text.includes('*****'), false);
+  assert.ok(normalized.text.includes('Anh nói… rồi tiếp tục.'));
+  assert.ok(normalized.text.includes('Câu dùng dấu ba chấm… rồi nối tiếp.'));
+  assert.ok(normalized.text.includes('Chuyện thứ nhất.'));
+  assert.match(normalized.text, /Câu giữa\s+vẫn đọc được\./);
+  const sectionHeadingOffset = normalized.text.indexOf('Chuyện thứ nhất.');
+  assert.equal(normalized.points[sectionHeadingOffset], raw.indexOf('Chuyện thứ nhất.'));
+
+  const pdfResult = cleanPdfPagesWithMap([{ pageNumber: 7, text: raw }]);
+  assert.equal(pdfResult.pageMap.length, pdfResult.text.length);
+  assert.ok(pdfResult.text.includes('Chuyện thứ nhất.'));
+  assert.equal(pdfResult.pageMap[pdfResult.text.indexOf('Chuyện thứ nhất.')], 7);
+});
+
 test('radio narration removes leading EPUB titles and short intro lines while preserving default output and source points', () => {
   const raw = [
     'Chương 1',

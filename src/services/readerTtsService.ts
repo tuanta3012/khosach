@@ -15,7 +15,7 @@ import {
   type TtsClassifiedApiError,
   type TtsQuotaKind,
 } from './readerTtsCoordinator';
-import { normalizeForSpeech, type SpeechNormalizeOptions } from './textSanitizer';
+import { hasSpeakableCharacters, normalizeForSpeech, type SpeechNormalizeOptions } from './textSanitizer';
 import { defaultAudioPackager } from './audioPackager';
 import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
 import { log } from '../utils/logger';
@@ -1994,6 +1994,16 @@ export async function generateReaderTtsAudio(
     ...(options.splitDepth ? { splitDepth: options.splitDepth, subIndex: options.subIndex } : {}),
   });
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  if (!hasSpeakableCharacters(text)) {
+    log.tts('audio.request.skipped', {
+      requestId,
+      reason: 'no-speakable-characters',
+      textCharacters: text.length,
+      ...(options.entryId ? { entryId: options.entryId } : {}),
+      ...(resolveLiveChunkIndex() !== undefined ? { chunkIndex: resolveLiveChunkIndex() } : {}),
+    });
+    throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
+  }
 
   const cacheIdentity: ReaderTtsCacheIdentityScope = {
     bookId: options.bookId,
@@ -2305,8 +2315,12 @@ export async function synthesizeReaderAudio(
   settings: ReaderTtsSettings,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const text = segments.map((segment) => segment.text).join('\n');
-  return (await generateAudioForSegments(segments, settings, text, signal, true, createRequestId())).blob;
+  const speakableSegments = segments.filter((segment) => hasSpeakableCharacters(segment.text));
+  const text = speakableSegments.map((segment) => segment.text).join('\n');
+  if (!hasSpeakableCharacters(text)) {
+    throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
+  }
+  return (await generateAudioForSegments(speakableSegments, settings, text, signal, true, createRequestId())).blob;
 }
 
 export function resolveReaderTtsDialogue(
@@ -2315,7 +2329,7 @@ export function resolveReaderTtsDialogue(
   fallbackText = '',
 ): { segments: ReaderDialogueSegment[]; settings: ReaderTtsSettings } {
   const validSegments = segments
-    .filter((segment) => segment.text.trim())
+    .filter((segment) => hasSpeakableCharacters(segment.text))
     .map((segment) => ({
       ...segment,
       speaker: segment.speaker === 'Character2' ? 'Character1' : segment.speaker,
@@ -2394,7 +2408,7 @@ async function generateAudioForSegments(
   segments = resolvedDialogue.segments;
   settings = resolvedDialogue.settings;
   const text = sourceText.trim();
-  if (!text) throw new Error('Không có nội dung văn bản để đọc.');
+  if (!hasSpeakableCharacters(text)) throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
   const startedAt = Date.now();
   const models: string[] = forceCopyrightRewritten ? [FALLBACK_TTS_MODEL] : [...ORDERED_TTS_MODELS];
   const cacheScope: ReaderTtsCacheIdentityScope | undefined =

@@ -60,6 +60,7 @@ import {
   type ReaderTtsSettings,
 } from '../services/readerTtsService';
 import { chunkReaderTextForOnline, type ReaderTextChunk } from '../services/readerTextChunker';
+import { hasSpeakableCharacters } from '../services/textSanitizer';
 import {
   FALLBACK_TTS_MODEL,
   isAbortLikeError,
@@ -1379,13 +1380,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (firstChunkIndex < 0 && textChunks.length) firstChunkIndex = textChunks.length - 1;
     if (firstChunkIndex > 0 || (firstChunkIndex === 0 && startOffset > textChunks[0].startOffset)) {
       const currentChunk = textChunks[firstChunkIndex];
+      const effectiveStartOffset = Math.min(
+        currentChunk.endOffset,
+        Math.max(startOffset, currentChunk.startOffset),
+      );
       textChunks[firstChunkIndex] = {
         ...currentChunk,
-        text: source.text.slice(startOffset, currentChunk.endOffset),
-        startOffset,
+        text: source.text.slice(effectiveStartOffset, currentChunk.endOffset),
+        startOffset: effectiveStartOffset,
       };
     }
-    const chunks = await Promise.all(textChunks.map(async (chunk) => {
+    const mappedChunks = await Promise.all(textChunks.map(async (chunk) => {
       const position = await source.positionAtOffset(chunk.startOffset);
       const overlappedSpans: OnlineChunkSourceSpan[] = [];
       for (const range of combined.ranges) {
@@ -1414,6 +1419,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         resumeOffset: position.resumeOffset ?? chunk.startOffset,
       };
     }));
+    const chunks = mappedChunks.filter((chunk) => hasSpeakableCharacters(chunk.text));
+    firstChunkIndex = chunks.findIndex((chunk) => chunk.endOffset > startOffset);
+    if (firstChunkIndex < 0 && chunks.length) firstChunkIndex = chunks.length - 1;
     log.tts('reader.unit.prepared', {
       format,
       sourceId: source.id,

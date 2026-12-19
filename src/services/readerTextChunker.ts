@@ -1,4 +1,4 @@
-import { isChapterHeadingLine } from './textSanitizer';
+import { hasSpeakableCharacters, isChapterHeadingLine } from './textSanitizer';
 
 export interface ReaderTextChunk {
   text: string;
@@ -443,7 +443,7 @@ function chunkChapterTextBalanced(
 
     while (start < text.length && /\s/.test(text[start])) start += 1;
     if (!failed && start >= text.length && result.length === chunkCount) {
-      return result;
+      return result.filter((chunk) => hasSpeakableCharacters(chunk.text));
     }
   }
 
@@ -567,7 +567,7 @@ export function chunkReaderText(
     while (start < text.length && /\s/.test(text[start])) start += 1;
   }
 
-  return chunks;
+  return chunks.filter((chunk) => hasSpeakableCharacters(chunk.text));
 }
 
 /**
@@ -682,7 +682,7 @@ export function chunkReaderTextForOnline(
     endOffset: end,
   };
   const remainingChunks = chunkReaderText(text, end);
-  return [firstChunk, ...remainingChunks];
+  return [firstChunk, ...remainingChunks].filter((chunk) => hasSpeakableCharacters(chunk.text));
 }
 
 export const TextChunker = {
