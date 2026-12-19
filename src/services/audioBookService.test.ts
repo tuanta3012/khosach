@@ -774,6 +774,7 @@ test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> 
       subIndex?: number;
       forceRewriteOnStart?: boolean;
       skipWholeChunkRewriteOn400?: boolean;
+      speechOptions?: { stripChapterHeaders?: boolean };
     }> = [];
     let siblingSignalAborted = false;
     let siblingCompleted = false;
@@ -799,6 +800,7 @@ test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> 
           subIndex: options?.subIndex,
           forceRewriteOnStart: options?.forceRewriteOnStart,
           skipWholeChunkRewriteOn400: options?.skipWholeChunkRewriteOn400,
+          speechOptions: options?.speechOptions,
         });
         const isTargetChunkZero =
           options?.entryId === 'c0000' || Boolean(options?.entryId?.startsWith('c0000_'));
@@ -830,12 +832,15 @@ test('runAudioBookDownload handles 400 copyright via Split -> Rewrite -> TTS -> 
     const logsText = getStoredLogsText();
     assert.equal(logsText.includes('audiobook.queue.aborted'), false);
     assert.match(logsText, /audiobook\.copyright\.split/);
+    assert.match(logsText, /"status":400/);
+    assert.match(logsText, /"message":"Copyright recitation blocked"/);
 
     // Split sub-chunks must be dispatched ONLY at depth 1 with forceRewriteOnStart=true (no depth 2 recursion, no raw TTS retry on halves)
     const splitCalls = callOptions.filter((c) => (c.splitDepth ?? 0) >= 1);
     assert.equal(splitCalls.length, 2);
     assert.ok(splitCalls.every((c) => c.splitDepth === 1 && c.forceRewriteOnStart === true));
     assert.ok(callOptions.filter((c) => (c.splitDepth ?? 0) === 0).every((c) => c.skipWholeChunkRewriteOn400 === true));
+    assert.ok(callOptions.every((c) => c.speechOptions?.stripChapterHeaders === true));
 
     // Returned manifest preserves 'done' chunks, immutable entryId/parentEntryId, and marks depth-1 s1 as 'paused_400'
     assert.ok(resultManifest.chunks.some((c) => c.status === 'done'));

@@ -6,6 +6,7 @@ import {
   cleanPdfPagesWithMap,
   normalizeForSpeech,
   normalizeForSpeechWithMap,
+  sanitizeForRadioNarration,
 } from './textSanitizer';
 import {
   READER_CHUNK_MAX_WORDS,
@@ -139,6 +140,99 @@ test('normalizeForSpeechWithMap maintains source offset alignment for Unified Re
   assert.ok(cleanedOffset > 0);
   assert.equal(normalized.points.length, normalized.text.length);
   assert.equal(normalized.points[cleanedOffset], originalOffset);
+});
+
+test('radio narration removes leading EPUB titles and short intro lines while preserving default output and source points', () => {
+  const raw = [
+    'Chương 1',
+    'Tên chương',
+    'Lời giới thiệu',
+    'Một dòng mào đầu ngắn',
+    '- Anh đi đâu đấy?',
+  ].join('\n');
+  const sourcePoints = Array.from({ length: raw.length }, (_, index) => index);
+  const defaultResult = normalizeForSpeechWithMap(raw, sourcePoints);
+  const narrationResult = normalizeForSpeechWithMap(raw, sourcePoints, { stripChapterHeaders: true });
+
+  assert.match(defaultResult.text, /^Chương 1: Tên chương\./);
+  assert.equal(narrationResult.text, '- Anh đi đâu đấy?');
+  assert.equal(narrationResult.points.length, narrationResult.text.length);
+  assert.equal(
+    narrationResult.points[0],
+    raw.indexOf('-'),
+    'The first spoken character must retain a source offset',
+  );
+  assert.equal(sanitizeForRadioNarration(raw), '- Anh đi đâu đấy?');
+  assert.equal(
+    normalizeForSpeech('Chương 1\n\nChương 1: Tên chương\n\nNội dung chính bắt đầu tại đây.', {
+      stripChapterHeaders: true,
+    }),
+    'Nội dung chính bắt đầu tại đây.',
+  );
+});
+
+test('radio narration removes PDF chapter heading and epigraph but keeps full opening prose', () => {
+  const result = cleanPdfPagesWithMap(
+    [['Hồi thứ nhất', 'Đề từ', 'Tôi trở về làng vào một buổi sáng đầu đông.'].join('\n')],
+    { stripChapterHeaders: true },
+  );
+
+  assert.equal(result.text, 'Tôi trở về làng vào một buổi sáng đầu đông.');
+  assert.equal(result.pageMap.length, result.text.length);
+  assert.ok(result.pageMap.every((pageNumber) => pageNumber === 1));
+});
+
+test('radio narration removes EPUB headings before first paragraph and marked short front matter', () => {
+  const html = `
+    <body>
+      <section>
+        <h1>Chương 1</h1>
+        <h2>Tên chương</h2>
+        <p>Lời giới thiệu</p>
+        <p>Một dòng mô tả ngắn</p>
+        <p>Người đàn ông bước qua cánh cửa và nhìn quanh căn phòng vắng lặng.</p>
+        <div class="chapter-header">Đây là đoạn truyện dài cần được giữ lại dù EPUB gắn nhầm class tiêu đề vì nội dung này là văn xuôi chính.</div>
+        <div class="epigraph">Đề từ ngắn gắn class cần bỏ.</div>
+      </section>
+      <section epub:type="epigraph"><p>Đề từ cần bỏ qua.</p></section>
+      <section role="doc-epigraph"><p>Đề từ role cần bỏ qua.</p></section>
+    </body>
+  `;
+
+  const result = cleanEpubHtml(html, { stripChapterHeaders: true });
+
+  assert.equal(result.includes('Chương 1'), false);
+  assert.equal(result.includes('Tên chương'), false);
+  assert.equal(result.includes('Lời giới thiệu'), false);
+  assert.equal(result.includes('Một dòng mô tả ngắn'), false);
+  assert.equal(result.includes('Đề từ cần bỏ qua'), false);
+  assert.equal(result.includes('Đề từ role cần bỏ qua'), false);
+  assert.equal(result.includes('Đề từ ngắn gắn class'), false);
+  assert.equal(result.includes('Người đàn ông bước qua cánh cửa'), true);
+  assert.equal(result.includes('dù EPUB gắn nhầm class tiêu đề'), true);
+});
+
+test('radio narration respects maxLeadingLinesToScan and does not strip ordinary opening sentences', () => {
+  const text = [
+    'Chương 2',
+    'Phụ đề',
+    'Dòng thứ hai',
+    'Mở đầu câu chuyện, anh nhìn thấy ánh đèn bên kia sông.',
+  ].join('\n');
+
+  const limited = normalizeForSpeech(text, {
+    stripChapterHeaders: true,
+    maxLeadingLinesToScan: 1,
+  });
+  const narration = normalizeForSpeech(text, { stripChapterHeaders: true });
+
+  assert.equal(limited.includes('Phụ đề'), true);
+  assert.equal(limited.includes('Dòng thứ hai'), true);
+  assert.equal(narration.includes('Mở đầu câu chuyện'), true);
+  assert.match(
+    normalizeForSpeech('Mở đầu.\nKết thúc.\nNgoại truyện.', { stripChapterHeaders: true }),
+    /Mở đầu\.\s+Kết thúc\.\s+Ngoại truyện\./,
+  );
 });
 
 test('chunkReaderText splits sanitized text into 1100-1300 word chunks at complete sentence boundaries', () => {

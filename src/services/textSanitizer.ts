@@ -3,12 +3,19 @@ export interface SanitizedTextWithMap<T> {
   points: Array<T | null>;
 }
 
+export interface SpeechNormalizeOptions {
+  /** Bỏ tiêu đề chương/hồi/phần/quyển/tập, tiêu đề phụ, lời tựa/giới thiệu và mào đầu đầu chương để vào thẳng nội dung chính. Default: false */
+  stripChapterHeaders?: boolean;
+  /** Số dòng không rỗng tối đa ở đầu mỗi chương/section để quét bỏ tiêu đề, lời tựa & mào đầu. Default: 6 */
+  maxLeadingLinesToScan?: number;
+}
+
 export interface PdfPageInput {
   pageNumber: number;
   text: string;
 }
 
-export interface PdfCleanOptions {
+export interface PdfCleanOptions extends SpeechNormalizeOptions {
   /** Minimum number of pages a running header/footer line must repeat on to be removed. Default: 3 */
   minRepeatedPages?: number;
   /** Max length of a line considered as running header/footer. Default: 59 (< 60 chars) */
@@ -32,9 +39,21 @@ interface MappedState<T> {
 }
 
 const SENTENCE_END_REGEX = /[.!?\u2026:»”"')\]]\s*$/;
+const NARRATION_SENTENCE_END_REGEX = /[.!?\u2026]["”’»\)\]]?\s*$/;
 const DIALOGUE_START_REGEX = /^\s*(?:[-–—]\s+|["“«])/;
 export const CHAPTER_HEADING_REGEX =
   /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book|act|scene)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|đầu|cuối|tiếp(?:\s+theo)?|mở\s*đầu|kết(?:\s+thúc)?)(?:[ \t]*[:.\-–—][ \t]*.*)?|(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu|bạt|cảm\s*ơn|kết)|mở\s*đầu|nhập\s*đề|kết\s*(?:luận|thúc)|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|introduction|afterword)(?:[ \t]*[:.\-–—][ \t]*.*)?)$/i;
+const RADIO_CHAPTER_HEADING_REGEX =
+  /^hồi\s+thứ\s+(?:\d+|[ivxlcdm]+|nhất|nhì|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười)(?:[ \t]*[:.\-–—][ \t]*.*)?$/i;
+const RADIO_FRONT_MATTER_HEADING_REGEX =
+  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách)?|bạt|cảm\s*ơn|kết|người\s*dịch|dịch\s*giả|biên\s*tập|nhà\s*xuất\s*bản|dẫn|đề\s*tặng)|thay\s*lời\s*tựa|giới\s*thiệu\s*sách|dẫn\s*nhập|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|tặng(?:\s+[^.!?…]{1,70})?|đề\s*từ|tóm\s*tắt|mở\s*đầu|nhập\s*đề|kết\s*luận|kết\s*thúc|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|foreword|introduction|afterword)(?:[ \t]*[:：][ \t]*[^.!?…]{0,70})?[ \t]*[.!?…]?[ \t]*$/i;
+const RADIO_METADATA_LINE_REGEX =
+  /^[ \t]*(?:(?:tác\s*giả|dịch\s*giả|nguồn|chuyển\s*ngữ)\s*[:：][ \t]*.{0,70}|nxb(?:\s*[:：]?\s*.{0,70})?)$/i;
+
+const EPUB_RADIO_SEMANTIC_BLOCK_REGEX =
+  /<([a-z0-9:-]+)\b(?=[^>]*\b(?:epub:type|role)\s*=\s*["'][^"']*(?:foreword|preface|introduction|dedication|acknowledgments?|abstract|epigraph|doc-epigraph)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
+const EPUB_RADIO_CLASS_BLOCK_REGEX =
+  /<([a-z0-9:-]+)\b(?=[^>]*\b(?:class|id)\s*=\s*["'][^"']*(?:epigraph|chapter[-_ ]?(?:title|header|subtitle))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
 
 export const TOC_HEADING_REGEX =
   /^[ \t]*(?:mục\s*lục|table\s*of\s*contents|contents|nội\s*dung\s*(?:sách|chính)?|danh\s*mục\s*(?:chương|nội\s*dung)?|chỉ\s*mục)[ \t]*[:.\-–—]?[ \t]*$/i;
@@ -307,12 +326,95 @@ function normalizeMappedLines<T>(
   return { text: outText, points: outPoints };
 }
 
+function isRadioChapterHeadingLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (/^(?:mở\s*đầu|kết\s*thúc|ngoại\s*truyện)[.!?\u2026]$/i.test(trimmed)) return false;
+  return isChapterHeadingLine(trimmed) || (trimmed.length <= 120 && RADIO_CHAPTER_HEADING_REGEX.test(trimmed));
+}
+
+function isNarrationLeadMarker(line: string): boolean {
+  const trimmed = line.trim();
+  return isRadioChapterHeadingLine(trimmed) || isRadioFrontMatterLine(trimmed);
+}
+
+function isRadioFrontMatterLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 80 || isDialogueLine(trimmed)) return false;
+  if (/^(?:mở\s*đầu|kết\s*thúc|ngoại\s*truyện)[.!?\u2026]$/i.test(trimmed)) return false;
+  return RADIO_FRONT_MATTER_HEADING_REGEX.test(trimmed) || RADIO_METADATA_LINE_REGEX.test(trimmed);
+}
+
+function stripNarrationLeadingLines<T>(
+  state: MappedState<T>,
+  maxLeadingLinesToScan: number,
+): MappedState<T> {
+  let scanningLeadingLines = false;
+  let scannedLeadingLines = 0;
+  let atSectionLead = true;
+
+  return normalizeMappedLines(state.text, state.points, (lines) => {
+    const keptLines: Array<{ text: string; points: Array<T | null> }> = [];
+    for (const line of lines) {
+      const trimmed = line.text.trim();
+      if (!trimmed) {
+        keptLines.push(line);
+        continue;
+      }
+
+      if (isRadioChapterHeadingLine(trimmed)) {
+        if (!atSectionLead) scannedLeadingLines = 0;
+        scannedLeadingLines += 1;
+        atSectionLead = true;
+        scanningLeadingLines = scannedLeadingLines < maxLeadingLinesToScan;
+        continue;
+      }
+
+      if (atSectionLead && isRadioFrontMatterLine(trimmed)) {
+        scannedLeadingLines += 1;
+        scanningLeadingLines = scannedLeadingLines < maxLeadingLinesToScan;
+        continue;
+      }
+
+      if (!scanningLeadingLines) {
+        atSectionLead = false;
+        keptLines.push(line);
+        continue;
+      }
+
+      if (scannedLeadingLines >= maxLeadingLinesToScan) {
+        scanningLeadingLines = false;
+        atSectionLead = false;
+        keptLines.push(line);
+        continue;
+      }
+      scannedLeadingLines += 1;
+
+      if (
+        isDialogueLine(trimmed) ||
+        trimmed.length > 80 ||
+        NARRATION_SENTENCE_END_REGEX.test(trimmed)
+      ) {
+        scanningLeadingLines = false;
+        atSectionLead = false;
+        keptLines.push(line);
+        continue;
+      }
+      if (scannedLeadingLines >= maxLeadingLinesToScan) {
+        scanningLeadingLines = false;
+        atSectionLead = false;
+      }
+    }
+    return keptLines;
+  });
+}
+
 /**
  * Pipeline C: Chuẩn hóa văn bản đọc tự nhiên, giữ nguyên bản đồ vị trí ký tự (tương thích Unified Reading Position).
  */
 export function normalizeForSpeechWithMap<T>(
   input: string,
   sourcePoints?: Array<T | null>,
+  options: SpeechNormalizeOptions = {},
 ): SanitizedTextWithMap<T> {
   const initialPoints: Array<T | null> = sourcePoints && sourcePoints.length === input.length
     ? sourcePoints.slice()
@@ -360,8 +462,12 @@ export function normalizeForSpeechWithMap<T>(
     });
   });
 
-  // 5. Chuẩn hóa gạch đầu dòng hội thoại, làm sạch khoảng trắng và hợp nhất/chuẩn hóa tiêu đề chương
-  state = normalizeMappedLines(state.text, state.points, (lines) => {
+  if (options.stripChapterHeaders) {
+    const maxLeadingLinesToScan = Math.max(0, Math.floor(options.maxLeadingLinesToScan ?? 6));
+    state = stripNarrationLeadingLines(state, maxLeadingLinesToScan);
+  } else {
+    // 5. Chuẩn hóa gạch đầu dòng hội thoại, làm sạch khoảng trắng và hợp nhất/chuẩn hóa tiêu đề chương
+    state = normalizeMappedLines(state.text, state.points, (lines) => {
     const cleanedLines: Array<{ text: string; points: Array<T | null> }> = [];
     for (let i = 0; i < lines.length; i += 1) {
       let lineState: MappedState<T> = { text: lines[i].text, points: lines[i].points };
@@ -459,7 +565,8 @@ export function normalizeForSpeechWithMap<T>(
       }
     }
     return result;
-  });
+    });
+  }
 
   // 6. Gom nhiều dòng trống liên tiếp về chuẩn \n\n và cắt khoảng trắng hai đầu văn bản
   state = applyMappedReplacement(state, /\n{3,}/g, () => '\n\n');
@@ -471,8 +578,15 @@ export function normalizeForSpeechWithMap<T>(
 /**
  * Pipeline C (standalone): Chuẩn hóa văn bản đọc tự nhiên cho TTS.
  */
-export function normalizeForSpeech(text: string): string {
-  return normalizeForSpeechWithMap(text).text;
+export function normalizeForSpeech(text: string, options: SpeechNormalizeOptions = {}): string {
+  return normalizeForSpeechWithMap(text, undefined, options).text;
+}
+
+export function sanitizeForRadioNarration(
+  text: string,
+  options: Omit<SpeechNormalizeOptions, 'stripChapterHeaders'> = {},
+): string {
+  return normalizeForSpeech(text, { ...options, stripChapterHeaders: true });
 }
 
 /**
@@ -647,7 +761,10 @@ export function cleanPdfPagesWithMap(
     }
 
     // Kiểm tra trường hợp tiêu đề chương + phụ đề hoặc lặp lại trong PDF (vd: dòng 1 "Chương 1", dòng 2 "Tuổi thơ")
-    if (isChapterHeadingLine(prevLine)) {
+    if (
+      isChapterHeadingLine(prevLine) ||
+      (options.stripChapterHeaders && isRadioChapterHeadingLine(prevLine))
+    ) {
       const normalizedCurr = prevLine.toLowerCase().replace(/[:.\-–—\s]+$/, '');
       const normalizedNext = nextLine.toLowerCase().replace(/[:.\-–—\s]+$/, '');
       if (normalizedNext.startsWith(normalizedCurr) && isChapterHeadingLine(nextLine)) {
@@ -662,6 +779,7 @@ export function cleanPdfPagesWithMap(
 
       const prevHasSubtitle = /[:.\-–—]/.test(prevLine.replace(/^[^\s:]+/, ''));
       const isNextSubtitle =
+        !options.stripChapterHeaders &&
         !prevHasSubtitle &&
         !isChapterHeadingLine(nextLine) &&
         !isDialogueLine(nextLine) &&
@@ -684,6 +802,13 @@ export function cleanPdfPagesWithMap(
       SENTENCE_END_REGEX.test(prevLine) ||
       isChapterHeadingLine(prevLine) ||
       isChapterHeadingLine(nextLine) ||
+      (options.stripChapterHeaders &&
+        (
+          isRadioChapterHeadingLine(prevLine) ||
+          isRadioChapterHeadingLine(nextLine) ||
+          isNarrationLeadMarker(prevLine) ||
+          isNarrationLeadMarker(nextLine)
+        )) ||
       isDialogueLine(nextLine) ||
       isDecorativeLine(prevLine) ||
       isDecorativeLine(nextLine);
@@ -700,7 +825,7 @@ export function cleanPdfPagesWithMap(
     lastNonBlankHadBlankAfter = false;
   }
 
-  const normalized = normalizeForSpeechWithMap(joinedText, joinedPageMap);
+  const normalized = normalizeForSpeechWithMap(joinedText, joinedPageMap, options);
   return {
     text: normalized.text,
     pageMap: normalized.points,
@@ -718,20 +843,55 @@ export function cleanPdfPages(pages: string[], options?: PdfCleanOptions): strin
 /**
  * Pipeline B: Làm sạch mã HTML/XHTML của EPUB (hỗ trợ cả Browser DOMParser và môi trường Node.js).
  */
-export function cleanEpubHtml(html: string): string {
+function getNarrationEpubBlockText(markup: string): string {
+  return decodeHtmlEntities(markup.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')).trim();
+}
+
+function isShortNarrationEpubLabel(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 80 &&
+    !isDialogueLine(trimmed)
+  );
+}
+
+function stripNarrationEpubMarkup(html: string): string {
+  let working = html.replace(EPUB_RADIO_SEMANTIC_BLOCK_REGEX, '');
+  working = working.replace(EPUB_RADIO_CLASS_BLOCK_REGEX, (block) =>
+    isShortNarrationEpubLabel(getNarrationEpubBlockText(block)) ? '' : block,
+  );
+
+  const firstParagraphIndex = working.search(/<p\b/i);
+  return working.replace(/<(h[1-3])\b[^>]*>([\s\S]*?)<\/\1>/gi, (block, _tag: string, inner: string, offset: number) => {
+    const text = getNarrationEpubBlockText(inner);
+    const appearsBeforeFirstParagraph = firstParagraphIndex >= 0 && offset < firstParagraphIndex;
+    if (
+      text.trim().length > 0 &&
+      text.trim().length <= 80 &&
+      !isDialogueLine(text) &&
+      (appearsBeforeFirstParagraph || isRadioChapterHeadingLine(text))
+    ) {
+      return '';
+    }
+    return block;
+  });
+}
+
+export function cleanEpubHtml(html: string, options: SpeechNormalizeOptions = {}): string {
   if (!html || !html.trim()) return '';
 
   let extracted = '';
   if (typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
-    const cleanedDoc = cleanEpubChapterDom(doc);
+    const cleanedDoc = cleanEpubChapterDom(doc, options);
     const root = cleanedDoc.body || cleanedDoc.documentElement;
     if (root) {
-      extracted = extractCleanTextFromEpubElement(root);
+      extracted = extractCleanTextFromEpubElement(root, options);
     }
   } else {
-    let working = html;
+    let working = options.stripChapterHeaders ? stripNarrationEpubMarkup(html) : html;
     // Bảo vệ <br> trước khi dọn thẻ tự đóng (ví dụ <span epub:type="pagebreak" />)
     working = working
       .replace(/<br\s*\/?>/gi, '{{READER_BR}}')
@@ -765,7 +925,7 @@ export function cleanEpubHtml(html: string): string {
     extracted = stripTrailingNotesFromExtractedText(extracted);
   }
 
-  return normalizeForSpeech(extracted);
+  return normalizeForSpeech(extracted, options);
 }
 
 const EPUB_BLOCK_TAGS = new Set([
@@ -783,7 +943,10 @@ const EPUB_LEAF_BLOCK_TAGS = new Set([
   'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'BLOCKQUOTE', 'DT', 'DD', 'LI', 'PRE',
 ]);
 
-export function shouldIgnoreEpubElement(element: Element): boolean {
+export function shouldIgnoreEpubElement(
+  element: Element,
+  options: SpeechNormalizeOptions = {},
+): boolean {
   const tagName = (element.tagName || '').toUpperCase();
   if (EPUB_IGNORED_TAGS.has(tagName)) return true;
   if (element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true') return true;
@@ -807,6 +970,23 @@ export function shouldIgnoreEpubElement(element: Element): boolean {
   }
 
   const classAndId = `${element.getAttribute('class') || ''} ${element.getAttribute('id') || ''}`;
+
+  if (options.stripChapterHeaders) {
+    if (
+      /(?:^|\s)(?:foreword|preface|introduction|dedication|acknowledgments?|abstract|epigraph|doc-epigraph)(?=$|\s)/i.test(
+        `${epubType} ${role}`,
+      )
+    ) {
+      return true;
+    }
+
+    if (
+      /(?:^|[\s_-])(?:epigraph|chapter[-_ ]?(?:title|header|subtitle))(?=$|[\s_-])/i.test(classAndId) &&
+      isShortNarrationEpubLabel((element.textContent || '').replace(/\s+/g, ' '))
+    ) {
+      return true;
+    }
+  }
 
   // 1. Toàn bộ khối Mục lục (TOC / mucluc) inline
   if (
@@ -984,10 +1164,14 @@ function stripTrailingNotesFromExtractedText(rawText: string): string {
  * Làm sạch cây DOM bên trong từng file chương EPUB (trả về bản sao Document đã dọn sạch).
  */
 export function cleanEpubChapterDom(doc: Document): Document;
-export function cleanEpubChapterDom(html: string): string;
-export function cleanEpubChapterDom(input: Document | string): Document | string {
+export function cleanEpubChapterDom(doc: Document, options?: SpeechNormalizeOptions): Document;
+export function cleanEpubChapterDom(html: string, options?: SpeechNormalizeOptions): string;
+export function cleanEpubChapterDom(
+  input: Document | string,
+  options: SpeechNormalizeOptions = {},
+): Document | string {
   if (typeof input === 'string') {
-    return cleanEpubHtml(input);
+    return cleanEpubHtml(input, options);
   }
 
   const clonedDoc = typeof input.cloneNode === 'function' ? (input.cloneNode(true) as Document) : input;
@@ -999,7 +1183,7 @@ export function cleanEpubChapterDom(input: Document | string): Document | string
 
   const pruneIgnored = (element: Element): void => {
     for (const child of getElementChildren(element)) {
-      if (shouldIgnoreEpubElement(child)) {
+      if (shouldIgnoreEpubElement(child, options)) {
         child.parentNode?.removeChild(child);
       } else {
         pruneIgnored(child);
@@ -1007,6 +1191,25 @@ export function cleanEpubChapterDom(input: Document | string): Document | string
     }
   };
   pruneIgnored(root);
+
+  if (options.stripChapterHeaders) {
+    const scopes = [root, ...Array.from(root.querySelectorAll('section, article'))];
+    for (const scope of scopes) {
+      const firstParagraph = scope.querySelector('p');
+      const headings = Array.from(scope.querySelectorAll('h1, h2, h3'));
+      for (const heading of headings) {
+        const text = (heading.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text || text.length > 80 || isDialogueLine(text)) continue;
+        const appearsBeforeFirstParagraph =
+          firstParagraph !== null &&
+          firstParagraph !== heading &&
+          Boolean(heading.compareDocumentPosition(firstParagraph) & 4);
+        if (appearsBeforeFirstParagraph || isRadioChapterHeadingLine(text)) {
+          heading.parentNode?.removeChild(heading);
+        }
+      }
+    }
+  }
 
   const cutoffElements = findEpubFootnoteCutoffElements(root);
   for (const cutoffEl of cutoffElements) {
@@ -1036,7 +1239,10 @@ export function cleanEpubChapterDom(input: Document | string): Document | string
   return clonedDoc;
 }
 
-export function extractCleanTextFromEpubElement(root: Element): string {
+export function extractCleanTextFromEpubElement(
+  root: Element,
+  options: SpeechNormalizeOptions = {},
+): string {
   const cutoffElements = findEpubFootnoteCutoffElements(root);
   let rawText = '';
   const appendLineBreaks = (count: number) => {
@@ -1055,7 +1261,7 @@ export function extractCleanTextFromEpubElement(root: Element): string {
     }
     if (node.nodeType !== 1) return;
     const element = node as Element;
-    if (shouldIgnoreEpubElement(element) || cutoffElements.has(element)) return;
+    if (shouldIgnoreEpubElement(element, options) || cutoffElements.has(element)) return;
 
     const tagName = (element.tagName || '').toUpperCase();
     if (tagName === 'BR') {
@@ -1086,6 +1292,7 @@ export const TextSanitizer = {
   normalizeHeadingCase,
   normalizeForSpeech,
   normalizeForSpeechWithMap,
+  sanitizeForRadioNarration,
   shouldIgnoreEpubElement,
   isEpubBlockTag,
   isTocLine,

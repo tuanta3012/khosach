@@ -466,7 +466,7 @@ export function normalizeWavBytesToCompactMono(
   return { isPcmWav: true, isWavContainer: true, channels: 1, ...normalized };
 }
 
-const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 2;
+const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 1;
 
 class AndroidAudioCompressor implements AudioCompressor {
   readonly name = 'android-mediacodec-audio';
@@ -588,6 +588,14 @@ class AndroidAudioCompressor implements AudioCompressor {
 
     return this.runBounded(input.signal, async (queueWaitMs) => {
       const compressionStartedAt = Date.now();
+      if (queueWaitMs > 500) {
+        log.tts('audiobook.compress.queue.wait', {
+          queueWaitMs,
+          audioBytes: input.wavBytes.byteLength,
+          targetCodec: input.targetCodec ?? 'opus',
+          targetBitrateKbps: input.targetBitrateKbps,
+        });
+      }
       const wavBase64 = uint8ArrayToBase64(input.wavBytes);
       const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
 
@@ -619,8 +627,14 @@ class AndroidAudioCompressor implements AudioCompressor {
             input.durationMs,
           );
           const opusElapsedMs = Date.now() - compressionStartedAt;
-          if (opusElapsedMs > 10_000) {
-            log.warn(`[AudioPackager] Nén Opus OGG chậm (${opusElapsedMs}ms, queueWaitMs=${queueWaitMs}, ${input.wavBytes.byteLength} bytes).`);
+          if (opusElapsedMs > 2_000) {
+            log.tts('audiobook.compress.native.slow', {
+              codec: 'opus',
+              elapsedMs: opusElapsedMs,
+              queueWaitMs,
+              audioBytes: input.wavBytes.byteLength,
+              bitrateKbps: input.targetBitrateKbps,
+            });
           }
           return packagedOpus;
         } catch (opusError) {
@@ -668,8 +682,14 @@ class AndroidAudioCompressor implements AudioCompressor {
           input.durationMs,
         );
         const aacElapsedMs = Date.now() - aacStartedAt;
-        if (aacElapsedMs > 10_000) {
-          log.warn(`[AudioPackager] Nén AAC M4A chậm (${aacElapsedMs}ms, queueWaitMs=${queueWaitMs}, ${input.wavBytes.byteLength} bytes).`);
+        if (aacElapsedMs > 2_000) {
+          log.tts('audiobook.compress.native.slow', {
+            codec: 'aac',
+            elapsedMs: aacElapsedMs,
+            queueWaitMs,
+            audioBytes: input.wavBytes.byteLength,
+            bitrateKbps: aacBitrateKbps,
+          });
         }
         return packagedAac;
       } finally {

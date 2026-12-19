@@ -15,7 +15,7 @@ import {
   type TtsClassifiedApiError,
   type TtsQuotaKind,
 } from './readerTtsCoordinator';
-import { normalizeForSpeech } from './textSanitizer';
+import { normalizeForSpeech, type SpeechNormalizeOptions } from './textSanitizer';
 import { defaultAudioPackager } from './audioPackager';
 import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
 import { log } from '../utils/logger';
@@ -746,6 +746,30 @@ export class CopyrightRetryFailedError extends Error implements TtsClassifiedApi
   }
 }
 
+function logHttp400(event: string, error: unknown, details: Record<string, unknown>): void {
+  const record =
+    error && typeof error === 'object'
+      ? error as { status?: unknown; response?: unknown }
+      : undefined;
+  const response =
+    record?.response && typeof record.response === 'object'
+      ? record.response as { status?: unknown }
+      : undefined;
+  const rawStatus =
+    typeof record?.status === 'number'
+      ? record.status
+      : typeof response?.status === 'number'
+        ? response.status
+        : undefined;
+  if (rawStatus !== 400 && !isCopyrightRecitationError(error)) return;
+  log.tts('tts.api.http400', {
+    event,
+    status: rawStatus ?? 400,
+    message: error instanceof Error ? error.message : String(error),
+    ...details,
+  });
+}
+
 export interface ApiResponse {
   ok: boolean;
   status: number;
@@ -1256,7 +1280,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
 }
 
 export function splitReaderText(text: string): string[] {
-  return chunkReaderText(normalizeForSpeech(text)).map((chunk) => chunk.text);
+  return chunkReaderText(normalizeForSpeech(text, { stripChapterHeaders: true })).map((chunk) => chunk.text);
 }
 
 export async function segmentReaderDialogue(
@@ -1329,6 +1353,13 @@ export async function segmentReaderDialogue(
           });
           return segments;
         } catch (error) {
+          logHttp400('dialogue.segment', error, {
+            requestId,
+            model,
+            chunkIndex,
+            attempt,
+            keyHash,
+          });
           if (!signal?.aborted) {
             if (isCopyrightRecitationError(error)) {
               log.tts('tts.copyright_blocked', {
@@ -1599,6 +1630,12 @@ export async function rewriteChunkForTtsCopyrightRetry(
     if (signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
     if (error instanceof CopyrightRetryFailedError) throw error;
     if (isCopyrightRecitationError(error)) {
+      logHttp400('copyright.rewrite', error, {
+        requestId,
+        model: DIALOGUE_MODEL,
+        chunkIndex: options.chunkIndex,
+        keyHash: selectedKeyHash || undefined,
+      });
       log.tts('tts.copyright_rewrite.blocked', {
         isCopyrightRetry: true,
         requestId,
@@ -1876,6 +1913,12 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
     if (signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
     if (error instanceof CopyrightRetryFailedError) throw error;
     if (isCopyrightRecitationError(error)) {
+      logHttp400('copyright.rewrite_dialogue', error, {
+        requestId,
+        model: DIALOGUE_MODEL,
+        chunkIndex: options.chunkIndex,
+        keyHash: selectedKeyHash || undefined,
+      });
       log.tts('tts.copyright_rewrite_dialogue.blocked', {
         isCopyrightRetry: true,
         requestId,
@@ -1919,6 +1962,7 @@ export interface GenerateReaderTtsAudioOptions {
   enableCopyrightSplitFallback?: boolean;
   maxSplitDepth?: number;
   skipCompression?: boolean;
+  speechOptions?: SpeechNormalizeOptions;
   deps?: ReaderTtsRuntimeDeps;
 }
 
@@ -1929,7 +1973,7 @@ export async function generateReaderTtsAudio(
   options: GenerateReaderTtsAudioOptions = {},
 ): Promise<ReaderAudioResult> {
   const priority = options.priority || 'playback';
-  const text = normalizeForSpeech(rawText);
+  const text = normalizeForSpeech(rawText, options.speechOptions ?? { stripChapterHeaders: true });
   const textHash = options.textHash || computeChunkTextHash(text);
   const requestId = createRequestId();
   const resolveLiveChunkIndex = () => options.getChunkIndex?.() ?? options.chunkIndex;
@@ -2571,6 +2615,20 @@ async function generateAudioForSegments(
             });
             throw error;
           }
+          const errorStatus = (error as { status?: number }).status;
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          if (errorStatus === 400 || isCopyrightRecitationError(error)) {
+            log.tts('tts.api.http400', {
+              event: 'tts.synthesis',
+              status: errorStatus ?? 400,
+              message: errorMessage,
+              requestId,
+              model: selectedModel,
+              ...entryTraceMeta(),
+              attempt,
+              keyHash,
+            });
+          }
           if (isCopyrightRecitationError(error)) {
             log.tts('tts.copyright_blocked', {
               isCopyrightRetry: true,
@@ -2680,6 +2738,20 @@ async function generateAudioForSegments(
                 durationMs: Date.now() - apiStartedAt,
               });
               throw error;
+            }
+            const errorStatus = (error as { status?: number }).status;
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            if (errorStatus === 400 || isCopyrightRecitationError(error)) {
+              log.tts('tts.api.http400', {
+                event: 'tts.synthesis.retry',
+                status: errorStatus ?? 400,
+                message: errorMessage,
+                requestId,
+                model: selectedModel,
+                ...entryTraceMeta(),
+                attempt,
+                keyHash,
+              });
             }
             if (isCopyrightRecitationError(error)) {
               log.tts('tts.copyright_blocked', {
@@ -3262,8 +3334,12 @@ function estimateTokens(text: string, style = '', segmentCount = 1): number {
   return textTokens + styleTokens + segmentOverhead + 350;
 }
 
-export function estimateReaderTtsTokens(text: string, settings: ReaderTtsSettings): number {
-  const normalizedText = normalizeForSpeech(text);
+export function estimateReaderTtsTokens(
+  text: string,
+  settings: ReaderTtsSettings,
+  speechOptions: SpeechNormalizeOptions = { stripChapterHeaders: true },
+): number {
+  const normalizedText = normalizeForSpeech(text, speechOptions);
   return estimateTokens(normalizedText, buildEffectiveTtsStyle(settings));
 }
 

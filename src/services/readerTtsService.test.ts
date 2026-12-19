@@ -38,6 +38,7 @@ import {
   classifyTtsApiError,
   type TtsCoordinatorStorage,
 } from './readerTtsCoordinator';
+import { clearStoredLogs, getStoredLogsText } from '../utils/logger';
 
 const settings: ReaderTtsSettings = {
   mode: 'dialogue',
@@ -622,6 +623,7 @@ test('forceRewriteOnStart runs 3.5-flash-lite before TTS without calling raw TTS
 });
 
 test('skipWholeChunkRewriteOn400 throws CopyrightRetryFailedError directly so offline pipeline can split->rewrite', async () => {
+  clearStoredLogs();
   const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
   const sourceText = makeSourceVietnameseChunk(20);
   const trace: string[] = [];
@@ -643,6 +645,11 @@ test('skipWholeChunkRewriteOn400 throws CopyrightRetryFailedError directly so of
     (err: unknown) => err instanceof CopyrightRetryFailedError && err.reason === 'tts_copyright_blocked',
   );
   assert.deepEqual(trace, [`/api/gemini/tts:${PRIMARY_TTS_MODEL}`]);
+  const logsText = getStoredLogsText();
+  assert.match(logsText, /tts\.api\.http400/);
+  assert.match(logsText, /"status":400/);
+  assert.match(logsText, /"message":".*RECITATION/);
+  clearStoredLogs();
 });
 
 test('online Split->Rewrite->TTS splits 400 chunk in half, rewrites each half without raw TTS, and concatenates WAV', async () => {
@@ -900,6 +907,36 @@ test('3-layer anti-expansion: excessive_expansion runs compress-rewrite then aut
     assert.ok(trimmedGuardrail.ratio <= COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO + 0.02);
     assert.equal(res.isCopyrightRewrite, true);
   }
+});
+
+test('Reader TTS strips chapter headings before sending text to the synthesis API', async () => {
+  const coordinator = new TtsApiCoordinator({ storage: new MemoryCoordinatorStorage(), sleep: async () => undefined });
+  let ttsTextSent = '';
+
+  await generateReaderTtsAudio(
+    'Chương 1\nTên chương\n- Anh đi đâu đấy?',
+    singleSettings,
+    undefined,
+    {
+      deps: {
+        coordinator,
+        getKeys: () => ['narration-key'],
+        readCache: async () => null,
+        writeCache: async () => true,
+        compressBlob: async (blob) => ({ blob, compressionAttempted: true }),
+        postApi: async (_path, body) => {
+          ttsTextSent = ((body.content as Array<{ text?: string }>)?.[0]?.text) || '';
+          return {
+            ok: true,
+            status: 200,
+            data: { audioData: makeValidPcmWavBytes(180).toString('base64'), audioMimeType: 'audio/wav' },
+          };
+        },
+      },
+    },
+  );
+
+  assert.equal(ttsTextSent, '- Anh đi đâu đấy?');
 });
 
 test('dialogue anti-expansion strips JSON/speaker overhead and falls back once to single voice on persistent guardrail fail', async () => {

@@ -475,11 +475,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return offlineScriptsRef.current;
     }
     if (!offlineScriptsLoadingRef.current) {
+      const sourceEpubBuffer = epubBufferRef.current;
       offlineScriptsLoadingRef.current = loadOrRebuildAudioBookScripts({
         folderUri,
         bookDir: manifest.bookDir,
         manifest,
-        epubBuffer: epubBufferRef.current,
+        epubBuffer: sourceEpubBuffer,
+        onSourceBufferReturned: (buffer) => {
+          if (epubBufferRef.current === sourceEpubBuffer) {
+            epubBufferRef.current = buffer;
+          }
+        },
       }).then((scripts) => {
         offlineScriptsRef.current = scripts;
         return scripts;
@@ -978,16 +984,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               manifest: cachedManifest,
             });
           }
-          setAudioBookDownload((previous) => ({
-            ...previous,
-            state: 'preparing',
-            completedChunks: cachedManifest?.completedChunks ?? previous.completedChunks,
-            totalChunks: cachedManifest?.totalChunks ?? previous.totalChunks,
-            percent: cachedManifest?.totalChunks
-              ? Math.round(((cachedManifest.completedChunks || 0) / cachedManifest.totalChunks) * 100)
-              : previous.percent,
-            message: 'Đang xác thực các đoạn AudioBook đã lưu…',
-          }));
           void inspectAudioBookPackage(folderUri, audioBookDir, undefined, false).then((fastInspection) => {
             if (cancelled) return;
             if (fastInspection.manifest) {
@@ -1022,9 +1018,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
               }
             }
-          }).catch(() => undefined);
-
-          void inspectAudioBookPackage(folderUri, audioBookDir).then((inspection) => {
+            return inspectAudioBookPackage(folderUri, audioBookDir);
+          }).then((inspection) => {
+            if (!inspection) return;
             if (cancelled) return;
             offlineManifestRef.current = inspection.manifest;
             setAudioBookManifest(inspection.manifest);
@@ -1093,7 +1089,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 });
               }
             }
-          }).catch(() => undefined);
+          }).catch((error: unknown) => {
+            if (cancelled) return;
+            log.warn('[AudioBook] Không thể hoàn tất xác thực gói đã lưu khi mở Reader:', error);
+          });
         }
       } catch (error) {
         if (cancelled) return;
@@ -3692,13 +3691,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }));
         }
       }
+      const sourceEpubBuffer = epubBufferRef.current;
       const finalManifest = await runAudioBookDownload({
         folderUri,
         bookId: resolvedBookId,
         bookTitle: safeTitle,
         sourceFilePath: filePath,
         bookDir: audioBookDir,
-        epubBuffer: epubBufferRef.current,
+        epubBuffer: sourceEpubBuffer,
+        onSourceBufferReturned: (buffer) => {
+          if (epubBufferRef.current === sourceEpubBuffer) {
+            epubBufferRef.current = buffer;
+          }
+        },
         voiceConfig: chosenVoiceConfig,
         getVoiceConfig: () => toAudioBookVoiceConfig(getEffectiveTtsSettings(ttsSettingsRef.current)),
         compressionMode: audioBookCompressionMode,

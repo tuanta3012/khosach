@@ -89,6 +89,63 @@ function countWordsBetween(text: string, start: number, end: number): number {
   return words.filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
 }
 
+interface WordRange {
+  start: number;
+  end: number;
+}
+
+function buildWordRanges(text: string): WordRange[] {
+  const ranges: WordRange[] = [];
+  const words = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = words.exec(text)) !== null) {
+    if (/[\p{L}\p{N}]/u.test(match[0])) {
+      ranges.push({ start: match.index, end: words.lastIndex });
+    }
+  }
+  return ranges;
+}
+
+function countIndexedWordsBetween(
+  text: string,
+  ranges: WordRange[],
+  start: number,
+  end: number,
+): number {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle].end <= start) low = middle + 1;
+    else high = middle;
+  }
+  const first = low;
+  low = first;
+  high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle].start < end) low = middle + 1;
+    else high = middle;
+  }
+  const afterLast = low;
+  if (first >= afterLast) return 0;
+
+  let count = afterLast - first;
+  const firstRange = ranges[first];
+  if (firstRange.start < start && !/[\p{L}\p{N}]/u.test(text.slice(start, Math.min(end, firstRange.end)))) {
+    count -= 1;
+  }
+  const lastRange = ranges[afterLast - 1];
+  if (
+    afterLast - 1 !== first &&
+    lastRange.end > end &&
+    !/[\p{L}\p{N}]/u.test(text.slice(Math.max(start, lastRange.start), end))
+  ) {
+    count -= 1;
+  }
+  return Math.max(0, count);
+}
+
 function isCompleteSentenceEnd(text: string, index: number): boolean {
   const ch = text[index];
   const next = text[index + 1] ?? '';
@@ -225,6 +282,7 @@ function chunkChapterTextBalanced(
   if (firstStart >= text.length) return [];
 
   const totalWords = countWordsFrom(text, firstStart);
+  const wordRanges = buildWordRanges(text);
   const initialChunkCount = Math.max(
     1,
     Math.ceil(totalWords / maxWords),
@@ -315,7 +373,7 @@ function chunkChapterTextBalanced(
           const candidateEnd = resolveSentenceBreakEnd(text, index);
           if (candidateEnd < minEnd || candidateEnd > maxEnd) continue;
 
-          const candidateWords = countWordsBetween(text, start, candidateEnd);
+          const candidateWords = countIndexedWordsBetween(text, wordRanges, start, candidateEnd);
           if (candidateWords < chunkMinWords || candidateWords > chunkMaxWords) continue;
 
           const score =
@@ -344,7 +402,7 @@ function chunkChapterTextBalanced(
           let bestWordScore = Number.POSITIVE_INFINITY;
           for (let index = minEnd; index <= targetEnd; index += 1) {
             if (index < text.length && !/\s/.test(text[index])) continue;
-            const candidateWords = countWordsBetween(text, start, index);
+            const candidateWords = countIndexedWordsBetween(text, wordRanges, start, index);
             if (candidateWords < chunkMinWords || candidateWords > chunkMaxWords) continue;
             const score =
               Math.abs(candidateWords - chunkTargetWords) * 10 +
@@ -539,10 +597,19 @@ export function chunkEpubChapters(
 
   const chunks = chunkReaderText(combinedText);
   const chunkIndexes = new Map<number, number>();
+  let firstOverlappingChapter = 0;
 
   return chunks.map((chunk) => {
     const sourceSpans: ChapterChunkSourceSpan[] = [];
-    for (const range of chapterRanges) {
+    while (
+      firstOverlappingChapter < chapterRanges.length &&
+      chapterRanges[firstOverlappingChapter].end <= chunk.startOffset
+    ) {
+      firstOverlappingChapter += 1;
+    }
+    for (let rangeIndex = firstOverlappingChapter; rangeIndex < chapterRanges.length; rangeIndex += 1) {
+      const range = chapterRanges[rangeIndex];
+      if (range.start >= chunk.endOffset) break;
       const overlapStart = Math.max(chunk.startOffset, range.start);
       const overlapEnd = Math.min(chunk.endOffset, range.end);
       if (overlapStart >= overlapEnd) continue;

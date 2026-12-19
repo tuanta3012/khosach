@@ -1,5 +1,12 @@
 import { extractEpubFromBuffer, type ExtractedEpubChapter } from './epubContentExtractor';
-import { chunkEpubChapters } from './readerTextChunker';
+import {
+  chunkEpubChapters,
+  type ChapterReaderTextChunk,
+} from './readerTextChunker';
+import {
+  processAudioBookEpubInWorker,
+  type AudioBookEpubChapterMetadata,
+} from './audioBookEpubProcessor';
 import {
   AUDIOBOOK_SPEECH_PROFILE,
   AudioPackager,
@@ -40,12 +47,48 @@ import {
 import { getEffectiveGeminiKeys } from './geminiService';
 import { recordNetworkActivity } from './networkService';
 import { estimateChunkProgressPercent } from './chunkProgress';
+import type { SpeechNormalizeOptions } from './textSanitizer';
 import { log } from '../utils/logger';
 import type { EbookRecord } from '../types';
 
 export const AUDIOBOOK_MANIFEST_FILE = 'manifest.json';
 export const AUDIOBOOK_SCRIPTS_FILE = 'scripts.json';
 const AUDIOBOOK_MANIFEST_CACHE_PREFIX = 'khosach_audiobook_manifest_v1';
+
+function getErrorDiagnostics(error: unknown): { status?: number; message?: string } {
+  let current: unknown = error;
+  let status: number | undefined;
+  let message: string | undefined;
+  for (let depth = 0; depth < 5 && current; depth += 1) {
+    if (typeof current !== 'object') break;
+    const record = current as {
+      status?: unknown;
+      response?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (status === undefined) {
+      const currentStatus = record.status;
+      const response = record.response;
+      const responseStatus =
+        response && typeof response === 'object'
+          ? (response as { status?: unknown }).status
+          : undefined;
+      if (typeof currentStatus === 'number') status = currentStatus;
+      else if (typeof responseStatus === 'number') status = responseStatus;
+    }
+    if (typeof record.message === 'string' && record.message) {
+      message = record.message;
+    } else if (current instanceof Error && current.message) {
+      message = current.message;
+    }
+    current = record.cause;
+  }
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(message ? { message } : {}),
+  };
+}
 
 function getManifestCacheKey(folderUri: string | undefined, bookDir: string): string {
   return `${AUDIOBOOK_MANIFEST_CACHE_PREFIX}:${folderUri || 'local'}:${bookDir}`;
@@ -449,11 +492,6 @@ export function buildBlueprintFromExtractedChapters(params: {
   chapters: ExtractedEpubChapter[];
   compressionMode?: AudioBookCompressionMode;
 }): AudioBookBlueprint {
-  const chapterByIndex = new Map<number, ExtractedEpubChapter>();
-  for (const ch of params.chapters) {
-    chapterByIndex.set(ch.chapterIndex, ch);
-  }
-
   const chapterChunks = chunkEpubChapters(
     params.chapters.map((chapter) => ({
       chapterIndex: chapter.chapterIndex,
@@ -462,6 +500,26 @@ export function buildBlueprintFromExtractedChapters(params: {
       text: chapter.text,
     })),
   );
+  const chapterMetadata = params.chapters.map(({ text, wordCount: _wordCount, ...chapter }) => ({
+    ...chapter,
+    textLength: text.length,
+  }));
+  return buildBlueprintFromChapterChunks(params, chapterMetadata, chapterChunks);
+}
+
+function buildBlueprintFromChapterChunks(
+  params: {
+    bookId: string;
+    bookTitle: string;
+    sourceFilePath: string;
+    bookDir?: string;
+    voiceConfig: AudioBookVoiceConfig;
+    compressionMode?: AudioBookCompressionMode;
+  },
+  chapterMetadata: AudioBookEpubChapterMetadata[],
+  chapterChunks: ChapterReaderTextChunk[],
+): AudioBookBlueprint {
+  const chapterByIndex = new Map(chapterMetadata.map((chapter) => [chapter.chapterIndex, chapter]));
 
   const now = Date.now();
   const bookDir =
@@ -492,7 +550,7 @@ export function buildBlueprintFromExtractedChapters(params: {
       charEnd: firstSpan?.sourceEnd ?? chunk.endOffset,
       sourceStartOffset,
       sourceEndOffset,
-      chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.text.length ?? chunk.endOffset,
+      chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.textLength ?? chunk.endOffset,
       sourceSpans: chunk.sourceSpans,
       textHash: computeChunkTextHash(chunk.text),
       durationMs: 0,
@@ -539,21 +597,82 @@ export async function buildAudioBookBlueprintFromEpub(
     bookDir?: string;
     voiceConfig: AudioBookVoiceConfig;
     compressionMode?: AudioBookCompressionMode;
+    onSourceBufferReturned?: (buffer: ArrayBuffer) => void;
   },
 ): Promise<AudioBookBlueprint> {
-  const extracted = await extractEpubFromBuffer(epubBuffer);
-  if (!extracted.chapters.length) {
-    throw new Error('Không trích xuất được nội dung chương nào từ tệp EPUB này.');
+  const startedAt = Date.now();
+  const epubBytes = epubBuffer.byteLength;
+  let usableEpubBuffer = epubBuffer;
+  const prepared = await processAudioBookEpubInWorker(epubBuffer, (buffer) => {
+    usableEpubBuffer = buffer;
+    params.onSourceBufferReturned?.(buffer);
+  });
+  let title = '';
+  let firstMainSpineIndex = -1;
+  let skippedSpineCount = 0;
+  let chapterMetadata: AudioBookEpubChapterMetadata[];
+  let chapterChunks: ChapterReaderTextChunk[];
+  let extractionMs = 0;
+  let chunkingMs = 0;
+  let workerUsed = false;
+
+  if (prepared) {
+    title = prepared.title;
+    firstMainSpineIndex = prepared.firstMainSpineIndex;
+    skippedSpineCount = prepared.skippedSpineItems.length;
+    chapterMetadata = prepared.chapters;
+    chapterChunks = prepared.chunks;
+    extractionMs = prepared.extractionMs;
+    chunkingMs = prepared.chunkingMs;
+    workerUsed = true;
+  } else {
+    const extractionStartedAt = Date.now();
+    const extracted = await extractEpubFromBuffer(usableEpubBuffer);
+    extractionMs = Date.now() - extractionStartedAt;
+    if (!extracted.chapters.length) {
+      throw new Error('Không trích xuất được nội dung chương nào từ tệp EPUB này.');
+    }
+    const chunkingStartedAt = Date.now();
+    chapterChunks = chunkEpubChapters(
+      extracted.chapters.map((chapter) => ({
+        chapterIndex: chapter.chapterIndex,
+        spineIndex: chapter.spineIndex,
+        title: chapter.title,
+        text: chapter.text,
+      })),
+    );
+    chunkingMs = Date.now() - chunkingStartedAt;
+    title = extracted.title;
+    firstMainSpineIndex = extracted.firstMainSpineIndex;
+    skippedSpineCount = extracted.skippedSpineItems.length;
+    chapterMetadata = extracted.chapters.map(({ text, wordCount: _wordCount, ...chapter }) => ({
+      ...chapter,
+      textLength: text.length,
+    }));
   }
-  return buildBlueprintFromExtractedChapters({
+
+  const blueprint = buildBlueprintFromChapterChunks({
     bookId: params.bookId,
-    bookTitle: params.bookTitle || extracted.title || 'Sách nói EPUB',
+    bookTitle: params.bookTitle || title || 'Sách nói EPUB',
     sourceFilePath: params.sourceFilePath,
     bookDir: params.bookDir,
     voiceConfig: params.voiceConfig,
-    chapters: extracted.chapters,
     compressionMode: params.compressionMode,
+  }, chapterMetadata, chapterChunks);
+  log.tts('audiobook.preprocess.epub.complete', {
+    bookId: params.bookId,
+    epubBytes,
+    workerUsed,
+    extractionMs,
+    chunkingMs,
+    elapsedMs: Date.now() - startedAt,
+    firstMainSpineIndex,
+    chapterCount: chapterMetadata.length,
+    skippedSpineCount,
+    textCharacters: blueprint.scripts.reduce((total, script) => total + script.length, 0),
+    chunkCount: blueprint.manifest.totalChunks,
   });
+  return blueprint;
 }
 
 export interface ViewportManifestAnchor {
@@ -1121,6 +1240,7 @@ export async function loadOrRebuildAudioBookScripts(params: {
   bookDir: string;
   manifest: AudioBookManifest;
   epubBuffer?: ArrayBuffer | null;
+  onSourceBufferReturned?: (buffer: ArrayBuffer) => void;
   storage?: AudioBookStorageBackend;
 }): Promise<string[]> {
   const storage = params.storage || defaultAudioBookStorage;
@@ -1144,6 +1264,7 @@ export async function loadOrRebuildAudioBookScripts(params: {
     sourceFilePath: params.manifest.sourceFilePath,
     bookDir: params.bookDir,
     voiceConfig: params.manifest.voiceConfig,
+    onSourceBufferReturned: params.onSourceBufferReturned,
   });
   await storage.writeTextFile(
     params.folderUri,
@@ -1310,6 +1431,7 @@ export interface RunAudioBookDownloadParams {
   sourceFilePath: string;
   bookDir: string;
   epubBuffer?: ArrayBuffer | null;
+  onSourceBufferReturned?: (buffer: ArrayBuffer) => void;
   voiceConfig: AudioBookVoiceConfig;
   getVoiceConfig?: () => AudioBookVoiceConfig;
   compressionMode?: AudioBookCompressionMode;
@@ -1340,6 +1462,7 @@ export interface RunAudioBookDownloadParams {
       enableCopyrightSplitFallback?: boolean;
       maxSplitDepth?: number;
       skipCompression?: boolean;
+      speechOptions?: SpeechNormalizeOptions;
       onModelSelected?: (model: string) => void;
     },
   ) => Promise<ReaderAudioResult>;
@@ -1536,6 +1659,7 @@ export async function runAudioBookDownload(
         bookDir: params.bookDir,
         voiceConfig: params.voiceConfig,
         compressionMode: params.compressionMode,
+        onSourceBufferReturned: params.onSourceBufferReturned,
       });
       throwIfDownloadAborted(params.signal);
       manifest = blueprint.manifest;
@@ -1577,6 +1701,7 @@ export async function runAudioBookDownload(
         bookDir: manifest.bookDir,
         manifest,
         epubBuffer: params.epubBuffer,
+        onSourceBufferReturned: params.onSourceBufferReturned,
         storage,
       });
       throwIfDownloadAborted(params.signal);
@@ -1742,6 +1867,7 @@ export async function runAudioBookDownload(
           const scriptsSnapshot = shouldWriteScripts ? [...scripts] : null;
           const snapshot = recalculateManifestSummary(manifest!);
           snapshot.chunks = manifest!.chunks.map((chunk) => ({ ...chunk }));
+          const checkpointStartedAt = Date.now();
           if (scriptsSnapshot) {
             await storage.writeTextFile(
               params.folderUri,
@@ -1754,6 +1880,15 @@ export async function runAudioBookDownload(
             }
           }
           await saveAudioBookManifest(params.folderUri, snapshot, storage);
+          const checkpointMs = Date.now() - checkpointStartedAt;
+          if (checkpointMs > 1_000) {
+            log.warn('[AudioBook] Ghi checkpoint manifest chậm:', {
+              bookId: snapshot.bookId,
+              completedChunks: snapshot.completedChunks,
+              totalChunks: snapshot.totalChunks,
+              elapsedMs: checkpointMs,
+            });
+          }
           if (manifestMutationRevision === targetRevision) {
             hasUnsavedManifestChanges = false;
           }
@@ -1807,6 +1942,11 @@ export async function runAudioBookDownload(
           currentActiveModel,
         );
 
+        let cacheLookupMs = 0;
+        let ttsMs = 0;
+        let compressionMs = 0;
+        let storageWriteMs = 0;
+        let cacheHit = false;
         try {
           const liveIdx = findEntryArrayIndex(entry);
           if (liveIdx < 0) continue;
@@ -1845,6 +1985,7 @@ export async function runAudioBookDownload(
             cachePurpose: 'online',
           };
           const lookupModel = resolvedSplitDepth > 0 ? FALLBACK_TTS_MODEL : PRIMARY_TTS_MODEL;
+          const cacheLookupStartedAt = Date.now();
           const primaryCacheKey = await createReaderTtsAudioCacheKey(
             chunkText,
             activeTtsSettings,
@@ -1859,8 +2000,10 @@ export async function runAudioBookDownload(
             workersController.signal,
             manifest!.bookId,
           ).catch(() => null);
+          cacheLookupMs = Date.now() - cacheLookupStartedAt;
           let synthResult: ReaderAudioResult;
           if (cachedOnlineBlob && cachedOnlineBlob.size > 0) {
+            cacheHit = true;
             synthResult = { blob: cachedOnlineBlob, model: lookupModel, cached: true };
             currentActiveModel = lookupModel;
             const liveCacheIdx = findEntryArrayIndex(entry);
@@ -1887,6 +2030,7 @@ export async function runAudioBookDownload(
               lookupModel,
             );
           } else {
+            const ttsStartedAt = Date.now();
             synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
               priority: 'background',
               bookId: manifest!.bookId,
@@ -1907,6 +2051,7 @@ export async function runAudioBookDownload(
               skipWholeChunkRewriteOn400: resolvedSplitDepth === 0,
               enableCopyrightSplitFallback: false,
               skipCompression: true,
+              speechOptions: { stripChapterHeaders: true },
               onModelSelected: (selectedModel) => {
                 currentActiveModel = selectedModel;
                 emitSnapshot(
@@ -1917,6 +2062,7 @@ export async function runAudioBookDownload(
                 );
               },
             });
+            ttsMs = Date.now() - ttsStartedAt;
             recordNetworkActivity();
           }
           currentActiveModel = synthResult.model;
@@ -1932,9 +2078,10 @@ export async function runAudioBookDownload(
             signal: workersController.signal,
           });
           const packageDurationMs = Date.now() - packageStart;
-          if (packageDurationMs > 10_000) {
+          compressionMs = packageDurationMs;
+          if (packageDurationMs > 2_000) {
             const liveSlowIdx = findEntryArrayIndex(entry);
-            log.warn('[AudioBook] Nén audio chunk kéo dài vượt 10 giây:', {
+            log.warn('[AudioBook] Nén audio chunk kéo dài vượt 2 giây:', {
               bookId: manifest!.bookId,
               entryId: stableEntryId,
               chunkIndex: liveSlowIdx >= 0 ? entry.index : entryArrayIndex,
@@ -1966,6 +2113,7 @@ export async function runAudioBookDownload(
             entry.splitDepth,
             entry.subIndex,
           );
+          const storageWriteStartedAt = Date.now();
           await storage.writeBinaryFile(
             params.folderUri,
             manifest!.bookDir,
@@ -1973,6 +2121,17 @@ export async function runAudioBookDownload(
             packaged.base64,
             packaged.mimeType,
           );
+          storageWriteMs = Date.now() - storageWriteStartedAt;
+          if (storageWriteMs > 1_000) {
+            log.warn('[AudioBook] Ghi file audio chunk chậm:', {
+              bookId: manifest!.bookId,
+              chunkId: stableEntryId,
+              chunkIndex: entry.index,
+              elapsedMs: storageWriteMs,
+              audioBytes: packaged.sizeBytes,
+              fileName,
+            });
+          }
 
           manifestMutationRevision += 1;
           hasUnsavedManifestChanges = true;
@@ -2019,6 +2178,20 @@ export async function runAudioBookDownload(
 
           activeEntries.delete(entry);
           activeChunkStartedAt.delete(entry);
+          log.tts('audiobook.chunk.pipeline', {
+            bookId: manifest!.bookId,
+            chunkId: stableEntryId,
+            chunkIndex: entry.index,
+            cacheHit,
+            cacheLookupMs,
+            ttsMs,
+            compressionMs,
+            storageWriteMs,
+            elapsedMs: Date.now() - chunkStartedAt,
+            sourceBytes: synthResult.blob.size,
+            packagedBytes: packaged.sizeBytes,
+            model: synthResult.model,
+          });
           if (!params.signal.aborted) {
             emitSnapshot(
               'downloading',
@@ -2045,9 +2218,12 @@ export async function runAudioBookDownload(
                 entry.subIndex ?? 0,
               );
             const errMessage = error instanceof Error ? error.message : 'Nội dung bị giới hạn bản quyền/trích dẫn (400).';
+            const errorDiagnostics = getErrorDiagnostics(error);
             log.tts('audiobook.copyright.detected', {
               isCopyrightRetry: true,
-              status: 400,
+              status: errorDiagnostics.status ?? 400,
+              message: errorDiagnostics.message || errMessage,
+              wrappedMessage: errMessage,
               bookId: manifest!.bookId,
               entryId: stableEntryId,
               chunkIndex: liveChunkIndex,
@@ -2115,6 +2291,9 @@ export async function runAudioBookDownload(
               entryId: stableEntryId,
               chunkId: stableEntryId,
               attempt: (entry.rewriteVersion ?? 0) + 1,
+              status: errorDiagnostics.status ?? 400,
+              message: errorDiagnostics.message || errMessage,
+              wrappedMessage: errMessage,
               chunkIndex: liveChunkIndex,
               parentChunkIndex: entry.parentChunkIndex ?? liveChunkIndex,
               splitDepth: currentDepth,
