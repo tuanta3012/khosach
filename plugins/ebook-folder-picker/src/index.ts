@@ -161,6 +161,10 @@ export interface BackgroundReaderPlaybackProgress {
   playbackId: string;
   currentTime: number;
   duration: number;
+  queueSessionId?: string;
+  chunkIndex?: number;
+  subtitle?: string;
+  state?: 'idle' | 'loading' | 'playing' | 'paused';
 }
 
 export interface BackgroundReaderPlaybackId {

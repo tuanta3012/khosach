@@ -45,11 +45,31 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         super.load();
         BackgroundReaderService.setListener(new BackgroundReaderService.Listener() {
             @Override
-            public void onPlaybackProgress(String playbackId, double currentTimeSec, double durationSec) {
+            public void onPlaybackProgress(
+                String playbackId,
+                double currentTimeSec,
+                double durationSec,
+                String queueSessionId,
+                int chunkIndex,
+                String subtitle,
+                String state
+            ) {
                 JSObject payload = new JSObject();
                 payload.put("playbackId", playbackId);
                 payload.put("currentTime", currentTimeSec);
                 payload.put("duration", durationSec);
+                if (queueSessionId != null && !queueSessionId.isEmpty()) {
+                    payload.put("queueSessionId", queueSessionId);
+                }
+                if (chunkIndex >= 0) {
+                    payload.put("chunkIndex", chunkIndex);
+                }
+                if (subtitle != null && !subtitle.isEmpty()) {
+                    payload.put("subtitle", subtitle);
+                }
+                if (state != null && !state.isEmpty()) {
+                    payload.put("state", state);
+                }
                 notifyListeners("playbackProgress", payload);
             }
 

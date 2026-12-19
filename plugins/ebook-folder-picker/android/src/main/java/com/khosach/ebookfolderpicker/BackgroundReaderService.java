@@ -101,7 +101,15 @@ public class BackgroundReaderService extends Service {
     }
 
     public interface Listener {
-        void onPlaybackProgress(String playbackId, double currentTimeSec, double durationSec);
+        void onPlaybackProgress(
+            String playbackId,
+            double currentTimeSec,
+            double durationSec,
+            String queueSessionId,
+            int chunkIndex,
+            String subtitle,
+            String state
+        );
         void onPlaybackEnded(String playbackId);
         void onPlaybackError(String playbackId, String message);
         void onMediaAction(String action);
@@ -215,32 +223,60 @@ public class BackgroundReaderService extends Service {
         }
     };
 
+    private boolean isMediaPlayerPlaying() {
+        MediaPlayer player = mediaPlayer;
+        if (player == null) return false;
+        try {
+            return player.isPlaying();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void emitLiveProgress(long posMs, long durMs) {
+        Listener activeListener = listener;
+        if (activeListener == null || currentPlaybackId.isEmpty()) return;
+        activeListener.onPlaybackProgress(
+            currentPlaybackId,
+            Math.max(0L, posMs) / 1000.0,
+            Math.max(0L, durMs) / 1000.0,
+            queueSessionId,
+            queueCurrentIndex,
+            currentSubtitle,
+            currentState
+        );
+    }
+
     private final Runnable progressRunnable = new Runnable() {
         @Override
         public void run() {
             MediaPlayer player = mediaPlayer;
-            if (player != null && "playing".equals(currentState)) {
+            if (player == null) {
+                return;
+            }
+            boolean isNativePlaying = isMediaPlayerPlaying();
+            if (isNativePlaying && "loading".equals(currentState)) {
+                currentState = "playing";
+                acquireWakeLocks();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+            }
+            if (!"playing".equals(currentState) && !isNativePlaying) {
+                return;
+            }
+            if (isNativePlaying) {
                 try {
-                    if (player.isPlaying()) {
-                        int posMs = Math.max(0, player.getCurrentPosition());
-                        int durMs = Math.max(0, player.getDuration());
-                        if (durMs > 0) {
-                            lastDurationMs = durMs;
-                        }
-                        publishSnapshotOnMain();
-                        Listener activeListener = listener;
-                        if (activeListener != null && !currentPlaybackId.isEmpty()) {
-                            activeListener.onPlaybackProgress(
-                                currentPlaybackId,
-                                posMs / 1000.0,
-                                (durMs > 0 ? durMs : lastDurationMs) / 1000.0
-                            );
-                        }
+                    int posMs = Math.max(0, player.getCurrentPosition());
+                    int durMs = Math.max(0, player.getDuration());
+                    if (durMs > 0) {
+                        lastDurationMs = durMs;
                     }
+                    publishSnapshotOnMain();
+                    emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs);
                 } catch (Exception ignored) {
                 }
-                mainHandler.postDelayed(this, 900);
             }
+            mainHandler.postDelayed(this, 900);
         }
     };
 
@@ -358,6 +394,11 @@ public class BackgroundReaderService extends Service {
         MediaPlayer player = mediaPlayer;
         if (player != null) {
             try {
+                if (player.isPlaying() && "loading".equals(currentState)) {
+                    currentState = "playing";
+                    mainHandler.removeCallbacks(progressRunnable);
+                    mainHandler.postDelayed(progressRunnable, 900);
+                }
                 posMs = Math.max(0L, player.getCurrentPosition());
                 int durMs = player.getDuration();
                 if (durMs > 0) {
@@ -380,14 +421,28 @@ public class BackgroundReaderService extends Service {
 
     public void updateSessionState(String title, String subtitle, String state) {
         mainHandler.post(() -> {
+            String nextState = state != null ? state.trim() : "";
+            boolean isNativePlaying = isMediaPlayerPlaying();
+            if (isNativePlaying && "playing".equals(currentState) && "loading".equals(nextState)) {
+                // Ignore stale JS "loading" downgrade while native MediaPlayer is already actively playing
+                // (e.g. pre-queued online chunk transitioned while JS was suspended or catching up).
+                if (title != null && !title.trim().isEmpty()) {
+                    currentTitle = title.trim();
+                }
+                ensureForeground();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+                return;
+            }
             if (title != null && !title.trim().isEmpty()) {
                 currentTitle = title.trim();
             }
             if (subtitle != null && !subtitle.trim().isEmpty()) {
                 currentSubtitle = subtitle.trim();
             }
-            if (state != null && !state.trim().isEmpty()) {
-                currentState = state.trim();
+            if (!nextState.isEmpty()) {
+                currentState = nextState;
             }
             if ("loading".equals(currentState) || "playing".equals(currentState)) {
                 acquireWakeLocks();
@@ -398,6 +453,10 @@ public class BackgroundReaderService extends Service {
             updateMediaSessionMetadataAndState();
             updateNotification();
             publishSnapshotOnMain();
+            if ("playing".equals(currentState) && isNativePlaying) {
+                mainHandler.removeCallbacks(progressRunnable);
+                mainHandler.post(progressRunnable);
+            }
         });
     }
 
@@ -917,14 +976,7 @@ public class BackgroundReaderService extends Service {
                 updateMediaSessionMetadataAndState();
                 updateNotification();
                 publishSnapshotOnMain();
-                Listener activeListener = listener;
-                if (activeListener != null && !currentPlaybackId.isEmpty()) {
-                    activeListener.onPlaybackProgress(
-                        currentPlaybackId,
-                        Math.max(0, startTimeMs) / 1000.0,
-                        lastDurationMs / 1000.0
-                    );
-                }
+                emitLiveProgress(Math.max(0, startTimeMs), lastDurationMs);
                 mainHandler.removeCallbacks(progressRunnable);
                 mainHandler.post(progressRunnable);
             });
@@ -1103,14 +1155,7 @@ public class BackgroundReaderService extends Service {
                 player.seekTo(clampedMs);
                 updateMediaSessionMetadataAndState();
                 publishSnapshotOnMain();
-                Listener activeListener = listener;
-                if (activeListener != null && !currentPlaybackId.isEmpty()) {
-                    activeListener.onPlaybackProgress(
-                        currentPlaybackId,
-                        clampedMs / 1000.0,
-                        (durationMs > 0 ? durationMs : lastDurationMs) / 1000.0
-                    );
-                }
+                emitLiveProgress(clampedMs, durationMs > 0 ? durationMs : lastDurationMs);
             } catch (Exception error) {
                 Log.w(TAG, "Failed to seek native playback", error);
             }
