@@ -2280,6 +2280,47 @@ test('mapViewportAnchorToManifestChunk and mapAudioBookChunkFractionToSource sta
   assert.ok(reverse.charOffset > ch0.charStart && reverse.charOffset < ch0.charEnd);
 });
 
+test('mapViewportAnchorToManifestChunk snaps front-matter/TOC anchors (spineIndex 0/1) directly to chunk 0 start', () => {
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-frontmatter-snap',
+    bookTitle: 'Thời xa vắng',
+    sourceFilePath: 'thoi-xa-vang.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: [
+      {
+        chapterIndex: 0,
+        spineIndex: 2,
+        href: 'OEBPS/1.html',
+        locator: 'OEBPS/1.html',
+        title: 'Chương 1',
+        text: 'Nội dung chương một bắt đầu tại spine số 2 sau trang bìa và mục lục. '.repeat(80),
+        wordCount: 1200,
+      },
+      {
+        chapterIndex: 1,
+        spineIndex: 3,
+        href: 'OEBPS/2.html',
+        locator: 'OEBPS/2.html',
+        title: 'Chương 2',
+        text: 'Nội dung chương hai tiếp nối sau đó. '.repeat(80),
+        wordCount: 800,
+      },
+    ],
+  });
+
+  for (const frontMatterSpine of [0, 1]) {
+    const mapped = mapViewportAnchorToManifestChunk(
+      blueprint.manifest,
+      { spineIndex: frontMatterSpine, charOffset: 0, textLength: 0 },
+      blueprint.scripts,
+    );
+    assert.ok(mapped);
+    assert.equal(mapped.chunk.index, 0);
+    assert.equal(mapped.intraChunkFraction, 0);
+    assert.equal(mapped.matchedBy, 'spine-snap');
+  }
+});
+
 
 
 

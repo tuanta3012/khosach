@@ -434,7 +434,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     Date.now() < uiTransitionSuppressSyncUntilRef.current;
 
   const toggleOrSetControlsVisible = (next: boolean | ((visible: boolean) => boolean)) => {
-    if (userSyncTimerRef.current !== null) {
+    const isActiveAudio =
+      ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading';
+    if (isActiveAudio && userSyncTimerRef.current !== null) {
       window.clearTimeout(userSyncTimerRef.current);
       userSyncTimerRef.current = null;
     }
@@ -444,6 +446,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     lastUiLayoutTransitionAtRef.current = now;
     setControlsVisible(next);
   };
+
+  useEffect(() => {
+    if (!controlsVisible || format !== 'epub' || status !== 'ready') return;
+    if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
+    if (!offlineManifestRef.current) return;
+    if (userSyncTimerRef.current !== null) return;
+    userSyncTimerRef.current = window.setTimeout(() => {
+      userSyncTimerRef.current = null;
+      if (
+        !manualActionInFlightRef.current &&
+        ttsPlayerStatusRef.current !== 'playing' &&
+        ttsPlayerStatusRef.current !== 'loading'
+      ) {
+        void syncAudioToReaderRef.current();
+      }
+    }, 120);
+  }, [controlsVisible, format, status]);
 
   const runProgrammaticNavigation = async <T,>(fn: () => Promise<T>): Promise<T> => {
     programmaticNavDepthRef.current += 1;
@@ -1019,6 +1038,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               if (fastInspection.status === 'complete') {
                 updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
               }
+              if (
+                (fastInspection.status === 'complete' || fastInspection.status === 'partial') &&
+                positionRestoreSettled &&
+                ttsPlayerStatusRef.current === 'idle'
+              ) {
+                void syncAudioToReaderRef.current();
+              }
             }
             return inspectAudioBookPackage(folderUri, audioBookDir);
           }).then((inspection) => {
@@ -1244,8 +1270,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       try {
         await progressRestoreRef.current?.catch(() => undefined);
         await runProgrammaticNavigation(() => action(engine));
+        // Kết thúc điều hướng chủ động của người dùng: không để cooldown 3s nuốt mất sự kiện relocated trễ.
+        programmaticNavUntilRef.current = 0;
         if (!options?.skipAudioSync?.()) {
           await syncAudioToReaderRef.current();
+          if (userSyncTimerRef.current !== null) {
+            window.clearTimeout(userSyncTimerRef.current);
+          }
+          userSyncTimerRef.current = window.setTimeout(() => {
+            userSyncTimerRef.current = null;
+            if (!options?.skipAudioSync?.() && !manualActionInFlightRef.current) {
+              void syncAudioToReaderRef.current();
+            }
+          }, 280);
         }
       } catch (error) {
         log.error('[Reader] Thao tác đọc sách thất bại:', error);
@@ -3355,11 +3392,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
+      const isFrontMatterSnap = mapped.matchedBy === 'spine-snap' && anchor.textLength === 0;
+      const syncedProgressChunkMatches =
+        playbackProgressRef.current?.chunkIndex === mapped.chunk.index;
       if (
         !wasPlaying &&
         mapped.chunk.index === currentIdx &&
-        lastSyncedOffsetRef.current >= 0 &&
-        Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 280
+        syncedProgressChunkMatches &&
+        (
+          (isFrontMatterSnap && Math.abs(playbackProgressRef.current?.currentTime ?? 0) < 1) ||
+          (!isFrontMatterSnap &&
+            lastSyncedOffsetRef.current >= 0 &&
+            Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 280)
+        )
       ) {
         return;
       }
@@ -3373,7 +3418,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         pendingStartTimeSecRef.current = targetStartSec;
         pendingStartFractionRef.current = mapped.intraChunkFraction;
         ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
-        lastSyncedOffsetRef.current = anchor.charOffset;
+        lastSyncedOffsetRef.current = isFrontMatterSnap ? -1 : anchor.charOffset;
         if (chunkDurSec > 0) {
           await seekActiveAudioInPlace(targetStartSec);
         }
@@ -3384,7 +3429,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       pendingStartTimeSecRef.current = targetStartSec;
       pendingStartFractionRef.current = mapped.intraChunkFraction;
       ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
-      lastSyncedOffsetRef.current = anchor.charOffset;
+      lastSyncedOffsetRef.current = isFrontMatterSnap ? -1 : anchor.charOffset;
       const nextLabel = `Đoạn ${mapped.chunk.index + 1}/${manifest.totalChunks}${mapped.chunk.chapterTitle ? ` · ${mapped.chunk.chapterTitle}` : ''}`;
       setTtsChunkLabel(nextLabel);
 

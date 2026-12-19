@@ -1577,6 +1577,11 @@ class EpubReaderEngine implements BookReaderEngine {
         .sort((a, b) => a.rect.top - b.rect.top);
 
       const readingViewportY = containerRect.top + 14;
+      let firstVisibleSkippedView: {
+        spineIndex: number;
+        href: string;
+        locator: string;
+      } | null = null;
 
       for (const { view, rect: viewRect } of visibleViews) {
         try {
@@ -1586,6 +1591,18 @@ class EpubReaderEngine implements BookReaderEngine {
 
           const evaluation = await this.evaluateSpineSection(spineIndex, doc);
           if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
+            if (!firstVisibleSkippedView) {
+              const skippedSection = this.book.spine.get(spineIndex);
+              const skippedLocator =
+                this.latestStartLocation?.index === spineIndex && this.latestStartLocation.cfi
+                  ? this.latestStartLocation.cfi
+                  : skippedSection?.href || '';
+              firstVisibleSkippedView = {
+                spineIndex,
+                href: skippedSection?.href || '',
+                locator: skippedLocator,
+              };
+            }
             continue;
           }
 
@@ -1650,6 +1667,16 @@ class EpubReaderEngine implements BookReaderEngine {
           log.warn('[Reader] Bỏ qua view EPUB lỗi khi lấy vị trí neo:', error);
           continue;
         }
+      }
+
+      if (firstVisibleSkippedView) {
+        return {
+          spineIndex: firstVisibleSkippedView.spineIndex,
+          href: firstVisibleSkippedView.href,
+          locator: firstVisibleSkippedView.locator,
+          charOffset: 0,
+          textLength: 0,
+        };
       }
     }
 
