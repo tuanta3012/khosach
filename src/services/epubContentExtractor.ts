@@ -166,7 +166,8 @@ function splitTokens(raw: string | string[] | undefined): string[] {
   return String(raw).toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-function getDocumentBodyElement(doc: Document): Element | null {
+function getDocumentBodyElement(doc: Document | null | undefined): Element | null {
+  if (!doc) return null;
   if (doc.body) return doc.body;
   if (typeof doc.querySelector === 'function') {
     const queried = doc.querySelector('body');
@@ -548,9 +549,13 @@ export function classifyEpubSpineItem(input: EpubSpineEvaluationInput): EpubSpin
   let cleanedText = input.cleanedText ?? '';
   if (!cleanedText) {
     if (input.doc) {
-      const cleanedDom = cleanEpubChapterDom(input.doc);
-      const root = cleanedDom.body || cleanedDom.documentElement;
-      cleanedText = root ? normalizeForSpeech(extractCleanTextFromEpubElement(root)) : '';
+      try {
+        const cleanedDom = cleanEpubChapterDom(input.doc);
+        const root = cleanedDom?.body || cleanedDom?.documentElement;
+        cleanedText = root ? normalizeForSpeech(extractCleanTextFromEpubElement(root)) : '';
+      } catch {
+        cleanedText = '';
+      }
     } else if (input.html) {
       cleanedText = cleanEpubHtml(input.html);
     }

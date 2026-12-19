@@ -3207,7 +3207,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
         if (shouldReanchorFromViewport) {
-          const anchor = await engineRef.current?.getCurrentAnchorPosition?.();
+          let anchor: Awaited<ReturnType<NonNullable<BookReaderEngine['getCurrentAnchorPosition']>>> = null;
+          try {
+            anchor = (await engineRef.current?.getCurrentAnchorPosition?.()) ?? null;
+          } catch (anchorError) {
+            log.warn('[Reader TTS] Không thể lấy vị trí neo hiện tại khi bắt đầu phát Offline:', anchorError);
+            anchor = null;
+          }
           if (controller.signal.aborted) return;
           if (anchor) {
             const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
@@ -3243,14 +3249,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const engine = engineRef.current;
         const source = await engine?.getCurrentTextUnit().catch(() => null);
         if (controller.signal.aborted) return;
-        if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
+        if (!source?.text.trim()) throw new Error('Sách không có nội dung văn bản đọc được từ vị trí hiện tại.');
         const savedTts = ttsPositionRef.current;
         const startOffset = savedTts?.locator === source.locator
           ? Math.max(source.startOffset, savedTts.offset)
           : source.startOffset;
         const unit = await prepareReaderUnit(source, startOffset, true);
         if (controller.signal.aborted) return;
-        if (!unit.chunks.length) throw new Error('Không tìm thấy nội dung để đọc từ vị trí hiện tại.');
+        if (!unit.chunks.length) throw new Error('Không tìm thấy nội dung đọc được từ vị trí hiện tại.');
         ttsUnitsRef.current = [unit];
         ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
       }
@@ -3268,16 +3274,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       if (!controller.signal.aborted) {
-        const message = error instanceof Error ? error.message : 'Không thể đọc sách bằng Gemini TTS.';
+        const rawMessage = error instanceof Error ? error.message : String(error || 'Không thể đọc sách bằng Gemini TTS.');
+        const friendlyMessage = formatAudioBookErrorMessage(error);
         log.tts('player.play.initialization-failure', {
           format,
-          message,
+          message: rawMessage,
           locator: latestLocationRef.current?.locator || undefined,
         });
         if (isNativeBackgroundAudio) {
           void BackgroundReaderAudio.stopSession().catch(() => undefined);
         }
-        updateTtsPlayerState('error', message);
+        updateTtsPlayerState('error', friendlyMessage);
       }
     } finally {
       if (controller.signal.aborted && speechAbortRef.current === controller) {
@@ -3296,7 +3303,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
     if (format === 'epub' && manifest && manifest.chunks.length > 0) {
-      const anchor = await engine.getCurrentAnchorPosition?.();
+      const anchor = await engine.getCurrentAnchorPosition?.().catch(() => null);
       if (!anchor) return;
       const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
       if (!mapped) return;
@@ -3853,7 +3860,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
-  const startAudioBookDownload = async (voiceOverride?: AudioBookVoiceConfig) => {
+  const startAudioBookDownload = async (
+    voiceOverride?: AudioBookVoiceConfig,
+    options?: { continueOnPaused400?: boolean; paused400Policy?: 'pause' | 'skip' },
+  ) => {
     if (format !== 'epub' || !audioBookDir) return;
     if (downloadAbortRef.current) return;
 
@@ -3933,6 +3943,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         signal: controller.signal,
         startFromChunkIndex,
         maxConcurrency: 2,
+        continueOnPaused400: options?.continueOnPaused400,
+        paused400Policy: options?.paused400Policy,
         onProgress: (snapshot) => {
           const normalizedSnapshot =
             snapshot.state === 'error' && snapshot.abortReason !== 'copyright_blocked'
@@ -5823,7 +5835,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     >
                       {audioBookDownload.message || 'Tải AudioBook offline tạm gián đoạn.'}
                       {isPaused400AudioBook && (
-                        <div className="mt-2 space-y-1">
+                        <div className="mt-2 space-y-1.5">
                           {activeManifest?.chunks
                             .filter((chunk) => chunk.status === 'paused_400')
                             .map((chunk) => (
@@ -5831,7 +5843,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                 key={chunk.entryId || `${chunk.index}-${chunk.splitDepth || 0}-${chunk.subIndex || 0}`}
                                 className="flex items-center justify-between gap-2"
                               >
-                                <span>Đoạn {chunk.index + 1} · paused_400</span>
+                                <span>Đoạn {chunk.index + 1} · tạm dừng 400</span>
                                 <button
                                   type="button"
                                   onClick={() => void skipPaused400ChunkInSheet(chunk.index)}
@@ -5841,6 +5853,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                 </button>
                               </div>
                             ))}
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => void startAudioBookDownload(undefined, { continueOnPaused400: true })}
+                              className="rounded-lg border border-current px-2.5 py-1 text-[10px] font-bold"
+                            >
+                              Tải tiếp đoạn khác
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void startAudioBookDownload(undefined, { paused400Policy: 'skip' })}
+                              className="rounded-lg border border-current/60 px-2.5 py-1 text-[10px] font-semibold"
+                            >
+                              Tự bỏ qua lỗi 400
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>

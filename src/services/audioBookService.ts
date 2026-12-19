@@ -207,6 +207,7 @@ export interface AudioBookChunkEntry {
   sourceEndOffset?: number;
   rewriteVersion?: number;
   textHash?: string;
+  singleVoiceFallbackTried?: boolean;
   lastError?: string;
 }
 
@@ -1208,9 +1209,18 @@ export async function saveAudioBookManifest(
     folderUri,
     synced.bookDir,
     AUDIOBOOK_MANIFEST_FILE,
-    JSON.stringify(synced, null, 2),
+    JSON.stringify(synced),
   );
-  writeCachedAudioBookManifest(folderUri, synced);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(
+        getManifestCacheKey(folderUri, synced.bookDir),
+        JSON.stringify(synced),
+      );
+    } catch {
+      // Cache is optional; SAF manifest remains the source of truth.
+    }
+  }
   return synced;
 }
 
@@ -1463,11 +1473,15 @@ export interface RunAudioBookDownloadParams {
       maxSplitDepth?: number;
       skipCompression?: boolean;
       speechOptions?: SpeechNormalizeOptions;
+      preferredModels?: string[];
       onModelSelected?: (model: string) => void;
     },
   ) => Promise<ReaderAudioResult>;
   maxConcurrency?: number;
   startFromChunkIndex?: number;
+  continueOnPaused400?: boolean;
+  paused400Policy?: 'pause' | 'skip';
+  preferredModels?: string[];
 }
 
 export const MAX_AUDIOBOOK_SPLIT_DEPTH = 1;
@@ -1850,18 +1864,23 @@ export async function runAudioBookDownload(
     let stopSpawning = false;
     const activeEntries = new Set<AudioBookChunkEntry>();
     let manifestSaveQueue = Promise.resolve();
-    let manifestSaveScheduled = false;
+    let manifestSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    let dirtyCompletionsSinceSave = 0;
+    let lastCheckpointCompletedAt = Date.now();
+    const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 1_500;
+    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 8_000;
+    const MANIFEST_CHECKPOINT_BATCH_COUNT = 3;
 
-    const scheduleManifestAndScriptsSave = (): void => {
-      manifest = recalculateManifestSummary(manifest!);
-      if (manifestSaveScheduled) {
-        return;
+    const enqueueManifestAndScriptsWrite = (): void => {
+      if (manifestSaveTimer !== null) {
+        clearTimeout(manifestSaveTimer);
+        manifestSaveTimer = null;
       }
-      manifestSaveScheduled = true;
+      const pendingDirtyCount = dirtyCompletionsSinceSave;
+      dirtyCompletionsSinceSave = 0;
       manifestSaveQueue = manifestSaveQueue
         .catch(() => undefined)
         .then(async () => {
-          manifestSaveScheduled = false;
           const targetRevision = manifestMutationRevision;
           const shouldWriteScripts = scriptsDirty;
           const scriptsSnapshot = shouldWriteScripts ? [...scripts] : null;
@@ -1880,12 +1899,14 @@ export async function runAudioBookDownload(
             }
           }
           await saveAudioBookManifest(params.folderUri, snapshot, storage);
-          const checkpointMs = Date.now() - checkpointStartedAt;
-          if (checkpointMs > 1_000) {
+          lastCheckpointCompletedAt = Date.now();
+          const checkpointMs = lastCheckpointCompletedAt - checkpointStartedAt;
+          if (checkpointMs > 2_000) {
             log.warn('[AudioBook] Ghi checkpoint manifest chậm:', {
               bookId: snapshot.bookId,
               completedChunks: snapshot.completedChunks,
               totalChunks: snapshot.totalChunks,
+              batchedChanges: pendingDirtyCount,
               elapsedMs: checkpointMs,
             });
           }
@@ -1893,6 +1914,27 @@ export async function runAudioBookDownload(
             hasUnsavedManifestChanges = false;
           }
         });
+    };
+
+    const scheduleManifestAndScriptsSave = (immediate = false): void => {
+      manifest = recalculateManifestSummary(manifest!);
+      dirtyCompletionsSinceSave += 1;
+      const shouldFlushNow =
+        immediate ||
+        scriptsDirty ||
+        dirtyCompletionsSinceSave >= MANIFEST_CHECKPOINT_BATCH_COUNT ||
+        Date.now() - lastCheckpointCompletedAt >= MANIFEST_CHECKPOINT_MAX_INTERVAL_MS;
+      if (shouldFlushNow) {
+        enqueueManifestAndScriptsWrite();
+        return;
+      }
+      if (manifestSaveTimer !== null) {
+        return;
+      }
+      manifestSaveTimer = setTimeout(() => {
+        manifestSaveTimer = null;
+        enqueueManifestAndScriptsWrite();
+      }, MANIFEST_CHECKPOINT_DEBOUNCE_MS);
     };
 
     const currentChunkIndex = (): number => {
@@ -2052,6 +2094,7 @@ export async function runAudioBookDownload(
               enableCopyrightSplitFallback: false,
               skipCompression: true,
               speechOptions: { stripChapterHeaders: true },
+              preferredModels: params.preferredModels,
               onModelSelected: (selectedModel) => {
                 currentActiveModel = selectedModel;
                 emitSnapshot(
@@ -2278,13 +2321,142 @@ export async function runAudioBookDownload(
               }
             }
 
+            // Thử 1 lần fallback sang giọng đơn (single) + model fallback nếu chunk dialogue depth 1 vẫn gặp 400
+            if (
+              currentDepth >= MAX_AUDIOBOOK_SPLIT_DEPTH &&
+              activeTtsSettings.mode === 'dialogue' &&
+              !entry.singleVoiceFallbackTried &&
+              !params.signal.aborted
+            ) {
+              entry.singleVoiceFallbackTried = true;
+              const singleFallbackSettings: ReaderTtsSettings = {
+                ...activeTtsSettings,
+                mode: 'single',
+                singleVoice: activeTtsSettings.narratorVoice || activeTtsSettings.singleVoice,
+              };
+              try {
+                log.tts('audiobook.copyright.single_voice_fallback.start', {
+                  isCopyrightRetry: true,
+                  bookId: manifest!.bookId,
+                  entryId: stableEntryId,
+                  chunkIndex: liveChunkIndex,
+                  model: FALLBACK_TTS_MODEL,
+                });
+                const fallbackSynth = await synthesize(chunkText, singleFallbackSettings, workersController.signal, {
+                  priority: 'background',
+                  bookId: manifest!.bookId,
+                  unitId: resolveAudioBookChunkUnitId(entry),
+                  entryId: stableEntryId,
+                  chunkIndex: liveChunkIndex,
+                  getChunkIndex: () => {
+                    const idxNow = findEntryArrayIndex(entry);
+                    return idxNow >= 0 ? manifest!.chunks[idxNow].index : entry.index;
+                  },
+                  getTotalChunks: () => manifest!.totalChunks,
+                  parentChunkIndex: entry.parentChunkIndex ?? liveChunkIndex,
+                  splitDepth: currentDepth,
+                  subIndex: entry.subIndex ?? 0,
+                  rewriteVersion: (entry.rewriteVersion ?? 0) + 1,
+                  textHash: entry.textHash || computeChunkTextHash(chunkText),
+                  forceRewriteOnStart: true,
+                  skipWholeChunkRewriteOn400: true,
+                  enableCopyrightSplitFallback: false,
+                  skipCompression: true,
+                  speechOptions: { stripChapterHeaders: true },
+                  preferredModels: [FALLBACK_TTS_MODEL],
+                });
+                const fallbackPackaged = await packager.packageBlob(fallbackSynth.blob, {
+                  targetCodec: compressionPreset.codec,
+                  targetBitrateKbps: compressionPreset.opusBitrateKbps,
+                  fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
+                  signal: workersController.signal,
+                });
+                const fallbackIdxNow = findEntryArrayIndex(entry);
+                const fallbackFileName = formatAudioBookChunkFileName(
+                  fallbackIdxNow >= 0 ? entry.index : liveChunkIndex,
+                  fallbackPackaged.extension,
+                  entry.splitDepth,
+                  entry.subIndex,
+                );
+                await storage.writeBinaryFile(
+                  params.folderUri,
+                  manifest!.bookDir,
+                  fallbackFileName,
+                  fallbackPackaged.base64,
+                  fallbackPackaged.mimeType,
+                );
+                manifestMutationRevision += 1;
+                hasUnsavedManifestChanges = true;
+                entry.status = 'done';
+                entry.filePath = fallbackFileName;
+                entry.durationMs = fallbackPackaged.durationMs;
+                entry.modelUsed = fallbackSynth.model;
+                entry.isCopyrightRewrite = true;
+                delete entry.lastError;
+                manifest = recalculateManifestSummary(manifest!);
+                scheduleManifestAndScriptsSave(false);
+                log.tts('audiobook.copyright.single_voice_fallback.success', {
+                  isCopyrightRetry: true,
+                  bookId: manifest!.bookId,
+                  entryId: stableEntryId,
+                  chunkIndex: entry.index,
+                  model: fallbackSynth.model,
+                });
+                emitSnapshot(
+                  'downloading',
+                  currentChunkIndex(),
+                  `Đã xử lý đoạn ${entry.index + 1}/${manifest!.totalChunks} bằng giọng đơn dự phòng.`,
+                  fallbackSynth.model,
+                );
+                continue;
+              } catch (fallbackErr) {
+                if (params.signal.aborted || isAbortLikeError(fallbackErr)) {
+                  if (!firstFatalError) firstFatalError = fallbackErr;
+                  return;
+                }
+                log.tts('audiobook.copyright.single_voice_fallback.failed', {
+                  isCopyrightRetry: true,
+                  bookId: manifest!.bookId,
+                  entryId: stableEntryId,
+                  chunkIndex: liveChunkIndex,
+                  message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+                });
+              }
+            }
+
+            if (params.paused400Policy === 'skip') {
+              entry.status = 'skipped_400';
+              entry.lastError = `Tự động bỏ qua do lỗi bản quyền 400: ${errMessage}`;
+              manifest = recalculateManifestSummary(manifest!);
+              manifestMutationRevision += 1;
+              hasUnsavedManifestChanges = true;
+              log.tts('audiobook.chunk.skipped_400', {
+                isCopyrightRetry: true,
+                bookId: manifest!.bookId,
+                entryId: stableEntryId,
+                chunkId: stableEntryId,
+                chunkIndex: liveChunkIndex,
+                status: errorDiagnostics.status ?? 400,
+                message: errorDiagnostics.message || errMessage,
+              });
+              scheduleManifestAndScriptsSave(false);
+              emitSnapshot(
+                'downloading',
+                currentChunkIndex(),
+                `Đã tự động bỏ qua đoạn ${liveChunkIndex + 1} (lỗi bản quyền 400) để tải tiếp…`,
+              );
+              continue;
+            }
+
             // Đã chạm giới hạn depth 1 hoặc không thể tách thêm -> đánh dấu paused_400 riêng chunk này, giữ các worker khỏe hoàn tất
             entry.status = 'paused_400';
             entry.lastError = errMessage;
             manifest = recalculateManifestSummary(manifest!);
             manifestMutationRevision += 1;
             hasUnsavedManifestChanges = true;
-            stopSpawning = true;
+            if (!params.continueOnPaused400) {
+              stopSpawning = true;
+            }
             log.tts('audiobook.chunk.paused_400', {
               isCopyrightRetry: true,
               bookId: manifest!.bookId,
@@ -2301,8 +2473,17 @@ export async function runAudioBookDownload(
               completedChunks: manifest!.completedChunks,
               totalChunks: manifest!.totalChunks,
               model: (error as { model?: string })?.model || currentActiveModel,
+              continueOnPaused400: Boolean(params.continueOnPaused400),
             });
-            scheduleManifestAndScriptsSave();
+            scheduleManifestAndScriptsSave(true);
+            if (params.continueOnPaused400) {
+              emitSnapshot(
+                'downloading',
+                currentChunkIndex(),
+                `Đoạn ${liveChunkIndex + 1} tạm dừng do lỗi 400; tiếp tục tải các đoạn còn lại…`,
+              );
+              continue;
+            }
             return;
           }
           if (!firstFatalError) {
@@ -2331,6 +2512,10 @@ export async function runAudioBookDownload(
       await Promise.all(Array.from({ length: workerLimit }, () => downloadWorker()));
     } finally {
       clearInterval(progressTimer);
+      if (manifestSaveTimer !== null) {
+        clearTimeout(manifestSaveTimer);
+        manifestSaveTimer = null;
+      }
     }
     await manifestSaveQueue.catch(() => undefined);
 

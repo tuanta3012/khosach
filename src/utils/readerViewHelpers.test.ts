@@ -187,6 +187,10 @@ test('formatAudioBookErrorMessage translates API, network, quota, and codec erro
     formatAudioBookErrorMessage(Object.assign(new Error('RECITATION'), { status: 400 })),
     /bản quyền\/trích dẫn.*\(400\)/i,
   );
+  assert.match(
+    formatAudioBookErrorMessage(new TypeError("Cannot read properties of null (reading 'body')")),
+    /chưa có nội dung đọc được/i,
+  );
 });
 
 test('READER_TAP_JITTER_THRESHOLD_PX allows suppressing accidental 10-17px finger wobble during fullscreen toggle', () => {

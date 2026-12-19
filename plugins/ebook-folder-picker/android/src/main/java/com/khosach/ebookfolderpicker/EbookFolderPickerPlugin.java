@@ -76,7 +76,7 @@ public class EbookFolderPickerPlugin extends Plugin {
     private final ExecutorService audioBookIoExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioCompressionExecutor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "khosach-audio-codec");
-        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2));
         return thread;
     });
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
@@ -640,7 +640,7 @@ public class EbookFolderPickerPlugin extends Plugin {
             boolean muxerStarted = false;
             try {
                 try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT + 2);
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
                 } catch (Exception ignored) {
                     // Bỏ qua nếu thiết bị không cho phép hạ thread priority
                 }

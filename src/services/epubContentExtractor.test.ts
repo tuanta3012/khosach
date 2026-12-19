@@ -400,3 +400,28 @@ test('online listening targets 450 and caps the first fresh-session chunk at 500
   assert.ok(firstChunkWords <= 500);
   assert.ok(countVietnameseWords(chunks[1].text) <= READER_CHUNK_MAX_WORDS);
 });
+
+test('cleanEpubChapterDom and classifyEpubSpineItem handle null documents and missing body safely', () => {
+  const parser = new XmlDomParser();
+  const docWithoutBody = parser.parseFromString(
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head></html>',
+    'application/xhtml+xml',
+  ) as unknown as Document;
+
+  const cleaned = cleanEpubChapterDom(docWithoutBody);
+  assert.ok(cleaned);
+
+  const emptyDocResult = EpubContentExtractor.classifyEpubSpineItem({
+    spineIndex: 0,
+    href: 'EPUB/cover.xhtml',
+    doc: docWithoutBody,
+  });
+  assert.equal(emptyDocResult.decision, 'skip');
+
+  const nullDocResult = EpubContentExtractor.classifyEpubSpineItem({
+    spineIndex: 0,
+    href: 'EPUB/missing.xhtml',
+    doc: null as unknown as Document,
+  });
+  assert.equal(nullDocResult.decision, 'skip');
+});

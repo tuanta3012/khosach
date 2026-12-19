@@ -6,6 +6,40 @@ export const ORDERED_TTS_MODELS = [
   FALLBACK_TTS_MODEL,
 ] as const;
 
+const PREFER_FALLBACK_MODEL_STORAGE_KEY = 'khosach_tts_prefer_fallback_model_v1';
+
+export function getPreferFallbackTtsModel(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    return localStorage.getItem(PREFER_FALLBACK_MODEL_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setPreferFallbackTtsModel(preferFallback: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (preferFallback) {
+      localStorage.setItem(PREFER_FALLBACK_MODEL_STORAGE_KEY, 'true');
+    } else {
+      localStorage.removeItem(PREFER_FALLBACK_MODEL_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function getOrderedTtsModels(preferredModels?: string[]): string[] {
+  if (Array.isArray(preferredModels) && preferredModels.length > 0) {
+    const valid = Array.from(new Set(preferredModels.filter((m) => typeof m === 'string' && m.trim().length > 0)));
+    if (valid.length > 0) return valid;
+  }
+  return getPreferFallbackTtsModel()
+    ? [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]
+    : [...ORDERED_TTS_MODELS];
+}
+
 export function formatTtsModelName(model?: string): string {
   if (!model) return '';
   const clean = model.replace(/^models\//, '').trim();

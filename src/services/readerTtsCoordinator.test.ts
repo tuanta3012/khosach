@@ -17,9 +17,11 @@ import {
   classifyTtsApiError,
   getModelLimits,
   getNextPacificResetAt,
+  getOrderedTtsModels,
   getPacificDateKey,
   getModelWorkerCount,
   isCopyrightRecitationError,
+  setPreferFallbackTtsModel,
   type TtsCoordinatorStorage,
 } from './readerTtsCoordinator';
 
@@ -1300,6 +1302,36 @@ test('tracks concurrent pending dispatches in model.primary.start events without
   // Pending reservation counter cleared completely after requests complete
   assert.equal(coordinator.getKeyPoolAvailability(keys, PRIMARY_TTS_MODEL, 500).availableKeysCount, 4);
   assert.equal(coordinator.getActiveRequestCount(PRIMARY_TTS_MODEL), 0);
+});
+
+test('getOrderedTtsModels honors preferred fallback model toggle and explicit model override', () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+    },
+  });
+  try {
+    assert.deepEqual(getOrderedTtsModels(), ORDERED_TTS_MODELS);
+    setPreferFallbackTtsModel(true);
+    assert.deepEqual(getOrderedTtsModels(), [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]);
+    assert.deepEqual(getOrderedTtsModels([PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL]), [
+      PRIMARY_TTS_MODEL,
+      FALLBACK_TTS_MODEL,
+    ]);
+    setPreferFallbackTtsModel(false);
+    assert.deepEqual(getOrderedTtsModels(), ORDERED_TTS_MODELS);
+  } finally {
+    if (previousStorage) {
+      Object.defineProperty(globalThis, 'localStorage', previousStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
 });
 
 

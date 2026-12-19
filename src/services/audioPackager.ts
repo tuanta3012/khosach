@@ -468,6 +468,16 @@ export function normalizeWavBytesToCompactMono(
 
 const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 1;
 
+function yieldToUi(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof window !== 'undefined') {
+      window.setTimeout(resolve, 0);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
 class AndroidAudioCompressor implements AudioCompressor {
   readonly name = 'android-mediacodec-audio';
   readonly maxConcurrent: number;
@@ -597,6 +607,9 @@ class AndroidAudioCompressor implements AudioCompressor {
         });
       }
       const wavBase64 = uint8ArrayToBase64(input.wavBytes);
+      if (input.wavBytes.byteLength > 2 * 1024 * 1024) {
+        await yieldToUi();
+      }
       const preferOpus = (input.targetCodec ?? 'opus') === 'opus';
 
       if (preferOpus) {
@@ -770,14 +783,8 @@ export class AudioPackager {
         if (!this.compressor) {
           throw new Error('Thiếu bộ nén MediaCodec trên Android.');
         }
-        if (normalized.wavBytes.byteLength > 6 * 1024 * 1024) {
-          await new Promise<void>((resolve) => {
-            if (typeof window !== 'undefined') {
-              window.setTimeout(resolve, 0);
-            } else {
-              setTimeout(resolve, 0);
-            }
-          });
+        if (normalized.wavBytes.byteLength > 2 * 1024 * 1024) {
+          await yieldToUi();
         }
         const compressed = await this.compressor.compress({
           wavBytes: normalized.wavBytes,

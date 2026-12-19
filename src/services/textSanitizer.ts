@@ -902,10 +902,12 @@ export function cleanEpubHtml(html: string, options: SpeechNormalizeOptions = {}
   if (typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
-    const cleanedDoc = cleanEpubChapterDom(doc, options);
-    const root = cleanedDoc.body || cleanedDoc.documentElement;
-    if (root) {
-      extracted = extractCleanTextFromEpubElement(root, options);
+    if (doc) {
+      const cleanedDoc = cleanEpubChapterDom(doc, options);
+      const root = cleanedDoc?.body || cleanedDoc?.documentElement;
+      if (root) {
+        extracted = extractCleanTextFromEpubElement(root, options);
+      }
     }
   } else {
     let working = options.stripChapterHeaders ? stripNarrationEpubMarkup(html) : html;
@@ -1191,11 +1193,16 @@ export function cleanEpubChapterDom(
     return cleanEpubHtml(input, options);
   }
 
+  if (!input) {
+    return input;
+  }
+
   const clonedDoc = typeof input.cloneNode === 'function' ? (input.cloneNode(true) as Document) : input;
+  if (!clonedDoc) return input;
   const root =
-    clonedDoc.body ||
-    clonedDoc.getElementsByTagName?.('body')?.[0] ||
-    clonedDoc.documentElement;
+    clonedDoc?.body ||
+    clonedDoc?.getElementsByTagName?.('body')?.[0] ||
+    clonedDoc?.documentElement;
   if (!root) return clonedDoc;
 
   const pruneIgnored = (element: Element): void => {

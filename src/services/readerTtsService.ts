@@ -4,11 +4,11 @@ import { chunkReaderText } from './readerTextChunker';
 import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
-  ORDERED_TTS_MODELS,
   PRIMARY_TTS_MODEL,
   TtsApiCoordinator,
   classifyTtsApiError,
   geminiApiCoordinator,
+  getOrderedTtsModels,
   fingerprintKey,
   isCopyrightRecitationError,
   type GeminiRequestPriority,
@@ -1963,6 +1963,7 @@ export interface GenerateReaderTtsAudioOptions {
   maxSplitDepth?: number;
   skipCompression?: boolean;
   speechOptions?: SpeechNormalizeOptions;
+  preferredModels?: string[];
   deps?: ReaderTtsRuntimeDeps;
 }
 
@@ -2178,6 +2179,7 @@ export async function generateReaderTtsAudio(
           options.skipWholeChunkRewriteOn400 || options.enableCopyrightSplitFallback,
         ),
         skipCompression: options.skipCompression,
+        preferredModels: options.preferredModels,
       },
     );
   };
@@ -2381,6 +2383,7 @@ async function generateAudioForSegments(
     rewriteTextLengthRatio?: number;
     skipWholeChunkRewriteOn400?: boolean;
     skipCompression?: boolean;
+    preferredModels?: string[];
   },
 ): Promise<ReaderAudioResult> {
   const resolveLiveChunkIndex = () => extra?.getChunkIndex?.() ?? chunkIndex;
@@ -2410,7 +2413,9 @@ async function generateAudioForSegments(
   const text = sourceText.trim();
   if (!hasSpeakableCharacters(text)) throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
   const startedAt = Date.now();
-  const models: string[] = forceCopyrightRewritten ? [FALLBACK_TTS_MODEL] : [...ORDERED_TTS_MODELS];
+  const models: string[] = forceCopyrightRewritten
+    ? [FALLBACK_TTS_MODEL]
+    : getOrderedTtsModels(extra?.preferredModels);
   const cacheScope: ReaderTtsCacheIdentityScope | undefined =
     bookId || extra?.unitId || extra?.splitDepth !== undefined || extra?.rewriteVersion !== undefined
       ? {
@@ -3205,7 +3210,7 @@ async function postReaderApi(
   const isSegmentPath = path.endsWith('/segment');
   const isGeneratePath = path.endsWith('/generate');
   const isTextGenerationPath = isSegmentPath || isGeneratePath;
-  const requestTimeoutMs = isTextGenerationPath ? 45_000 : 60_000;
+  const requestTimeoutMs = isTextGenerationPath ? 60_000 : 90_000;
   beginNetworkTransfer();
   recordNetworkActivity();
   try {
@@ -3251,7 +3256,7 @@ async function postReaderApi(
         url,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         data: nativeData,
-        connectTimeout: 12_000,
+        connectTimeout: 18_000,
         readTimeout: requestTimeoutMs,
       }), signal);
       if (!response || !Number.isFinite(Number(response.status))) {
@@ -3273,7 +3278,7 @@ async function postReaderApi(
       if (!apiBase) {
         throw new Error('Không thể dùng Gemini Key máy chủ trên Android khi chưa cấu hình VITE_API_BASE_URL.');
       }
-      const requestBody = { ...body };
+      const requestBody = { ...safeBody };
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (serverKey) requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
       else if (apiKey.trim()) headers['x-gemini-api-key'] = apiKey.trim();
@@ -3281,7 +3286,7 @@ async function postReaderApi(
         url: `${apiBase}${path}`,
         headers,
         data: requestBody,
-        connectTimeout: 12_000,
+        connectTimeout: 18_000,
         readTimeout: requestTimeoutMs,
       }), signal);
       if (!response || !Number.isFinite(Number(response.status))) {
@@ -3304,7 +3309,7 @@ async function postReaderApi(
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const requestBody = { ...body };
+    const requestBody = { ...safeBody };
     if (serverKey) {
       requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
     } else if (apiKey.trim()) {

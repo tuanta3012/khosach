@@ -249,7 +249,7 @@ function indexDocumentText(document: Document | null | undefined, partLabelPrefi
   }
   let rawText = '';
   const rawPoints: Array<TextPoint | null> = [];
-  const root = document.body || document.querySelector('body') || document.documentElement;
+  const root = document?.body || document?.querySelector?.('body') || document?.documentElement;
   const cutoffElements = root ? findEpubFootnoteCutoffElements(root) : new Set<Element>();
 
   const appendLineBreaks = (count: number) => {
@@ -1255,13 +1255,23 @@ class EpubReaderEngine implements BookReaderEngine {
     const book = this.book;
     if (!rendition || !book) return null;
 
-    const rawLocation = await Promise.resolve(
-      rendition.currentLocation() as unknown as {
-        start?: { cfi?: string; index?: number };
-        cfi?: string;
-        index?: number;
-      } | undefined,
-    );
+    let rawLocation: {
+      start?: { cfi?: string; index?: number };
+      cfi?: string;
+      index?: number;
+    } | undefined;
+    try {
+      rawLocation = await Promise.resolve(
+        rendition.currentLocation() as unknown as {
+          start?: { cfi?: string; index?: number };
+          cfi?: string;
+          index?: number;
+        } | undefined,
+      );
+    } catch (error) {
+      log.warn('[Reader] Không thể đọc vị trí hiện tại từ rendition:', error);
+      rawLocation = undefined;
+    }
     const renditionLocation = (
       rendition as unknown as { location?: { start?: { cfi?: string; index?: number } } }
     ).location?.start;
@@ -1277,29 +1287,40 @@ class EpubReaderEngine implements BookReaderEngine {
           : -1;
 
     if (startIndex < 0 || !startCfi) {
-      const manager = this.getViewManager();
-      const visibleView = manager?.visible?.()?.[0] || manager?.views?.displayed?.()?.[0];
-      if (visibleView?.section) {
-        if (startIndex < 0) startIndex = visibleView.section.index;
-        if (!startCfi && visibleView.contents?.document) {
-          const doc = visibleView.contents.document;
-          const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
-          const section = book.spine.get(visibleView.section.index);
-          if (root && section && doc) {
-            const initialRange = doc.createRange();
-            initialRange.selectNodeContents(root);
-            initialRange.collapse(true);
-            startCfi = section.cfiFromRange(initialRange);
+      try {
+        const manager = this.getViewManager();
+        const visibleView = manager?.visible?.()?.[0] || manager?.views?.displayed?.()?.[0];
+        if (visibleView?.section) {
+          if (startIndex < 0) startIndex = visibleView.section.index;
+          if (!startCfi && visibleView.contents?.document) {
+            const doc = visibleView.contents.document;
+            const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
+            const section = book.spine.get(visibleView.section.index);
+            if (root && section && doc) {
+              const initialRange = doc.createRange();
+              initialRange.selectNodeContents(root);
+              initialRange.collapse(true);
+              startCfi = section.cfiFromRange(initialRange);
+            }
           }
         }
+      } catch (error) {
+        log.warn('[Reader] Không thể lấy section hiển thị hiện tại:', error);
       }
     }
 
     if (startIndex < 0) return null;
 
     let pendingPartLabel: string | null = null;
+    const maxScanSteps = Math.min(this.spineCount, 60);
+    let scannedSteps = 0;
 
-    for (let candidateIndex = startIndex; candidateIndex < this.spineCount; candidateIndex += 1) {
+    for (
+      let candidateIndex = startIndex;
+      candidateIndex < this.spineCount && scannedSteps < maxScanSteps;
+      candidateIndex += 1
+    ) {
+      scannedSteps += 1;
       const section = book.spine.get(candidateIndex);
       if (!section) continue;
 
@@ -1337,10 +1358,13 @@ class EpubReaderEngine implements BookReaderEngine {
         doc = range?.startContainer?.ownerDocument || null;
       }
 
-      if (!doc) {
+      if (!doc || (!doc.body && !doc.documentElement)) {
         doc = await this.loadSectionDocument(candidateIndex);
       }
-      if (!doc) continue;
+      if (!doc || (!doc.body && !doc.documentElement)) {
+        range = null;
+        continue;
+      }
 
       const evaluation = await this.evaluateSpineSection(candidateIndex, doc);
       if (!evaluation || evaluation.decision === 'skip') {
@@ -1360,33 +1384,41 @@ class EpubReaderEngine implements BookReaderEngine {
       const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
       if (!root) continue;
 
-      if (!range) {
-        range = doc.createRange();
-        range.selectNodeContents(root);
-        range.collapse(true);
-      }
-
-      const activeContents = this.contentRanges.get(candidateIndex);
-      const cfiFromRange = activeContents?.document === doc
-        ? activeContents.cfiFromRange
-        : (textRange: Range) => section.cfiFromRange(textRange);
-      const fallbackLocator = isInitialSection ? startCfi : cfiFromRange(range);
-
-      const unit = this.createTextUnit(
-        candidateIndex,
-        doc,
-        cfiFromRange,
-        range,
-        fallbackLocator,
-        isInitialSection ? undefined : 0,
-        partLabel,
-      );
-      if (unit.text.slice(unit.startOffset).trim().length > 0) {
-        if (!isInitialSection) {
-          const startPos = await unit.positionAtOffset(unit.startOffset);
-          unit.locator = startPos.locator || unit.locator;
+      try {
+        if (!range || !range.startContainer?.ownerDocument) {
+          range = doc.createRange();
+          range.selectNodeContents(root);
+          range.collapse(true);
         }
-        return unit;
+
+        const activeContents = this.contentRanges.get(candidateIndex);
+        const cfiFromRange = activeContents?.document === doc
+          ? activeContents.cfiFromRange
+          : (textRange: Range) => section.cfiFromRange(textRange);
+        const fallbackLocator = isInitialSection ? startCfi : cfiFromRange(range);
+
+        const unit = this.createTextUnit(
+          candidateIndex,
+          doc,
+          cfiFromRange,
+          range,
+          fallbackLocator,
+          isInitialSection ? undefined : 0,
+          partLabel,
+        );
+        if (unit.text.slice(unit.startOffset).trim().length > 0) {
+          if (!isInitialSection) {
+            const startPos = await unit.positionAtOffset(unit.startOffset);
+            unit.locator = startPos.locator || unit.locator;
+          }
+          return unit;
+        }
+      } catch (error) {
+        log.warn('[Reader] Bỏ qua spine section lỗi khi tạo unit đọc:', {
+          sectionIndex: candidateIndex,
+          error,
+        });
+        continue;
       }
     }
 
@@ -1406,17 +1438,20 @@ class EpubReaderEngine implements BookReaderEngine {
     if (!Number.isInteger(currentIndex)) return null;
 
     let pendingPartLabel: string | null = null;
+    const maxScanSteps = Math.min(this.spineCount, 60);
+    let scannedSteps = 0;
 
     for (
       let candidateIndex = currentIndex + direction;
-      candidateIndex >= 0 && candidateIndex < this.spineCount;
+      candidateIndex >= 0 && candidateIndex < this.spineCount && scannedSteps < maxScanSteps;
       candidateIndex += direction
     ) {
+      scannedSteps += 1;
       const section = book.spine.get(candidateIndex);
       if (!section) continue;
 
       const doc = await this.loadSectionDocument(candidateIndex);
-      if (!doc) continue;
+      if (!doc || (!doc.body && !doc.documentElement)) continue;
 
       const evaluation = await this.evaluateSpineSection(candidateIndex, doc);
       if (!evaluation || evaluation.decision === 'skip') {
@@ -1440,27 +1475,35 @@ class EpubReaderEngine implements BookReaderEngine {
       const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
       if (!root) continue;
 
-      const range = doc.createRange();
-      range.selectNodeContents(root);
-      range.collapse(true);
-      const rendered = this.contentRanges.get(candidateIndex);
-      const cfiFromRange = rendered?.document === doc
-        ? rendered.cfiFromRange
-        : (textRange: Range) => section.cfiFromRange(textRange);
-      const locator = cfiFromRange(range);
-      const unit = this.createTextUnit(
-        candidateIndex,
-        doc,
-        cfiFromRange,
-        range,
-        locator,
-        0,
-        partLabel,
-      );
-      if (unit.text.trim().length > 0) {
-        const startPos = await unit.positionAtOffset(unit.startOffset);
-        unit.locator = startPos.locator || unit.locator;
-        return unit;
+      try {
+        const range = doc.createRange();
+        range.selectNodeContents(root);
+        range.collapse(true);
+        const rendered = this.contentRanges.get(candidateIndex);
+        const cfiFromRange = rendered?.document === doc
+          ? rendered.cfiFromRange
+          : (textRange: Range) => section.cfiFromRange(textRange);
+        const locator = cfiFromRange(range);
+        const unit = this.createTextUnit(
+          candidateIndex,
+          doc,
+          cfiFromRange,
+          range,
+          locator,
+          0,
+          partLabel,
+        );
+        if (unit.text.trim().length > 0) {
+          const startPos = await unit.positionAtOffset(unit.startOffset);
+          unit.locator = startPos.locator || unit.locator;
+          return unit;
+        }
+      } catch (error) {
+        log.warn('[Reader] Bỏ qua spine section lỗi khi chuyển chương đọc:', {
+          sectionIndex: candidateIndex,
+          error,
+        });
+        continue;
       }
     }
 
@@ -1536,76 +1579,81 @@ class EpubReaderEngine implements BookReaderEngine {
       const readingViewportY = containerRect.top + 14;
 
       for (const { view, rect: viewRect } of visibleViews) {
-        const spineIndex = view.section?.index ?? -1;
-        const doc = view.contents?.document;
-        if (spineIndex < 0 || !doc) continue;
+        try {
+          const spineIndex = view.section?.index ?? -1;
+          const doc = view.contents?.document;
+          if (spineIndex < 0 || !doc || (!doc.body && !doc.documentElement)) continue;
 
-        const evaluation = await this.evaluateSpineSection(spineIndex, doc);
-        if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
+          const evaluation = await this.evaluateSpineSection(spineIndex, doc);
+          if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
+            continue;
+          }
+
+          const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
+          const { indexed, validPointIndices } = this.getCachedIndexedDocument(doc, partLabel);
+          if (!indexed.text.trim() || validPointIndices.length === 0) continue;
+
+          const docTargetY = Math.max(0, readingViewportY - viewRect.top);
+          let chosenCharOffset = 0;
+
+          if (docTargetY > 6) {
+            let low = 0;
+            let high = validPointIndices.length - 1;
+            let bestIdx = validPointIndices[high];
+            while (low <= high) {
+              const mid = (low + high) >> 1;
+              const candidateOffset = validPointIndices[mid];
+              const point = indexed.points[candidateOffset];
+              const pointRect = point ? this.getPointRectInIframe(doc, point) : null;
+              if (!pointRect) {
+                low = mid + 1;
+                continue;
+              }
+              if (pointRect.bottom >= docTargetY) {
+                bestIdx = candidateOffset;
+                high = mid - 1;
+              } else {
+                low = mid + 1;
+              }
+            }
+            chosenCharOffset = bestIdx;
+          }
+
+          const section = this.book.spine.get(spineIndex);
+          const cfiFromRange = view.contents?.cfiFromRange
+            ? view.contents.cfiFromRange.bind(view.contents)
+            : (textRange: Range) => section?.cfiFromRange(textRange) || '';
+          const chosenPoint = indexed.points[chosenCharOffset] || indexed.points[validPointIndices[0]];
+          let locator = section?.href || '';
+          if (chosenPoint) {
+            try {
+              const range = doc.createRange();
+              range.setStart(chosenPoint.node, chosenPoint.offset);
+              range.collapse(true);
+              const cfi = cfiFromRange(range);
+              if (cfi) locator = cfi;
+            } catch {
+              // Keep href fallback
+            }
+          }
+
+          const visibleExcerpt = indexed.text.slice(chosenCharOffset, chosenCharOffset + 240).trim();
+          return {
+            spineIndex,
+            href: section?.href || '',
+            locator,
+            charOffset: chosenCharOffset,
+            textLength: indexed.text.length,
+            ...(visibleExcerpt ? { visibleExcerpt } : {}),
+          };
+        } catch (error) {
+          log.warn('[Reader] Bỏ qua view EPUB lỗi khi lấy vị trí neo:', error);
           continue;
         }
-
-        const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
-        const { indexed, validPointIndices } = this.getCachedIndexedDocument(doc, partLabel);
-        if (!indexed.text.trim() || validPointIndices.length === 0) continue;
-
-        const docTargetY = Math.max(0, readingViewportY - viewRect.top);
-        let chosenCharOffset = 0;
-
-        if (docTargetY > 6) {
-          let low = 0;
-          let high = validPointIndices.length - 1;
-          let bestIdx = validPointIndices[high];
-          while (low <= high) {
-            const mid = (low + high) >> 1;
-            const candidateOffset = validPointIndices[mid];
-            const point = indexed.points[candidateOffset];
-            const pointRect = point ? this.getPointRectInIframe(doc, point) : null;
-            if (!pointRect) {
-              low = mid + 1;
-              continue;
-            }
-            if (pointRect.bottom >= docTargetY) {
-              bestIdx = candidateOffset;
-              high = mid - 1;
-            } else {
-              low = mid + 1;
-            }
-          }
-          chosenCharOffset = bestIdx;
-        }
-
-        const section = this.book.spine.get(spineIndex);
-        const cfiFromRange = view.contents?.cfiFromRange
-          ? view.contents.cfiFromRange.bind(view.contents)
-          : (textRange: Range) => section?.cfiFromRange(textRange) || '';
-        const chosenPoint = indexed.points[chosenCharOffset] || indexed.points[validPointIndices[0]];
-        let locator = section?.href || '';
-        if (chosenPoint) {
-          try {
-            const range = doc.createRange();
-            range.setStart(chosenPoint.node, chosenPoint.offset);
-            range.collapse(true);
-            const cfi = cfiFromRange(range);
-            if (cfi) locator = cfi;
-          } catch {
-            // Keep href fallback
-          }
-        }
-
-        const visibleExcerpt = indexed.text.slice(chosenCharOffset, chosenCharOffset + 240).trim();
-        return {
-          spineIndex,
-          href: section?.href || '',
-          locator,
-          charOffset: chosenCharOffset,
-          textLength: indexed.text.length,
-          ...(visibleExcerpt ? { visibleExcerpt } : {}),
-        };
       }
     }
 
-    const unit = await this.getCurrentTextUnit();
+    const unit = await this.getCurrentTextUnit().catch(() => null);
     if (!unit) return null;
     const prefix = 'epub:';
     const spineIndex = unit.id.startsWith(prefix)
@@ -1776,30 +1824,51 @@ class EpubReaderEngine implements BookReaderEngine {
     const cached = this.sectionEvaluations.get(sectionIndex);
     if (cached) return cached;
 
-    const section = this.book?.spine.get(sectionIndex);
-    if (!section) return null;
-    const doc = providedDoc ?? await this.loadSectionDocument(sectionIndex);
-    if (!doc) return null;
+    try {
+      const section = this.book?.spine?.get?.(sectionIndex);
+      if (!section) return null;
+      const doc = providedDoc ?? await this.loadSectionDocument(sectionIndex);
+      if (!doc || (!doc.body && !doc.documentElement)) {
+        const emptyEval: EpubSpineEvaluationResult = {
+          decision: 'skip',
+          reason: 'empty',
+          cleanedText: '',
+          wordCount: 0,
+          title: '',
+        };
+        this.sectionEvaluations.set(sectionIndex, emptyEval);
+        return emptyEval;
+      }
 
-    const archiveHref = this.resolveArchivePathForSection(section.href);
-    const navPath = normalizeEpubArchivePath(this.book?.packaging?.navPath || '', this.opfPath);
-    const ncxPath = normalizeEpubArchivePath(this.book?.packaging?.ncxPath || '', this.opfPath);
+      const archiveHref = this.resolveArchivePathForSection(section.href);
+      const navPath = normalizeEpubArchivePath(this.book?.packaging?.navPath || '', this.opfPath);
+      const ncxPath = normalizeEpubArchivePath(this.book?.packaging?.ncxPath || '', this.opfPath);
 
-    const evaluation = classifyEpubSpineItem({
-      spineIndex: sectionIndex,
-      href: archiveHref || section.href || '',
-      linear: (section as unknown as { linear?: boolean | string }).linear,
-      properties: (section as unknown as { properties?: string[] | string }).properties,
-      guideTypes: archiveHref ? this.guideTypesByHref.get(archiveHref) : undefined,
-      landmarkTypes: archiveHref ? this.landmarksByHref.get(archiveHref) : undefined,
-      tocLabel: archiveHref ? this.tocLabelsByHref.get(archiveHref) : undefined,
-      navPath,
-      ncxPath,
-      doc,
-    });
+      const evaluation = classifyEpubSpineItem({
+        spineIndex: sectionIndex,
+        href: archiveHref || section.href || '',
+        linear: (section as unknown as { linear?: boolean | string }).linear,
+        properties: (section as unknown as { properties?: string[] | string }).properties,
+        guideTypes: archiveHref ? this.guideTypesByHref.get(archiveHref) : undefined,
+        landmarkTypes: archiveHref ? this.landmarksByHref.get(archiveHref) : undefined,
+        tocLabel: archiveHref ? this.tocLabelsByHref.get(archiveHref) : undefined,
+        navPath,
+        ncxPath,
+        doc,
+      });
 
-    this.sectionEvaluations.set(sectionIndex, evaluation);
-    return evaluation;
+      this.sectionEvaluations.set(sectionIndex, evaluation);
+      return evaluation;
+    } catch (error) {
+      log.warn('[Reader] Bỏ qua lỗi đánh giá spine section EPUB:', { sectionIndex, error });
+      return {
+        decision: 'skip',
+        reason: 'empty',
+        cleanedText: '',
+        wordCount: 0,
+        title: '',
+      };
+    }
   }
 
   private async resolvePrecedingPartLabel(sectionIndex: number): Promise<string | null> {

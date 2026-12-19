@@ -232,6 +232,9 @@ export function formatAudioBookErrorMessage(error: unknown): string {
   if (status === 400 && clean) {
     return `Yêu cầu tạo âm thanh không hợp lệ (400): ${clean}`;
   }
+  if (/cannot read properties of null|reading 'body'|reading 'documentelement'/i.test(clean)) {
+    return 'Trang sách hiện tại chưa có nội dung đọc được. Hãy chuyển sang chương nội dung hoặc thử lại.';
+  }
   if (clean && /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(clean)) {
     return clean;
   }
