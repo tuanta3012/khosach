@@ -2321,6 +2321,73 @@ test('mapViewportAnchorToManifestChunk snaps front-matter/TOC anchors (spineInde
   }
 });
 
+test('runAudioBookDownload batches manifest checkpoint writes every 4 chunks and flushes on completion', async () => {
+  const storage = new MemoryAudioBookStorage();
+  const chapterText = Array.from(
+    { length: 90 },
+    (_, i) => `Câu thử nghiệm batch manifest số ${i + 1} giúp kiểm chứng ghi gộp bốn đoạn.`,
+  ).join(' ');
+  const blueprint = buildBlueprintFromExtractedChapters({
+    bookId: 'book-batch-manifest',
+    bookTitle: 'Ghi gộp manifest',
+    sourceFilePath: 'batch-manifest.epub',
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    chapters: Array.from({ length: 5 }, (_, idx) => ({
+      chapterIndex: idx,
+      spineIndex: idx + 1,
+      href: `ch${idx + 1}.xhtml`,
+      locator: `epubcfi(/6/${(idx + 1) * 2}!/4/2)`,
+      title: `Chương ${idx + 1}`,
+      text: chapterText,
+      wordCount: chapterText.split(/\s+/).length,
+    })),
+  });
+  assert.ok(blueprint.manifest.totalChunks >= 5, `expected >=5 chunks, got ${blueprint.manifest.totalChunks}`);
+
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_MANIFEST_FILE, JSON.stringify(blueprint.manifest));
+  await storage.writeTextFile('tree://root', blueprint.manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE, JSON.stringify(blueprint.scripts));
+
+  const origWriteText = storage.writeTextFile.bind(storage);
+  const manifestWritesAtSynthCall: Array<{ synthCall: number; completedChunks: number }> = [];
+  let synthCalls = 0;
+
+  storage.writeTextFile = async (folderUri, bookDir, fileName, text) => {
+    if (fileName === AUDIOBOOK_MANIFEST_FILE) {
+      const parsed = JSON.parse(text) as { completedChunks: number };
+      manifestWritesAtSynthCall.push({ synthCall: synthCalls, completedChunks: parsed.completedChunks });
+    }
+    return origWriteText(folderUri, bookDir, fileName, text);
+  };
+
+  const completed = await runAudioBookDownload({
+    folderUri: 'tree://root',
+    bookId: blueprint.manifest.bookId,
+    bookTitle: blueprint.manifest.bookTitle,
+    sourceFilePath: blueprint.manifest.sourceFilePath,
+    bookDir: blueprint.manifest.bookDir,
+    voiceConfig: DEFAULT_VOICE_CONFIG,
+    existingManifest: blueprint.manifest,
+    signal: new AbortController().signal,
+    onProgress: () => undefined,
+    storage,
+    packager: new AudioPackager(null),
+    maxConcurrency: 1,
+    synthesizeChunk: async () => {
+      synthCalls += 1;
+      return { blob: makeStereoWavBlob(120, 24_000), model: 'test-model', cached: false };
+    },
+  });
+
+  assert.equal(completed.completedChunks, completed.totalChunks);
+  assert.ok(
+    manifestWritesAtSynthCall.length < completed.totalChunks,
+    `expected batched manifest writes (< ${completed.totalChunks}), got ${manifestWritesAtSynthCall.length}`,
+  );
+  assert.equal(manifestWritesAtSynthCall[0]?.completedChunks, 4);
+  assert.equal(manifestWritesAtSynthCall[manifestWritesAtSynthCall.length - 1]?.completedChunks, completed.totalChunks);
+});
+
+
 
 
 

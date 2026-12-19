@@ -275,6 +275,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const moveTtsChunkRef = useRef<(direction: -1 | 1) => Promise<void>>(async () => undefined);
   const cancelTtsSessionRef = useRef<(clearCursor: boolean, status: TtsPlayerStatus, message: string) => void>(() => undefined);
   const syncAudioToReaderRef = useRef<() => Promise<void>>(async () => undefined);
+  const syncAudioRequestIdRef = useRef(0);
   const reconcileNativePlaybackOnResumeRef = useRef<() => Promise<void>>(async () => undefined);
   const ttsPositionRef = useRef<ReaderProgress['tts'] | null>(null);
   const ttsUnitsRef = useRef<PreparedReaderUnit[]>([]);
@@ -3331,6 +3332,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const syncAudioToReaderPosition = async () => {
+    const requestId = ++syncAudioRequestIdRef.current;
     const engine = engineRef.current;
     if (!engine) return;
     const statusNow = ttsPlayerStatusRef.current;
@@ -3341,6 +3343,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     if (format === 'epub' && manifest && manifest.chunks.length > 0) {
       const anchor = await engine.getCurrentAnchorPosition?.().catch(() => null);
+      if (requestId !== syncAudioRequestIdRef.current) return;
       if (!anchor) return;
       const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
       if (!mapped) return;
@@ -3486,9 +3489,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const anchor = format === 'epub'
       ? await engine.getCurrentAnchorPosition?.().catch(() => null)
       : null;
+    if (requestId !== syncAudioRequestIdRef.current) return;
     const currentUnit = anchor
       ? null
       : await engine.getCurrentTextUnit().catch(() => null);
+    if (requestId !== syncAudioRequestIdRef.current) return;
 
     const syncOutcome = resolveOnlineSyncAction({
       units: ttsUnitsRef.current,

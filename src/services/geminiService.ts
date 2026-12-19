@@ -2761,43 +2761,61 @@ ORIGINAL_TITLE: <tên gốc nước ngoài nếu là sách dịch, nếu sách V
 ISBN: <ISBN 10 hoặc 13 nếu tìm thấy trong kết quả tìm kiếm>
 IMAGE_URL: <URL ảnh bìa trực tiếp kết thúc bằng .jpg/.png/.webp nếu thấy rõ trong kết quả, không đoán mò>`;
 
-  try {
-    const keys = getEffectiveGeminiKeys();
-    const orderedKeys = preferredKey && keys.includes(preferredKey)
-      ? [preferredKey, ...keys.filter((key) => key !== preferredKey)]
-      : keys;
-    const { result: response } = await geminiApiCoordinator.executeAcrossModels({
-      keys: orderedKeys,
-      models: FAILOVER_CHAIN,
-      estimatedTokens: Math.ceil(prompt.length / 2) + 2_000,
-      priority: 'normal',
-      execute: (key, model) => callServerGeminiGenerate({
-        key,
-        model,
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        config: { tools: [{ googleSearch: {} }] },
-      }),
-    });
+  const maxAttempts = 3;
+  const retryDelaysMs = [800, 1_800];
+  let lastError: unknown;
+  const isTransientNetworkError = (error: unknown): boolean => {
+    const raw = error instanceof Error ? `${error.name} ${error.message}` : String(error || '');
+    return /unable to resolve host|no address associated with hostname|enotfound|eai_again|failed to fetch|networkerror|network request failed|socket is closed|econnreset|timed out|timeout/i.test(raw);
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (stopSignal?.current) return { pageUrls: [], directImageUrls: [] };
-    const text = response.text || '';
-    const isbnMatch = text.match(/ISBN:\s*([0-9Xx-]{10,17})/i);
-    const origMatch = text.match(/ORIGINAL_TITLE:\s*(.+)/i);
-    const directImageUrls = Array.from(
-      new Set(
-        (text.match(/https:\/\/[^\s"'<>)]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>)]*)?/gi) || [])
-          .map((url) => url.trim()),
-      ),
-    );
-    return {
-      pageUrls: (response?.groundingUrls || []).map((grounding) => grounding.uri).filter(Boolean),
-      directImageUrls,
-      isbn: isbnMatch ? isbnMatch[1].replace(/[^0-9Xx]/g, '') : undefined,
-      originalTitle: origMatch ? origMatch[1].trim().replace(/^[<"]|[>"]$/g, '') : undefined,
-    };
-  } catch (err) {
-    log.warn('[Gemini CoverGrounding] Request failed:', err);
-    return { pageUrls: [], directImageUrls: [] };
+    try {
+      const keys = getEffectiveGeminiKeys();
+      const orderedKeys = preferredKey && keys.includes(preferredKey)
+        ? [preferredKey, ...keys.filter((key) => key !== preferredKey)]
+        : keys;
+      const { result: response } = await geminiApiCoordinator.executeAcrossModels({
+        keys: orderedKeys,
+        models: FAILOVER_CHAIN,
+        estimatedTokens: Math.ceil(prompt.length / 2) + 2_000,
+        priority: 'normal',
+        execute: (key, model) => callServerGeminiGenerate({
+          key,
+          model,
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: { tools: [{ googleSearch: {} }] },
+        }),
+      });
+      if (stopSignal?.current) return { pageUrls: [], directImageUrls: [] };
+      const text = response.text || '';
+      const isbnMatch = text.match(/ISBN:\s*([0-9Xx-]{10,17})/i);
+      const origMatch = text.match(/ORIGINAL_TITLE:\s*(.+)/i);
+      const directImageUrls = Array.from(
+        new Set(
+          (text.match(/https:\/\/[^\s"'<>)]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>)]*)?/gi) || [])
+            .map((url) => url.trim()),
+        ),
+      );
+      return {
+        pageUrls: (response?.groundingUrls || []).map((grounding) => grounding.uri).filter(Boolean),
+        directImageUrls,
+        isbn: isbnMatch ? isbnMatch[1].replace(/[^0-9Xx]/g, '') : undefined,
+        originalTitle: origMatch ? origMatch[1].trim().replace(/^[<"]|[>"]$/g, '') : undefined,
+      };
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts && !stopSignal?.current && isTransientNetworkError(err)) {
+        const delayMs = retryDelaysMs[attempt - 1] ?? 1_500;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      break;
+    }
   }
+  log.warn('[Gemini CoverGrounding] Request failed:', lastError);
+  return { pageUrls: [], directImageUrls: [] };
 }
 
 

@@ -1839,6 +1839,12 @@ export async function runAudioBookDownload(
 
     const allConfiguredKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
     const configuredKeyCount = allConfiguredKeys.length;
+    const primaryReadyKeys = allConfiguredKeys.filter(
+      (key) => !geminiApiCoordinator.isChannelRpdBlocked(key, PRIMARY_TTS_MODEL),
+    ).length;
+    const fallbackReadyKeys = allConfiguredKeys.filter(
+      (key) => !geminiApiCoordinator.isChannelRpdBlocked(key, FALLBACK_TTS_MODEL),
+    ).length;
     const usableKeyCount = allConfiguredKeys.filter(
       (key) =>
         !geminiApiCoordinator.isChannelRpdBlocked(key, PRIMARY_TTS_MODEL) ||
@@ -1859,6 +1865,50 @@ export async function runAudioBookDownload(
     );
     const workerLimit = Math.min(pendingEntries.length || 1, maxAllowedWorkers);
     workerCount = workerLimit;
+    if (configuredKeyCount > 0 && pendingEntries.length >= 2) {
+      log.tts('audiobook.batch.key-pool', {
+        bookId: manifest.bookId,
+        pendingChunks: pendingEntries.length,
+        totalKeys: configuredKeyCount,
+        usableKeys: usableKeyCount,
+        primaryModel: PRIMARY_TTS_MODEL,
+        primaryReadyKeys,
+        fallbackModel: FALLBACK_TTS_MODEL,
+        fallbackReadyKeys,
+        workerLimit,
+      });
+      if (usableKeyCount === 0) {
+        log.warn('[AudioBook] Cảnh báo RPD sớm: toàn bộ API key đều đã cạn hạn mức ngày (RPD) trên cả primary và fallback.', {
+          configuredKeyCount,
+          primaryModel: PRIMARY_TTS_MODEL,
+          fallbackModel: FALLBACK_TTS_MODEL,
+        });
+        emitSnapshot(
+          'preparing',
+          pendingEntries[0]?.index ?? manifest.totalChunks,
+          `Cảnh báo: 0/${configuredKeyCount} key còn hạn mức RPD (${PRIMARY_TTS_MODEL} / ${FALLBACK_TTS_MODEL}).`,
+          PRIMARY_TTS_MODEL,
+        );
+      } else if (primaryReadyKeys === 0 && fallbackReadyKeys > 0) {
+        log.warn('[AudioBook] Cảnh báo RPD sớm: model primary hết RPD, sẽ ưu tiên fallback.', {
+          primaryReadyKeys,
+          fallbackReadyKeys,
+          configuredKeyCount,
+        });
+        emitSnapshot(
+          'preparing',
+          pendingEntries[0]?.index ?? manifest.totalChunks,
+          `Model chính hết RPD (0/${configuredKeyCount} key); dùng dự phòng ${FALLBACK_TTS_MODEL} (${fallbackReadyKeys}/${configuredKeyCount} key).`,
+          FALLBACK_TTS_MODEL,
+        );
+      } else if (primaryReadyKeys <= 1 && pendingEntries.length >= 10) {
+        log.warn('[AudioBook] Cảnh báo RPD sớm: model primary chỉ còn rất ít key khả dụng cho batch lớn.', {
+          primaryReadyKeys,
+          fallbackReadyKeys,
+          pendingChunks: pendingEntries.length,
+        });
+      }
+    }
     let firstFatalError: unknown;
     let failedChunkIndex: number | null = null;
     let stopSpawning = false;
@@ -1867,9 +1917,21 @@ export async function runAudioBookDownload(
     let manifestSaveTimer: ReturnType<typeof setTimeout> | null = null;
     let dirtyCompletionsSinceSave = 0;
     let lastCheckpointCompletedAt = Date.now();
-    const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 1_500;
-    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 8_000;
-    const MANIFEST_CHECKPOINT_BATCH_COUNT = 3;
+    const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 12_000;
+    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 45_000;
+    const MANIFEST_CHECKPOINT_BATCH_COUNT = 4;
+
+    const persistManifestCacheOnly = (): void => {
+      if (typeof localStorage === 'undefined' || !manifest) return;
+      try {
+        localStorage.setItem(
+          getManifestCacheKey(params.folderUri, manifest.bookDir),
+          JSON.stringify(manifest),
+        );
+      } catch {
+        // Cache is optional; SAF manifest remains source of truth.
+      }
+    };
 
     const enqueueManifestAndScriptsWrite = (): void => {
       if (manifestSaveTimer !== null) {
@@ -1918,6 +1980,7 @@ export async function runAudioBookDownload(
 
     const scheduleManifestAndScriptsSave = (immediate = false): void => {
       manifest = recalculateManifestSummary(manifest!);
+      persistManifestCacheOnly();
       dirtyCompletionsSinceSave += 1;
       const shouldFlushNow =
         immediate ||
@@ -1933,7 +1996,22 @@ export async function runAudioBookDownload(
       }
       manifestSaveTimer = setTimeout(() => {
         manifestSaveTimer = null;
-        enqueueManifestAndScriptsWrite();
+        if (dirtyCompletionsSinceSave <= 0) return;
+        const elapsed = Date.now() - lastCheckpointCompletedAt;
+        if (
+          dirtyCompletionsSinceSave >= MANIFEST_CHECKPOINT_BATCH_COUNT ||
+          elapsed >= MANIFEST_CHECKPOINT_MAX_INTERVAL_MS
+        ) {
+          enqueueManifestAndScriptsWrite();
+          return;
+        }
+        const remainingMs = Math.max(1_000, MANIFEST_CHECKPOINT_MAX_INTERVAL_MS - elapsed);
+        manifestSaveTimer = setTimeout(() => {
+          manifestSaveTimer = null;
+          if (dirtyCompletionsSinceSave > 0) {
+            enqueueManifestAndScriptsWrite();
+          }
+        }, remainingMs);
       }, MANIFEST_CHECKPOINT_DEBOUNCE_MS);
     };
 

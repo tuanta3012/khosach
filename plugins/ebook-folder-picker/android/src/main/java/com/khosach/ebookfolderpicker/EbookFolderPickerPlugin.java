@@ -278,8 +278,23 @@ public class EbookFolderPickerPlugin extends Plugin {
     ) throws Exception {
         String tmpName = fileName + ".tmp";
         String bakName = fileName + ".bak";
-        DocumentFile existing = directory.findFile(fileName);
-        DocumentFile oldTmp = directory.findFile(tmpName);
+        DocumentFile existing = null;
+        DocumentFile oldTmp = null;
+        DocumentFile oldBak = null;
+        DocumentFile[] entries = directory.listFiles();
+        if (entries != null) {
+            for (DocumentFile entry : entries) {
+                if (entry == null) continue;
+                String entryName = entry.getName();
+                if (fileName.equals(entryName)) {
+                    existing = entry;
+                } else if (tmpName.equals(entryName)) {
+                    oldTmp = entry;
+                } else if (bakName.equals(entryName)) {
+                    oldBak = entry;
+                }
+            }
+        }
         if (oldTmp != null && !oldTmp.delete()) {
             throw new IllegalStateException("Không thể dọn tệp tạm cũ: " + tmpName);
         }
@@ -295,7 +310,6 @@ public class EbookFolderPickerPlugin extends Plugin {
             output.flush();
         }
 
-        DocumentFile oldBak = directory.findFile(bakName);
         if (oldBak != null && !oldBak.delete()) {
             temporary.delete();
             throw new IllegalStateException("Không thể dọn bản sao lưu cũ: " + bakName);
@@ -305,16 +319,14 @@ public class EbookFolderPickerPlugin extends Plugin {
             throw new IllegalStateException("Không thể sao lưu tệp hiện tại: " + fileName);
         }
         if (!temporary.renameTo(fileName)) {
-            DocumentFile bakFile = directory.findFile(bakName);
-            boolean restored = bakFile == null || bakFile.renameTo(fileName);
+            boolean restored = existing == null || existing.renameTo(fileName);
             temporary.delete();
             if (!restored) {
                 throw new IllegalStateException("Không thể thay thế tệp AudioBook; bản sao lưu nằm ở " + bakName);
             }
             throw new IllegalStateException("Không thể hoàn tất ghi tệp AudioBook: " + fileName);
         }
-        DocumentFile bakFile = directory.findFile(bakName);
-        if (bakFile != null && !bakFile.delete()) {
+        if (existing != null && !existing.delete()) {
             android.util.Log.w("EbookFolderPicker", "Could not remove temporary AudioBook backup: " + bakName);
         }
     }

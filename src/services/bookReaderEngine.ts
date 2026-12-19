@@ -667,7 +667,12 @@ class EpubReaderEngine implements BookReaderEngine {
           if (cfiFromRange) {
             this.contentRanges.set(sectionIndex, {
               document: contentDocument,
-              cfiFromRange: (range) => cfiFromRange.call(view.contents, range),
+              cfiFromRange: (range) =>
+                this.safeCfiFromRange(
+                  this.book?.spine?.get?.(sectionIndex),
+                  view.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
+                  range,
+                ),
             });
           }
         }
@@ -1250,10 +1255,43 @@ class EpubReaderEngine implements BookReaderEngine {
     return unit?.text.slice(unit.startOffset) || '';
   }
 
+  private safeCfiFromRange(
+    section: { cfiBase?: string; href?: string; cfiFromRange?: (range: Range) => string } | null | undefined,
+    contents: { cfiBase?: string; cfiFromRange?: (range: Range) => string } | null | undefined,
+    range: Range | null | undefined,
+    fallbackLocator = '',
+  ): string {
+    const fallback = fallbackLocator || section?.href || '';
+    if (!range || !range.startContainer || !range.startContainer.ownerDocument) {
+      return fallback;
+    }
+    if (contents && typeof contents.cfiFromRange === 'function') {
+      const hasContentsCfiBase = Boolean(contents.cfiBase || section?.cfiBase);
+      if (hasContentsCfiBase) {
+        try {
+          const cfi = contents.cfiFromRange(range);
+          if (typeof cfi === 'string' && cfi.trim()) return cfi;
+        } catch {
+          // Fallback to section.cfiFromRange or href
+        }
+      }
+    }
+    if (section && typeof section.cfiFromRange === 'function' && section.cfiBase) {
+      try {
+        const cfi = section.cfiFromRange(range);
+        if (typeof cfi === 'string' && cfi.trim()) return cfi;
+      } catch {
+        // Fallback to href
+      }
+    }
+    return fallback;
+  }
+
   async getCurrentTextUnit(): Promise<ReaderTextUnit | null> {
     const rendition = this.rendition;
     const book = this.book;
     if (!rendition || !book) return null;
+    const callGeneration = this.navigationGeneration;
 
     let rawLocation: {
       start?: { cfi?: string; index?: number };
@@ -1272,6 +1310,7 @@ class EpubReaderEngine implements BookReaderEngine {
       log.warn('[Reader] Không thể đọc vị trí hiện tại từ rendition:', error);
       rawLocation = undefined;
     }
+    if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
     const renditionLocation = (
       rendition as unknown as { location?: { start?: { cfi?: string; index?: number } } }
     ).location?.start;
@@ -1300,7 +1339,12 @@ class EpubReaderEngine implements BookReaderEngine {
               const initialRange = doc.createRange();
               initialRange.selectNodeContents(root);
               initialRange.collapse(true);
-              startCfi = section.cfiFromRange(initialRange);
+              startCfi = this.safeCfiFromRange(
+                section,
+                visibleView.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
+                initialRange,
+                section.href || '',
+              );
             }
           }
         }
@@ -1320,6 +1364,7 @@ class EpubReaderEngine implements BookReaderEngine {
       candidateIndex < this.spineCount && scannedSteps < maxScanSteps;
       candidateIndex += 1
     ) {
+      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
       scannedSteps += 1;
       const section = book.spine.get(candidateIndex);
       if (!section) continue;
@@ -1391,11 +1436,15 @@ class EpubReaderEngine implements BookReaderEngine {
           range.collapse(true);
         }
 
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
         const activeContents = this.contentRanges.get(candidateIndex);
-        const cfiFromRange = activeContents?.document === doc
-          ? activeContents.cfiFromRange
-          : (textRange: Range) => section.cfiFromRange(textRange);
-        const fallbackLocator = isInitialSection ? startCfi : cfiFromRange(range);
+        const cfiFromRange = (textRange: Range) =>
+          activeContents?.document === doc
+            ? activeContents.cfiFromRange(textRange)
+            : this.safeCfiFromRange(section, null, textRange, section.href || '');
+        const fallbackLocator = isInitialSection
+          ? startCfi
+          : cfiFromRange(range) || section.href || '';
 
         const unit = this.createTextUnit(
           candidateIndex,
@@ -1414,6 +1463,7 @@ class EpubReaderEngine implements BookReaderEngine {
           return unit;
         }
       } catch (error) {
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
         log.warn('[Reader] Bỏ qua spine section lỗi khi tạo unit đọc:', {
           sectionIndex: candidateIndex,
           error,
@@ -1431,6 +1481,7 @@ class EpubReaderEngine implements BookReaderEngine {
   ): Promise<ReaderTextUnit | null> {
     const book = this.book;
     if (!book) return null;
+    const callGeneration = this.navigationGeneration;
     const prefix = 'epub:';
     const currentIndex = sourceId.startsWith(prefix)
       ? Number(sourceId.slice(prefix.length))
@@ -1446,6 +1497,7 @@ class EpubReaderEngine implements BookReaderEngine {
       candidateIndex >= 0 && candidateIndex < this.spineCount && scannedSteps < maxScanSteps;
       candidateIndex += direction
     ) {
+      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
       scannedSteps += 1;
       const section = book.spine.get(candidateIndex);
       if (!section) continue;
@@ -1476,14 +1528,16 @@ class EpubReaderEngine implements BookReaderEngine {
       if (!root) continue;
 
       try {
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
         const range = doc.createRange();
         range.selectNodeContents(root);
         range.collapse(true);
         const rendered = this.contentRanges.get(candidateIndex);
-        const cfiFromRange = rendered?.document === doc
-          ? rendered.cfiFromRange
-          : (textRange: Range) => section.cfiFromRange(textRange);
-        const locator = cfiFromRange(range);
+        const cfiFromRange = (textRange: Range) =>
+          rendered?.document === doc
+            ? rendered.cfiFromRange(textRange)
+            : this.safeCfiFromRange(section, null, textRange, section.href || '');
+        const locator = cfiFromRange(range) || section.href || '';
         const unit = this.createTextUnit(
           candidateIndex,
           doc,
@@ -1499,6 +1553,7 @@ class EpubReaderEngine implements BookReaderEngine {
           return unit;
         }
       } catch (error) {
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
         log.warn('[Reader] Bỏ qua spine section lỗi khi chuyển chương đọc:', {
           sectionIndex: candidateIndex,
           error,
@@ -1555,6 +1610,7 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   async getCurrentAnchorPosition(): Promise<ReaderAnchorPosition | null> {
+    const callGeneration = this.navigationGeneration;
     const manager = this.getViewManager();
     const isScrolledVertical = Boolean(
       manager &&
@@ -1584,12 +1640,14 @@ class EpubReaderEngine implements BookReaderEngine {
       } | null = null;
 
       for (const { view, rect: viewRect } of visibleViews) {
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
         try {
           const spineIndex = view.section?.index ?? -1;
           const doc = view.contents?.document;
           if (spineIndex < 0 || !doc || (!doc.body && !doc.documentElement)) continue;
 
           const evaluation = await this.evaluateSpineSection(spineIndex, doc);
+          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
           if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
             if (!firstVisibleSkippedView) {
               const skippedSection = this.book.spine.get(spineIndex);
@@ -1607,6 +1665,7 @@ class EpubReaderEngine implements BookReaderEngine {
           }
 
           const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
+          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
           const { indexed, validPointIndices } = this.getCachedIndexedDocument(doc, partLabel);
           if (!indexed.text.trim() || validPointIndices.length === 0) continue;
 
@@ -1637,9 +1696,6 @@ class EpubReaderEngine implements BookReaderEngine {
           }
 
           const section = this.book.spine.get(spineIndex);
-          const cfiFromRange = view.contents?.cfiFromRange
-            ? view.contents.cfiFromRange.bind(view.contents)
-            : (textRange: Range) => section?.cfiFromRange(textRange) || '';
           const chosenPoint = indexed.points[chosenCharOffset] || indexed.points[validPointIndices[0]];
           let locator = section?.href || '';
           if (chosenPoint) {
@@ -1647,7 +1703,12 @@ class EpubReaderEngine implements BookReaderEngine {
               const range = doc.createRange();
               range.setStart(chosenPoint.node, chosenPoint.offset);
               range.collapse(true);
-              const cfi = cfiFromRange(range);
+              const cfi = this.safeCfiFromRange(
+                section,
+                view.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
+                range,
+                section?.href || '',
+              );
               if (cfi) locator = cfi;
             } catch {
               // Keep href fallback
@@ -1664,6 +1725,7 @@ class EpubReaderEngine implements BookReaderEngine {
             ...(visibleExcerpt ? { visibleExcerpt } : {}),
           };
         } catch (error) {
+          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
           log.warn('[Reader] Bỏ qua view EPUB lỗi khi lấy vị trí neo:', error);
           continue;
         }
@@ -1680,8 +1742,9 @@ class EpubReaderEngine implements BookReaderEngine {
       }
     }
 
+    if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
     const unit = await this.getCurrentTextUnit().catch(() => null);
-    if (!unit) return null;
+    if (!unit || this.destroyed || callGeneration !== this.navigationGeneration) return null;
     const prefix = 'epub:';
     const spineIndex = unit.id.startsWith(prefix)
       ? Number(unit.id.slice(prefix.length))
@@ -1724,9 +1787,10 @@ class EpubReaderEngine implements BookReaderEngine {
     const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
     const { indexed } = this.getCachedIndexedDocument(doc, partLabel);
     const activeContents = this.contentRanges.get(spineIndex);
-    const cfiFromRange = activeContents?.document === doc
-      ? activeContents.cfiFromRange
-      : (textRange: Range) => section.cfiFromRange(textRange);
+    const cfiFromRange = (textRange: Range) =>
+      activeContents?.document === doc
+        ? activeContents.cfiFromRange(textRange)
+        : this.safeCfiFromRange(section, null, textRange, section.href || '');
 
     const scaledOffset =
       chapterLengthHint && chapterLengthHint > 0 && indexed.text.length > 0
@@ -2736,10 +2800,15 @@ class EpubReaderEngine implements BookReaderEngine {
         }
         let locator = sourceLocator;
         if (point) {
-          const range = document.createRange();
-          range.setStart(point.node, point.offset);
-          range.collapse(true);
-          locator = cfiFromRange(range);
+          try {
+            const range = document.createRange();
+            range.setStart(point.node, point.offset);
+            range.collapse(true);
+            const nextCfi = cfiFromRange(range);
+            if (nextCfi) locator = nextCfi;
+          } catch {
+            locator = sourceLocator;
+          }
         }
         let progress = (sectionIndex + Math.min(1, offset / Math.max(1, text.length))) /
           Math.max(1, this.spineCount);

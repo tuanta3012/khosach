@@ -318,6 +318,13 @@ export function getStoredLogsText(appVersion?: string): string {
     storedKeyCount = Array.isArray(parsed) ? parsed.length : 0;
   } catch {}
 
+  let preferFallbackTts = false;
+  try {
+    preferFallbackTts = localStorage.getItem('khosach_tts_prefer_fallback_model_v1') === 'true';
+  } catch {}
+  const primaryTts = preferFallbackTts ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
+  const fallbackTts = preferFallbackTts ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+
   const header = [
     '=== KHO SÁCH CÁ NHÂN - DIAGNOSTIC LOG ===',
     `ExportedAt: ${formatVietnamTimestamp()}`,
@@ -325,7 +332,8 @@ export function getStoredLogsText(appVersion?: string): string {
     `AppVersion: ${appVersion || 'unknown'}`,
     `Platform: ${platform}`,
     `ConfiguredKeys: ${storedKeyCount}`,
-    `ActiveModel: gemini-3.5-flash-lite`,
+    'ActiveChatModel: gemini-3.5-flash-lite',
+    `ActiveTtsModel: primary=${primaryTts}, fallback=${fallbackTts}`,
     'LogRetention: rolling 3 hours',
     '=========================================',
     '',

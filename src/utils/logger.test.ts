@@ -48,3 +48,26 @@ test('gates debug and ttsDebug logs behind verbose flag in release mode', () => 
 
   clearStoredLogs();
 });
+
+test('splits ActiveChatModel and ActiveTtsModel in diagnostic log header', () => {
+  const store = installMockLocalStorage();
+  clearStoredLogs();
+
+  const defaultHeader = getStoredLogsText('1.1.21');
+  assert.doesNotMatch(defaultHeader, /^ActiveModel:/m);
+  assert.match(defaultHeader, /^ActiveChatModel: gemini-3\.5-flash-lite$/m);
+  assert.match(
+    defaultHeader,
+    /^ActiveTtsModel: primary=gemini-3\.8-flash-tts, fallback=gemini-3\.8-flash-lite-tts$/m,
+  );
+
+  store.set('khosach_tts_prefer_fallback_model_v1', 'true');
+  const fallbackHeader = getStoredLogsText('1.1.21');
+  assert.match(
+    fallbackHeader,
+    /^ActiveTtsModel: primary=gemini-3\.8-flash-lite-tts, fallback=gemini-3\.8-flash-tts$/m,
+  );
+
+  clearStoredLogs();
+});
+
