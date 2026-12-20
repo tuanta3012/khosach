@@ -19,10 +19,19 @@ import {
   FileText,
   FolderOpen,
   Headphones,
+  CheckCircle2,
 } from "lucide-react";
 import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
-import { compareBooksByRecent, shuffleBookIds } from "../utils/bookSort";
+import {
+  compareBooksByRecent,
+  getLatestLibraryTabTimestamp,
+  getOrderedPrimaryLibraryTabs,
+  isEbookCompleted,
+  readLibraryTabInteraction,
+  recordLibraryTabInteraction,
+  shuffleBookIds,
+} from "../utils/bookSort";
 import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
 import {
   loadReaderProgressRecentTimes,
@@ -176,6 +185,13 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         return next;
       });
     } else {
+      const clickedIsEbook = 'format' in book && book.format === 'epub';
+      const now = Date.now();
+      recordLibraryTabInteraction(clickedIsEbook ? 'ebook' : 'paper', now);
+      setTabInteractionTimes((prev) => ({
+        ...prev,
+        [clickedIsEbook ? 'ebook' : 'paper']: now,
+      }));
       onOpenEditModal?.(book);
     }
   };
@@ -256,6 +272,16 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       hasAudioBook: hasAudioBook(book),
     };
   };
+
+  const [tabInteractionTimes, setTabInteractionTimes] = useState(() => ({
+    paper: readLibraryTabInteraction('paper'),
+    ebook: readLibraryTabInteraction('ebook'),
+  }));
+  const orderedPrimaryTabs = useMemo(() => {
+    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', tabInteractionTimes.paper);
+    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', tabInteractionTimes.ebook);
+    return getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
+  }, [books, ebooks, tabInteractionTimes]);
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -524,7 +550,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         return (a.title || "").localeCompare(b.title || "", "vi", { sensitivity: "base" });
       }
       if (sortBy === "recent") {
-        return compareBooksByRecent(a, b, ebookLastOpenedAt);
+        return compareBooksByRecent(a, b, ebookLastOpenedAt, {
+          pushCompletedToBottom: isEbookView,
+        });
       }
       if (sortBy === "oldest") {
         const timeDiff = getBookTime(a) - getBookTime(b);
@@ -692,6 +720,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   };
 
   const handleCategorySelect = (cat: string) => {
+    if (cat === 'ALL' || cat === 'Ebook') {
+      const tab = cat === 'Ebook' ? 'ebook' : 'paper';
+      const now = Date.now();
+      recordLibraryTabInteraction(tab, now);
+      setTabInteractionTimes((prev) => ({ ...prev, [tab]: now }));
+    }
     setSelectedCategory(cat);
   };
 
@@ -952,28 +986,37 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
 
               {/* Thanh cuộn ngang các thẻ phân loại */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
-                <button
-                  onClick={() => handleCategorySelect('ALL')}
-                  className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold shrink-0 transition ${
-                    selectedCategory === 'ALL'
-                      ? 'bg-[#10B981] text-white shadow-xs'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  Kho sách ({books.length})
-                </button>
-                {(ebooks.length > 0 || effectiveEbookFolderAttached) && (
-                  <button
-                    onClick={() => handleCategorySelect('Ebook')}
-                    className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
-                      selectedCategory === 'Ebook'
-                        ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                    }`}
-                  >
-                    Ebook ({ebookCount})
-                  </button>
-                )}
+                {orderedPrimaryTabs.map((tab) => {
+                  if (tab === 'paper') {
+                    return (
+                      <button
+                        key="tab-paper"
+                        onClick={() => handleCategorySelect('ALL')}
+                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold shrink-0 transition ${
+                          selectedCategory === 'ALL'
+                            ? 'bg-[#10B981] text-white shadow-xs'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        Kho sách ({books.length})
+                      </button>
+                    );
+                  }
+                  if (!(ebooks.length > 0 || effectiveEbookFolderAttached)) return null;
+                  return (
+                    <button
+                      key="tab-ebook"
+                      onClick={() => handleCategorySelect('Ebook')}
+                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
+                        selectedCategory === 'Ebook'
+                          ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                          : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                      }`}
+                    >
+                      Ebook ({ebookCount})
+                    </button>
+                  );
+                })}
                 {filterCategories.map((cat) => {
                   const count = categoryCounts[cat] || 0;
                   if (count === 0) return null;
@@ -1106,6 +1149,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         hasPaper={indicators.hasPaper}
                         hasEbook={indicators.hasEbook}
                         hasAudioBook={indicators.hasAudioBook}
+                        isCompleted={isEbookView && isEbookCompleted(book)}
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
@@ -1174,6 +1218,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                             className="inline-block h-3.5 w-3.5 ml-1 text-emerald-700 align-[-2px]"
                             aria-label="Có audiobook hoàn chỉnh"
                           />
+                        )}
+                        {isEbookView && isEbookCompleted(book) && (
+                          <span className="inline-flex items-center gap-0.5 ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 align-middle">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            Hoàn thành
+                          </span>
                         )}
                       </h2>
 

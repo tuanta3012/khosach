@@ -26,7 +26,12 @@ export interface EbookRecord extends BookRecord {
   lastProgress?: number;
   lastTtsLocator?: string;
   lastTtsOffset?: number;
+  lastAudioChunkIndex?: number;
+  lastAudioTimeSec?: number;
+  lastAudioDurationSec?: number;
   lastReaderUpdatedAt?: number;
+  isCompleted?: boolean;
+  completedAt?: number;
   hasAudioBook?: boolean;
   fileAvailable: boolean;
   fileModifiedAt?: number;

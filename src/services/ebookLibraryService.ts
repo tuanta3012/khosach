@@ -73,7 +73,20 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.lastProgress === 'number' && Number.isFinite(value.lastProgress) ? { lastProgress: value.lastProgress } : {}),
     ...(typeof value.lastTtsLocator === 'string' ? { lastTtsLocator: value.lastTtsLocator } : {}),
     ...(typeof value.lastTtsOffset === 'number' && Number.isFinite(value.lastTtsOffset) ? { lastTtsOffset: value.lastTtsOffset } : {}),
+    ...(typeof value.lastAudioChunkIndex === 'number' && Number.isFinite(value.lastAudioChunkIndex) && value.lastAudioChunkIndex >= 0
+      ? { lastAudioChunkIndex: Math.floor(value.lastAudioChunkIndex) }
+      : {}),
+    ...(typeof value.lastAudioTimeSec === 'number' && Number.isFinite(value.lastAudioTimeSec) && value.lastAudioTimeSec >= 0
+      ? { lastAudioTimeSec: value.lastAudioTimeSec }
+      : {}),
+    ...(typeof value.lastAudioDurationSec === 'number' && Number.isFinite(value.lastAudioDurationSec) && value.lastAudioDurationSec >= 0
+      ? { lastAudioDurationSec: value.lastAudioDurationSec }
+      : {}),
     ...(typeof value.lastReaderUpdatedAt === 'number' && Number.isFinite(value.lastReaderUpdatedAt) ? { lastReaderUpdatedAt: value.lastReaderUpdatedAt } : {}),
+    ...(typeof value.isCompleted === 'boolean' ? { isCompleted: value.isCompleted } : {}),
+    ...(typeof value.completedAt === 'number' && Number.isFinite(value.completedAt) && value.completedAt > 0
+      ? { completedAt: value.completedAt }
+      : {}),
     ...(typeof value.hasAudioBook === 'boolean' ? { hasAudioBook: value.hasAudioBook } : {}),
     fileAvailable: value.fileAvailable !== false,
     ...(typeof value.fileModifiedAt === 'number' ? { fileModifiedAt: value.fileModifiedAt } : {}),

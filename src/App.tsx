@@ -1167,6 +1167,17 @@ export default function App() {
       throw new Error('Không thể đồng bộ trạng thái audiobook vào JSON ebook.');
     }
   }, [persistEbookWritebackPatches, readerFile]);
+  const handleEbookCompleted = useCallback(async (ebookId: string, isCompleted: boolean, completedAt: number) => {
+    if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
+    const updatedBooks = await persistEbookWritebackPatches(
+      readerFile.folderUri || '',
+      ebookLibraryGenerationRef.current,
+      new Map([[ebookId, { isCompleted, completedAt }]]),
+    );
+    if (updatedBooks.find((book) => book.id === ebookId)?.isCompleted !== isCompleted) {
+      throw new Error('Không thể lưu trạng thái Hoàn thành vào JSON ebook.');
+    }
+  }, [persistEbookWritebackPatches, readerFile]);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isFamilyShareModalOpen, setIsFamilyShareModalOpen] = useState(false);
@@ -4356,6 +4367,7 @@ export default function App() {
           onClose={() => setReaderFile(null)}
           onReaderOpened={handleReaderOpened}
           onAudioBookStatusChanged={handleAudioBookStatusChanged}
+          onEbookCompleted={handleEbookCompleted}
         />
       )}
       </Suspense>

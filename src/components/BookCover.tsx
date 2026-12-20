@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BookOpen, FileText, Headphones } from 'lucide-react';
+import { BookOpen, CheckCircle2, FileText, Headphones } from 'lucide-react';
 import { getMetadataDisplayValue } from '../utils/metadataSentinel';
 
 interface BookCoverProps {
@@ -10,6 +10,7 @@ interface BookCoverProps {
   hasPaper?: boolean;
   hasEbook?: boolean;
   hasAudioBook?: boolean;
+  isCompleted?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
   className?: string;
   onClick?: (e: React.MouseEvent) => void;
@@ -108,6 +109,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
   hasPaper = false,
   hasEbook = false,
   hasAudioBook = false,
+  isCompleted = false,
   size = 'sm',
   className = '',
   onClick,
@@ -157,6 +159,16 @@ export const BookCover: React.FC<BookCoverProps> = ({
           className="absolute right-1 top-1 z-20 rounded-md bg-emerald-600 p-1 text-white shadow-sm flex items-center justify-center"
         >
           <Headphones className="h-3 w-3" />
+        </span>
+      )}
+      {isCompleted && (
+        <span
+          title="Đã hoàn thành"
+          aria-label="Đã hoàn thành"
+          className="absolute left-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-md bg-emerald-700/95 px-1.5 py-0.5 text-[9px] font-bold text-white shadow-sm"
+        >
+          <CheckCircle2 className="h-2.5 w-2.5 shrink-0" />
+          Hoàn thành
         </span>
       )}
       {showImage ? (

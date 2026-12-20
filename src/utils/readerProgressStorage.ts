@@ -1,6 +1,13 @@
 import { log } from './logger';
 import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
 
+export interface ReaderAudioResumePosition {
+  chunkIndex: number;
+  timeSec: number;
+  durationSec?: number;
+  updatedAt: number;
+}
+
 export interface ReaderProgress {
   fileKey: string;
   format: string;
@@ -12,6 +19,9 @@ export interface ReaderProgress {
     locator: string;
     offset: number;
   };
+  audio?: ReaderAudioResumePosition | null;
+  isCompleted?: boolean;
+  completedAt?: number;
 }
 
 interface LibraryJsonProgressPatch {
@@ -19,6 +29,9 @@ interface LibraryJsonProgressPatch {
   locator?: string;
   progress?: number;
   tts?: { locator: string; offset: number };
+  audio?: ReaderAudioResumePosition | null;
+  isCompleted?: boolean;
+  completedAt?: number;
   updatedAt?: number;
 }
 
@@ -54,6 +67,27 @@ function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
           lastTtsLocator: updates.tts.locator,
           lastTtsOffset: updates.tts.offset,
         } : {}),
+        ...(updates.audio
+          ? {
+              lastAudioChunkIndex: updates.audio.chunkIndex,
+              lastAudioTimeSec: updates.audio.timeSec,
+              ...(updates.audio.durationSec !== undefined
+                ? { lastAudioDurationSec: updates.audio.durationSec }
+                : {}),
+            }
+          : updates.audio === null
+            ? {
+                lastAudioChunkIndex: undefined,
+                lastAudioTimeSec: undefined,
+                lastAudioDurationSec: undefined,
+              }
+            : {}),
+        ...(updates.isCompleted === true
+          ? {
+              isCompleted: true,
+              completedAt: updates.completedAt ?? book.completedAt ?? updates.updatedAt ?? Date.now(),
+            }
+          : {}),
         ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
       };
       dirty = true;
@@ -185,6 +219,24 @@ function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgr
     Number.isFinite(progress.tts.offset) &&
     progress.tts.offset >= 0
   );
+  const validAudioPosition =
+    progress.audio === undefined ||
+    progress.audio === null ||
+    (
+      typeof progress.audio === 'object' &&
+      typeof progress.audio.chunkIndex === 'number' &&
+      Number.isFinite(progress.audio.chunkIndex) &&
+      progress.audio.chunkIndex >= 0 &&
+      typeof progress.audio.timeSec === 'number' &&
+      Number.isFinite(progress.audio.timeSec) &&
+      progress.audio.timeSec >= 0 &&
+      (progress.audio.durationSec === undefined ||
+        (typeof progress.audio.durationSec === 'number' &&
+          Number.isFinite(progress.audio.durationSec) &&
+          progress.audio.durationSec >= 0)) &&
+      (progress.audio.updatedAt === undefined ||
+        (typeof progress.audio.updatedAt === 'number' && Number.isFinite(progress.audio.updatedAt)))
+    );
   return progress.fileKey === fileKey &&
     typeof progress.format === 'string' &&
     typeof progress.locator === 'string' &&
@@ -192,7 +244,11 @@ function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgr
     typeof progress.updatedAt === 'number' &&
     (progress.lastOpenedAt === undefined ||
       (typeof progress.lastOpenedAt === 'number' && Number.isFinite(progress.lastOpenedAt))) &&
-    validTtsPosition;
+    (progress.isCompleted === undefined || typeof progress.isCompleted === 'boolean') &&
+    (progress.completedAt === undefined ||
+      (typeof progress.completedAt === 'number' && Number.isFinite(progress.completedAt))) &&
+    validTtsPosition &&
+    validAudioPosition;
 }
 
 function notifyReaderRecentUpdated(): void {
@@ -320,12 +376,19 @@ const pendingProgressSavesByFileKey = new Map<string, {
 const progressSaveTimersByFileKey = new Map<string, ReturnType<typeof setTimeout>>();
 
 function buildProgressFingerprint(progress: ReaderProgress): string {
+  const audioPart = progress.audio === null
+    ? 'none'
+    : progress.audio
+      ? `${progress.audio.chunkIndex}:${Math.round(progress.audio.timeSec)}`
+      : 'keep';
   return [
     progress.format,
     progress.locator,
     String(Math.round(progress.progress * 10_000)),
     progress.tts?.locator || '',
     String(progress.tts?.offset ?? -1),
+    audioPart,
+    progress.isCompleted ? 'done' : '',
   ].join('|');
 }
 
@@ -333,19 +396,35 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
   const startedAt = Date.now();
   log.debug('[ReaderProgress] save event=start');
   const database = await openDatabase();
+  let resolvedAudio: ReaderAudioResumePosition | null | undefined = progress.audio;
+  let resolvedCompleted: boolean | undefined = progress.isCompleted;
+  let resolvedCompletedAt: number | undefined = progress.completedAt;
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
     const store = transaction.objectStore(STORE_NAME);
     const request = store.get(progress.fileKey);
     request.onsuccess = () => {
       const existing: unknown = request.result;
-      const lastOpenedAt = isReaderProgress(existing, progress.fileKey)
-        ? existing.lastOpenedAt
-        : undefined;
-      store.put({
+      const validExisting = isReaderProgress(existing, progress.fileKey) ? existing : null;
+      const lastOpenedAt = validExisting?.lastOpenedAt;
+      if (progress.audio === undefined && validExisting?.audio) {
+        resolvedAudio = validExisting.audio;
+      }
+      if (validExisting?.isCompleted) {
+        resolvedCompleted = true;
+        resolvedCompletedAt = validExisting.completedAt ?? progress.completedAt ?? progress.updatedAt;
+      }
+      const nextRecord: ReaderProgress = {
         ...progress,
         ...(lastOpenedAt ? { lastOpenedAt } : {}),
-      });
+        ...(resolvedAudio ? { audio: resolvedAudio } : {}),
+        ...(resolvedCompleted ? { isCompleted: true } : {}),
+        ...(resolvedCompletedAt ? { completedAt: resolvedCompletedAt } : {}),
+      };
+      if (progress.audio === null) {
+        delete nextRecord.audio;
+      }
+      store.put(nextRecord);
     };
     request.onerror = () => {
       reject(request.error || new Error('Không thể lưu vị trí đọc.'));
@@ -357,6 +436,8 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
         locator: progress.locator,
         progress: progress.progress,
         tts: progress.tts,
+        ...(progress.audio !== undefined ? { audio: progress.audio } : {}),
+        ...(resolvedCompleted ? { isCompleted: true, completedAt: resolvedCompletedAt } : {}),
         updatedAt: progress.updatedAt,
         lastOpenedAt: progress.lastOpenedAt,
       });

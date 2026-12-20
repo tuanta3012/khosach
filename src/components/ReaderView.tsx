@@ -43,8 +43,10 @@ import {
   recordReaderOpened,
   saveEpubLocationsCache,
   saveReaderProgress,
+  type ReaderAudioResumePosition,
   type ReaderProgress,
 } from '../utils/readerProgressStorage';
+import { isBookProgressCompleted } from '../utils/bookSort';
 import { registerBackButtonHandler } from '../services/backButtonService';
 import {
   READER_TTS_VOICES,
@@ -135,6 +137,7 @@ interface ReaderViewProps {
   onClose: () => void;
   onReaderOpened?: (openedAt: number) => Promise<void>;
   onAudioBookStatusChanged?: (ebookId: string, hasAudioBook: boolean) => Promise<void>;
+  onEbookCompleted?: (ebookId: string, isCompleted: boolean, completedAt: number) => Promise<void>;
 }
 
 const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
@@ -224,6 +227,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onClose,
   onReaderOpened,
   onAudioBookStatusChanged,
+  onEbookCompleted,
 }) => {
   const format = useMemo(() => getReaderFormat(filePath), [filePath]);
   const safeTitle = title || filePath.split('/').pop() || 'Ebook';
@@ -291,6 +295,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const offlineChunkIndexRef = useRef(0);
   const pendingStartTimeSecRef = useRef(0);
   const pendingStartFractionRef = useRef(0);
+  const savedAudioResumeRef = useRef<ReaderAudioResumePosition | null>(null);
+  const allowSavedAudioResumeRef = useRef(false);
+  const positionRestoreSettledRef = useRef(false);
+  const ebookCompletedRef = useRef(false);
+  const ebookCompletedAtRef = useRef<number | undefined>(undefined);
+  const onEbookCompletedRef = useRef(onEbookCompleted);
+  onEbookCompletedRef.current = onEbookCompleted;
   const pausedAudioStaleRef = useRef(false);
   const manualActionInFlightRef = useRef(false);
   const manualActionDepthRef = useRef(0);
@@ -578,6 +589,120 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     updateTtsPlayerState(status, message);
   };
 
+  const clearSavedAudioResume = () => {
+    savedAudioResumeRef.current = null;
+    allowSavedAudioResumeRef.current = false;
+  };
+
+  const buildCurrentAudioResumePosition = (
+    overrideChunkIndex?: number,
+  ): ReaderAudioResumePosition | undefined => {
+    const manifest = offlineManifestRef.current;
+    if (format !== 'epub' || !manifest || !manifest.chunks.length) {
+      return undefined;
+    }
+    const progressSnapshot = playbackProgressRef.current;
+    const chunkIndex =
+      typeof overrideChunkIndex === 'number' && Number.isFinite(overrideChunkIndex) && overrideChunkIndex >= 0
+        ? Math.floor(overrideChunkIndex)
+        : typeof progressSnapshot?.chunkIndex === 'number' &&
+            Number.isFinite(progressSnapshot.chunkIndex) &&
+            progressSnapshot.chunkIndex >= 0
+          ? Math.floor(progressSnapshot.chunkIndex)
+          : offlineChunkIndexRef.current;
+    const chunk = manifest.chunks[chunkIndex];
+    if (!chunk) return undefined;
+
+    const rawDuration =
+      (progressSnapshot?.chunkIndex === chunkIndex ? progressSnapshot.duration : 0) ||
+      (chunk.durationMs > 0 ? chunk.durationMs / 1000 : 0);
+    const rawTimeSec =
+      progressSnapshot?.chunkIndex === chunkIndex
+        ? progressSnapshot.currentTime
+        : pendingStartTimeSecRef.current;
+    if (!Number.isFinite(rawTimeSec) || rawTimeSec < 0) return undefined;
+    const timeSec =
+      rawDuration > 0 ? Math.min(rawDuration, Math.max(0, rawTimeSec)) : Math.max(0, rawTimeSec);
+    return {
+      chunkIndex,
+      timeSec,
+      ...(rawDuration > 0 ? { durationSec: rawDuration } : {}),
+      updatedAt: Date.now(),
+    };
+  };
+
+  const persistCurrentProgressImmediate = (
+    audioOverride?: ReaderAudioResumePosition | null,
+    locationOverride?: ReaderLocation | null,
+  ) => {
+    const targetLocation = locationOverride ?? latestLocationRef.current;
+    if (!targetLocation || !positionRestoreSettledRef.current) return;
+    const audio = audioOverride !== undefined ? audioOverride : buildCurrentAudioResumePosition();
+    const tts = ttsPositionRef.current;
+    const now = Date.now();
+    lastProgressSaveAtRef.current = now;
+    void saveReaderProgress({
+      fileKey,
+      format,
+      locator: targetLocation.locator,
+      progress: targetLocation.progress,
+      updatedAt: now,
+      ...(tts ? { tts } : {}),
+      ...(audio !== undefined ? { audio } : {}),
+      ...(ebookCompletedRef.current
+        ? { isCompleted: true, completedAt: ebookCompletedAtRef.current ?? now }
+        : {}),
+    }, { immediate: true }).catch((error: unknown) => {
+      log.warn('[ReaderProgress] Không thể lưu nhanh vị trí đọc/nghe:', error);
+    });
+  };
+
+  const markEbookCompleted = () => {
+    if (format !== 'epub' || ebookCompletedRef.current) return;
+    const completedAt = Date.now();
+    ebookCompletedRef.current = true;
+    ebookCompletedAtRef.current = completedAt;
+    if (latestLocationRef.current && positionRestoreSettledRef.current) {
+      persistCurrentProgressImmediate(undefined, latestLocationRef.current);
+    }
+    void onEbookCompletedRef.current?.(resolvedBookId, true, completedAt).catch((error: unknown) => {
+      log.warn('[ReaderProgress] Không thể lưu trạng thái Hoàn thành vào JSON ebook:', error);
+    });
+  };
+
+  const hydrateSavedAudioResume = (manifest: AudioBookManifest): boolean => {
+    const saved = savedAudioResumeRef.current;
+    if (!allowSavedAudioResumeRef.current || !saved) return false;
+    const chunk = manifest.chunks[saved.chunkIndex];
+    if (!chunk) {
+      clearSavedAudioResume();
+      return false;
+    }
+    const chunkDurSec = chunk.durationMs > 0
+      ? chunk.durationMs / 1000
+      : (saved.durationSec && saved.durationSec > 0 ? saved.durationSec : 0);
+    const clampedSec = chunkDurSec > 1
+      ? Math.min(Math.max(0, chunkDurSec - 0.5), Math.max(0, saved.timeSec))
+      : Math.max(0, saved.timeSec);
+    offlineChunkIndexRef.current = chunk.index;
+    pendingStartTimeSecRef.current = clampedSec;
+    pendingStartFractionRef.current = chunkDurSec > 0
+      ? Math.min(0.96, clampedSec / chunkDurSec)
+      : 0;
+    const nextLabel = `Đoạn ${chunk.index + 1}/${manifest.totalChunks}${chunk.chapterTitle ? ` · ${chunk.chapterTitle}` : ''}`;
+    setTtsChunkLabel(nextLabel);
+    if (chunkDurSec > 0) {
+      const restoredUi = {
+        currentTime: clampedSec,
+        duration: chunkDurSec,
+        chunkIndex: chunk.index,
+      };
+      playbackProgressRef.current = restoredUi;
+      setPlaybackProgress(restoredUi);
+    }
+    return true;
+  };
+
   const switchToTextReadingMode = (message: string, source: 'online' | 'audiobook') => {
     chunkNavCoordinatorRef.current.invalidate();
     cancelTtsSession(false, 'idle', message);
@@ -619,6 +744,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       saveTimerRef.current = window.setTimeout(() => {
         const startedAt = Date.now();
         const tts = ttsPositionRef.current;
+        const audio = buildCurrentAudioResumePosition();
         log.debug(`[Reader][${attemptId}] phase=progress.save event=start`);
         void saveReaderProgress({
           fileKey,
@@ -627,6 +753,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           progress: nextLocation.progress,
           updatedAt: Date.now(),
           ...(tts ? { tts } : {}),
+          ...(audio ? { audio } : {}),
+          ...(ebookCompletedRef.current
+            ? { isCompleted: true, completedAt: ebookCompletedAtRef.current }
+            : {}),
         }).then(() => {
           log.debug(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
         }).catch(reportSaveError);
@@ -648,6 +778,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!positionRestoreSettled) {
         pendingLocation = nextLocation;
         return;
+      }
+      if (
+        format === 'epub' &&
+        isBookProgressCompleted(nextLocation.progress, nextLocation.current, nextLocation.total)
+      ) {
+        markEbookCompleted();
       }
       scheduleProgressSave(nextLocation);
       if (
@@ -688,6 +824,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       userInteractedRef.current = true;
+      clearSavedAudioResume();
       programmaticNavUntilRef.current = 0;
       userScrollSuppressFollowUntilRef.current = Date.now() + 900;
       if (
@@ -742,7 +879,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     let activeFetchController: AbortController | null = null;
 
     const loadReader = async () => {
+      positionRestoreSettledRef.current = false;
       userInteractedRef.current = false;
+      clearSavedAudioResume();
+      ebookCompletedRef.current = false;
+      ebookCompletedAtRef.current = undefined;
       progressRestoreRef.current = null;
       latestLocationRef.current = null;
       ttsPositionRef.current = null;
@@ -865,6 +1006,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ttsPositionRef.current =
             savedProgress.tts?.locator === savedProgress.locator ? savedProgress.tts : null;
         }
+        ebookCompletedRef.current = Boolean(savedProgress?.isCompleted);
+        ebookCompletedAtRef.current =
+          typeof savedProgress?.completedAt === 'number' && Number.isFinite(savedProgress.completedAt)
+            ? savedProgress.completedAt
+            : undefined;
+        if (
+          format === 'epub' &&
+          savedProgress?.format === format &&
+          savedProgress.audio &&
+          Number.isFinite(savedProgress.audio.chunkIndex) &&
+          savedProgress.audio.chunkIndex >= 0 &&
+          Number.isFinite(savedProgress.audio.timeSec) &&
+          savedProgress.audio.timeSec >= 0 &&
+          (savedProgress.audio.timeSec > 0.5 || savedProgress.audio.chunkIndex > 0)
+        ) {
+          savedAudioResumeRef.current = savedProgress.audio;
+          allowSavedAudioResumeRef.current = true;
+          offlineChunkIndexRef.current = savedProgress.audio.chunkIndex;
+          pendingStartTimeSecRef.current = savedProgress.audio.timeSec;
+          pendingStartFractionRef.current =
+            savedProgress.audio.durationSec && savedProgress.audio.durationSec > 0
+              ? Math.min(0.96, savedProgress.audio.timeSec / savedProgress.audio.durationSec)
+              : 0;
+        }
         const expectedSizeBytes = cacheResult.sizeBytes ?? source.byteLength;
         const matchedLocationsJson = format === 'epub' &&
           doesLocationsCacheMatchFile(cachedLocationsEntry, expectedSizeBytes, cacheResult.lastModified)
@@ -918,6 +1083,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (cancelled) return;
 
         positionRestoreSettled = true;
+        positionRestoreSettledRef.current = true;
         if (pendingLocation) {
           const restoredProgress =
             !matchedLocationsJson &&
@@ -981,6 +1147,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           if (cachedManifest) {
             offlineManifestRef.current = cachedManifest;
             setAudioBookManifest(cachedManifest);
+            hydrateSavedAudioResume(cachedManifest);
             const cachedAvailability = getAudioBookAvailability(cachedManifest);
             setAudioBookAvailability(cachedAvailability);
             setAudioBookDownload({
@@ -1051,7 +1218,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               if (fastInspection.status === 'complete') {
                 updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
               }
+              const hydratedFast = hydrateSavedAudioResume(fastInspection.manifest);
               if (
+                !hydratedFast &&
                 (fastInspection.status === 'complete' || fastInspection.status === 'partial') &&
                 positionRestoreSettled &&
                 ttsPlayerStatusRef.current === 'idle'
@@ -1108,8 +1277,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 });
               }
               if (inspection.status === 'complete' || inspection.status === 'partial') {
+                const hydrated = hydrateSavedAudioResume(inspection.manifest);
                 void ensureOfflineScriptsLoaded(inspection.manifest).then(() => {
-                  if (!cancelled && positionRestoreSettled && ttsPlayerStatusRef.current === 'idle') {
+                  if (
+                    !cancelled &&
+                    !hydrated &&
+                    !allowSavedAudioResumeRef.current &&
+                    positionRestoreSettled &&
+                    ttsPlayerStatusRef.current === 'idle'
+                  ) {
                     void syncAudioToReaderRef.current();
                   }
                 });
@@ -1182,18 +1358,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      if (latestLocationRef.current) {
-        if (positionRestoreSettled) {
-          void saveReaderProgress({
-            fileKey,
-            format,
-            locator: latestLocationRef.current.locator,
-            progress: latestLocationRef.current.progress,
-            updatedAt: Date.now(),
-            ...(ttsPositionRef.current ? { tts: ttsPositionRef.current } : {}),
-          }, { immediate: true }).catch(reportSaveError);
-        }
+      if (latestLocationRef.current && positionRestoreSettled) {
+        const audio = buildCurrentAudioResumePosition();
+        const now = Date.now();
+        void saveReaderProgress({
+          fileKey,
+          format,
+          locator: latestLocationRef.current.locator,
+          progress: latestLocationRef.current.progress,
+          updatedAt: now,
+          ...(ttsPositionRef.current ? { tts: ttsPositionRef.current } : {}),
+          ...(audio ? { audio } : {}),
+          ...(ebookCompletedRef.current
+            ? { isCompleted: true, completedAt: ebookCompletedAtRef.current ?? now }
+            : {}),
+        }, { immediate: true }).catch(reportSaveError);
       }
+      positionRestoreSettledRef.current = false;
       destroyReaderEngineSafely(engine, 'đóng màn hình');
       if (engineRef.current === engine) engineRef.current = null;
       if (cachedFileName) {
@@ -1280,6 +1461,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         cancelTtsSession(true, 'idle', '');
       }
       userInteractedRef.current = true;
+      clearSavedAudioResume();
       userScrollSuppressFollowUntilRef.current = Date.now() + 900;
       manualActionDepthRef.current += 1;
       manualActionInFlightRef.current = true;
@@ -1778,9 +1960,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     lastSyncedOffsetRef.current = charOffset;
     setLocation(resolved);
 
+    if (
+      format === 'epub' &&
+      isBookProgressCompleted(resolved.progress, resolved.current, resolved.total)
+    ) {
+      markEbookCompleted();
+    }
+
     const now = Date.now();
     if (!smooth || now - lastProgressSaveAtRef.current >= 4500) {
       lastProgressSaveAtRef.current = now;
+      const audio = buildCurrentAudioResumePosition(chunk.index);
       void saveReaderProgress({
         fileKey,
         format,
@@ -1788,6 +1978,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         progress: resolved.progress,
         updatedAt: now,
         tts,
+        ...(audio ? { audio } : {}),
+        ...(ebookCompletedRef.current
+          ? { isCompleted: true, completedAt: ebookCompletedAtRef.current ?? now }
+          : {}),
       }).catch(() => undefined);
     }
   };
@@ -1828,6 +2022,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     const fraction = Math.min(1, Math.max(0, clampedTime / duration));
     if (offlineChunk) {
+      if (now - lastProgressSaveAtRef.current >= 4500 && latestLocationRef.current && positionRestoreSettledRef.current) {
+        lastProgressSaveAtRef.current = now;
+        const audio = buildCurrentAudioResumePosition(offlineChunk.index);
+        if (audio) {
+          void saveReaderProgress({
+            fileKey,
+            format,
+            locator: latestLocationRef.current.locator,
+            progress: latestLocationRef.current.progress,
+            updatedAt: now,
+            ...(ttsPositionRef.current ? { tts: ttsPositionRef.current } : {}),
+            audio,
+            ...(ebookCompletedRef.current
+              ? { isCompleted: true, completedAt: ebookCompletedAtRef.current ?? now }
+              : {}),
+          }).catch(() => undefined);
+        }
+      }
       const scriptText = offlineScriptsRef.current?.[offlineChunk.index] || '';
       const sourcePosition = mapAudioBookChunkFractionToSource(
         offlineChunk,
@@ -2607,6 +2819,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           preloadedOfflineChunkRef.current = null;
           playbackProgressRef.current = null;
           setPlaybackProgress(null);
+          clearSavedAudioResume();
+          persistCurrentProgressImmediate(null);
+          markEbookCompleted();
           if (isNativeBackgroundAudio) {
             void BackgroundReaderAudio.stopSession().catch(() => undefined);
           }
@@ -2642,6 +2857,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           if (outcome.type === 'finished') {
             playbackProgressRef.current = null;
             setPlaybackProgress(null);
+            clearSavedAudioResume();
+            persistCurrentProgressImmediate(null);
+            markEbookCompleted();
             void BackgroundReaderAudio.stopSession().catch(() => undefined);
             updateTtsPlayerState('finished', 'Đã nghe hết nội dung AudioBook.');
             return;
@@ -3141,6 +3359,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const dur = playbackProgressRef.current?.duration || (chunk && chunk.durationMs > 0 ? chunk.durationMs / 1000 : 0);
     const clampedSec = dur > 0 ? Math.min(Math.max(0, dur - 0.4), Math.max(0, targetSec)) : Math.max(0, targetSec);
     userScrollSuppressFollowUntilRef.current = 0;
+    clearSavedAudioResume();
 
     const hasLiveAudio =
       !pausedAudioStaleRef.current &&
@@ -3157,6 +3376,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         playbackProgressRef.current = nextUi;
         setPlaybackProgress(nextUi);
       }
+    }
+
+    if (chunk) {
+      persistCurrentProgressImmediate({
+        chunkIndex: chunk.index,
+        timeSec: clampedSec,
+        ...(dur > 0 ? { durationSec: dur } : {}),
+        updatedAt: Date.now(),
+      });
     }
 
     if (chunk && dur > 0) {
@@ -3196,6 +3424,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       pendingStartTimeSecRef.current = 0;
       pendingStartFractionRef.current = 0;
       pausedAudioStaleRef.current = false;
+      clearSavedAudioResume();
+      persistCurrentProgressImmediate(null);
       setTtsChunkLabel('');
     }
     pausedAudioStaleRef.current = false;
@@ -3271,28 +3501,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
         if (shouldReanchorFromViewport) {
-          let anchor: Awaited<ReturnType<NonNullable<BookReaderEngine['getCurrentAnchorPosition']>>> = null;
-          try {
-            anchor = (await engineRef.current?.getCurrentAnchorPosition?.()) ?? null;
-          } catch (anchorError) {
-            log.warn('[Reader TTS] Không thể lấy vị trí neo hiện tại khi bắt đầu phát Offline:', anchorError);
-            anchor = null;
-          }
-          if (controller.signal.aborted) return;
-          if (anchor) {
-            const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
-            if (mapped) {
-              offlineChunkIndexRef.current = mapped.chunk.index;
-              pendingStartFractionRef.current = mapped.intraChunkFraction;
-              pendingStartTimeSecRef.current =
-                mapped.chunk.status === 'done' && mapped.chunk.durationMs > 2500 && mapped.intraChunkFraction > 0.02
-                  ? Math.min(
-                      Math.max(0, mapped.chunk.durationMs / 1000 - 1.5),
-                      (mapped.chunk.durationMs / 1000) * mapped.intraChunkFraction,
-                    )
-                  : 0;
-              lastSyncedOffsetRef.current = anchor.charOffset;
-              ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
+          const savedResume = allowSavedAudioResumeRef.current ? savedAudioResumeRef.current : null;
+          const savedChunk =
+            savedResume && !options?.forceUseManifestFromCurrentPosition
+              ? manifest.chunks[savedResume.chunkIndex]
+              : undefined;
+          if (savedResume && savedChunk && savedChunk.status === 'done') {
+            const chunkDurSec = savedChunk.durationMs > 0
+              ? savedChunk.durationMs / 1000
+              : (savedResume.durationSec && savedResume.durationSec > 0 ? savedResume.durationSec : 0);
+            const resumedSec = chunkDurSec > 1
+              ? Math.min(Math.max(0, chunkDurSec - 0.5), Math.max(0, savedResume.timeSec))
+              : Math.max(0, savedResume.timeSec);
+            offlineChunkIndexRef.current = savedChunk.index;
+            pendingStartTimeSecRef.current = resumedSec;
+            pendingStartFractionRef.current = chunkDurSec > 0
+              ? Math.min(0.96, resumedSec / chunkDurSec)
+              : 0;
+            clearSavedAudioResume();
+          } else {
+            clearSavedAudioResume();
+            let anchor: Awaited<ReturnType<NonNullable<BookReaderEngine['getCurrentAnchorPosition']>>> = null;
+            try {
+              anchor = (await engineRef.current?.getCurrentAnchorPosition?.()) ?? null;
+            } catch (anchorError) {
+              log.warn('[Reader TTS] Không thể lấy vị trí neo hiện tại khi bắt đầu phát Offline:', anchorError);
+              anchor = null;
+            }
+            if (controller.signal.aborted) return;
+            if (anchor) {
+              const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
+              if (mapped) {
+                offlineChunkIndexRef.current = mapped.chunk.index;
+                pendingStartFractionRef.current = mapped.intraChunkFraction;
+                pendingStartTimeSecRef.current =
+                  mapped.chunk.status === 'done' && mapped.chunk.durationMs > 2500 && mapped.intraChunkFraction > 0.02
+                    ? Math.min(
+                        Math.max(0, mapped.chunk.durationMs / 1000 - 1.5),
+                        (mapped.chunk.durationMs / 1000) * mapped.intraChunkFraction,
+                      )
+                    : 0;
+                lastSyncedOffsetRef.current = anchor.charOffset;
+                ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
+              }
             }
           }
           void ensureOfflineScriptsLoaded(manifest).catch((error) => {
@@ -3368,6 +3619,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
     if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+      if (allowSavedAudioResumeRef.current && !manualActionInFlightRef.current && !userInteractedRef.current) {
+        return;
+      }
       const anchor = await engine.getCurrentAnchorPosition?.().catch(() => null);
       if (requestId !== syncAudioRequestIdRef.current) return;
       if (!anchor) return;
@@ -3609,10 +3863,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (ttsPlayerStatusRef.current === 'playing') {
       log.tts('player.pause.request', { format });
       allowTtsPrefetchRef.current = false;
+      persistCurrentProgressImmediate();
       if (isNativeBackgroundAudio) {
         await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+        const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
+        if (
+          snap &&
+          snap.duration > 0 &&
+          Number.isFinite(snap.currentTime) &&
+          playbackProgressRef.current
+        ) {
+          const clampedTime = Math.min(snap.duration, Math.max(0, snap.currentTime));
+          if (Math.abs(clampedTime - playbackProgressRef.current.currentTime) >= 0.35) {
+            const nextUi = {
+              currentTime: clampedTime,
+              duration: snap.duration,
+              chunkIndex: playbackProgressRef.current.chunkIndex,
+            };
+            playbackProgressRef.current = nextUi;
+            setPlaybackProgress(nextUi);
+            persistCurrentProgressImmediate();
+          }
+        }
       } else {
         speechAudioRef.current?.pause();
+        persistCurrentProgressImmediate();
       }
       updateTtsPlayerState('paused', 'Đã tạm dừng.');
       return;
@@ -3633,6 +3908,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       allowTtsPrefetchRef.current = false;
       prefetchedAudioRef.current = null;
       pausedAudioStaleRef.current = true;
+      persistCurrentProgressImmediate();
       clearTtsAudio();
       if (isNativeBackgroundAudio) {
         await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
@@ -3708,6 +3984,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             offlineChunkIndexRef.current = nextIndex;
             pendingStartTimeSecRef.current = 0;
             pendingStartFractionRef.current = 0;
+            clearSavedAudioResume();
             const scripts = offlineScriptsRef.current;
             const textHint = scripts?.[nextIndex]
               ? extractChunkTextHintAtFraction(scripts[nextIndex], 0)
@@ -3731,6 +4008,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               playbackProgressRef.current = null;
               setPlaybackProgress(null);
             }
+            persistCurrentProgressImmediate({
+              chunkIndex: targetChunk.index,
+              timeSec: 0,
+              ...(targetChunk.durationMs > 0 ? { durationSec: targetChunk.durationMs / 1000 } : {}),
+              updatedAt: Date.now(),
+            });
             pausedAudioStaleRef.current = !committedWasPlaying;
             updateTtsPlayerState('paused', navDirection < 0 ? 'Đã chuyển về đoạn trước.' : 'Đã chuyển sang đoạn sau.');
             if (committedWasPlaying && isCurrentIntent()) {
@@ -4159,6 +4442,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       offlineScriptsRef.current = null;
       offlineChunkIndexRef.current = 0;
       pendingStartTimeSecRef.current = 0;
+      clearSavedAudioResume();
+      persistCurrentProgressImmediate(null);
       setAudioBookManifest(null);
       setAudioBookAvailability('none');
       setAudioBookDeleteConfirm(false);
@@ -4503,6 +4788,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
 
     const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        persistCurrentProgressImmediate();
+        return;
+      }
       if (document.visibilityState !== 'visible') return;
       scheduleResumeReconcile();
     };
@@ -4513,15 +4802,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const handlePageShow = () => {
       scheduleResumeReconcile();
     };
+    const handlePageHide = () => {
+      persistCurrentProgressImmediate();
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleFocus);
     window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('pagehide', handlePageHide);
 
     let appStateHandle: { remove: () => Promise<void> } | null = null;
     if (Capacitor.isNativePlatform()) {
       void CapApp.addListener('appStateChange', ({ isActive }) => {
-        if (!isActive) return;
+        if (!isActive) {
+          persistCurrentProgressImmediate();
+          return;
+        }
         scheduleResumeReconcile();
       }).then((handle) => {
         appStateHandle = handle;
@@ -4534,6 +4830,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('focus', handleFocus);
         window.removeEventListener('pageshow', handlePageShow);
+        window.removeEventListener('pagehide', handlePageHide);
         void appStateHandle?.remove().catch(() => undefined);
       };
     }
@@ -4553,6 +4850,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } else if (action === 'previous') {
         void moveTtsChunkRef.current(-1);
       } else if (action === 'stop') {
+        persistCurrentProgressImmediate();
         cancelTtsSessionRef.current(false, 'paused', 'Đã dừng phát đọc sách.');
       }
     }).then((handle) => {
@@ -4564,6 +4862,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('pagehide', handlePageHide);
       void appStateHandle?.remove().catch(() => undefined);
       void listenerHandle?.remove().catch(() => undefined);
     };
@@ -4581,6 +4880,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isNativeBackgroundAudio]);
 
   const handleCloseReader = () => {
+    persistCurrentProgressImmediate();
     downloadAbortRef.current?.abort();
     cancelTtsSession(false, 'idle', '');
     onClose();
