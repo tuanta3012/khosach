@@ -33,6 +33,8 @@ export interface EbookRecord extends BookRecord {
   isCompleted?: boolean;
   completedAt?: number;
   hasAudioBook?: boolean;
+  audioBookCleanupScheduledAt?: number;
+  audioBookCleanedAt?: number;
   fileAvailable: boolean;
   fileModifiedAt?: number;
   metadataWritebackStatus?: 'pending' | 'synced' | 'error';

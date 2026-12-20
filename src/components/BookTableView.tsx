@@ -33,6 +33,7 @@ import {
   shuffleBookIds,
   type PrimaryLibraryTab,
 } from "../utils/bookSort";
+import { getAudioBookCleanupDaysRemaining } from "../services/audioBookCleanupService";
 import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
 import {
   loadReaderProgressRecentTimes,
@@ -1238,12 +1239,27 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                             aria-label="Có audiobook hoàn chỉnh"
                           />
                         )}
-                        {isEbookView && isEbookCompleted(book) && (
-                          <span className="inline-flex items-center gap-0.5 ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 align-middle">
-                            <CheckCircle2 className="h-3 w-3 shrink-0" />
-                            Hoàn thành
-                          </span>
-                        )}
+                        {isEbookView && isEbookCompleted(book) && (() => {
+                          const cleanupDaysLeft = isEbookRecord(book)
+                            ? getAudioBookCleanupDaysRemaining(book)
+                            : null;
+                          return (
+                            <>
+                              <span className="inline-flex items-center gap-0.5 ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 align-middle">
+                                <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                Hoàn thành
+                              </span>
+                              {cleanupDaysLeft !== null && (
+                                <span
+                                  className="inline-flex items-center ml-1 rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 align-middle"
+                                  title="Tự động xóa AudioBook (giữ file EPUB) sau 7 ngày kể từ khi hoàn thành"
+                                >
+                                  {cleanupDaysLeft > 0 ? `Dọn audio sau ${cleanupDaysLeft} ngày` : 'Chờ dọn audio'}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                       </h2>
 
                       <div

@@ -88,6 +88,16 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
       ? { completedAt: value.completedAt }
       : {}),
     ...(typeof value.hasAudioBook === 'boolean' ? { hasAudioBook: value.hasAudioBook } : {}),
+    ...(typeof value.audioBookCleanupScheduledAt === 'number' &&
+    Number.isFinite(value.audioBookCleanupScheduledAt) &&
+    value.audioBookCleanupScheduledAt > 0
+      ? { audioBookCleanupScheduledAt: value.audioBookCleanupScheduledAt }
+      : {}),
+    ...(typeof value.audioBookCleanedAt === 'number' &&
+    Number.isFinite(value.audioBookCleanedAt) &&
+    value.audioBookCleanedAt > 0
+      ? { audioBookCleanedAt: value.audioBookCleanedAt }
+      : {}),
     fileAvailable: value.fileAvailable !== false,
     ...(typeof value.fileModifiedAt === 'number' ? { fileModifiedAt: value.fileModifiedAt } : {}),
     ...(['pending', 'synced', 'error'].includes(String(value.metadataWritebackStatus))

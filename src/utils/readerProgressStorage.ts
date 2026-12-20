@@ -83,10 +83,23 @@ function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
               }
             : {}),
         ...(updates.isCompleted === true
-          ? {
-              isCompleted: true,
-              completedAt: updates.completedAt ?? book.completedAt ?? updates.updatedAt ?? Date.now(),
-            }
+          ? (() => {
+              const resolvedCompletedAt =
+                updates.completedAt ?? book.completedAt ?? updates.updatedAt ?? Date.now();
+              const shouldScheduleCleanup =
+                book.hasAudioBook === true && !book.audioBookCleanupScheduledAt;
+              return {
+                isCompleted: true,
+                completedAt: resolvedCompletedAt,
+                ...(shouldScheduleCleanup
+                  ? {
+                      audioBookCleanupScheduledAt:
+                        resolvedCompletedAt + 7 * 24 * 60 * 60 * 1000,
+                      audioBookCleanedAt: undefined,
+                    }
+                  : {}),
+              };
+            })()
           : {}),
         ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
       };
