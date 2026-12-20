@@ -31,6 +31,7 @@ import {
   readLibraryTabInteraction,
   recordLibraryTabInteraction,
   shuffleBookIds,
+  type PrimaryLibraryTab,
 } from "../utils/bookSort";
 import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
 import {
@@ -50,6 +51,19 @@ import {
   reclassifyBookCategories,
   ensureGeminiAccessAvailable,
 } from "../services/geminiService";
+
+let sessionInitialTabInteractions: { paper: number; ebook: number } | null = null;
+let sessionLockedPrimaryTabs: readonly [PrimaryLibraryTab, PrimaryLibraryTab] | null = null;
+
+function getSessionInitialTabInteractions(): { paper: number; ebook: number } {
+  if (!sessionInitialTabInteractions) {
+    sessionInitialTabInteractions = {
+      paper: readLibraryTabInteraction('paper'),
+      ebook: readLibraryTabInteraction('ebook'),
+    };
+  }
+  return sessionInitialTabInteractions;
+}
 
 interface BookTableViewProps {
   books: BookRecord[];
@@ -186,12 +200,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       });
     } else {
       const clickedIsEbook = 'format' in book && book.format === 'epub';
-      const now = Date.now();
-      recordLibraryTabInteraction(clickedIsEbook ? 'ebook' : 'paper', now);
-      setTabInteractionTimes((prev) => ({
-        ...prev,
-        [clickedIsEbook ? 'ebook' : 'paper']: now,
-      }));
+      const tab = clickedIsEbook ? 'ebook' : 'paper';
+      lockPrimaryTabOrder();
+      recordLibraryTabInteraction(tab, Date.now());
       onOpenEditModal?.(book);
     }
   };
@@ -273,15 +284,24 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     };
   };
 
-  const [tabInteractionTimes, setTabInteractionTimes] = useState(() => ({
-    paper: readLibraryTabInteraction('paper'),
-    ebook: readLibraryTabInteraction('ebook'),
-  }));
+  const initialInteractions = getSessionInitialTabInteractions();
   const orderedPrimaryTabs = useMemo(() => {
-    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', tabInteractionTimes.paper);
-    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', tabInteractionTimes.ebook);
-    return getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
-  }, [books, ebooks, tabInteractionTimes]);
+    if (sessionLockedPrimaryTabs) return sessionLockedPrimaryTabs;
+    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
+    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
+    const nextOrder = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
+    if (books.length > 0 || ebooks.length > 0) {
+      sessionLockedPrimaryTabs = nextOrder;
+    }
+    return nextOrder;
+  }, [books, ebooks, initialInteractions.ebook, initialInteractions.paper]);
+
+  const lockPrimaryTabOrder = useCallback(() => {
+    if (sessionLockedPrimaryTabs) return;
+    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
+    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
+    sessionLockedPrimaryTabs = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
+  }, [books, ebooks, initialInteractions.ebook, initialInteractions.paper]);
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -722,9 +742,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const handleCategorySelect = (cat: string) => {
     if (cat === 'ALL' || cat === 'Ebook') {
       const tab = cat === 'Ebook' ? 'ebook' : 'paper';
-      const now = Date.now();
-      recordLibraryTabInteraction(tab, now);
-      setTabInteractionTimes((prev) => ({ ...prev, [tab]: now }));
+      lockPrimaryTabOrder();
+      recordLibraryTabInteraction(tab, Date.now());
     }
     setSelectedCategory(cat);
   };
