@@ -6,6 +6,7 @@ import {
   computeChunkSyncPosition,
   formatOfflineChunkLabel,
   resolveOfflineQueueResumeState,
+  selectLatestAudioResumePosition,
 } from './offlineAudioQueueHelpers';
 
 function makeManifest(): AudioBookManifest {
@@ -195,4 +196,70 @@ test('resolveOfflineQueueResumeState detects missed queueFinished, stoppedByUser
     ),
     { type: 'need-chunk', chunkIndex: 1 },
   );
+});
+
+test('selectLatestAudioResumePosition prefers newer native position saved while screen was off', () => {
+  const chosen = selectLatestAudioResumePosition({
+    indexedDbAudio: {
+      chunkIndex: 12,
+      timeSec: 52,
+      durationSec: 60,
+      updatedAt: 1000,
+    },
+    nativePosition: {
+      exists: true,
+      chunkIndex: 13,
+      timeSec: 27.4,
+      durationSec: 58,
+      completed: false,
+      updatedAt: 2000,
+    },
+  });
+
+  assert.equal(chosen.source, 'native');
+  assert.deepEqual(chosen.resume, {
+    chunkIndex: 13,
+    timeSec: 27.4,
+    durationSec: 58,
+    updatedAt: 2000,
+  });
+});
+
+test('selectLatestAudioResumePosition keeps newer IndexedDB scrub/skip over older native position and respects completion', () => {
+  const manualScrub = selectLatestAudioResumePosition({
+    indexedDbAudio: {
+      chunkIndex: 4,
+      timeSec: 12,
+      durationSec: 45,
+      updatedAt: 3000,
+    },
+    nativePosition: {
+      exists: true,
+      chunkIndex: 13,
+      timeSec: 27.4,
+      durationSec: 58,
+      completed: false,
+      updatedAt: 2000,
+    },
+  });
+  assert.equal(manualScrub.source, 'indexeddb');
+  assert.equal(manualScrub.resume?.chunkIndex, 4);
+
+  const finished = selectLatestAudioResumePosition({
+    indexedDbAudio: {
+      chunkIndex: 12,
+      timeSec: 52,
+      durationSec: 60,
+      updatedAt: 1000,
+    },
+    nativePosition: {
+      exists: true,
+      chunkIndex: 15,
+      timeSec: 0,
+      completed: true,
+      updatedAt: 2500,
+    },
+  });
+  assert.equal(finished.source, 'none');
+  assert.equal(finished.resume, null);
 });

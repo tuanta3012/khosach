@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.database.Cursor;
 import android.graphics.drawable.Icon;
@@ -43,11 +44,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONObject;
 
 public class BackgroundReaderService extends Service {
     private static final String TAG = "BackgroundReaderService";
     private static final String CHANNEL_ID = "khosach_reader_playback";
     private static final int NOTIFICATION_ID = 4108;
+    private static final String PREFS_OFFLINE_POS = "khosach_bg_reader_audio_pos_v1";
+    private static final Object OFFLINE_POS_PREFS_LOCK = new Object();
 
     public static final String ACTION_PLAY = "com.khosach.ebookfolderpicker.ACTION_PLAY";
     public static final String ACTION_PAUSE = "com.khosach.ebookfolderpicker.ACTION_PAUSE";
@@ -181,6 +185,8 @@ public class BackgroundReaderService extends Service {
     private String queueBookDir = "";
     private final List<OfflineQueueItem> queueItems = new ArrayList<>();
     private int queueCurrentIndex = -1;
+    private long lastKnownQueuePosMs = 0L;
+    private long lastNativePersistAtMs = 0L;
     private int stagedQueueIndex = -1;
     private String stagedQueueFilePath = "";
     private int stagingTargetIndex = -1;
@@ -268,8 +274,12 @@ public class BackgroundReaderService extends Service {
                 try {
                     int posMs = Math.max(0, player.getCurrentPosition());
                     int durMs = Math.max(0, player.getDuration());
+                    lastKnownQueuePosMs = posMs;
                     if (durMs > 0) {
                         lastDurationMs = durMs;
+                    }
+                    if (System.currentTimeMillis() - lastNativePersistAtMs >= 2500L) {
+                        persistOfflineQueuePosition(false);
                     }
                     publishSnapshotOnMain();
                     emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs);
@@ -279,6 +289,175 @@ public class BackgroundReaderService extends Service {
             mainHandler.postDelayed(this, 900);
         }
     };
+
+    public static final class PersistedOfflinePosition {
+        public final boolean exists;
+        public final int chunkIndex;
+        public final double timeSec;
+        public final double durationSec;
+        public final boolean completed;
+        public final long updatedAt;
+
+        public PersistedOfflinePosition(
+            boolean exists,
+            int chunkIndex,
+            double timeSec,
+            double durationSec,
+            boolean completed,
+            long updatedAt
+        ) {
+            this.exists = exists;
+            this.chunkIndex = chunkIndex;
+            this.timeSec = timeSec;
+            this.durationSec = durationSec;
+            this.completed = completed;
+            this.updatedAt = updatedAt;
+        }
+    }
+
+    private static String buildOfflinePosKey(String folderUri, String bookDir) {
+        return (folderUri != null ? folderUri : "") + "::" + (bookDir != null ? bookDir : "");
+    }
+
+    private static void saveOfflinePositionToPrefs(
+        Context context,
+        String folderUri,
+        String bookDir,
+        int chunkIndex,
+        double timeSec,
+        double durationSec,
+        boolean completed,
+        long updatedAt,
+        boolean synchronousCommit
+    ) {
+        if (context == null || folderUri == null || folderUri.isEmpty() || bookDir == null || bookDir.isEmpty()) {
+            return;
+        }
+        synchronized (OFFLINE_POS_PREFS_LOCK) {
+            try {
+                JSONObject json = new JSONObject();
+                json.put("chunkIndex", Math.max(0, chunkIndex));
+                json.put("timeSec", Math.max(0.0, timeSec));
+                if (durationSec > 0.0) {
+                    json.put("durationSec", durationSec);
+                }
+                json.put("completed", completed);
+                json.put("updatedAt", updatedAt);
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_OFFLINE_POS, Context.MODE_PRIVATE);
+                SharedPreferences.Editor editor = prefs.edit()
+                    .putString(buildOfflinePosKey(folderUri, bookDir), json.toString());
+                if (synchronousCommit) {
+                    editor.commit();
+                } else {
+                    editor.apply();
+                }
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to persist offline position", error);
+            }
+        }
+    }
+
+    public static PersistedOfflinePosition readOfflinePositionFromPrefs(
+        Context context,
+        String folderUri,
+        String bookDir
+    ) {
+        if (context == null || folderUri == null || folderUri.isEmpty() || bookDir == null || bookDir.isEmpty()) {
+            return new PersistedOfflinePosition(false, 0, 0.0, 0.0, false, 0L);
+        }
+        synchronized (OFFLINE_POS_PREFS_LOCK) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_OFFLINE_POS, Context.MODE_PRIVATE);
+                String raw = prefs.getString(buildOfflinePosKey(folderUri, bookDir), null);
+                if (raw == null || raw.isEmpty()) {
+                    return new PersistedOfflinePosition(false, 0, 0.0, 0.0, false, 0L);
+                }
+                JSONObject json = new JSONObject(raw);
+                int chunkIndex = json.optInt("chunkIndex", -1);
+                double timeSec = json.optDouble("timeSec", 0.0);
+                double durationSec = json.optDouble("durationSec", 0.0);
+                boolean completed = json.optBoolean("completed", false);
+                long updatedAt = json.optLong("updatedAt", 0L);
+                if (!completed && (chunkIndex < 0 || !Double.isFinite(timeSec) || timeSec < 0.0)) {
+                    return new PersistedOfflinePosition(false, 0, 0.0, 0.0, false, 0L);
+                }
+                return new PersistedOfflinePosition(
+                    true,
+                    Math.max(0, chunkIndex),
+                    Double.isFinite(timeSec) && timeSec >= 0.0 ? timeSec : 0.0,
+                    Double.isFinite(durationSec) && durationSec > 0.0 ? durationSec : 0.0,
+                    completed,
+                    Math.max(0L, updatedAt)
+                );
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to read persisted offline position", error);
+                return new PersistedOfflinePosition(false, 0, 0.0, 0.0, false, 0L);
+            }
+        }
+    }
+
+    public static void clearOfflinePositionInPrefs(
+        Context context,
+        String folderUri,
+        String bookDir
+    ) {
+        if (context == null || folderUri == null || folderUri.isEmpty() || bookDir == null || bookDir.isEmpty()) {
+            return;
+        }
+        synchronized (OFFLINE_POS_PREFS_LOCK) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_OFFLINE_POS, Context.MODE_PRIVATE);
+                prefs.edit().remove(buildOfflinePosKey(folderUri, bookDir)).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void persistOfflineQueuePosition(boolean synchronousCommit) {
+        if (
+            !isOfflineQueueActive() ||
+            queueFolderUri.isEmpty() ||
+            queueBookDir.isEmpty() ||
+            queueCurrentIndex < 0 ||
+            queueCurrentIndex >= queueItems.size() ||
+            queueFinishedFlag
+        ) {
+            return;
+        }
+        long posMs = Math.max(0L, lastKnownQueuePosMs);
+        long durMs = lastDurationMs;
+        MediaPlayer player = mediaPlayer;
+        if (player != null) {
+            try {
+                posMs = Math.max(0L, player.getCurrentPosition());
+                int playerDur = player.getDuration();
+                if (playerDur > 0) {
+                    durMs = playerDur;
+                    lastDurationMs = playerDur;
+                }
+                lastKnownQueuePosMs = posMs;
+            } catch (Exception ignored) {
+            }
+        } else if (durMs <= 0L) {
+            durMs = queueItems.get(queueCurrentIndex).durationMs;
+        }
+        long now = System.currentTimeMillis();
+        lastNativePersistAtMs = now;
+        saveOfflinePositionToPrefs(
+            getApplicationContext(),
+            queueFolderUri,
+            queueBookDir,
+            queueCurrentIndex,
+            posMs / 1000.0,
+            durMs > 0L ? durMs / 1000.0 : 0.0,
+            false,
+            now,
+            synchronousCommit
+        );
+    }
 
     public static void setListener(@Nullable Listener nextListener) {
         listener = nextListener;
@@ -341,7 +520,14 @@ public class BackgroundReaderService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        persistOfflineQueuePosition(true);
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
+        persistOfflineQueuePosition(true);
         queueEpoch.incrementAndGet();
         mainHandler.removeCallbacks(progressRunnable);
         releasePlayerAndTempFile();
@@ -569,12 +755,14 @@ public class BackgroundReaderService extends Service {
             }
 
             queueCurrentIndex = startChunkIndex;
+            lastKnownQueuePosMs = Math.max(0L, startTimeMs);
             currentPlaybackId = initialPlaybackId != null && !initialPlaybackId.isEmpty()
                 ? initialPlaybackId
                 : UUID.randomUUID().toString();
             currentState = "loading";
             ensureForeground();
             acquireWakeLocks();
+            persistOfflineQueuePosition(false);
 
             loadAndPlayQueueIndex(startChunkIndex, startTimeMs, epoch, currentPlaybackId, false);
         });
@@ -620,6 +808,7 @@ public class BackgroundReaderService extends Service {
                 return;
             }
             queueCurrentIndex = targetIndex;
+            lastKnownQueuePosMs = Math.max(0L, startTimeMs);
             queueFinishedFlag = false;
             stoppedByUserFlag = false;
             pausedByTransientAudioFocus = false;
@@ -630,6 +819,7 @@ public class BackgroundReaderService extends Service {
             currentState = "loading";
             ensureForeground();
             acquireWakeLocks();
+            persistOfflineQueuePosition(false);
             loadAndPlayQueueIndex(targetIndex, startTimeMs, epoch, nextPlaybackId, true);
         });
     }
@@ -970,9 +1160,11 @@ public class BackgroundReaderService extends Service {
                     } catch (Exception ignored) {
                     }
                 }
+                lastKnownQueuePosMs = Math.max(0L, startTimeMs);
                 currentState = "playing";
                 acquireWakeLocks();
                 prepared.start();
+                persistOfflineQueuePosition(false);
                 updateMediaSessionMetadataAndState();
                 updateNotification();
                 publishSnapshotOnMain();
@@ -1066,13 +1258,28 @@ public class BackgroundReaderService extends Service {
             int nextIndex = queueCurrentIndex + 1;
             if (nextIndex >= 0 && nextIndex < queueItems.size()) {
                 queueCurrentIndex = nextIndex;
+                lastKnownQueuePosMs = 0L;
+                persistOfflineQueuePosition(false);
                 String nextPlaybackId = UUID.randomUUID().toString();
                 acquireWakeLocks();
                 loadAndPlayQueueIndex(nextIndex, 0, queueEpoch.get(), nextPlaybackId, true);
                 return;
             }
             String endedSessionId = queueSessionId;
+            String finishedFolderUri = queueFolderUri;
+            String finishedBookDir = queueBookDir;
             int lastIndex = Math.max(0, queueItems.size() - 1);
+            saveOfflinePositionToPrefs(
+                getApplicationContext(),
+                finishedFolderUri,
+                finishedBookDir,
+                lastIndex,
+                0.0,
+                0.0,
+                true,
+                System.currentTimeMillis(),
+                true
+            );
             clearOfflineQueueState();
             currentState = "idle";
             currentPlaybackId = "";
@@ -1153,6 +1360,8 @@ public class BackgroundReaderService extends Service {
                     clampedMs = Math.min(clampedMs, durationMs - 200);
                 }
                 player.seekTo(clampedMs);
+                lastKnownQueuePosMs = clampedMs;
+                persistOfflineQueuePosition(true);
                 updateMediaSessionMetadataAndState();
                 publishSnapshotOnMain();
                 emitLiveProgress(clampedMs, durationMs > 0 ? durationMs : lastDurationMs);
@@ -1167,7 +1376,8 @@ public class BackgroundReaderService extends Service {
     }
 
     private void stopPlaybackAndService(boolean stoppedByUser) {
-        mainHandler.post(() -> {
+        Runnable stopTask = () -> {
+            persistOfflineQueuePosition(true);
             queueEpoch.incrementAndGet();
             mainHandler.removeCallbacks(progressRunnable);
             clearOfflineQueueState();
@@ -1184,7 +1394,12 @@ public class BackgroundReaderService extends Service {
             updateMediaSessionMetadataAndState();
             publishSnapshotOnMain();
             stopForegroundAndSelf();
-        });
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopTask.run();
+        } else {
+            mainHandler.post(stopTask);
+        }
     }
 
     private void stopForegroundAndSelf() {
@@ -1238,19 +1453,30 @@ public class BackgroundReaderService extends Service {
             pausedByTransientAudioFocus = false;
         }
         mainHandler.removeCallbacks(progressRunnable);
+        long posMs = Math.max(0L, lastKnownQueuePosMs);
+        long durMs = lastDurationMs;
         if (mediaPlayer != null) {
             try {
+                posMs = Math.max(0L, mediaPlayer.getCurrentPosition());
+                int playerDur = mediaPlayer.getDuration();
+                if (playerDur > 0) {
+                    durMs = playerDur;
+                    lastDurationMs = playerDur;
+                }
                 if (mediaPlayer.isPlaying()) {
                     mediaPlayer.pause();
                 }
             } catch (Exception ignored) {
             }
         }
+        lastKnownQueuePosMs = posMs;
         currentState = "paused";
+        persistOfflineQueuePosition(true);
         releaseWakeLocks();
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();
+        emitLiveProgress(posMs, durMs > 0L ? durMs : lastDurationMs);
         if (notifyJs) {
             notifyMediaAction("pause");
         }

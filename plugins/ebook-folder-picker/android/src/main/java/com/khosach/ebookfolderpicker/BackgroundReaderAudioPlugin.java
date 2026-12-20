@@ -516,6 +516,34 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getLastOfflinePosition(PluginCall call) {
+        String folderUri = call.getString("folderUri", "");
+        String bookDir = call.getString("bookDir", "");
+        BackgroundReaderService.PersistedOfflinePosition saved =
+            BackgroundReaderService.readOfflinePositionFromPrefs(getContext(), folderUri, bookDir);
+        JSObject result = new JSObject();
+        result.put("exists", saved.exists);
+        if (saved.exists) {
+            result.put("chunkIndex", saved.chunkIndex);
+            result.put("timeSec", saved.timeSec);
+            if (saved.durationSec > 0.0) {
+                result.put("durationSec", saved.durationSec);
+            }
+            result.put("completed", saved.completed);
+            result.put("updatedAt", saved.updatedAt);
+        }
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void clearLastOfflinePosition(PluginCall call) {
+        String folderUri = call.getString("folderUri", "");
+        String bookDir = call.getString("bookDir", "");
+        BackgroundReaderService.clearOfflinePositionInPrefs(getContext(), folderUri, bookDir);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void startAudioBookDownloadNotification(PluginCall call) {
         requestNotificationPermissionIfNeeded();
         updateAudioBookDownloadNotification(call);

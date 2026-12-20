@@ -1,7 +1,9 @@
 import type {
   BackgroundReaderPlaybackState,
   OfflineAudioQueueItem,
+  PersistedOfflineAudioPosition,
 } from '@khosach/ebook-folder-picker';
+import type { ReaderAudioResumePosition } from '../utils/readerProgressStorage';
 import type { AudioBookChunkEntry, AudioBookManifest } from './audioBookService';
 
 export function formatOfflineChunkLabel(
@@ -114,4 +116,79 @@ export function resolveOfflineQueueResumeState(
     fraction,
     charOffset,
   };
+}
+
+function isValidResumeCandidate(
+  candidate: ReaderAudioResumePosition | null | undefined,
+): candidate is ReaderAudioResumePosition {
+  return Boolean(
+    candidate &&
+    Number.isFinite(candidate.chunkIndex) &&
+    candidate.chunkIndex >= 0 &&
+    Number.isFinite(candidate.timeSec) &&
+    candidate.timeSec >= 0 &&
+    (candidate.timeSec > 0.5 || candidate.chunkIndex > 0),
+  );
+}
+
+export function selectLatestAudioResumePosition(params: {
+  indexedDbAudio?: ReaderAudioResumePosition | null;
+  nativePosition?: PersistedOfflineAudioPosition | null;
+  isCompleted?: boolean;
+  completedAt?: number;
+}): {
+  resume: ReaderAudioResumePosition | null;
+  source: 'native' | 'indexeddb' | 'none';
+} {
+  const { indexedDbAudio, nativePosition, isCompleted, completedAt } = params;
+
+  const idbValid = isValidResumeCandidate(indexedDbAudio) ? indexedDbAudio : null;
+  const idbUpdatedAt =
+    idbValid && Number.isFinite(idbValid.updatedAt) ? Math.max(0, idbValid.updatedAt) : 0;
+
+  const nativeCompleted = Boolean(nativePosition?.exists && nativePosition.completed);
+  const nativeUpdatedAt =
+    nativePosition?.exists && typeof nativePosition.updatedAt === 'number' && Number.isFinite(nativePosition.updatedAt)
+      ? Math.max(0, nativePosition.updatedAt)
+      : 0;
+
+  const nativeCandidate: ReaderAudioResumePosition | null =
+    nativePosition?.exists &&
+    !nativeCompleted &&
+    typeof nativePosition.chunkIndex === 'number' &&
+    typeof nativePosition.timeSec === 'number'
+      ? {
+          chunkIndex: Math.floor(nativePosition.chunkIndex),
+          timeSec: nativePosition.timeSec,
+          ...(typeof nativePosition.durationSec === 'number' &&
+          Number.isFinite(nativePosition.durationSec) &&
+          nativePosition.durationSec > 0
+            ? { durationSec: nativePosition.durationSec }
+            : {}),
+          updatedAt: nativeUpdatedAt,
+        }
+      : null;
+  const nativeValid = isValidResumeCandidate(nativeCandidate) ? nativeCandidate : null;
+
+  const completionBoundary = Math.max(
+    isCompleted && typeof completedAt === 'number' && Number.isFinite(completedAt) ? completedAt : 0,
+    nativeCompleted ? nativeUpdatedAt : 0,
+  );
+
+  const usableNative =
+    nativeValid && (completionBoundary === 0 || nativeUpdatedAt > completionBoundary)
+      ? nativeValid
+      : null;
+  const usableIdb =
+    idbValid && (completionBoundary === 0 || idbUpdatedAt > completionBoundary)
+      ? idbValid
+      : null;
+
+  if (usableNative && (!usableIdb || nativeUpdatedAt > idbUpdatedAt)) {
+    return { resume: usableNative, source: 'native' };
+  }
+  if (usableIdb) {
+    return { resume: usableIdb, source: 'indexeddb' };
+  }
+  return { resume: null, source: 'none' };
 }

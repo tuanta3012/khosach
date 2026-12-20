@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
 import {
   compareBooksByRecent,
+  getDefaultPrimaryLibraryCategory,
   getLatestLibraryTabTimestamp,
   getOrderedPrimaryLibraryTabs,
   isBookProgressCompleted,
   isEbookCompleted,
+  readLibraryTabInteraction,
+  recordLibraryTabInteraction,
   shuffleBookIds,
 } from './bookSort';
 
@@ -110,13 +113,41 @@ test('Recent pushes completed ebooks to the bottom when pushCompletedToBottom is
   );
 });
 
-test('primary library tab order puts whichever collection has newer data or interaction first', () => {
-  const paperLatest = getLatestLibraryTabTimestamp([paper({ updated_at: 300 })], [], 'paper', 100);
-  const ebookLatest = getLatestLibraryTabTimestamp([], [ebook({ lastOpenedAt: 500, updated_at: 200 })], 'ebook', 100);
-  assert.equal(paperLatest, 300);
+test('primary library tab order uses user actions and ignores automatic sync or scan timestamps', () => {
+  const syncedPapers = [paper({ created_at: 9000, updated_at: 9999 })];
+  const syncedEbooks = [ebook({ created_at: 8000, updated_at: 9500, lastOpenedAt: 500, completedAt: 9800 })];
+
+  const paperLatest = getLatestLibraryTabTimestamp(syncedPapers, syncedEbooks, 'paper', 200);
+  const ebookLatest = getLatestLibraryTabTimestamp(syncedPapers, syncedEbooks, 'ebook', 100);
+  assert.equal(paperLatest, 200);
   assert.equal(ebookLatest, 500);
   assert.deepEqual(getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest), ['ebook', 'paper']);
 
-  const paperInteracted = getLatestLibraryTabTimestamp([paper({ updated_at: 300 })], [], 'paper', 700);
+  const paperInteracted = getLatestLibraryTabTimestamp(syncedPapers, syncedEbooks, 'paper', 700);
   assert.deepEqual(getOrderedPrimaryLibraryTabs(paperInteracted, ebookLatest), ['paper', 'ebook']);
+
+  const ebookListened = getLatestLibraryTabTimestamp(
+    syncedPapers,
+    [ebook({ lastOpenedAt: 500, lastReaderUpdatedAt: 900 })],
+    'ebook',
+    100,
+  );
+  assert.equal(ebookListened, 900);
+  assert.deepEqual(getOrderedPrimaryLibraryTabs(paperInteracted, ebookListened), ['ebook', 'paper']);
+});
+
+test('recordLibraryTabInteraction preserves monotonic latest user activity timestamp', () => {
+  recordLibraryTabInteraction('ebook', 2000);
+  recordLibraryTabInteraction('ebook', 1500);
+  assert.equal(readLibraryTabInteraction('ebook'), 2000);
+
+  recordLibraryTabInteraction('paper', 3000);
+  assert.equal(readLibraryTabInteraction('paper'), 3000);
+});
+
+test('default active library category always selects the first visible primary tab', () => {
+  assert.equal(getDefaultPrimaryLibraryCategory(['ebook', 'paper'], true), 'Ebook');
+  assert.equal(getDefaultPrimaryLibraryCategory(['ebook', 'paper'], false), 'ALL');
+  assert.equal(getDefaultPrimaryLibraryCategory(['paper', 'ebook'], true), 'ALL');
+  assert.equal(getDefaultPrimaryLibraryCategory(['paper', 'ebook'], false), 'ALL');
 });

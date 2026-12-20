@@ -226,6 +226,15 @@ export interface BackgroundReaderPlaybackState {
   stoppedByUser?: boolean;
 }
 
+export interface PersistedOfflineAudioPosition {
+  exists: boolean;
+  chunkIndex?: number;
+  timeSec?: number;
+  durationSec?: number;
+  completed?: boolean;
+  updatedAt?: number;
+}
+
 export interface AudioBookDownloadNotificationProgress {
   title: string;
   completedChunks: number;
@@ -278,6 +287,14 @@ export interface BackgroundReaderAudioPlugin {
   resumeAudio(): Promise<void>;
   seekTo(options: { playbackId?: string; timeSec: number }): Promise<void>;
   stopSession(): Promise<void>;
+  getLastOfflinePosition(options: {
+    folderUri: string;
+    bookDir: string;
+  }): Promise<PersistedOfflineAudioPosition>;
+  clearLastOfflinePosition(options: {
+    folderUri: string;
+    bookDir: string;
+  }): Promise<void>;
   startAudioBookDownloadNotification(options: AudioBookDownloadNotificationProgress): Promise<void>;
   updateAudioBookDownloadNotification(options: AudioBookDownloadNotificationProgress): Promise<void>;
   stopAudioBookDownloadNotification(): Promise<void>;

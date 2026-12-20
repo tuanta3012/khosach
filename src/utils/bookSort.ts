@@ -67,26 +67,23 @@ export function isEbookCompleted(book: BookRecord): boolean {
 }
 
 export function getLatestLibraryTabTimestamp(
-  books: readonly BookRecord[],
+  _books: readonly BookRecord[],
   ebooks: readonly EbookRecord[],
   tab: PrimaryLibraryTab,
   storedInteractionAt = 0,
 ): number {
   let latest = Number.isFinite(storedInteractionAt) && storedInteractionAt > 0 ? storedInteractionAt : 0;
   if (tab === 'paper') {
-    for (const book of books) {
-      const t = Math.max(book.updated_at || 0, book.created_at || 0);
-      if (t > latest) latest = t;
-    }
+    // Only explicit local user actions (tracked in storedInteractionAt) determine paper tab recency;
+    // never use book.updated_at or book.created_at since background sync/AI/pairing mutate them.
     return latest;
   }
+  // For ebooks, fall back only to genuine user reading/listening timestamps if storedInteractionAt
+  // hasn't captured a newer action; ignore ebook.updated_at, ebook.created_at, and completedAt.
   for (const ebook of ebooks) {
     const t = Math.max(
       ebook.lastOpenedAt || 0,
       ebook.lastReaderUpdatedAt || 0,
-      ebook.completedAt || 0,
-      ebook.updated_at || 0,
-      ebook.created_at || 0,
     );
     if (t > latest) latest = t;
   }
@@ -100,11 +97,26 @@ export function getOrderedPrimaryLibraryTabs(
   return ebookActivityAt > paperActivityAt ? ['ebook', 'paper'] : ['paper', 'ebook'];
 }
 
+export function getDefaultPrimaryLibraryCategory(
+  orderedTabs: readonly PrimaryLibraryTab[],
+  isEbookTabVisible: boolean,
+): 'ALL' | 'Ebook' {
+  if (isEbookTabVisible && orderedTabs[0] === 'ebook') {
+    return 'Ebook';
+  }
+  return 'ALL';
+}
+
 export function recordLibraryTabInteraction(tab: PrimaryLibraryTab, timestamp = Date.now()): void {
   try {
     if (typeof localStorage === 'undefined') return;
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return;
     const key = tab === 'ebook' ? EBOOK_TAB_ACTIVITY_STORAGE_KEY : PAPER_TAB_ACTIVITY_STORAGE_KEY;
-    localStorage.setItem(key, String(timestamp));
+    const existing = Number(localStorage.getItem(key) || '0');
+    const nextTimestamp = Number.isFinite(existing) && existing > timestamp
+      ? existing
+      : Math.floor(timestamp);
+    localStorage.setItem(key, String(nextTimestamp));
   } catch {
     // Ignore storage quota issues
   }

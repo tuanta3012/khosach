@@ -25,6 +25,7 @@ import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../ty
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
 import {
   compareBooksByRecent,
+  getDefaultPrimaryLibraryCategory,
   getLatestLibraryTabTimestamp,
   getOrderedPrimaryLibraryTabs,
   isEbookCompleted,
@@ -222,11 +223,55 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       localStorage.setItem("book_library_view_mode", mode);
     } catch {}
   }, []);
+  const fallbackEbookSelection = useMemo(
+    () => (hasAttachedEbookFolder === undefined || attachedEbookCount === undefined
+      ? loadLocalEbookSelection()
+      : null),
+    [hasAttachedEbookFolder, attachedEbookCount, ebooks.length]
+  );
+  const effectiveEbookFolderAttached = hasAttachedEbookFolder ??
+    hasAttachedEbookLibrary(fallbackEbookSelection);
+  const effectiveAttachedEbookCount = attachedEbookCount ??
+    fallbackEbookSelection?.fileNames.length ??
+    0;
+  const isEbookTabVisible = ebooks.length > 0 || effectiveEbookFolderAttached;
+
+  const initialInteractions = getSessionInitialTabInteractions();
+  const orderedPrimaryTabs = useMemo(() => {
+    if (sessionLockedPrimaryTabs) return sessionLockedPrimaryTabs;
+    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
+    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
+    const nextOrder = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
+    const shouldWaitForEbookScan = effectiveEbookFolderAttached && ebooks.length === 0 && isScanningEbooks;
+    if (!shouldWaitForEbookScan && (books.length > 0 || ebooks.length > 0)) {
+      sessionLockedPrimaryTabs = nextOrder;
+    }
+    return nextOrder;
+  }, [books, ebooks, effectiveEbookFolderAttached, initialInteractions.ebook, initialInteractions.paper, isScanningEbooks]);
+
+  const lockPrimaryTabOrder = useCallback(() => {
+    if (sessionLockedPrimaryTabs) return;
+    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
+    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
+    sessionLockedPrimaryTabs = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
+  }, [books, ebooks, initialInteractions.ebook, initialInteractions.paper]);
+
+  const defaultPrimaryCategory = getDefaultPrimaryLibraryCategory(
+    orderedPrimaryTabs,
+    isEbookTabVisible,
+  );
+  const hasUserSelectedCategoryRef = useRef(false);
   const [isReclassifyingCategories, setIsReclassifyingCategories] = useState(false);
   const [reclassifyProgress, setReclassifyProgress] = useState<{ processed: number; total: number } | null>(null);
   const stopReclassifyRef = useRef(false);
-  const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
+  const [selectedCategory, setSelectedCategory] = useState<string>(defaultPrimaryCategory);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasUserSelectedCategoryRef.current && selectedCategory !== defaultPrimaryCategory) {
+      setSelectedCategory(defaultPrimaryCategory);
+    }
+  }, [defaultPrimaryCategory, selectedCategory]);
   const ebookBookIdSet = useMemo(() => new Set(ebookBookIds), [ebookBookIds]);
   const ebooksByPaperId = useMemo(
     () => new Map(ebooks.filter((ebook) => ebook.pairedBookId).map((ebook) => [ebook.pairedBookId!, ebook])),
@@ -284,25 +329,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       hasAudioBook: hasAudioBook(book),
     };
   };
-
-  const initialInteractions = getSessionInitialTabInteractions();
-  const orderedPrimaryTabs = useMemo(() => {
-    if (sessionLockedPrimaryTabs) return sessionLockedPrimaryTabs;
-    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
-    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
-    const nextOrder = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
-    if (books.length > 0 || ebooks.length > 0) {
-      sessionLockedPrimaryTabs = nextOrder;
-    }
-    return nextOrder;
-  }, [books, ebooks, initialInteractions.ebook, initialInteractions.paper]);
-
-  const lockPrimaryTabOrder = useCallback(() => {
-    if (sessionLockedPrimaryTabs) return;
-    const paperLatest = getLatestLibraryTabTimestamp(books, ebooks, 'paper', initialInteractions.paper);
-    const ebookLatest = getLatestLibraryTabTimestamp(books, ebooks, 'ebook', initialInteractions.ebook);
-    sessionLockedPrimaryTabs = getOrderedPrimaryLibraryTabs(paperLatest, ebookLatest);
-  }, [books, ebooks, initialInteractions.ebook, initialInteractions.paper]);
 
   // Sắp xếp
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
@@ -519,18 +545,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     return Array.from(merged).filter((cat) => cat !== 'Ebook');
   }, [categories, categoryCounts]);
 
-  const fallbackEbookSelection = useMemo(
-    () => (hasAttachedEbookFolder === undefined || attachedEbookCount === undefined
-      ? loadLocalEbookSelection()
-      : null),
-    [hasAttachedEbookFolder, attachedEbookCount, ebooks.length]
-  );
-  const effectiveEbookFolderAttached = hasAttachedEbookFolder ??
-    hasAttachedEbookLibrary(fallbackEbookSelection);
-  const effectiveAttachedEbookCount = attachedEbookCount ??
-    fallbackEbookSelection?.fileNames.length ??
-    0;
-
   const ebookCount = useMemo(
     () => (ebooks.length > 0 ? ebooks.length : (effectiveEbookFolderAttached ? effectiveAttachedEbookCount : 0)),
     [ebooks.length, effectiveEbookFolderAttached, effectiveAttachedEbookCount]
@@ -741,6 +755,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   };
 
   const handleCategorySelect = (cat: string) => {
+    hasUserSelectedCategoryRef.current = true;
     if (cat === 'ALL' || cat === 'Ebook') {
       const tab = cat === 'Ebook' ? 'ebook' : 'paper';
       lockPrimaryTabOrder();
@@ -750,6 +765,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   };
 
   const handleSelectCategoryFromChart = useCallback((catName: string) => {
+    hasUserSelectedCategoryRef.current = true;
     setSelectedCategory(catName);
     setViewMode('list');
     showToast(`Đã lọc: ${catName}`, 'info');
@@ -867,20 +883,20 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     });
   }, [viewMode]);
 
-  // 4. Nếu đang lọc theo danh mục cụ thể -> Back để quay về "Tất cả"
+  // 4. Nếu đang lọc theo danh mục cụ thể -> Back để quay về tab đầu tiên mặc định của phiên
   useEffect(() => {
-    if (selectedCategory === 'ALL') return;
+    if (selectedCategory === defaultPrimaryCategory) return;
     return registerBackButtonHandler(() => {
-      setSelectedCategory('ALL');
+      setSelectedCategory(defaultPrimaryCategory);
       return true;
     });
-  }, [selectedCategory]);
+  }, [selectedCategory, defaultPrimaryCategory]);
 
   useEffect(() => {
-    if (selectedCategory === 'Ebook' && ebooks.length === 0 && !effectiveEbookFolderAttached) {
+    if (selectedCategory === 'Ebook' && !isEbookTabVisible) {
       setSelectedCategory('ALL');
     }
-  }, [selectedCategory, ebooks.length, effectiveEbookFolderAttached]);
+  }, [selectedCategory, isEbookTabVisible]);
 
   // 5. Nếu đang nhập ô tìm kiếm -> Back để xóa ô tìm kiếm
   useEffect(() => {
@@ -1022,7 +1038,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       </button>
                     );
                   }
-                  if (!(ebooks.length > 0 || effectiveEbookFolderAttached)) return null;
+                  if (!isEbookTabVisible) return null;
                   return (
                     <button
                       key="tab-ebook"
@@ -1444,12 +1460,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 <Database className="w-10 h-10 mx-auto text-slate-300 opacity-60" />
                 <p className="text-xs font-bold text-slate-700">Không tìm thấy sách phù hợp</p>
                 <p className="text-[11px] text-slate-400">Thử chọn thể loại khác hoặc gõ từ khóa không dấu</p>
-                {(globalFilter || selectedCategory !== 'ALL') && (
+                {(globalFilter || selectedCategory !== defaultPrimaryCategory) && (
                   <button
                     type="button"
                     onClick={() => {
                       setGlobalFilter('');
-                      setSelectedCategory('ALL');
+                      setSelectedCategory(defaultPrimaryCategory);
                     }}
                     className="mt-2 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
                   >

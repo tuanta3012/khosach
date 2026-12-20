@@ -31,6 +31,7 @@ import {
   resolveNormalizeFields,
 } from './utils/localBooksStorage';
 import { resolveCategoryForSave, syncCategoriesWithBooks } from './utils/categoryMatcher';
+import { recordLibraryTabInteraction } from './utils/bookSort';
 import { Navbar, NavTabType } from './components/Navbar';
 import { BookTableView } from './components/BookTableView';
 import { SplashScreen } from './components/SplashScreen';
@@ -1259,6 +1260,7 @@ export default function App() {
   }, [runCompletedAudioBookCleanupCheck]);
 
   const handleReaderOpened = useCallback(async (openedAt: number) => {
+    recordLibraryTabInteraction('ebook', openedAt);
     const ebookId = readerFile?.ebookId;
     if (!ebookId || !readerFile) {
       throw new Error('Không xác định được ebook cần lưu nhật ký mở.');
@@ -3262,6 +3264,7 @@ export default function App() {
 
     const updatedBooks = upsertLocalBook(bookToSave);
     setBooks(updatedBooks);
+    recordLibraryTabInteraction('paper', Date.now());
     let booksAfterPairing = updatedBooks;
     try {
       booksAfterPairing = await reconcileActiveEbookPairs(updatedBooks);
@@ -3339,6 +3342,7 @@ export default function App() {
     await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
     ebookBooksRef.current = nextEbooks;
     setEbookBooks(nextEbooks);
+    recordLibraryTabInteraction('ebook', Date.now());
     void writeBackCompletedEbookIds([nextEbook.id]);
 
     if (pairedPaper) {
@@ -3395,6 +3399,7 @@ export default function App() {
     const deletionFolderUri = loadLocalEbookSelection().folderUri;
     const updatedBooks = deleteLocalBook(id);
     setBooks(updatedBooks);
+    recordLibraryTabInteraction('paper', Date.now());
     setEbookBookIds((currentIds) => currentIds.filter((bookId) => bookId !== id));
     setEbookFilePathsByBookId((currentPaths) => {
       const nextPaths = { ...currentPaths };
@@ -3443,6 +3448,7 @@ export default function App() {
     if (!ebook || isDeletingEbook) return;
     setIsDeletingEbook(true);
     setDeleteEbookId(null);
+    recordLibraryTabInteraction('ebook', Date.now());
     showToast('Đang xóa tệp và đồng bộ danh sách...', 'info');
     try {
       await handleBatchDeleteBooks([ebook.id]);
@@ -3536,8 +3542,14 @@ export default function App() {
           setEbookBooks(nextEbooks);
         }
       }
+      if (ebookUpdateMap.size > 0) {
+        recordLibraryTabInteraction('ebook', Date.now());
+      }
       if (!paperUpdateMap.size) return;
       const saved = batchUpsertLocalBooks(Array.from(paperUpdateMap.values()));
+      if (requestedPaperUpdates.length > 0) {
+        recordLibraryTabInteraction('paper', Date.now());
+      }
       if (!options?.deferEbookUiUpdate) {
         setBooks(saved);
       }
@@ -3663,6 +3675,12 @@ export default function App() {
     }
     ebookBooksRef.current = currentEbooks.filter((ebook) => !optimisticDeletedEbookIds.has(ebook.id));
     setEbookBooks(ebookBooksRef.current);
+    if (idsToDelete.some((id) => ebookIds.has(id))) {
+      recordLibraryTabInteraction('ebook', Date.now());
+    }
+    if (requestedPaperIds.length > 0) {
+      recordLibraryTabInteraction('paper', Date.now());
+    }
     if (optimisticPaperDeleteIds.size > 0) {
       setBooks(batchDeleteLocalBooks(Array.from(optimisticPaperDeleteIds)));
       setEbookBookIds((currentIds) =>
@@ -3980,6 +3998,9 @@ export default function App() {
     }
 
     setBooks(finalBooks);
+    if (importedBooks.length > 0) {
+      recordLibraryTabInteraction('paper', Date.now());
+    }
     try {
       finalBooks = await reconcileActiveEbookPairs(finalBooks);
     } catch (error) {
@@ -4054,6 +4075,7 @@ export default function App() {
               setIsSettingsModalOpen(true);
               showToast('Hãy chọn folder ebook trong Cài đặt để nhập sách.', 'info');
             } else {
+              recordLibraryTabInteraction('ebook', Date.now());
               void refreshEbookLibrary(true, selection).catch((error) => {
                 log.warn('[EbookLibrary] Không thể quét kho ebook:', error);
               });
@@ -4102,6 +4124,7 @@ export default function App() {
                   setIsSettingsModalOpen(true);
                   showToast('Hãy chọn folder ebook trong Cài đặt để nhập sách.', 'info');
                 } else {
+                  recordLibraryTabInteraction('ebook', Date.now());
                   void refreshEbookLibrary(true, selection).catch((error) => {
                     log.warn('[EbookLibrary] Không thể quét kho ebook:', error);
                   });
