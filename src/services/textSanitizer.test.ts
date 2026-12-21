@@ -5,6 +5,7 @@ import {
   cleanPdfPages,
   cleanPdfPagesWithMap,
   isPdfMetadataOrCopyrightPage,
+  isPdfTocPage,
   normalizeForSpeech,
   normalizeForSpeechWithMap,
   sanitizeForRadioNarration,
@@ -409,4 +410,28 @@ test('cleanPdfPagesWithMap strips copyright pages when stripChapterHeaders is tr
   // Never empties a short book that has only frontmatter text and no chapters
   const onlyIntro = [{ pageNumber: 1, text: 'LỜI MỞ ĐẦU\nĐây là toàn bộ nội dung của một tài liệu ngắn.' }];
   assert.equal(selectPdfBodyPages(onlyIntro).bodyPages.length, 1);
+});
+
+test('isPdfTocPage and isPdfMetadataOrCopyrightPage do not falsely skip long OCR prose or statistics pages', () => {
+  const ocrProseWithYearsAndHeading = [
+    'Nội dung chính',
+    'Từ năm 1901 -- 2000, số nhà khoa học đoạt giải tăng nhanh đáng kể. Nhiều nhà nghiên cứu đã ghi nhận sự đóng góp bền bỉ qua từng thập kỷ.',
+    'Trong giai đoạn 1950 -- 1975, lĩnh vực vật lý và hóa học chứng kiến hàng loạt phát minh mang tính bước ngoặt trong lịch sử nhân loại.',
+    'Đến giai đoạn 1976 -- 2005, nhiều học giả tiếp tục mở rộng hướng nghiên cứu mới với sự hợp tác quốc tế rộng khắp.',
+    'Họ xây dựng niềm tin tại nhiều viện nghiên cứu hàng đầu và giữ vững bản quyền sáng chế cho các công trình ứng dụng.',
+    'Nhiều nhà xuất bản uy tín đã phát hành bộ sách tổng hợp nhằm lưu giữ những bài học quý giá này cho thế hệ sau.',
+  ].join('\n');
+
+  assert.equal(isPdfTocPage(ocrProseWithYearsAndHeading), false);
+  assert.equal(isPdfMetadataOrCopyrightPage(ocrProseWithYearsAndHeading), false);
+
+  const proseMentioningPublishing = [
+    'Nhiều nhà xuất bản lớn trên thế giới đều chú trọng bảo vệ bản quyền cho các tác giả trẻ.',
+    'Nhờ vậy, giới viết lách giữ được niềm tin tại thị trường sách đầy cạnh tranh.',
+    'Họ không còn lo lắng về việc sao chép trái phép hay mất quyền kiểm soát tác phẩm của mình.',
+    'Các biên tập viên giàu kinh nghiệm luôn đồng hành để nâng cao chất lượng bản thảo.',
+    'Những tác phẩm xuất sắc nhất sau đó được độc giả đón nhận nồng nhiệt tại nhiều quốc gia.',
+    'Đây là nền tảng vững chắc giúp ngành xuất bản phát triển bền vững suốt nhiều thập kỷ qua.',
+  ].join(' ');
+  assert.equal(isPdfMetadataOrCopyrightPage(proseMentioningPublishing), false);
 });

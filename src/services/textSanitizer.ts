@@ -59,7 +59,7 @@ export const TOC_HEADING_REGEX =
   /^[ \t]*(?:mục\s*lục|table\s*of\s*contents|contents|nội\s*dung\s*(?:sách|chính)?|danh\s*mục\s*(?:chương|nội\s*dung)?|chỉ\s*mục)[ \t]*[:.\-–—]?[ \t]*$/i;
 
 export const TOC_LINE_REGEX =
-  /^[ \t]*(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]|[^\n]{2,80}?)[ \t]*[.·•\-_~]{2,}[ \t]*\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|chapter|part)\s+(?:\d+|[ivxlcdm]+)\b.*?[ \t]{3,}\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]).*?\b(?:trang|page|tr\.?|p\.?)\s*\d{1,5}[ \t]*$)/i;
+  /^[ \t]*(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]|[^\n]{2,80}?)[ \t]*[.·•\-_~]{3,}[ \t]*\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|chapter|part)\s+(?:\d+|[ivxlcdm]+)\b.*?[ \t]{3,}\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]).*?\b(?:trang|page|tr\.?|p\.?)\s*\d{1,5}[ \t]*$)/i;
 
 export const METADATA_LINE_REGEX =
   /^[ \t]*(?:(?:tác\s*giả|author)\s*[:.\-–—]\s*.{1,60}|(?:nhà\s*xuất\s*bản|nxb|xuất\s*bản\s*bởi|nxb\b)\s*[:.\-–—]?\s*.{1,60}|(?:chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|biên\s*tập\s*viên|trình\s*bày\s*bìa|chế\s*bản|bản\s*quyền\s*thuộc\s*về|in\s*tại|giấy\s*phép\s*xuất\s*bản|isbn\b)\b.*)$/i;
@@ -165,15 +165,19 @@ export function isPdfTocPage(text: string): boolean {
     }
   }
 
-  if (hasTocTitle && (tocLineCount >= 1 || lines.length <= 15)) return true;
-  if (tocLineCount >= 3) return true;
-  if (lines.length >= 4 && tocLineCount / lines.length >= 0.35) return true;
+  if (hasTocTitle && tocLineCount >= 1) return true;
+  if (hasTocTitle && lines.length <= 15 && lines.every((line) => line.length <= 90)) return true;
+  if (lines.length >= 4 && tocLineCount >= 3 && tocLineCount / lines.length >= 0.35) return true;
+  if (tocLineCount >= 6) return true;
 
   return false;
 }
 
 const PDF_COPYRIGHT_SIGNAL_REGEX =
-  /(?:©|bản\s*quyền|all\s*rights\s*reserved|isbn\s*[:\-\d]|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|nhà\s*xuất\s*bản|in\s*tại|nộp\s*lưu\s*chiểu|số\s*đăng\s*ký\s*kế\s*hoạch\s*xuất\s*bản|mọi\s*hình\s*thức\s*sao\s*chép|nghiêm\s*cấm\s*in\s*lậu|trình\s*bày\s*bìa|chế\s*bản|biên\s*tập\s*viên)/gi;
+  /(?:©|bản\s*quyền|all\s*rights\s*reserved|isbn\s*[:\-\d]|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|nhà\s*xuất\s*bản|(?<!\p{L})in\s*tại(?!\p{L})|nộp\s*lưu\s*chiểu|số\s*đăng\s*ký\s*kế\s*hoạch\s*xuất\s*bản|mọi\s*hình\s*thức\s*sao\s*chép|nghiêm\s*cấm\s*in\s*lậu|trình\s*bày\s*bìa|(?<!\p{L})chế\s*bản(?!\p{L})|biên\s*tập\s*viên)/giu;
+
+const PDF_HARD_LEGAL_COLOPHON_REGEX =
+  /(?:©|all\s*rights\s*reserved|isbn\s*[:\-\d]|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|số\s*đăng\s*ký\s*kế\s*hoạch\s*xuất\s*bản|nộp\s*lưu\s*chiểu|nghiêm\s*cấm\s*in\s*lậu)/i;
 
 const PDF_FRONT_MATTER_SECTION_HEADING_REGEX =
   /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|cảm\s*ơn|tri\s*ân|đề\s*tặng|tác\s*giả|người\s*dịch|dịch\s*giả|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|dẫn)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|đề\s*tặng|đề\s*từ|dẫn\s*nhập|nhập\s*đề|mở\s*đầu|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|preface|foreword|introduction|acknowledg(?:e)?ments?|dedication|about\s+(?:the\s+author|this\s+book)|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|copyright(?:\s+page)?)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*$/i;
@@ -192,6 +196,10 @@ export function isPdfMetadataOrCopyrightPage(text: string): boolean {
 
   const matches = cleaned.match(PDF_COPYRIGHT_SIGNAL_REGEX);
   const uniqueSignals = new Set((matches || []).map((m) => m.toLowerCase().replace(/\s+/g, ' ')));
+  const sentenceCount = (cleaned.match(/[.!?…](?:\s|$)/g) || []).length;
+  if (words > 100 && sentenceCount >= 5 && !PDF_HARD_LEGAL_COLOPHON_REGEX.test(cleaned)) {
+    return false;
+  }
   if (uniqueSignals.size >= 2) return true;
   if (uniqueSignals.size >= 1 && words <= 45) return true;
   return false;

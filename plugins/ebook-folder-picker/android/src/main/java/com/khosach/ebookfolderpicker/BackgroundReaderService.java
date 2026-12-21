@@ -158,6 +158,9 @@ public class BackgroundReaderService extends Service {
     private final Object safMapLock = new Object();
 
     private MediaPlayer mediaPlayer;
+    private boolean mediaPlayerPrepared = false;
+    private boolean pauseRequestedBeforePrepared = false;
+    private int pendingPrepareStartTimeMs = 0;
     private MediaSession mediaSession;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -236,7 +239,7 @@ public class BackgroundReaderService extends Service {
 
     private boolean isMediaPlayerPlaying() {
         MediaPlayer player = mediaPlayer;
-        if (player == null) return false;
+        if (player == null || !mediaPlayerPrepared) return false;
         try {
             return player.isPlaying();
         } catch (Exception ignored) {
@@ -435,7 +438,7 @@ public class BackgroundReaderService extends Service {
         long posMs = Math.max(0L, lastKnownQueuePosMs);
         long durMs = lastDurationMs;
         MediaPlayer player = mediaPlayer;
-        if (player != null) {
+        if (player != null && mediaPlayerPrepared) {
             try {
                 posMs = Math.max(0L, player.getCurrentPosition());
                 int playerDur = player.getDuration();
@@ -584,18 +587,22 @@ public class BackgroundReaderService extends Service {
         long posMs = 0L;
         MediaPlayer player = mediaPlayer;
         if (player != null) {
-            try {
-                if (player.isPlaying() && "loading".equals(currentState)) {
-                    currentState = "playing";
-                    mainHandler.removeCallbacks(progressRunnable);
-                    mainHandler.postDelayed(progressRunnable, 900);
+            if (mediaPlayerPrepared) {
+                try {
+                    if (player.isPlaying() && "loading".equals(currentState)) {
+                        currentState = "playing";
+                        mainHandler.removeCallbacks(progressRunnable);
+                        mainHandler.postDelayed(progressRunnable, 900);
+                    }
+                    posMs = Math.max(0L, player.getCurrentPosition());
+                    int durMs = player.getDuration();
+                    if (durMs > 0) {
+                        lastDurationMs = durMs;
+                    }
+                } catch (Exception ignored) {
                 }
-                posMs = Math.max(0L, player.getCurrentPosition());
-                int durMs = player.getDuration();
-                if (durMs > 0) {
-                    lastDurationMs = durMs;
-                }
-            } catch (Exception ignored) {
+            } else {
+                posMs = Math.max(0L, pendingPrepareStartTimeMs);
             }
         }
         lastSnapshot = new PlaybackSnapshot(
@@ -1129,6 +1136,9 @@ public class BackgroundReaderService extends Service {
         acquireWakeLocks();
 
         releasePlayerAndTempFile();
+        mediaPlayerPrepared = false;
+        pauseRequestedBeforePrepared = false;
+        pendingPrepareStartTimeMs = Math.max(0, startTimeMs);
         currentPlaybackId = playbackId != null ? playbackId : "";
         currentFilePath = fileUri == null && filePath != null ? filePath : "";
         lastDurationMs = Math.max(0L, knownDurationMs);
@@ -1157,18 +1167,32 @@ public class BackgroundReaderService extends Service {
                     }
                     return;
                 }
+                mediaPlayerPrepared = true;
                 int durationMs = Math.max(0, prepared.getDuration());
                 if (durationMs > 0) {
                     lastDurationMs = durationMs;
                 }
-                if (startTimeMs > 0 && (durationMs <= 0 || startTimeMs < durationMs - 250)) {
+                int targetStartMs = Math.max(0, pendingPrepareStartTimeMs);
+                pendingPrepareStartTimeMs = 0;
+                if (targetStartMs > 0 && (durationMs <= 0 || targetStartMs < durationMs - 250)) {
                     try {
-                        prepared.seekTo(startTimeMs);
+                        prepared.seekTo(targetStartMs);
                     } catch (Exception ignored) {
                     }
                 }
-                lastKnownQueuePosMs = Math.max(0L, startTimeMs);
+                lastKnownQueuePosMs = targetStartMs;
                 lastPlaybackErrorMessage = "";
+                if (pauseRequestedBeforePrepared) {
+                    pauseRequestedBeforePrepared = false;
+                    currentState = "paused";
+                    persistOfflineQueuePosition(false);
+                    releaseWakeLocks();
+                    updateMediaSessionMetadataAndState();
+                    updateNotification();
+                    publishSnapshotOnMain();
+                    emitLiveProgress(targetStartMs, lastDurationMs);
+                    return;
+                }
                 currentState = "playing";
                 acquireWakeLocks();
                 prepared.start();
@@ -1176,7 +1200,7 @@ public class BackgroundReaderService extends Service {
                 updateMediaSessionMetadataAndState();
                 updateNotification();
                 publishSnapshotOnMain();
-                emitLiveProgress(Math.max(0, startTimeMs), lastDurationMs);
+                emitLiveProgress(targetStartMs, lastDurationMs);
                 mainHandler.removeCallbacks(progressRunnable);
                 mainHandler.post(progressRunnable);
             });
@@ -1377,6 +1401,15 @@ public class BackgroundReaderService extends Service {
             if (playbackId != null && !playbackId.isEmpty() && !playbackId.equals(currentPlaybackId)) {
                 return;
             }
+            if (!mediaPlayerPrepared) {
+                pendingPrepareStartTimeMs = Math.max(0, timeMs);
+                lastKnownQueuePosMs = pendingPrepareStartTimeMs;
+                persistOfflineQueuePosition(false);
+                updateMediaSessionMetadataAndState();
+                publishSnapshotOnMain();
+                emitLiveProgress(pendingPrepareStartTimeMs, lastDurationMs);
+                return;
+            }
             try {
                 int durationMs = Math.max(0, player.getDuration());
                 if (durationMs > 0) {
@@ -1483,7 +1516,10 @@ public class BackgroundReaderService extends Service {
         mainHandler.removeCallbacks(progressRunnable);
         long posMs = Math.max(0L, lastKnownQueuePosMs);
         long durMs = lastDurationMs;
-        if (mediaPlayer != null) {
+        if (mediaPlayer != null && !mediaPlayerPrepared) {
+            pauseRequestedBeforePrepared = true;
+            posMs = Math.max(posMs, pendingPrepareStartTimeMs);
+        } else if (mediaPlayer != null && mediaPlayerPrepared) {
             try {
                 posMs = Math.max(0L, mediaPlayer.getCurrentPosition());
                 int playerDur = mediaPlayer.getDuration();
@@ -1513,7 +1549,21 @@ public class BackgroundReaderService extends Service {
     private boolean resumeInternal(boolean notifyJs) {
         pausedByTransientAudioFocus = false;
         boolean resumed = false;
-        if (mediaPlayer != null) {
+        if (mediaPlayer != null && !mediaPlayerPrepared) {
+            pauseRequestedBeforePrepared = false;
+            requestAudioFocus();
+            acquireWakeLocks();
+            lastPlaybackErrorMessage = "";
+            currentState = "loading";
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+            if (notifyJs) {
+                notifyMediaAction("play");
+            }
+            return true;
+        }
+        if (mediaPlayer != null && mediaPlayerPrepared) {
             try {
                 requestAudioFocus();
                 acquireWakeLocks();
@@ -1824,12 +1874,14 @@ public class BackgroundReaderService extends Service {
 
     private void updateMediaSessionMetadataAndState() {
         if (mediaSession == null) return;
-        long posMs = 0L;
-        if (mediaPlayer != null) {
+        long posMs = Math.max(0L, pendingPrepareStartTimeMs > 0 ? pendingPrepareStartTimeMs : lastKnownQueuePosMs);
+        if (mediaPlayer != null && mediaPlayerPrepared) {
             try {
                 posMs = Math.max(0, mediaPlayer.getCurrentPosition());
             } catch (Exception ignored) {
             }
+        } else if (mediaPlayer == null && !isOfflineQueueActive()) {
+            posMs = 0L;
         }
 
         int playbackStateCode = PlaybackState.STATE_PAUSED;
@@ -1989,9 +2041,13 @@ public class BackgroundReaderService extends Service {
     }
 
     private void releasePlayerAndTempFile() {
+        boolean wasPrepared = mediaPlayerPrepared;
+        mediaPlayerPrepared = false;
+        pauseRequestedBeforePrepared = false;
+        pendingPrepareStartTimeMs = 0;
         if (mediaPlayer != null) {
             try {
-                if (mediaPlayer.isPlaying()) {
+                if (wasPrepared && mediaPlayer.isPlaying()) {
                     mediaPlayer.stop();
                 }
             } catch (Exception ignored) {

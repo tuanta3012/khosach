@@ -98,6 +98,7 @@ import {
   type AudioBookAvailabilityStatus,
   type AudioBookChunkEntry,
   type AudioBookDownloadProgressSnapshot,
+  type AudioBookInspectionResult,
   type AudioBookManifest,
   type AudioBookVoiceConfig,
 } from '../services/audioBookService';
@@ -326,6 +327,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const offlineManifestRef = useRef<AudioBookManifest | null>(null);
   const offlineScriptsRef = useRef<string[] | null>(null);
   const offlineScriptsLoadingRef = useRef<Promise<string[]> | null>(null);
+  const audioBookMountProbeSettledRef = useRef(false);
+  const fastAudioBookLookupPromiseRef = useRef<Promise<AudioBookInspectionResult> | null>(null);
   const offlineChunkIndexRef = useRef(0);
   const pendingStartTimeSecRef = useRef(0);
   const pendingStartFractionRef = useRef(0);
@@ -975,6 +978,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       latestLocationRef.current = null;
       ttsPositionRef.current = null;
       ttsUnitsRef.current = [];
+      audioBookMountProbeSettledRef.current = false;
+      fastAudioBookLookupPromiseRef.current = null;
       setStatus('loading');
       setErrorMessage('');
       setContents([]);
@@ -1313,7 +1318,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             filePath,
             expectedBookDir: audioBookDir,
           };
-          void resolveAudioBookPackage(folderUri, lookupTarget, undefined, false).then(async (fastInspection) => {
+          const fastLookupPromise = resolveAudioBookPackage(
+            folderUri,
+            lookupTarget,
+            undefined,
+            false,
+            false,
+          );
+          fastAudioBookLookupPromiseRef.current = fastLookupPromise;
+          void fastLookupPromise.then(async (fastInspection) => {
+            if (fastAudioBookLookupPromiseRef.current === fastLookupPromise) {
+              fastAudioBookLookupPromiseRef.current = null;
+            }
             if (cancelled) return;
             const activeDir = fastInspection.manifest ? fastInspection.bookDir : audioBookDir;
             if (fastInspection.manifest) {
@@ -1469,7 +1485,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 });
               }
             }
+            audioBookMountProbeSettledRef.current = true;
+            fastAudioBookLookupPromiseRef.current = null;
           }).catch((error: unknown) => {
+            audioBookMountProbeSettledRef.current = true;
+            fastAudioBookLookupPromiseRef.current = null;
             if (cancelled) return;
             log.warn('[AudioBook] Không thể hoàn tất xác thực gói đã lưu khi mở Reader:', error);
           });
@@ -2468,7 +2488,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const subtitle = context?.subtitle || 'Đang phát đọc sách';
 
       // Assign playbackId upfront BEFORE registering listeners to prevent early-event drop races.
-      const activePlaybackId = context?.preAssignedPlaybackId || createPlaybackUuid();
+      let activePlaybackId = context?.preAssignedPlaybackId || createPlaybackUuid();
+      let usedPreAssignedFallback = !context?.preAssignedPlaybackId;
+      let fallbackFromPlaybackId: string | null = null;
+      let fallbackDispatching = false;
       nativePlaybackIdRef.current = activePlaybackId;
       const listeners: Array<{ remove: () => Promise<void> }> = [];
       let cleanedUp = false;
@@ -2512,6 +2535,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           void BackgroundReaderAudio.pauseAudio().catch(() => undefined);
           finishReject(new DOMException('Đã dừng đọc sách.', 'AbortError'));
         };
+        const switchToFallbackPlaybackId = () => {
+          const previousId = activePlaybackId;
+          const nextId = createPlaybackUuid();
+          usedPreAssignedFallback = true;
+          fallbackFromPlaybackId = previousId;
+          fallbackDispatching = true;
+          activePlaybackId = nextId;
+          nativePlaybackIdRef.current = nextId;
+          if (activeNativePlaybackRef.current?.playbackId === previousId) {
+            activeNativePlaybackRef.current.playbackId = nextId;
+          }
+          return { previousId, nextId };
+        };
+        const startDirectPlayAudio = async () => {
+          if (settled) return;
+          if (signal.aborted) {
+            handleAbort();
+            return;
+          }
+          log.tts('audio.playback.start', {
+            format,
+            audioBytes: audioBlob.size,
+            mimeType: audioBlob.type,
+            native: true,
+          });
+          try {
+            await BackgroundReaderAudio.playAudio({
+              playbackId: activePlaybackId,
+              base64,
+              mimeType: audioBlob.type || 'audio/wav',
+              title: bookTitle,
+              subtitle,
+              ...(context?.startTimeSec && context.startTimeSec > 0.05
+                ? { startTimeSec: context.startTimeSec }
+                : {}),
+            });
+          } finally {
+            fallbackDispatching = false;
+            fallbackFromPlaybackId = null;
+          }
+          if (settled) return;
+          if (signal.aborted) {
+            handleAbort();
+          }
+        };
+
         signal.addEventListener('abort', handleAbort, { once: true });
         activeNativePlaybackRef.current = {
           playbackId: activePlaybackId,
@@ -2524,6 +2593,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           void BackgroundReaderAudio.getPlaybackState()
             .then((liveState) => {
               if (settled || signal.aborted || !liveState) return;
+              if (
+                fallbackDispatching &&
+                fallbackFromPlaybackId &&
+                liveState.playbackId === fallbackFromPlaybackId
+              ) {
+                return;
+              }
               if (!liveState.playbackId) {
                 if (getNativePlaybackSnapshotOutcome(liveState.state) === 'ended') {
                   finishResolve();
@@ -2621,6 +2697,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }),
               await BackgroundReaderAudio.addListener('playbackError', (event) => {
                 if (event.playbackId !== activePlaybackId) return;
+                if (!usedPreAssignedFallback && !activeNativePlaybackRef.current?.sawPlaying) {
+                  const { previousId, nextId } = switchToFallbackPlaybackId();
+                  log.tts('audio.playback.queued-fallback', {
+                    format,
+                    playbackId: previousId,
+                    fallbackPlaybackId: nextId,
+                    reason: event.message || 'prequeued-playback-error',
+                    native: true,
+                  });
+                  void startDirectPlayAudio().catch((err) => finishReject(err));
+                  return;
+                }
                 log.tts('audio.playback.error', {
                   format,
                   audioBytes: audioBlob.size,
@@ -2631,22 +2719,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }),
             );
 
+            if (settled) return;
             if (signal.aborted) {
               handleAbort();
               return;
             }
 
-            if (context?.preAssignedPlaybackId) {
+            if (context?.preAssignedPlaybackId && !usedPreAssignedFallback) {
               const liveState = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
+              if (settled) return;
               if (signal.aborted) {
                 handleAbort();
                 return;
               }
+              if (usedPreAssignedFallback) {
+                return;
+              }
               if (liveState && liveState.playbackId === activePlaybackId) {
                 if (liveState.errorMessage) {
+                  const { previousId, nextId } = switchToFallbackPlaybackId();
                   log.tts('audio.playback.queued-fallback', {
                     format,
-                    playbackId: activePlaybackId,
+                    playbackId: previousId,
+                    fallbackPlaybackId: nextId,
                     reason: liveState.errorMessage,
                     native: true,
                   });
@@ -2657,9 +2752,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       finishResolve();
                       return;
                     }
+                    const { previousId, nextId } = switchToFallbackPlaybackId();
                     log.tts('audio.playback.queued-fallback', {
                       format,
-                      playbackId: activePlaybackId,
+                      playbackId: previousId,
+                      fallbackPlaybackId: nextId,
                       reason: 'idle-before-start',
                       native: true,
                     });
@@ -2669,9 +2766,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       liveState.duration <= 0 &&
                       liveState.currentTime <= 0
                     ) {
+                      const { previousId, nextId } = switchToFallbackPlaybackId();
                       log.tts('audio.playback.queued-fallback', {
                         format,
-                        playbackId: activePlaybackId,
+                        playbackId: previousId,
+                        fallbackPlaybackId: nextId,
                         reason: 'paused-unprepared',
                         native: true,
                       });
@@ -2712,29 +2811,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     return;
                   }
                 }
+              } else {
+                switchToFallbackPlaybackId();
               }
             }
 
-            log.tts('audio.playback.start', {
-              format,
-              audioBytes: audioBlob.size,
-              mimeType: audioBlob.type,
-              native: true,
-            });
-            await BackgroundReaderAudio.playAudio({
-              playbackId: activePlaybackId,
-              base64,
-              mimeType: audioBlob.type || 'audio/wav',
-              title: bookTitle,
-              subtitle,
-              ...(context?.startTimeSec && context.startTimeSec > 0.05
-                ? { startTimeSec: context.startTimeSec }
-                : {}),
-            });
-            if (signal.aborted) {
-              handleAbort();
-              return;
-            }
+            if (settled) return;
+            await startDirectPlayAudio();
           } catch (error) {
             finishReject(error);
           }
@@ -3899,10 +3982,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     try {
       let manifest = offlineManifestRef.current;
-      if (isAudioBookFormat && audioBookDir && !manifest) {
+      if (isAudioBookFormat && audioBookDir && !manifest && !audioBookMountProbeSettledRef.current) {
         const audioBookCheckStartedAt = Date.now();
         try {
-          const inspection = await resolveAudioBookPackage(
+          const pendingLookup = fastAudioBookLookupPromiseRef.current;
+          const lookupPromise = pendingLookup ?? resolveAudioBookPackage(
             folderUri,
             {
               bookId: resolvedBookId,
@@ -3914,12 +3998,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             false,
             false,
           );
+          const inspection = await Promise.race<AudioBookInspectionResult | null>([
+            lookupPromise,
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+          ]);
           log.tts('player.audiobook-check', {
             format,
-            found: Boolean(inspection.manifest),
+            found: Boolean(inspection?.manifest),
+            timedOut: inspection === null,
+            reusedMountProbe: Boolean(pendingLookup),
             durationMs: Math.max(0, Date.now() - audioBookCheckStartedAt),
           });
-          if (inspection.manifest) {
+          if (inspection?.manifest) {
             resolvedAudioBookDirRef.current = inspection.bookDir;
             offlineManifestRef.current = inspection.manifest;
             manifest = inspection.manifest;
