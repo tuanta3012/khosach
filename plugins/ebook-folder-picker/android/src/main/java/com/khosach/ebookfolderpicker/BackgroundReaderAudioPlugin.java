@@ -465,6 +465,9 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             result.put("duration", snapshot.durationSec);
             result.put("queueFinished", snapshot.queueFinished);
             result.put("stoppedByUser", snapshot.stoppedByUser);
+            if (snapshot.errorMessage != null && !snapshot.errorMessage.isEmpty()) {
+                result.put("errorMessage", snapshot.errorMessage);
+            }
             call.resolve(result);
         });
     }
@@ -481,11 +484,22 @@ public class BackgroundReaderAudioPlugin extends Plugin {
 
     @PluginMethod
     public void resumeAudio(PluginCall call) {
-        BackgroundReaderService service = BackgroundReaderService.getInstance();
-        if (service != null) {
-            service.resumePlayback();
-        }
-        call.resolve();
+        executor.execute(() -> {
+            BackgroundReaderService service = BackgroundReaderService.getInstance();
+            if (service == null) {
+                JSObject res = new JSObject();
+                res.put("resumed", false);
+                res.put("state", "idle");
+                call.resolve(res);
+                return;
+            }
+            boolean resumed = service.resumePlaybackSync();
+            BackgroundReaderService.PlaybackSnapshot snapshot = BackgroundReaderService.readLatestPlaybackSnapshot();
+            JSObject res = new JSObject();
+            res.put("resumed", resumed);
+            res.put("state", snapshot.state);
+            call.resolve(res);
+        });
     }
 
     @PluginMethod

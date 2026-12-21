@@ -673,23 +673,37 @@ async function callNativeApkGeminiHttp(params: {
   const candidate = data?.candidates?.[0];
   const finishReason = candidate?.finishReason;
   if (finishReason && finishReason !== 'STOP' && finishReason !== 'MAX_TOKENS') {
+    const upperReason = String(finishReason).toUpperCase();
     const nonRetryErr: Error & {
+      status?: number;
       failureKind?: GeminiFailureKind;
       contentBlockedReason?: string;
+      copyrightRecitation?: boolean;
     } = new Error(formatBlockedReasonMsg(finishReason, false));
+    nonRetryErr.status = 400;
     nonRetryErr.failureKind = 'NON_RETRYABLE';
     nonRetryErr.contentBlockedReason = String(finishReason);
+    if (upperReason === 'RECITATION') {
+      nonRetryErr.copyrightRecitation = true;
+    }
     throw nonRetryErr;
   }
 
   const blockReason = data?.promptFeedback?.blockReason;
   if (blockReason) {
+    const upperReason = String(blockReason).toUpperCase();
     const blockedErr: Error & {
+      status?: number;
       failureKind?: GeminiFailureKind;
       contentBlockedReason?: string;
+      copyrightRecitation?: boolean;
     } = new Error(formatBlockedReasonMsg(blockReason, true));
+    blockedErr.status = 400;
     blockedErr.failureKind = 'NON_RETRYABLE';
     blockedErr.contentBlockedReason = String(blockReason);
+    if (upperReason === 'RECITATION') {
+      blockedErr.copyrightRecitation = true;
+    }
     throw blockedErr;
   }
 

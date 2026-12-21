@@ -2914,6 +2914,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private lastRenderedWidth = 0;
   private contents: ReaderContentsItem[] = [];
   private readonly rawPageTextCache = new Map<number, string>();
+  private readonly scannedOcrPages = new Set<number>();
   private frontMatterSkippedPagesCache: Set<number> | null = null;
   private pdfOcrContext: ReaderPdfOcrContext | null = null;
   private ocrCache: PdfOcrCacheRecord | null = null;
@@ -3499,10 +3500,10 @@ class PdfReaderEngine implements BookReaderEngine {
       onStatus?: (message: string) => void;
       ocrPriority?: 'playback' | 'prefetch' | 'background';
     },
-  ): Promise<{ text: string; usedLiveOcr: boolean }> {
+  ): Promise<{ text: string; usedLiveOcr: boolean; isScannedOcr: boolean }> {
     const document = this.document;
     if (!document || pageNumber < 1 || pageNumber > document.numPages) {
-      return { text: '', usedLiveOcr: false };
+      return { text: '', usedLiveOcr: false, isScannedOcr: false };
     }
     if (options?.signal?.aborted) {
       throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
@@ -3510,14 +3511,15 @@ class PdfReaderEngine implements BookReaderEngine {
 
     const cached = this.rawPageTextCache.get(pageNumber);
     if (cached !== undefined) {
-      return { text: cached, usedLiveOcr: false };
+      return { text: cached, usedLiveOcr: false, isScannedOcr: this.scannedOcrPages.has(pageNumber) };
     }
 
     const ocrCache = await this.loadOcrCache();
     const cachedOcrEntry = ocrCache.pages[String(pageNumber)];
     if (cachedOcrEntry && typeof cachedOcrEntry.text === 'string' && cachedOcrEntry.text.trim()) {
       this.rawPageTextCache.set(pageNumber, cachedOcrEntry.text);
-      return { text: cachedOcrEntry.text, usedLiveOcr: false };
+      this.scannedOcrPages.add(pageNumber);
+      return { text: cachedOcrEntry.text, usedLiveOcr: false, isScannedOcr: true };
     }
 
     const page = await document.getPage(pageNumber);
@@ -3527,22 +3529,23 @@ class PdfReaderEngine implements BookReaderEngine {
       if (cleanedDigital) {
         this.rawPageTextCache.set(pageNumber, cleanedDigital);
       }
-      return { text: cleanedDigital, usedLiveOcr: false };
+      return { text: cleanedDigital, usedLiveOcr: false, isScannedOcr: false };
     }
 
     const inspection = await detectPdfPageNeedsOcr(page, cleanedDigital);
     if (!inspection.hasRenderableContent) {
       this.rawPageTextCache.set(pageNumber, '');
-      return { text: '', usedLiveOcr: false };
+      return { text: '', usedLiveOcr: false, isScannedOcr: false };
     }
     if (!inspection.needsOcr) {
       this.rawPageTextCache.set(pageNumber, cleanedDigital);
-      return { text: cleanedDigital, usedLiveOcr: false };
+      return { text: cleanedDigital, usedLiveOcr: false, isScannedOcr: false };
     }
 
     if (cachedOcrEntry && typeof cachedOcrEntry.text === 'string') {
       this.rawPageTextCache.set(pageNumber, cachedOcrEntry.text);
-      return { text: cachedOcrEntry.text, usedLiveOcr: false };
+      this.scannedOcrPages.add(pageNumber);
+      return { text: cachedOcrEntry.text, usedLiveOcr: false, isScannedOcr: true };
     }
 
     if (getEffectiveGeminiKeys().length === 0) {
@@ -3567,11 +3570,12 @@ class PdfReaderEngine implements BookReaderEngine {
       onStatus: notifyStatus,
     });
     const extractedText = (ocrResult.text || '').trim();
+    this.scannedOcrPages.add(pageNumber);
     if (ocrResult.blockedReason === 'RECITATION') {
       // Không ghi chuỗi rỗng do bị chặn vào cache ổ đĩa để có thể thử lại sau
       this.rawPageTextCache.set(pageNumber, '');
       notifyStatus?.(`Trang ${pageNumber}/${document.numPages} bị Google AI hạn chế trích dẫn, đang chuyển trang tiếp theo…`);
-      return { text: '', usedLiveOcr: true };
+      return { text: '', usedLiveOcr: true, isScannedOcr: true };
     }
     this.rawPageTextCache.set(pageNumber, extractedText);
     ocrCache.pages[String(pageNumber)] = {
@@ -3587,7 +3591,7 @@ class PdfReaderEngine implements BookReaderEngine {
         ocrCache,
       );
     }
-    return { text: extractedText, usedLiveOcr: true };
+    return { text: extractedText, usedLiveOcr: true, isScannedOcr: true };
   }
 
   private async buildPdfTextUnit(
@@ -3614,6 +3618,7 @@ class PdfReaderEngine implements BookReaderEngine {
     const maxOcrProbePages = 12;
     let ocrProbeCount = 0;
     let usedLiveOcr = false;
+    let usedScannedOcr = false;
 
     // Bỏ qua các trang ảnh/trống, Mục lục, bản quyền hoặc phần giới thiệu/lời mở đầu khi bắt đầu hoặc chuyển vùng
     let firstNonEmptyPage = anchorPage;
@@ -3637,6 +3642,9 @@ class PdfReaderEngine implements BookReaderEngine {
         usedLiveOcr = true;
         ocrProbeCount += 1;
       }
+      if (probeResult.isScannedOcr) {
+        usedScannedOcr = true;
+      }
       const probe = probeResult.text;
       if (
         probe.trim().length > 0 &&
@@ -3653,14 +3661,13 @@ class PdfReaderEngine implements BookReaderEngine {
     }
     if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages || !firstPageText) return null;
 
-    // Với PDF scan cần OCR trực tiếp: nếu là lượt phát chính (playback) và trang đầu đã có >= 600 ký tự,
-    // trả về ngay 1 trang để phát âm thanh lập tức, trang kế tiếp sẽ chạy OCR ngầm ở pha prefetch.
-    const maxPagesPerUnit = usedLiveOcr
-      ? (ocrPriority === 'playback' && firstPageText.length >= 600 ? 1 : 2)
+    // Với PDF scan (kể cả đã có sẵn trong OCR cache lẫn vừa OCR trực tiếp):
+    // nếu trang đầu đã đủ nội dung (>= 600 ký tự), trả về ngay 1 trang thay vì kẹt chờ OCR live trang kế tiếp.
+    const isScannedUnit = usedLiveOcr || usedScannedOcr;
+    const maxPagesPerUnit = isScannedUnit
+      ? (firstPageText.length >= 600 ? 1 : 2)
       : 6;
-    const targetRawChars = usedLiveOcr
-      ? (ocrPriority === 'playback' ? 1200 : 2400)
-      : 4800;
+    const targetRawChars = isScannedUnit ? 1200 : 4800;
     const collectedPages: number[] = [firstNonEmptyPage];
     let roughLength = firstPageText.length;
 
@@ -3668,7 +3675,7 @@ class PdfReaderEngine implements BookReaderEngine {
     while (
       collectedPages.length < maxPagesPerUnit &&
       roughLength < targetRawChars &&
-      (!usedLiveOcr || ocrProbeCount < maxOcrProbePages)
+      (!isScannedUnit || ocrProbeCount < maxOcrProbePages)
     ) {
       if (options?.signal?.aborted) {
         throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
@@ -3682,7 +3689,7 @@ class PdfReaderEngine implements BookReaderEngine {
         continue;
       }
       const nextResult = await this.extractPdfPageTextWithMeta(nextPage, {
-        allowOcr: true,
+        allowOcr: !isScannedUnit || roughLength < 600,
         signal: options?.signal,
         onStatus: options?.onStatus,
         ocrPriority,
@@ -3690,6 +3697,9 @@ class PdfReaderEngine implements BookReaderEngine {
       if (nextResult.usedLiveOcr) {
         usedLiveOcr = true;
         ocrProbeCount += 1;
+      }
+      if (nextResult.isScannedOcr) {
+        usedScannedOcr = true;
       }
       const raw = nextResult.text;
       if (!raw.trim() || isPdfTocPage(raw) || isPdfMetadataOrCopyrightPage(raw)) {
@@ -3787,6 +3797,7 @@ class PdfReaderEngine implements BookReaderEngine {
       ocrPriority,
       pages: collectedPages,
       usedLiveOcr,
+      isScannedUnit,
       ocrPagesTriggered: ocrProbeCount,
       textChars: text.length,
       durationMs: Math.max(0, Date.now() - buildStartedAt),
@@ -3797,7 +3808,7 @@ class PdfReaderEngine implements BookReaderEngine {
       locator: String(unitStartPage),
       text,
       startOffset: initialStartOffset,
-      ...(usedLiveOcr ? { usesOcr: true } : {}),
+      ...(isScannedUnit ? { usesOcr: true } : {}),
       ...(pageSpansArray.length > 0 ? { pageSpans: pageSpansArray } : {}),
       positionAtOffset: async (offset) => {
         const clamped = Math.min(Math.max(0, offset), Math.max(0, text.length - 1));

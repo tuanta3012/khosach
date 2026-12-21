@@ -83,3 +83,13 @@ test('reader chunker handles CJK prose with fullwidth punctuation boundaries', (
   assert.match(chunks[0].text.trim(), /[。！？]$/);
 });
 
+test('chunkReaderTextForOnline absorbs a tiny trailing stub on single scanned pages', () => {
+  const pageText = [
+    Array.from({ length: 16 }, (_, i) => `Đoạn văn thứ ${i + 1} trình bày rõ phương pháp ghi nhớ hệ thống của người Do Thái xưa.`).join(' '),
+    'Câu cuối cùng rất ngắn trên trang này.',
+  ].join(' ');
+  const chunks = chunkReaderTextForOnline(pageText);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].text.trim(), pageText.trim());
+});
+

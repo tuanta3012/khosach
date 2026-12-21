@@ -82,6 +82,7 @@ public class BackgroundReaderService extends Service {
         public final double durationSec;
         public final boolean queueFinished;
         public final boolean stoppedByUser;
+        public final String errorMessage;
 
         public PlaybackSnapshot(
             String state,
@@ -91,7 +92,8 @@ public class BackgroundReaderService extends Service {
             double currentTimeSec,
             double durationSec,
             boolean queueFinished,
-            boolean stoppedByUser
+            boolean stoppedByUser,
+            String errorMessage
         ) {
             this.state = state != null ? state : "idle";
             this.playbackId = playbackId != null ? playbackId : "";
@@ -101,6 +103,7 @@ public class BackgroundReaderService extends Service {
             this.durationSec = Math.max(0.0, durationSec);
             this.queueFinished = queueFinished;
             this.stoppedByUser = stoppedByUser;
+            this.errorMessage = errorMessage != null ? errorMessage : "";
         }
     }
 
@@ -145,7 +148,8 @@ public class BackgroundReaderService extends Service {
         0.0,
         0.0,
         false,
-        false
+        false,
+        ""
     );
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -171,6 +175,7 @@ public class BackgroundReaderService extends Service {
     private long lastDurationMs = 0L;
     private boolean queueFinishedFlag = false;
     private boolean stoppedByUserFlag = false;
+    private String lastPlaybackErrorMessage = "";
 
     // Single-chunk pre-queued audio (for online TTS pre-fetch)
     private String singleQueuedPlaybackId = "";
@@ -601,7 +606,8 @@ public class BackgroundReaderService extends Service {
             posMs / 1000.0,
             lastDurationMs / 1000.0,
             queueFinishedFlag,
-            stoppedByUserFlag
+            stoppedByUserFlag,
+            lastPlaybackErrorMessage
         );
     }
 
@@ -1117,6 +1123,7 @@ public class BackgroundReaderService extends Service {
         pausedByTransientAudioFocus = false;
         stoppedByUserFlag = false;
         queueFinishedFlag = false;
+        lastPlaybackErrorMessage = "";
         currentState = "loading";
         ensureForeground();
         acquireWakeLocks();
@@ -1161,6 +1168,7 @@ public class BackgroundReaderService extends Service {
                     }
                 }
                 lastKnownQueuePosMs = Math.max(0L, startTimeMs);
+                lastPlaybackErrorMessage = "";
                 currentState = "playing";
                 acquireWakeLocks();
                 prepared.start();
@@ -1177,7 +1185,7 @@ public class BackgroundReaderService extends Service {
                 mainHandler.removeCallbacks(progressRunnable);
                 String finishedId = currentPlaybackId;
                 releasePlayerAndTempFile();
-                handlePlaybackCompletedOnMain(finishedId);
+                mainHandler.post(() -> handlePlaybackCompletedOnMain(finishedId));
             });
             player.setOnErrorListener((mp, what, extra) -> {
                 if (mediaPlayer != mp) return true;
@@ -1201,17 +1209,16 @@ public class BackgroundReaderService extends Service {
                     }
                     return true;
                 }
-                currentState = "paused";
+                String errMessage = "Lỗi phát âm thanh nền (" + what + "/" + extra + ").";
+                lastPlaybackErrorMessage = errMessage;
+                currentState = "idle";
                 releaseWakeLocks();
                 updateMediaSessionMetadataAndState();
                 updateNotification();
                 publishSnapshotOnMain();
                 Listener activeListener = listener;
                 if (activeListener != null && !failedId.isEmpty()) {
-                    activeListener.onPlaybackError(
-                        failedId,
-                        "Lỗi phát âm thanh nền (" + what + "/" + extra + ")."
-                    );
+                    activeListener.onPlaybackError(failedId, errMessage);
                 }
                 return true;
             });
@@ -1238,17 +1245,16 @@ public class BackgroundReaderService extends Service {
                 }
                 return;
             }
-            currentState = "paused";
+            String errMessage = error.getMessage() != null ? error.getMessage() : "Không thể phát âm thanh.";
+            lastPlaybackErrorMessage = errMessage;
+            currentState = "idle";
             releaseWakeLocks();
             updateMediaSessionMetadataAndState();
             updateNotification();
             publishSnapshotOnMain();
             Listener activeListener = listener;
             if (activeListener != null && !failedId.isEmpty()) {
-                activeListener.onPlaybackError(
-                    failedId,
-                    error.getMessage() != null ? error.getMessage() : "Không thể phát âm thanh."
-                );
+                activeListener.onPlaybackError(failedId, errMessage);
             }
         }
     }
@@ -1343,6 +1349,27 @@ public class BackgroundReaderService extends Service {
         mainHandler.post(() -> resumeInternal(false));
     }
 
+    public boolean resumePlaybackSync() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return resumeInternal(false);
+        }
+        final AtomicReference<Boolean> resultRef = new AtomicReference<>(false);
+        final CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                resultRef.set(resumeInternal(false));
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(450, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        return Boolean.TRUE.equals(resultRef.get());
+    }
+
     public void seekPlayback(@Nullable String playbackId, int timeMs) {
         mainHandler.post(() -> {
             MediaPlayer player = mediaPlayer;
@@ -1385,6 +1412,7 @@ public class BackgroundReaderService extends Service {
             clearStagedQueueFile();
             currentState = "idle";
             currentPlaybackId = "";
+            lastPlaybackErrorMessage = "";
             pausedByTransientAudioFocus = false;
             queueFinishedFlag = false;
             stoppedByUserFlag = stoppedByUser;
@@ -1482,26 +1510,41 @@ public class BackgroundReaderService extends Service {
         }
     }
 
-    private void resumeInternal(boolean notifyJs) {
+    private boolean resumeInternal(boolean notifyJs) {
         pausedByTransientAudioFocus = false;
+        boolean resumed = false;
         if (mediaPlayer != null) {
             try {
                 requestAudioFocus();
                 acquireWakeLocks();
                 mediaPlayer.start();
+                lastPlaybackErrorMessage = "";
                 currentState = "playing";
                 updateMediaSessionMetadataAndState();
                 updateNotification();
                 publishSnapshotOnMain();
                 mainHandler.removeCallbacks(progressRunnable);
                 mainHandler.post(progressRunnable);
+                resumed = true;
             } catch (Exception error) {
                 Log.e(TAG, "Failed to resume native playback", error);
+                currentState = "idle";
+                releaseWakeLocks();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
             }
+        } else if ("paused".equals(currentState)) {
+            currentState = "idle";
+            releaseWakeLocks();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
         }
-        if (notifyJs) {
+        if (notifyJs && resumed) {
             notifyMediaAction("play");
         }
+        return resumed;
     }
 
     private void notifyMediaAction(String action) {

@@ -1499,6 +1499,7 @@ export async function resolveAudioBookPackage(
   target: AudioBookLookupTarget,
   storage: AudioBookStorageBackend = defaultAudioBookStorage,
   verifyPhysicalFiles = true,
+  allowFullScan = true,
 ): Promise<AudioBookInspectionResult> {
   const expectedDir = target.expectedBookDir || '';
   if (expectedDir) {
@@ -1508,7 +1509,7 @@ export async function resolveAudioBookPackage(
     }
   }
 
-  if (typeof storage.scanAllPackages !== 'function') {
+  if (!allowFullScan || typeof storage.scanAllPackages !== 'function') {
     return { status: 'none', bookDir: expectedDir, manifest: null };
   }
 

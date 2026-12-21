@@ -711,6 +711,22 @@ export function chunkReaderTextForOnline(
   if (end < 0) end = maxWordEnd;
   while (end > start && /\s/.test(text[end - 1])) end -= 1;
 
+  if (end < text.length) {
+    const remainingText = text.slice(end).trim();
+    const remainingWordCount = remainingText ? countWordsFrom(text, end) : 0;
+    const mergedWordCount = countWordsBetween(text, start, text.length);
+    if (
+      remainingText.length > 0 &&
+      remainingText.length <= 420 &&
+      remainingWordCount <= 75 &&
+      mergedWordCount <= 425 &&
+      text.length - start <= 2600
+    ) {
+      end = text.length;
+      while (end > start && /\s/.test(text[end - 1])) end -= 1;
+    }
+  }
+
   const firstChunk = {
     text: text.slice(start, end),
     startOffset: start,

@@ -254,6 +254,7 @@ export interface BackgroundReaderPlaybackState {
   duration: number;
   queueFinished?: boolean;
   stoppedByUser?: boolean;
+  errorMessage?: string;
 }
 
 export interface PersistedOfflineAudioPosition {
@@ -314,7 +315,7 @@ export interface BackgroundReaderAudioPlugin {
   }): Promise<{ queueSessionId: string; playbackId: string; chunkIndex: number }>;
   getPlaybackState(): Promise<BackgroundReaderPlaybackState>;
   pauseAudio(): Promise<void>;
-  resumeAudio(): Promise<void>;
+  resumeAudio(): Promise<{ resumed?: boolean; state?: string }>;
   seekTo(options: { playbackId?: string; timeSec: number }): Promise<void>;
   stopSession(): Promise<void>;
   getLastOfflinePosition(options: {

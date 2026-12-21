@@ -339,6 +339,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const onEbookCompletedRef = useRef(onEbookCompleted);
   onEbookCompletedRef.current = onEbookCompleted;
   const pausedAudioStaleRef = useRef(false);
+  const lastAudioResumeAtRef = useRef(0);
   const manualActionInFlightRef = useRef(false);
   const manualActionDepthRef = useRef(0);
   const engineActionQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -2546,7 +2547,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 if (activeNativePlaybackRef.current?.playbackId === activePlaybackId && liveState.state === 'playing') {
                   activeNativePlaybackRef.current.sawPlaying = true;
                 }
-                if (ttsPlayerStatusRef.current !== liveState.state) {
+                const withinResumeGrace =
+                  liveState.state === 'paused' &&
+                  Date.now() - lastAudioResumeAtRef.current < 1200;
+                const unstartedPausedSnapshot =
+                  liveState.state === 'paused' &&
+                  !activeNativePlaybackRef.current?.sawPlaying &&
+                  liveState.duration <= 0 &&
+                  liveState.currentTime <= 0;
+                if (
+                  ttsPlayerStatusRef.current !== liveState.state &&
+                  !withinResumeGrace &&
+                  !unstartedPausedSnapshot
+                ) {
                   updateTtsPlayerState(
                     liveState.state,
                     liveState.state === 'paused' ? 'Đã tạm dừng.' : 'Đang phát.',
@@ -2630,45 +2643,75 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 return;
               }
               if (liveState && liveState.playbackId === activePlaybackId) {
-                const snapshotOutcome = getNativePlaybackSnapshotOutcome(liveState.state);
-                if (snapshotOutcome === 'ended') {
-                  finishResolve();
-                  return;
-                }
-                if (snapshotOutcome === 'active') {
-                  if (activeNativePlaybackRef.current?.playbackId === activePlaybackId && liveState.state === 'playing') {
-                    activeNativePlaybackRef.current.sawPlaying = true;
+                if (liveState.errorMessage) {
+                  log.tts('audio.playback.queued-fallback', {
+                    format,
+                    playbackId: activePlaybackId,
+                    reason: liveState.errorMessage,
+                    native: true,
+                  });
+                } else {
+                  const snapshotOutcome = getNativePlaybackSnapshotOutcome(liveState.state);
+                  if (snapshotOutcome === 'ended') {
+                    if (liveState.duration > 0) {
+                      finishResolve();
+                      return;
+                    }
+                    log.tts('audio.playback.queued-fallback', {
+                      format,
+                      playbackId: activePlaybackId,
+                      reason: 'idle-before-start',
+                      native: true,
+                    });
+                  } else if (snapshotOutcome === 'active') {
+                    if (
+                      liveState.state === 'paused' &&
+                      liveState.duration <= 0 &&
+                      liveState.currentTime <= 0
+                    ) {
+                      log.tts('audio.playback.queued-fallback', {
+                        format,
+                        playbackId: activePlaybackId,
+                        reason: 'paused-unprepared',
+                        native: true,
+                      });
+                    } else {
+                      if (activeNativePlaybackRef.current?.playbackId === activePlaybackId && liveState.state === 'playing') {
+                        activeNativePlaybackRef.current.sawPlaying = true;
+                      }
+                      if (liveState.state === 'paused') {
+                        updateTtsPlayerState('paused', 'Đã tạm dừng.');
+                      } else if (ttsPlayerStatusRef.current !== 'playing') {
+                        updateTtsPlayerState('playing', 'Đang phát.');
+                      }
+                      if (liveState.duration > 0 && !isScrubbingAudioPointerRef.current) {
+                        lastProgressEventAt = Date.now();
+                        void syncLivePlaybackPosition(
+                          liveState.currentTime,
+                          liveState.duration,
+                          context?.chunk,
+                          context?.unit,
+                          context?.offlineChunk,
+                          context?.isCopyrightRewrite,
+                        );
+                      }
+                      return;
+                    }
+                  } else {
+                    if (liveState.duration > 0 && !isScrubbingAudioPointerRef.current) {
+                      lastProgressEventAt = Date.now();
+                      void syncLivePlaybackPosition(
+                        liveState.currentTime,
+                        liveState.duration,
+                        context?.chunk,
+                        context?.unit,
+                        context?.offlineChunk,
+                        context?.isCopyrightRewrite,
+                      );
+                    }
+                    return;
                   }
-                  if (liveState.state === 'paused') {
-                    updateTtsPlayerState('paused', 'Đã tạm dừng.');
-                  } else if (ttsPlayerStatusRef.current !== 'playing') {
-                    updateTtsPlayerState('playing', 'Đang phát.');
-                  }
-                  if (liveState.duration > 0 && !isScrubbingAudioPointerRef.current) {
-                    lastProgressEventAt = Date.now();
-                    void syncLivePlaybackPosition(
-                      liveState.currentTime,
-                      liveState.duration,
-                      context?.chunk,
-                      context?.unit,
-                      context?.offlineChunk,
-                      context?.isCopyrightRewrite,
-                    );
-                  }
-                  return;
                 }
-                if (liveState.duration > 0 && !isScrubbingAudioPointerRef.current) {
-                  lastProgressEventAt = Date.now();
-                  void syncLivePlaybackPosition(
-                    liveState.currentTime,
-                    liveState.duration,
-                    context?.chunk,
-                    context?.unit,
-                    context?.offlineChunk,
-                    context?.isCopyrightRewrite,
-                  );
-                }
-                return;
               }
             }
 
@@ -3511,8 +3554,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               state: 'loading',
             }).catch(() => undefined);
           }
+          await saveTtsPosition(chunk);
+        } else {
+          void saveTtsPosition(chunk);
         }
-        await saveTtsPosition(chunk);
         const chunkAudioEntry = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex);
         currentChunkDownloadRef.current = true;
         let audio: Awaited<typeof chunkAudioEntry.promise>;
@@ -3552,6 +3597,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         let nextChunkPrefetchPromise: Promise<Awaited<ReturnType<typeof generateReaderTtsAudio>>> | null = null;
         let nextChunkPrefetchError: unknown = null;
+        let nextChunkPromiseSettled = false;
+        let nextPrefetchSettled = false;
         const nextChunkPromise = getAdjacentChunk(cursor, 1).then((next) => {
           if (!next || controller.signal.aborted || !allowTtsPrefetchRef.current) return next;
           const key = getAudioKey(next.chunk);
@@ -3591,6 +3638,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           });
           void promise
             .then(async (prefetchedAudio) => {
+              nextPrefetchSettled = true;
               if (!isNativeBackgroundAudio || controller.signal.aborted) return;
               if (nativePlaybackIdRef.current !== currentPlaybackId) return;
               const nextBase64 = await blobToBase64(prefetchedAudio.blob);
@@ -3613,6 +3661,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }
             })
             .catch((error: unknown) => {
+              nextPrefetchSettled = true;
               nextChunkPrefetchError = error;
               if (!controller.signal.aborted) {
                 if (isCopyrightFallbackAbort(error)) {
@@ -3631,6 +3680,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }
             });
           return next;
+        }).finally(() => {
+          nextChunkPromiseSettled = true;
         });
         void nextChunkPromise.catch(() => undefined);
         pausedAudioStaleRef.current = false;
@@ -3646,6 +3697,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           isCopyrightRewrite: audio.isCopyrightRewrite,
         });
         if (controller.signal.aborted) return;
+        const needWaitNext = !nextChunkPromiseSettled || (Boolean(nextChunkPrefetchPromise) && !nextPrefetchSettled);
+        const waitNextStartedAt = Date.now();
+        if (needWaitNext) {
+          updateTtsPlayerState('loading', 'Đang chuẩn bị đoạn tiếp theo…');
+          if (isNativeBackgroundAudio) {
+            void BackgroundReaderAudio.updateMetadata({
+              title: bookTitle,
+              subtitle: 'Đang chuẩn bị đoạn tiếp theo…',
+              state: 'loading',
+            }).catch(() => undefined);
+          }
+        }
         const next = await nextChunkPromise;
         if (!next) {
           log.tts('playlist.finished', {
@@ -3673,6 +3736,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
             log.warn('[Reader TTS] Chunk tiếp theo chưa được tải trước khi chuyển cursor; sẽ thử trực tiếp:', error);
           }
+        }
+        if (needWaitNext) {
+          log.tts('playlist.next-chunk.wait', {
+            format,
+            sourceId: unit.source.id,
+            nextUnitId: next.chunk.unitId,
+            nextChunkIndex: next.cursor.chunkIndex,
+            durationMs: Math.max(0, Date.now() - waitNextStartedAt),
+          });
         }
         if (nextChunkPrefetchError && isCopyrightFallbackAbort(nextChunkPrefetchError)) {
           throw nextChunkPrefetchError;
@@ -3828,6 +3900,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     try {
       let manifest = offlineManifestRef.current;
       if (isAudioBookFormat && audioBookDir && !manifest) {
+        const audioBookCheckStartedAt = Date.now();
         try {
           const inspection = await resolveAudioBookPackage(
             folderUri,
@@ -3839,7 +3912,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             },
             undefined,
             false,
+            false,
           );
+          log.tts('player.audiobook-check', {
+            format,
+            found: Boolean(inspection.manifest),
+            durationMs: Math.max(0, Date.now() - audioBookCheckStartedAt),
+          });
           if (inspection.manifest) {
             resolvedAudioBookDirRef.current = inspection.bookDir;
             offlineManifestRef.current = inspection.manifest;
@@ -4390,11 +4469,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       (isNativeBackgroundAudio ? nativePlaybackIdRef.current !== null : speechAudioRef.current !== null)
     ) {
       log.tts('player.resume.request', { format });
+      lastAudioResumeAtRef.current = Date.now();
       allowTtsPrefetchRef.current = true;
       userScrollSuppressFollowUntilRef.current = 0;
       try {
         if (isNativeBackgroundAudio) {
-          await BackgroundReaderAudio.resumeAudio();
+          const resumeResult = await BackgroundReaderAudio.resumeAudio();
+          if (resumeResult && resumeResult.resumed === false) {
+            log.tts('player.resume.fallback-replay', {
+              format,
+              nativeState: resumeResult.state || 'idle',
+            });
+            pausedAudioStaleRef.current = true;
+            nativePlaybackIdRef.current = null;
+            speechAbortRef.current?.abort();
+            speechAbortRef.current = null;
+            updateTtsPlayerState('paused', 'Đang nạp lại đoạn hiện tại…');
+            await startReadingAloud();
+            return;
+          }
         } else if (speechAudioRef.current) {
           await speechAudioRef.current.play();
         }
