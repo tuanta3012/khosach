@@ -11,6 +11,7 @@ import {
   isPdfTocPage,
   normalizeForSpeechWithMap,
   selectPdfBodyPages,
+  selectScannedPdfCachedFrontMatterPages,
   shouldIgnoreEpubElement,
 } from './textSanitizer';
 import {
@@ -3235,36 +3236,97 @@ class PdfReaderEngine implements BookReaderEngine {
     return this.ocrCacheLoadPromise;
   }
 
+  private async extractRawDigitalPdfPageText(pageNumber: number): Promise<string> {
+    const document = this.document;
+    if (!document || pageNumber < 1 || pageNumber > document.numPages) return '';
+    const page = await document.getPage(pageNumber);
+    return extractRawTextFromPdfPage(page);
+  }
+
   private async getLeadingFrontMatterSkippedPages(): Promise<Set<number>> {
     if (this.frontMatterSkippedPagesCache) return this.frontMatterSkippedPagesCache;
     const document = this.document;
     if (!document) return new Set();
-    await this.loadOcrCache();
+    const startedAt = Date.now();
+    const ocrCache = await this.loadOcrCache();
 
     const scanCount = Math.min(document.numPages, 25);
     const probeCount = Math.min(scanCount, 3);
-    const pages: Array<{ pageNumber: number; text: string }> = [];
-    for (let pageNumber = 1; pageNumber <= probeCount; pageNumber += 1) {
-      pages.push({
-        pageNumber,
-        text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
-      });
-    }
-    // Với PDF scan chưa OCR, dừng ngay sau 3 trang đầu trống để tránh quét tuần tự 25 trang gây khựng 20-25 giây
-    if (!pages.some((p) => p.text.trim().length > 0)) {
-      return new Set();
+    const digitalTexts = new Map<number, string>();
+
+    await Promise.all(
+      Array.from({ length: probeCount }, (_, idx) => idx + 1).map(async (pageNumber) => {
+        const rawDigital = await this.extractRawDigitalPdfPageText(pageNumber);
+        digitalTexts.set(pageNumber, rawDigital);
+      }),
+    );
+
+    const hasSpeakableDigital = (text: string): boolean =>
+      text.replace(/[^\p{L}\p{N}]/gu, '').length >= 40;
+
+    let hasDigitalTextLayer = Array.from(digitalTexts.values()).some(hasSpeakableDigital);
+    if (!hasDigitalTextLayer && scanCount >= 6) {
+      const midProbe = await this.extractRawDigitalPdfPageText(6);
+      digitalTexts.set(6, midProbe);
+      hasDigitalTextLayer = hasSpeakableDigital(midProbe);
     }
 
-    for (let pageNumber = probeCount + 1; pageNumber <= scanCount; pageNumber += 1) {
-      pages.push({
-        pageNumber,
-        text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
+    if (!hasDigitalTextLayer) {
+      // PDF scan: dừng quét getTextContent() 25 trang (tránh khựng 18s), chỉ xét dải trang đầu đã OCR liên tiếp từ trang 1
+      const cachedPrefix: Array<{ pageNumber: number; text: string }> = [];
+      for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+        const cachedEntry = ocrCache.pages[String(pageNumber)];
+        if (!cachedEntry || typeof cachedEntry.text !== 'string') break;
+        cachedPrefix.push({ pageNumber, text: cachedEntry.text });
+      }
+      const skipped = new Set(selectScannedPdfCachedFrontMatterPages(cachedPrefix));
+      log.tts('pdf.frontmatter.scan', {
+        mode: 'scanned',
+        cachedPrefixPages: cachedPrefix.length,
+        skippedCount: skipped.size,
+        skippedPages: Array.from(skipped),
+        durationMs: Math.max(0, Date.now() - startedAt),
       });
+      return skipped;
+    }
+
+    const remainingPages: number[] = [];
+    for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+      if (!digitalTexts.has(pageNumber)) {
+        remainingPages.push(pageNumber);
+      }
+    }
+    for (let i = 0; i < remainingPages.length; i += 5) {
+      const batch = remainingPages.slice(i, i + 5);
+      await Promise.all(
+        batch.map(async (pageNumber) => {
+          const rawDigital = await this.extractRawDigitalPdfPageText(pageNumber);
+          digitalTexts.set(pageNumber, rawDigital);
+        }),
+      );
+    }
+
+    const pages: Array<{ pageNumber: number; text: string }> = [];
+    for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+      const rawDigital = digitalTexts.get(pageNumber) || '';
+      const cachedOcr = !rawDigital.trim() ? ocrCache.pages[String(pageNumber)]?.text : '';
+      const combined = rawDigital.trim() ? rawDigital : (cachedOcr || '');
+      if (combined) {
+        this.rawPageTextCache.set(pageNumber, combined);
+      }
+      pages.push({ pageNumber, text: combined });
     }
 
     const { skippedPageNumbers } = selectPdfBodyPages(pages);
     const skipped = new Set(skippedPageNumbers);
     this.frontMatterSkippedPagesCache = skipped;
+    log.tts('pdf.frontmatter.scan', {
+      mode: 'digital',
+      scannedPages: scanCount,
+      skippedCount: skipped.size,
+      skippedPages: Array.from(skipped),
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
     return skipped;
   }
 
@@ -3536,6 +3598,13 @@ class PdfReaderEngine implements BookReaderEngine {
   ): Promise<ReaderTextUnit | null> {
     const document = this.document;
     if (!document || anchorPage < 1 || anchorPage > document.numPages) return null;
+    const buildStartedAt = Date.now();
+    log.tts('pdf.unit.build.start', {
+      anchorPage,
+      direction,
+      ocrPriority,
+      totalPages: document.numPages,
+    });
     await this.loadOcrCache();
 
     const skippedFrontMatter = anchorPage <= 25 || direction > 0
@@ -3584,9 +3653,14 @@ class PdfReaderEngine implements BookReaderEngine {
     }
     if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages || !firstPageText) return null;
 
-    // Với PDF scan cần OCR trực tiếp, chỉ gom tối đa 2 trang mỗi lượt để phát chunk đầu tiên nhanh nhất
-    const maxPagesPerUnit = usedLiveOcr ? 2 : 6;
-    const targetRawChars = usedLiveOcr ? 2400 : 4800;
+    // Với PDF scan cần OCR trực tiếp: nếu là lượt phát chính (playback) và trang đầu đã có >= 600 ký tự,
+    // trả về ngay 1 trang để phát âm thanh lập tức, trang kế tiếp sẽ chạy OCR ngầm ở pha prefetch.
+    const maxPagesPerUnit = usedLiveOcr
+      ? (ocrPriority === 'playback' && firstPageText.length >= 600 ? 1 : 2)
+      : 6;
+    const targetRawChars = usedLiveOcr
+      ? (ocrPriority === 'playback' ? 1200 : 2400)
+      : 4800;
     const collectedPages: number[] = [firstNonEmptyPage];
     let roughLength = firstPageText.length;
 
@@ -3705,6 +3779,18 @@ class PdfReaderEngine implements BookReaderEngine {
         }
       }
     }
+
+    log.tts('pdf.unit.build.complete', {
+      unitId: `pdf:${unitStartPage}-${unitEndPage}`,
+      anchorPage,
+      direction,
+      ocrPriority,
+      pages: collectedPages,
+      usedLiveOcr,
+      ocrPagesTriggered: ocrProbeCount,
+      textChars: text.length,
+      durationMs: Math.max(0, Date.now() - buildStartedAt),
+    });
 
     return {
       id: `pdf:${unitStartPage}-${unitEndPage}`,

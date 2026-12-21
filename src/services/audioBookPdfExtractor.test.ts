@@ -5,6 +5,7 @@ import {
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
 } from './pdfOcrHelpers';
+import { selectScannedPdfCachedFrontMatterPages } from './textSanitizer';
 
 function makeRecitationError(): Error & { contentBlockedReason: string } {
   const err = new Error(
@@ -131,4 +132,59 @@ test('runPdfOcrWithRecitationFallback propagates non-RECITATION errors immediate
       }),
     /Network disconnected/,
   );
+});
+
+test('runPdfOcrWithRecitationFallback passes fullImage to renderBandsFn and runs halves concurrently while preserving order', async () => {
+  let receivedFullBase64: string | undefined;
+  let activeBandCalls = 0;
+  let maxConcurrentBandCalls = 0;
+
+  const res = await runPdfOcrWithRecitationFallback({
+    pageNumber: 26,
+    totalPages: 398,
+    renderFullFn: async () => ({ base64: 'FULL_IMG_26', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands, fullImage) => {
+      receivedFullBase64 = fullImage?.base64;
+      return bands.map((_, idx) => ({ base64: `HALF_${idx}`, mimeType: 'image/jpeg' }));
+    },
+    ocrPageFn: async (p) => {
+      if (p.imageBase64 === 'FULL_IMG_26') throw makeRecitationError();
+      activeBandCalls += 1;
+      maxConcurrentBandCalls = Math.max(maxConcurrentBandCalls, activeBandCalls);
+      // Half 0 finishes slower than Half 1 to verify order is preserved regardless of completion timing
+      await new Promise((resolve) => setTimeout(resolve, p.imageBase64 === 'HALF_0' ? 25 : 5));
+      activeBandCalls -= 1;
+      return {
+        text: p.imageBase64 === 'HALF_0'
+          ? 'Đoạn nửa trên.'
+          : 'Đoạn nửa dưới.',
+      };
+    },
+  });
+
+  assert.equal(receivedFullBase64, 'FULL_IMG_26');
+  assert.equal(maxConcurrentBandCalls, 2);
+  assert.equal(res.text, 'Đoạn nửa trên.\n\nĐoạn nửa dưới.');
+});
+
+test('selectScannedPdfCachedFrontMatterPages only skips cached frontmatter and never skips un-OCR pages or body pages', () => {
+  // Partial cache: only page 1 (cover) and page 2 (copyright) were OCR cached earlier; pages 3..25 not OCR'd yet
+  const partialCache = [
+    { pageNumber: 1, text: 'ERAN KATZ\nTRÍ TUỆ DO THÁI\nPhương Oanh dịch' },
+    { pageNumber: 2, text: 'Bản quyền © 2020 Nhà xuất bản Thế Giới. ISBN 978-604-77-1234-5.' },
+  ];
+  assert.deepEqual(selectScannedPdfCachedFrontMatterPages(partialCache), [1, 2]);
+
+  // Stops immediately when cached prefix hits real body prose
+  const withBodyPage = [
+    { pageNumber: 1, text: 'ERAN KATZ\nTRÍ TUỆ DO THÁI' },
+    {
+      pageNumber: 2,
+      text: Array.from({ length: 75 }, () => 'Đây là đoạn văn nội dung chính của chương một rất dài và đầy đủ ý nghĩa.').join(' '),
+    },
+  ];
+  assert.deepEqual(selectScannedPdfCachedFrontMatterPages(withBodyPage), [1]);
+
+  // Empty cache -> never skips anything
+  assert.deepEqual(selectScannedPdfCachedFrontMatterPages([]), []);
 });

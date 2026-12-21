@@ -3945,6 +3945,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       if (!ttsUnitsRef.current.length) {
+        const unitLoadStartedAt = Date.now();
         const engine = engineRef.current;
         const source = await engine?.getCurrentTextUnit({
           signal: controller.signal,
@@ -3963,6 +3964,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const unit = await prepareReaderUnit(source, startOffset, true);
         if (controller.signal.aborted) return;
         if (!unit.chunks.length) throw new Error('Không tìm thấy nội dung đọc được từ vị trí hiện tại.');
+        log.tts('player.unit.loaded', {
+          format,
+          unitId: unit.source.id,
+          locator: unit.source.locator,
+          usesOcr: Boolean(unit.source.usesOcr),
+          textChars: unit.source.text.length,
+          chunkCount: unit.chunks.length,
+          durationMs: Math.max(0, Date.now() - unitLoadStartedAt),
+        });
         ttsUnitsRef.current = [unit];
         ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
       }

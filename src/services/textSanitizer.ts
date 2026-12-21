@@ -349,6 +349,43 @@ export function selectPdfBodyPages(
   return { bodyPages, skippedPageNumbers };
 }
 
+/**
+ * Dành cho PDF scan: chỉ xét dải trang đầu tiên đã có cache OCR liên tiếp từ trang 1.
+ * Tuyệt đối không đánh dấu bỏ qua các trang chưa từng OCR (tránh nhảy cóc hàng loạt trang đầu).
+ */
+export function selectScannedPdfCachedFrontMatterPages(
+  cachedPrefixPages: PdfPageInput[],
+): number[] {
+  if (!cachedPrefixPages.length) return [];
+
+  if (cachedPrefixPages.length >= 4) {
+    const selection = selectPdfBodyPages(cachedPrefixPages);
+    if (selection.bodyPages.length > 0 && selection.skippedPageNumbers.length > 0) {
+      return selection.skippedPageNumbers;
+    }
+  }
+
+  const skipped: number[] = [];
+  for (let i = 0; i < cachedPrefixPages.length; i += 1) {
+    const page = cachedPrefixPages[i];
+    const trimmed = String(page.text || '').trim();
+    if (!trimmed || !hasSpeakableCharacters(trimmed) || isPdfTocPage(trimmed) || isPdfMetadataOrCopyrightPage(trimmed)) {
+      skipped.push(page.pageNumber);
+      continue;
+    }
+    const headLines = getLeadingNonEmptyLines(trimmed, 4);
+    const wordCount = countSpeakableWordsInText(trimmed);
+    const startsFrontMatter = headLines.some((line) => isPdfFrontMatterStartLine(line));
+    const isShortCoverOrTitle = wordCount <= 35 && !/[.!?…]\s*$/.test(trimmed);
+    if (startsFrontMatter || isShortCoverOrTitle || (i === 0 && wordCount <= 60)) {
+      skipped.push(page.pageNumber);
+      continue;
+    }
+    break;
+  }
+  return skipped;
+}
+
 function isDialogueLine(line: string): boolean {
   return DIALOGUE_START_REGEX.test(line);
 }

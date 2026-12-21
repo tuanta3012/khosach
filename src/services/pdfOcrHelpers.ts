@@ -120,16 +120,35 @@ export async function runPdfOcrWithRecitationFallback(params: {
   onStatus?: (message: string) => void;
   renderedFull?: PdfOcrRenderedImage;
   renderFullFn: () => Promise<PdfOcrRenderedImage>;
-  renderBandsFn: (bands: PdfOcrImageBand[]) => Promise<PdfOcrRenderedImage[]>;
+  renderBandsFn: (
+    bands: PdfOcrImageBand[],
+    fullImage?: PdfOcrRenderedImage,
+  ) => Promise<PdfOcrRenderedImage[]>;
   ocrPageFn: (callParams: PdfOcrCallParams) => Promise<{ text: string }>;
-  onRecovered?: (info: { usedFallback: 'bands' | 'paraphrase'; hadBlockedSubBand: boolean; outputChars: number }) => void;
+  onRenderComplete?: (info: { phase: 'full' | 'bands'; durationMs: number; totalBytes: number }) => void;
+  onSplitTriggered?: () => void;
+  onRecovered?: (info: {
+    usedFallback: 'bands' | 'paraphrase';
+    hadBlockedSubBand: boolean;
+    outputChars: number;
+    durationMs: number;
+  }) => void;
   onSkipped?: () => void;
 }): Promise<PdfOcrFallbackResult> {
   if (params.abortSignal?.aborted) {
     throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
   }
 
-  const fullImage = params.renderedFull || await params.renderFullFn();
+  let fullImage = params.renderedFull;
+  if (!fullImage) {
+    const renderStart = Date.now();
+    fullImage = await params.renderFullFn();
+    params.onRenderComplete?.({
+      phase: 'full',
+      durationMs: Math.max(0, Date.now() - renderStart),
+      totalBytes: fullImage.base64.length,
+    });
+  }
   if (params.abortSignal?.aborted) {
     throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
   }
@@ -151,19 +170,36 @@ export async function runPdfOcrWithRecitationFallback(params: {
   }
 
   // Tier 2: chia đôi trang theo chiều ngang đúng 1 lần duy nhất
+  const fallbackStart = Date.now();
+  params.onSplitTriggered?.();
   params.onStatus?.(
     `Trang ${params.pageNumber}/${params.totalPages} bị hạn chế trích dẫn, đang chia đôi trang để nhận diện…`,
   );
-  const halfImages = await params.renderBandsFn(DEFAULT_OCR_HALF_BANDS);
-  const collectedBands: string[] = [];
-  let usedFallback: 'bands' | 'paraphrase' = 'bands';
-  let hadBlockedSubBand = false;
+  const bandRenderStart = Date.now();
+  const halfImages = await params.renderBandsFn(DEFAULT_OCR_HALF_BANDS, fullImage);
+  params.onRenderComplete?.({
+    phase: 'bands',
+    durationMs: Math.max(0, Date.now() - bandRenderStart),
+    totalBytes: halfImages.reduce((sum, img) => sum + (img?.base64?.length || 0), 0),
+  });
+  if (params.abortSignal?.aborted) {
+    throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
+  }
 
-  for (let halfIdx = 0; halfIdx < DEFAULT_OCR_HALF_BANDS.length; halfIdx += 1) {
+  interface HalfBandOutcome {
+    text: string;
+    usedParaphrase: boolean;
+    blocked: boolean;
+  }
+
+  const processHalf = async (halfIdx: number): Promise<HalfBandOutcome> => {
     if (params.abortSignal?.aborted) {
       throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
     }
     const halfImg = halfImages[halfIdx];
+    if (!halfImg?.base64) {
+      return { text: '', usedParaphrase: false, blocked: false };
+    }
     const partLabel = `section ${halfIdx + 1}/2`;
     try {
       const halfRes = await params.ocrPageFn({
@@ -175,10 +211,11 @@ export async function runPdfOcrWithRecitationFallback(params: {
         priority: params.priority,
         bandHint: partLabel,
       });
-      if (halfRes.text?.trim()) {
-        collectedBands.push(halfRes.text.trim());
-      }
-      continue;
+      return {
+        text: halfRes.text?.trim() || '',
+        usedParaphrase: false,
+        blocked: false,
+      };
     } catch (error) {
       if (params.abortSignal?.aborted || !isRecitationBlockedError(error)) {
         throw error;
@@ -186,7 +223,6 @@ export async function runPdfOcrWithRecitationFallback(params: {
     }
 
     // Không chia nhỏ ảnh thêm lần nữa; thử diễn đạt lại trực tiếp trên nửa trang bị chặn
-    usedFallback = 'paraphrase';
     try {
       const paraRes = await params.ocrPageFn({
         imageBase64: halfImg.base64,
@@ -198,16 +234,27 @@ export async function runPdfOcrWithRecitationFallback(params: {
         paraphraseMode: true,
         bandHint: partLabel,
       });
-      if (paraRes.text?.trim()) {
-        collectedBands.push(paraRes.text.trim());
-      }
+      return {
+        text: paraRes.text?.trim() || '',
+        usedParaphrase: true,
+        blocked: false,
+      };
     } catch (paraError) {
       if (params.abortSignal?.aborted || !isRecitationBlockedError(paraError)) {
         throw paraError;
       }
-      hadBlockedSubBand = true;
+      return { text: '', usedParaphrase: true, blocked: true };
     }
-  }
+  };
+
+  const outcomes = await Promise.all(
+    DEFAULT_OCR_HALF_BANDS.map((_, halfIdx) => processHalf(halfIdx)),
+  );
+  const collectedBands = outcomes.map((o) => o.text).filter(Boolean);
+  const usedFallback: 'bands' | 'paraphrase' = outcomes.some((o) => o.usedParaphrase)
+    ? 'paraphrase'
+    : 'bands';
+  const hadBlockedSubBand = outcomes.some((o) => o.blocked);
 
   const mergedText = mergeOverlappingOcrBands(collectedBands);
   if (mergedText) {
@@ -215,6 +262,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
       usedFallback,
       hadBlockedSubBand,
       outputChars: mergedText.length,
+      durationMs: Math.max(0, Date.now() - fallbackStart),
     });
     return { text: mergedText, usedFallback };
   }

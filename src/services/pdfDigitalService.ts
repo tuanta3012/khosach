@@ -448,6 +448,67 @@ export async function renderPdfPageBandsForVision(
   }
 }
 
+export async function cropRenderedImageToBands(
+  image: { base64: string; mimeType: 'image/jpeg' | 'image/png' },
+  bands: PdfVisionImageBand[],
+): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }> | null> {
+  if (!bands.length || !image.base64) return null;
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+
+  try {
+    const cleanBase64 = image.base64.includes(';base64,')
+      ? image.base64.split(';base64,')[1]
+      : image.base64;
+    const dataUrl = `data:${image.mimeType};base64,${cleanBase64}`;
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error('Không thể giải mã ảnh PDF để tách vùng.'));
+      element.src = dataUrl;
+    });
+    if (typeof img.decode === 'function') {
+      await img.decode().catch(() => undefined);
+    }
+
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width <= 0 || height <= 0) return null;
+
+    const results: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
+    for (const band of bands) {
+      const clampedStart = Math.max(0, Math.min(0.98, band.startRatio));
+      const clampedEnd = Math.max(clampedStart + 0.02, Math.min(1, band.endRatio));
+      const sy = Math.floor(height * clampedStart);
+      const ey = Math.min(height, Math.ceil(height * clampedEnd));
+      const sh = Math.max(1, ey - sy);
+
+      const bandCanvas = document.createElement('canvas');
+      bandCanvas.width = width;
+      bandCanvas.height = sh;
+      try {
+        const bctx = bandCanvas.getContext('2d');
+        if (!bctx) return null;
+        bctx.fillStyle = '#ffffff';
+        bctx.fillRect(0, 0, width, sh);
+        bctx.drawImage(img, 0, sy, width, sh, 0, 0, width, sh);
+        const dataUrlBand = bandCanvas.toDataURL('image/jpeg', 0.82);
+        const commaIdx = dataUrlBand.indexOf(',');
+        results.push({
+          base64: commaIdx >= 0 ? dataUrlBand.slice(commaIdx + 1) : dataUrlBand,
+          mimeType: 'image/jpeg',
+        });
+      } finally {
+        bandCanvas.width = 0;
+        bandCanvas.height = 0;
+      }
+    }
+    return results;
+  } catch {
+    return null;
+  }
+}
+
 function stripTagsToPlainText(html: string): string {
   if (!html) return '';
   if (typeof DOMParser !== 'undefined') {

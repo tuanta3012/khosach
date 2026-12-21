@@ -19,6 +19,7 @@ import {
   type AudioBookStorageBackend,
 } from './audioBookStorage';
 import {
+  cropRenderedImageToBands,
   renderPdfPageBandsForVision,
   renderPdfPageForVision,
   type PdfVisionImageBand,
@@ -328,7 +329,7 @@ export async function ocrScannedPdfPageWithFallback(params: {
   ocrPageFn?: typeof ocrScannedPdfPageWithCoordinator;
 }): Promise<PdfOcrFallbackResult> {
   const renderFull = params.renderFullFn || renderPdfPageForVision;
-  const renderBands = params.renderBandsFn || renderPdfPageBandsForVision;
+  const customRenderBands = params.renderBandsFn;
   const ocrPage = params.ocrPageFn || ocrScannedPdfPageWithCoordinator;
 
   return runPdfOcrWithRecitationFallback({
@@ -339,19 +340,51 @@ export async function ocrScannedPdfPageWithFallback(params: {
     onStatus: params.onStatus,
     renderedFull: params.renderedFull,
     renderFullFn: () => renderFull(params.pdfDoc, params.pageNumber),
-    renderBandsFn: (bands) => renderBands(params.pdfDoc, params.pageNumber, bands),
+    renderBandsFn: async (bands, fullImage) => {
+      if (customRenderBands) {
+        return customRenderBands(params.pdfDoc, params.pageNumber, bands);
+      }
+      if (fullImage) {
+        const cropped = await cropRenderedImageToBands(fullImage, bands);
+        if (cropped && cropped.length === bands.length) {
+          return cropped;
+        }
+      }
+      return renderPdfPageBandsForVision(params.pdfDoc, params.pageNumber, bands);
+    },
     ocrPageFn: (callParams) => ocrPage(callParams),
-    onRecovered: ({ usedFallback, hadBlockedSubBand, outputChars }) => {
+    onRenderComplete: ({ phase, durationMs, totalBytes }) => {
+      log.tts('pdf.ocr.page.render', {
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+        phase,
+        durationMs,
+        payloadKB: Math.round(totalBytes / 1024),
+      });
+    },
+    onSplitTriggered: () => {
+      log.tts('pdf.ocr.recitation.split', {
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+        priority: params.priority ?? 'background',
+      });
+    },
+    onRecovered: ({ usedFallback, hadBlockedSubBand, outputChars, durationMs }) => {
       log.tts('pdf.ocr.recitation.recovered', {
         pageNumber: params.pageNumber,
         totalPages: params.totalPages,
         usedFallback,
         hadBlockedSubBand,
         outputChars,
+        durationMs,
       });
     },
     onSkipped: () => {
-      log.warn('[AudioBook PDF] Trang bị chặn trích dẫn (RECITATION) sau khi tách vùng & diễn đạt lại, tạm bỏ qua:', {
+      log.tts('pdf.ocr.recitation.skipped', {
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+      });
+      log.warn('[AudioBook PDF] Trang bị chặn trích dẫn (RECITATION) sau khi tách đôi & diễn đạt lại, tạm bỏ qua:', {
         pageNumber: params.pageNumber,
         totalPages: params.totalPages,
       });

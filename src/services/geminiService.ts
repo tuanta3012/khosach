@@ -43,6 +43,7 @@ import {
 import {
   DIALOGUE_MODEL,
   GEMINI_35_RPM_LIMIT,
+  fingerprintKey,
   getModelWorkerCount,
   geminiApiCoordinator,
   type GeminiRequestPriority,
@@ -572,6 +573,10 @@ function extractRetryAfterMsFromMessage(message: string): number | undefined {
   return Math.min(65_000, Math.max(GEMINI_RATE_LIMIT_COOLDOWN_MS, parsed + 1_500));
 }
 
+function createGeminiRequestId(prefix: string): string {
+  return `${prefix}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 async function callNativeApkGeminiHttp(params: {
   key: string;
   model: string;
@@ -585,20 +590,34 @@ async function callNativeApkGeminiHttp(params: {
   const model = params.model.trim() || 'gemini-3.5-flash-lite';
   const endpoint = ['https://', 'generativelanguage.googleapis.com/v1beta/models/', encodeURIComponent(model), ':generateContent'].join('');
   const bodyObj = buildNativeRestRequestBody(params.contents, params.config);
-  const readTimeout = Math.max(12_000, Math.min(90_000, params.timeoutMs ?? 48_000));
-  const connectTimeout = Math.min(18_000, readTimeout);
+  const readTimeout = Math.max(10_000, Math.min(90_000, params.timeoutMs ?? 48_000));
+  const connectTimeout = Math.min(10_000, readTimeout);
 
-  const nativeResp = await awaitWithAbortSignal(CapacitorHttp.post({
-    url: endpoint,
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'x-goog-api-key': cleanKey,
-    },
-    data: bodyObj,
-    connectTimeout,
-    readTimeout,
-  }), params.abortSignal);
+  let nativeResp: Awaited<ReturnType<typeof CapacitorHttp.post>>;
+  try {
+    nativeResp = await awaitWithAbortSignal(CapacitorHttp.post({
+      url: endpoint,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-goog-api-key': cleanKey,
+      },
+      data: bodyObj,
+      connectTimeout,
+      readTimeout,
+    }), params.abortSignal);
+  } catch (nativeErr) {
+    if (params.abortSignal?.aborted) {
+      throw nativeErr;
+    }
+    const rawMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || 'Lỗi mạng native APK');
+    const enriched = new Error(rawMsg) as Error & { failureKind?: GeminiFailureKind };
+    if (nativeErr && typeof nativeErr === 'object' && 'status' in nativeErr) {
+      (enriched as { status?: unknown }).status = (nativeErr as { status?: unknown }).status;
+    }
+    enriched.failureKind = classifyGeminiFailure(nativeErr);
+    throw enriched;
+  }
 
   const status = nativeResp.status;
   let data: any = nativeResp.data;
@@ -725,8 +744,9 @@ async function callServerGeminiGenerate(params: {
     headers['x-gemini-api-key'] = key.trim();
   }
 
-  const effectiveTimeoutMs = Math.max(12_000, Math.min(90_000, timeoutMs ?? 52_000));
+  const effectiveTimeoutMs = Math.max(10_000, Math.min(90_000, timeoutMs ?? 52_000));
   const controller = new AbortController();
+  let timedOut = false;
   const onExternalAbort = () => controller.abort();
   if (abortSignal) {
     if (abortSignal.aborted) {
@@ -735,7 +755,10 @@ async function callServerGeminiGenerate(params: {
       abortSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
 
   let resp: Response;
   try {
@@ -745,6 +768,16 @@ async function callServerGeminiGenerate(params: {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+  } catch (fetchErr) {
+    if (timedOut && !abortSignal?.aborted) {
+      const timeoutErr: Error & { status?: number; failureKind?: GeminiFailureKind } = new Error(
+        `Hết thời gian chờ phản hồi Gemini API sau ${effectiveTimeoutMs}ms.`,
+      );
+      timeoutErr.status = 504;
+      timeoutErr.failureKind = 'TRANSIENT';
+      throw timeoutErr;
+    }
+    throw fetchErr;
   } finally {
     clearTimeout(timer);
     abortSignal?.removeEventListener('abort', onExternalAbort);
@@ -809,6 +842,8 @@ export async function executeWithFailover(
     models: [DIALOGUE_MODEL],
     estimatedTokens,
     signal: options.abortSignal,
+    requestId: createGeminiRequestId('gen'),
+    taskType: 'gemini_generate',
     priority: options.priority || 'interactive',
     execute: async (key, model) => {
       const response = await callServerGeminiGenerate({
@@ -2492,31 +2527,95 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     maxOutputTokens: 4096,
   };
 
+  const requestId = createGeminiRequestId(
+    `ocr:p${params.pageNumber}:${params.bandHint || 'full'}${params.paraphraseMode ? ':para' : ''}`,
+  );
+  const startedAt = Date.now();
+  const bandLabel = params.bandHint || 'full';
+  const payloadKB = Math.round((cleanBase64.length * 3) / 4 / 1024);
+
+  log.tts('pdf.ocr.request.start', {
+    requestId,
+    pageNumber: params.pageNumber,
+    totalPages: params.totalPages,
+    band: bandLabel,
+    paraphraseMode: Boolean(params.paraphraseMode),
+    priority: params.priority ?? 'background',
+    payloadKB,
+    totalKeys: keys.length,
+  });
+
   const { result, key, model } = await geminiApiCoordinator.executeAcrossModels({
     keys: getEffectiveGeminiKeys,
     models: [DIALOGUE_MODEL],
     estimatedTokens: Math.ceil((systemInstruction.length + promptText.length) / 2) + 2_800,
     signal: params.abortSignal,
+    requestId,
+    taskType: 'pdf_ocr',
     priority: params.priority ?? 'background',
-    execute: (activeKey, activeModel) =>
-      callServerGeminiGenerate({
-        key: activeKey,
-        model: activeModel,
-        contents,
-        config,
-        timeoutMs: 48_000,
-        abortSignal: params.abortSignal,
-      }),
+    execute: async (activeKey, activeModel, attempt) => {
+      const attemptStart = Date.now();
+      try {
+        return await callServerGeminiGenerate({
+          key: activeKey,
+          model: activeModel,
+          contents,
+          config,
+          timeoutMs: 24_000,
+          abortSignal: params.abortSignal,
+        });
+      } catch (attemptError) {
+        if (!params.abortSignal?.aborted) {
+          const errObj = attemptError as {
+            status?: unknown;
+            failureKind?: unknown;
+            contentBlockedReason?: unknown;
+            message?: unknown;
+          } | null;
+          log.tts('pdf.ocr.request.attempt-error', {
+            requestId,
+            pageNumber: params.pageNumber,
+            band: bandLabel,
+            paraphraseMode: Boolean(params.paraphraseMode),
+            attempt,
+            model: activeModel,
+            keyHash: fingerprintKey(activeKey),
+            elapsedMs: Math.max(0, Date.now() - attemptStart),
+            status: typeof errObj?.status === 'number' ? errObj.status : undefined,
+            failureKind: typeof errObj?.failureKind === 'string'
+              ? errObj.failureKind
+              : classifyGeminiFailure(attemptError),
+            contentBlockedReason: typeof errObj?.contentBlockedReason === 'string'
+              ? errObj.contentBlockedReason
+              : undefined,
+            error: attemptError instanceof Error ? attemptError.message : String(attemptError),
+          });
+        }
+        throw attemptError;
+      }
+    },
   });
 
   const rawText = String(result?.text || '')
     .replace(/^```(?:txt|text|markdown)?\s*|\s*```$/gi, '')
     .trim();
-  if (!rawText || /^\[EMPTY_PAGE\]$/i.test(rawText)) {
-    return { text: '', usedModel: model, usedKey: key };
-  }
+  const outputText = !rawText || /^\[EMPTY_PAGE\]$/i.test(rawText)
+    ? ''
+    : rawText.replace(/\[EMPTY_PAGE\]/gi, '').trim();
+
+  log.tts('pdf.ocr.request.success', {
+    requestId,
+    pageNumber: params.pageNumber,
+    band: bandLabel,
+    paraphraseMode: Boolean(params.paraphraseMode),
+    model,
+    keyHash: fingerprintKey(key),
+    durationMs: Math.max(0, Date.now() - startedAt),
+    textChars: outputText.length,
+  });
+
   return {
-    text: rawText.replace(/\[EMPTY_PAGE\]/gi, '').trim(),
+    text: outputText,
     usedModel: model,
     usedKey: key,
   };

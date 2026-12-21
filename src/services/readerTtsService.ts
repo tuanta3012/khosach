@@ -43,7 +43,7 @@ export const READER_AUDIO_CACHE_BITRATE_KBPS = 24;
 const ttsCoordinator = geminiApiCoordinator;
 ttsCoordinator.setEventHandler((event, details) => {
   if (typeof details.requestId !== 'string') return;
-  if (event === 'dispatch.waiting-for-jitter' || event === 'quota.waiting-for-slot') {
+  if (event === 'dispatch.waiting-for-jitter') {
     log.ttsDebug(event, details);
     return;
   }
