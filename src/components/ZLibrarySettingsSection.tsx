@@ -30,9 +30,17 @@ import { log } from '../utils/logger';
 
 interface ZLibrarySettingsSectionProps {
   isOpen?: boolean;
+  onSyncConfig?: (config: ZLibraryConfig) => Promise<boolean> | boolean | void;
+  isDriveConnected?: boolean;
+  canSyncToDrive?: boolean;
 }
 
-export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOpen = true }) => {
+export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
+  isOpen = true,
+  onSyncConfig,
+  isDriveConnected = false,
+  canSyncToDrive = false,
+}) => {
   const [config, setConfig] = useState<ZLibraryConfig>(() => loadZLibraryConfig());
   const [isExpanded, setIsExpanded] = useState(false);
   const [authTab, setAuthTab] = useState<'login' | 'cookie'>('login');
@@ -70,6 +78,10 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
     const syncConfig = () => {
       const latest = loadZLibraryConfig();
       setConfig(latest);
+      setMirrorInput(latest.mirrorUrl);
+      setEmailInput(latest.email);
+      setUserIdInput(latest.remixUserId);
+      setUserKeyInput(latest.remixUserKey);
     };
     window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, syncConfig);
     return () => {
@@ -77,15 +89,22 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
     };
   }, []);
 
-  const persistConfig = (next: ZLibraryConfig) => {
-    const saved = saveZLibraryConfig(next);
+  const persistConfig = (next: ZLibraryConfig, shouldSyncShared = false) => {
+    const saved = saveZLibraryConfig(
+      shouldSyncShared ? { ...next, updatedAt: Date.now() } : next,
+    );
     setConfig(saved);
+    if (shouldSyncShared && onSyncConfig) {
+      void Promise.resolve(onSyncConfig(saved)).catch((err) => {
+        log.warn('[ZLibrary] Đồng bộ cấu hình lên Drive thất bại:', err);
+      });
+    }
     return saved;
   };
 
   const handleToggleEnabled = () => {
     const nextEnabled = !config.enabled;
-    persistConfig({ ...config, enabled: nextEnabled });
+    persistConfig({ ...config, enabled: nextEnabled }, true);
     if (nextEnabled) setIsExpanded(true);
   };
 
@@ -93,7 +112,8 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
     try {
       const normalized = normalizeAndValidateHttpsUrl(rawValue);
       setMirrorInput(normalized);
-      persistConfig({ ...config, mirrorUrl: normalized });
+      const changed = normalized !== config.mirrorUrl;
+      persistConfig({ ...config, mirrorUrl: normalized }, changed);
       return normalized;
     } catch (error) {
       setStatusMessage({ type: 'error', text: formatZLibraryError(error) });
@@ -153,18 +173,21 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
       setUserIdInput(session.remixUserId);
       setUserKeyInput(session.remixUserKey);
       setEmailInput(session.email);
-      persistConfig({
-        ...config,
-        enabled: true,
-        mirrorUrl: validatedMirror,
-        remixUserId: session.remixUserId,
-        remixUserKey: session.remixUserKey,
-        email: session.email,
-        quotaUsed: session.quota?.used ?? config.quotaUsed ?? null,
-        quotaLimit: session.quota?.limit ?? config.quotaLimit ?? null,
-        quotaRemaining: session.quota?.remaining ?? config.quotaRemaining ?? null,
-        quotaCheckedAt: session.quota?.checkedAt ?? config.quotaCheckedAt,
-      });
+      persistConfig(
+        {
+          ...config,
+          enabled: true,
+          mirrorUrl: validatedMirror,
+          remixUserId: session.remixUserId,
+          remixUserKey: session.remixUserKey,
+          email: session.email,
+          quotaUsed: session.quota?.used ?? config.quotaUsed ?? null,
+          quotaLimit: session.quota?.limit ?? config.quotaLimit ?? null,
+          quotaRemaining: session.quota?.remaining ?? config.quotaRemaining ?? null,
+          quotaCheckedAt: session.quota?.checkedAt ?? config.quotaCheckedAt,
+        },
+        true,
+      );
       setStatusMessage({
         type: 'success',
         text: `Đã đăng nhập ${session.email}. Mật khẩu không được lưu trên thiết bị.`,
@@ -193,13 +216,16 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
       return;
     }
 
-    const updated = persistConfig({
-      ...config,
-      enabled: true,
-      mirrorUrl: validatedMirror,
-      remixUserId: nextUserId,
-      remixUserKey: nextUserKey,
-    });
+    const updated = persistConfig(
+      {
+        ...config,
+        enabled: true,
+        mirrorUrl: validatedMirror,
+        remixUserId: nextUserId,
+        remixUserKey: nextUserKey,
+      },
+      true,
+    );
     setUserIdInput(nextUserId);
     setUserKeyInput(nextUserKey);
     setCookieInput('');
@@ -245,13 +271,18 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
   };
 
   const handleLogout = () => {
-    const cleared = clearZLibrarySession(config);
+    const cleared = clearZLibrarySession({ ...config, updatedAt: Date.now() });
     setConfig(cleared);
     setUserIdInput('');
     setUserKeyInput('');
     setPasswordInput('');
     setCookieInput('');
     setEmailInput('');
+    if (onSyncConfig) {
+      void Promise.resolve(onSyncConfig(cleared)).catch((err) => {
+        log.warn('[ZLibrary] Đồng bộ đăng xuất Z-Library lên Drive thất bại:', err);
+      });
+    }
     setStatusMessage({ type: 'success', text: 'Đã xóa phiên Z-Library khỏi thiết bị.' });
   };
 
@@ -329,8 +360,37 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
           )}
 
           <p className="text-[11px] leading-relaxed text-slate-500">
-            Tách biệt hoàn toàn khỏi Google Sheet / DriveSync. Mật khẩu không bao giờ được lưu; chỉ giữ cookie phiên cục bộ trên thiết bị.
+            {isDriveConnected
+              ? canSyncToDrive
+                ? 'Cấu hình (mirror, tùy chọn tiếng Việt, phiên đăng nhập) tự động đồng bộ qua tab Config trên Google Drive để cả gia đình dùng chung. Mật khẩu không bao giờ được lưu.'
+                : 'Đang dùng chung cấu hình Z-Library từ tab Config trên Google Drive (chế độ chỉ xem).'
+              : 'Mật khẩu không bao giờ được lưu; chỉ giữ cookie phiên cục bộ. Khi liên kết Google Drive, cấu hình sẽ tự động đồng bộ cho cả gia đình.'}
           </p>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-slate-800">Ưu tiên sách tiếng Việt</p>
+              <p className="text-[11px] leading-snug text-slate-500">
+                Tìm sách tiếng Việt & khớp từ khóa có dấu trước, rồi mới hiển thị ngôn ngữ khác.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={config.preferVietnamese !== false}
+              aria-label="Ưu tiên tìm kiếm sách tiếng Việt"
+              onClick={() => persistConfig({ ...config, preferVietnamese: config.preferVietnamese === false }, true)}
+              className={`flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
+                config.preferVietnamese !== false ? 'bg-[#0284C7]' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  config.preferVietnamese !== false ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
 
           <div className="space-y-1.5">
             <label htmlFor="zlib-mirror-url" className="block text-xs font-semibold text-slate-700">
@@ -367,7 +427,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({ isOp
                     type="button"
                     onClick={() => {
                       setMirrorInput(domain);
-                      persistConfig({ ...config, mirrorUrl: domain });
+                      persistConfig({ ...config, mirrorUrl: domain }, true);
                     }}
                     className="font-medium text-[#0284C7] underline decoration-sky-200 underline-offset-2"
                   >

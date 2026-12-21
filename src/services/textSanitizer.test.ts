@@ -4,9 +4,11 @@ import {
   cleanEpubHtml,
   cleanPdfPages,
   cleanPdfPagesWithMap,
+  isPdfMetadataOrCopyrightPage,
   normalizeForSpeech,
   normalizeForSpeechWithMap,
   sanitizeForRadioNarration,
+  selectPdfBodyPages,
 } from './textSanitizer';
 import {
   READER_CHUNK_MAX_WORDS,
@@ -365,4 +367,46 @@ test('cleanPdfPages strips entire TOC pages and standalone TOC dotted lines', ()
     cleaned.includes('Những ký ức đầu đời của tôi gắn liền với dòng sông quê hương.'),
     true,
   );
+});
+
+test('selectPdfBodyPages skips cover, copyright, TOC, introduction, and preface pages before Chapter 1', () => {
+  const pages = [
+    { pageNumber: 1, text: 'DẾ MÈN PHIÊU LƯU KÝ\nTô Hoài' },
+    { pageNumber: 2, text: '© Bản quyền thuộc về Nhà xuất bản Kim Đồng\nISBN: 978-604-2-12345-6\nIn tại Hà Nội.' },
+    { pageNumber: 3, text: 'LỜI GIỚI THIỆU\nĐây là đoạn giới thiệu rất dài về tác phẩm và hoàn cảnh sáng tác. Cuốn sách đã được xuất bản nhiều lần và dịch ra nhiều thứ tiếng.' },
+    { pageNumber: 4, text: 'LỜI MỞ ĐẦU\nXin gửi lời cảm ơn tới quý độc giả đã đồng hành cùng chúng tôi trong suốt nhiều năm qua.' },
+    { pageNumber: 5, text: 'MỤC LỤC\nChương 1 ........ 6\nChương 2 ........ 20' },
+    { pageNumber: 6, text: 'CHƯƠNG 1\nTôi sống độc lập từ thuở bé. Ấy là tục lệ lâu đời trong họ nhà dế chúng tôi.' },
+    { pageNumber: 7, text: 'Bởi tôi ăn uống điều độ và làm việc có chừng mực nên tôi chóng lớn lắm.' },
+  ];
+
+  const { bodyPages, skippedPageNumbers } = selectPdfBodyPages(pages);
+  assert.deepEqual(skippedPageNumbers, [2, 5, 1, 3, 4]);
+  assert.deepEqual(bodyPages.map((p) => p.pageNumber), [6, 7]);
+
+  const cleaned = cleanPdfPagesWithMap(bodyPages, { stripChapterHeaders: true }).text;
+  assert.equal(cleaned.includes('LỜI GIỚI THIỆU'), false);
+  assert.equal(cleaned.includes('LỜI MỞ ĐẦU'), false);
+  assert.equal(cleaned.includes('CHƯƠNG 1'), false);
+  assert.equal(cleaned.includes('Tôi sống độc lập từ thuở bé.'), true);
+});
+
+test('cleanPdfPagesWithMap strips copyright pages when stripChapterHeaders is true while preserving non-empty PDF fallback', () => {
+  assert.equal(
+    isPdfMetadataOrCopyrightPage('© Bản quyền 2025\nNhà xuất bản Trẻ\nISBN 978-604-1'),
+    true,
+  );
+  const res = cleanPdfPagesWithMap(
+    [
+      { pageNumber: 1, text: '© Bản quyền 2025\nNhà xuất bản Trẻ\nISBN 978-604-1' },
+      { pageNumber: 2, text: 'Lời giới thiệu\nNội dung chính bắt đầu ngay tại đây.' },
+    ],
+    { stripChapterHeaders: true },
+  );
+  assert.equal(res.text.includes('ISBN'), false);
+  assert.equal(res.text, 'Nội dung chính bắt đầu ngay tại đây.');
+
+  // Never empties a short book that has only frontmatter text and no chapters
+  const onlyIntro = [{ pageNumber: 1, text: 'LỜI MỞ ĐẦU\nĐây là toàn bộ nội dung của một tài liệu ngắn.' }];
+  assert.equal(selectPdfBodyPages(onlyIntro).bodyPages.length, 1);
 });

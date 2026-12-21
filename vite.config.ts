@@ -20,6 +20,67 @@ function stripChatAttachmentsPlugin(): Plugin {
   };
 }
 
+const PDFJS_ASSET_DIRS = ['wasm', 'iccs', 'cmaps', 'standard_fonts'] as const;
+
+const PDFJS_MIME_TYPES: Record<string, string> = {
+  '.wasm': 'application/wasm',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.bcmap': 'application/octet-stream',
+  '.icc': 'application/vnd.iccprofile',
+  '.pfb': 'application/octet-stream',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+};
+
+function copyDirectoryRecursive(sourceDir: string, targetDir: string): void {
+  if (!fs.existsSync(sourceDir)) return;
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    const srcPath = path.join(sourceDir, entry.name);
+    const dstPath = path.join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirectoryRecursive(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function pdfjsAssetsPlugin(): Plugin {
+  const pdfjsRoot = path.resolve(__dirname, 'node_modules', 'pdfjs-dist');
+  return {
+    name: 'khosach-pdfjs-assets',
+    configureServer(server) {
+      server.middlewares.use('/pdfjs', (req, res, next) => {
+        const rawPath = (req.url || '').split(/[?#]/, 1)[0];
+        const decoded = decodeURIComponent(rawPath).replace(/^\/+/, '');
+        const resolved = path.resolve(pdfjsRoot, decoded);
+        const topDir = decoded.split('/')[0];
+        if (
+          !PDFJS_ASSET_DIRS.includes(topDir as (typeof PDFJS_ASSET_DIRS)[number]) ||
+          !resolved.startsWith(pdfjsRoot + path.sep) ||
+          !fs.existsSync(resolved) ||
+          !fs.statSync(resolved).isFile()
+        ) {
+          next();
+          return;
+        }
+        const ext = path.extname(resolved).toLowerCase();
+        res.setHeader('Content-Type', PDFJS_MIME_TYPES[ext] || 'application/octet-stream');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        fs.createReadStream(resolved).pipe(res);
+      });
+    },
+    closeBundle() {
+      const distPdfjsRoot = path.resolve(__dirname, 'dist', 'pdfjs');
+      for (const dir of PDFJS_ASSET_DIRS) {
+        copyDirectoryRecursive(path.join(pdfjsRoot, dir), path.join(distPdfjsRoot, dir));
+      }
+    },
+  };
+}
+
 export default defineConfig(() => {
   const pkgRaw = fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgRaw) as { version?: string; buildAab?: boolean };
@@ -32,6 +93,7 @@ export default defineConfig(() => {
     plugins: [
       react(), 
       tailwindcss(),
+      pdfjsAssetsPlugin(),
       stripChatAttachmentsPlugin(),
     ],
     resolve: {

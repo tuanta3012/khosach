@@ -8,6 +8,13 @@ import { getAccessToken } from './googleAuthService';
 const fetch = smartDriveFetch;
 
 import { saveStoredGeminiApiKeys, saveStoredSharedGeminiApiKeys } from './geminiService';
+import {
+  loadZLibraryConfig,
+  normalizeSharedZLibraryConfig,
+  saveZLibraryConfig,
+  toSharedZLibraryConfig,
+  type SharedZLibraryConfig,
+} from './zlibraryService';
 import { CURRENT_APP_VERSION } from '../version';
 import {
   getPendingBookMutations,
@@ -89,6 +96,7 @@ export interface SheetConfigMetadata {
   ignoredDuplicatePairs?: string[];
   resolvedDuplicates?: DuplicateResolutionLog[];
   userApiKeys?: Record<string, string[]>;
+  zlibraryConfig?: SharedZLibraryConfig;
   customSettings?: Record<string, any>;
 }
 
@@ -108,6 +116,7 @@ export interface MasterSyncState {
   members: FamilyMember[];
   ignoredDuplicatePairs?: string[];
   userApiKeys?: Record<string, string[]>;
+  zlibraryConfig?: SharedZLibraryConfig;
   customSettings?: Record<string, any>;
 }
 
@@ -925,6 +934,14 @@ export async function saveMasterSyncStateToGoogleSheet(
 
     const cleanCustomSettings = { ...(state.customSettings || {}) };
     delete cleanCustomSettings.userApiKeys;
+    delete cleanCustomSettings.zlibraryConfig;
+
+    const resolvedZLibraryConfig =
+      state.zlibraryConfig !== undefined
+        ? toSharedZLibraryConfig(state.zlibraryConfig)
+        : existing?.metadata?.zlibraryConfig
+          ? toSharedZLibraryConfig(existing.metadata.zlibraryConfig)
+          : undefined;
 
     const customSettingsPayload = JSON.stringify({
       ignoredDuplicatePairs: state.ignoredDuplicatePairs || [],
@@ -943,6 +960,9 @@ export async function saveMasterSyncStateToGoogleSheet(
       ['Members JSON', JSON.stringify(members)],
       ['Custom Settings', customSettingsPayload],
       ['User API Keys JSON', JSON.stringify(userApiKeys)],
+      ...(resolvedZLibraryConfig
+        ? [['Z-Library Config JSON', JSON.stringify(resolvedZLibraryConfig)]]
+        : []),
     ];
 
     const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${fileId}/values:batchUpdate`;
@@ -1017,6 +1037,7 @@ export async function saveMasterSyncStateToGoogleSheet(
             appVersion: CURRENT_APP_VERSION,
             ignoredDuplicatePairs: state.ignoredDuplicatePairs || [],
             userApiKeys,
+            ...(resolvedZLibraryConfig ? { zlibraryConfig: resolvedZLibraryConfig } : {}),
             customSettings: cleanCustomSettings,
           },
           members: finalMembers || members,
@@ -1132,6 +1153,9 @@ export async function readMasterSyncStateFromGoogleSheet(
           ignoredDuplicatePairs = metadataParsed.ignoredDuplicatePairs;
         }
         delete parsedCustomSettings.userApiKeys;
+        let parsedZLibraryConfig: SharedZLibraryConfig | undefined =
+          normalizeSharedZLibraryConfig(parsedCustomSettings.zlibraryConfig) || undefined;
+        delete parsedCustomSettings.zlibraryConfig;
 
         // Đọc từ hàng 'User API Keys JSON'
         const rawUserApiKeys = kvMap.get('user api keys json') || kvMap.get('user api keys');
@@ -1144,9 +1168,25 @@ export async function readMasterSyncStateFromGoogleSheet(
           } catch {}
         }
 
+        // Đọc từ hàng 'Z-Library Config JSON'
+        const rawZLibraryConfig =
+          kvMap.get('z-library config json') ||
+          kvMap.get('zlibrary config json') ||
+          kvMap.get('zlibrary config');
+        if (typeof rawZLibraryConfig === 'string') {
+          try {
+            const parsed = JSON.parse(rawZLibraryConfig);
+            const normalized = normalizeSharedZLibraryConfig(parsed);
+            if (normalized) parsedZLibraryConfig = normalized;
+          } catch {}
+        }
+
         // Đọc từ metadataParsed nếu có
         if (metadataParsed.userApiKeys && typeof metadataParsed.userApiKeys === 'object') {
           userApiKeysMap = { ...userApiKeysMap, ...metadataParsed.userApiKeys };
+        }
+        if (!parsedZLibraryConfig && metadataParsed.zlibraryConfig) {
+          parsedZLibraryConfig = normalizeSharedZLibraryConfig(metadataParsed.zlibraryConfig) || undefined;
         }
 
         // Đồng bộ ngược lại vào từng member nếu member có apiKeys
@@ -1205,6 +1245,7 @@ export async function readMasterSyncStateFromGoogleSheet(
           appVersion: CURRENT_APP_VERSION,
           ignoredDuplicatePairs,
           userApiKeys: userApiKeysMap,
+          ...(parsedZLibraryConfig ? { zlibraryConfig: parsedZLibraryConfig } : {}),
           customSettings: parsedCustomSettings,
         };
 
@@ -2538,6 +2579,141 @@ export async function syncUserApiKeyWithSheetConfig(
     hasUpdatedRemote,
     hasUpdatedShareSetting,
   };
+}
+
+/**
+ * 7d-2. Lưu cấu hình Z-Library dùng chung vào Tab __CONFIG__ (hàng 'Z-Library Config JSON').
+ * Chỉ Admin hoặc Editor mới có quyền ghi lên Google Sheet. Không bao giờ lưu mật khẩu.
+ */
+export async function saveZLibraryConfigToSheetConfig(
+  accessToken: string,
+  spreadsheetId: string,
+  config: SharedZLibraryConfig,
+  userRole?: UserRole
+): Promise<boolean> {
+  if (!accessToken || !spreadsheetId || userRole === 'VIEWER') return false;
+
+  try {
+    const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, true);
+    if (!state) {
+      log.warn('[DriveSync] Không đọc được trạng thái Master Sync để lưu cấu hình Z-Library');
+      return false;
+    }
+
+    const nowIso = new Date().toISOString();
+    const sharedConfig = toSharedZLibraryConfig({
+      ...config,
+      updatedAt: config.updatedAt && config.updatedAt > 0 ? config.updatedAt : Date.now(),
+    });
+
+    return await saveMasterSyncStateToGoogleSheet(accessToken, spreadsheetId, {
+      ...state.metadata,
+      members: state.members,
+      zlibraryConfig: sharedConfig,
+      updatedAt: nowIso,
+    });
+  } catch (err) {
+    log.warn('[DriveSync] saveZLibraryConfigToSheetConfig thất bại:', err);
+    return false;
+  }
+}
+
+/**
+ * 7d-3. Đồng bộ 2 chiều cấu hình Z-Library qua Tab __CONFIG__ cho cả gia đình dùng chung.
+ * - So sánh updatedAt để thiết bị mới hoặc cũ hơn tự động kéo cấu hình mới nhất từ Sheet về.
+ * - Chỉ ADMIN/EDITOR mới đẩy thay đổi cục bộ lên Sheet; VIEWER chỉ nhận cấu hình.
+ */
+export async function syncZLibraryConfigWithSheetConfig(
+  accessToken: string,
+  spreadsheetId: string,
+  userRole?: UserRole,
+  localConfigOverride?: SharedZLibraryConfig
+): Promise<{
+  syncedConfig: SharedZLibraryConfig;
+  hasUpdatedLocal: boolean;
+  hasUpdatedRemote: boolean;
+}> {
+  const localCurrent = loadZLibraryConfig();
+  const localShared = toSharedZLibraryConfig(localConfigOverride || localCurrent);
+  if (!accessToken || !spreadsheetId) {
+    return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
+  }
+
+  try {
+    const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, true);
+    if (!state) {
+      return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
+    }
+
+    const remoteShared = state.metadata.zlibraryConfig
+      ? toSharedZLibraryConfig(state.metadata.zlibraryConfig)
+      : null;
+    const localUpdatedAt = localShared.updatedAt || 0;
+    const remoteUpdatedAt = remoteShared?.updatedAt || 0;
+    const localHasSession = Boolean(localShared.remixUserId && localShared.remixUserKey);
+    const remoteHasSession = Boolean(remoteShared?.remixUserId && remoteShared?.remixUserKey);
+    const canWrite = userRole !== 'VIEWER';
+
+    // Nếu trên Sheet chưa có cấu hình Z-Library
+    if (!remoteShared) {
+      if (canWrite && (localHasSession || localShared.enabled || localUpdatedAt > 0)) {
+        const payload: SharedZLibraryConfig = {
+          ...localShared,
+          updatedAt: localUpdatedAt > 0 ? localUpdatedAt : Date.now(),
+        };
+        const ok = await saveZLibraryConfigToSheetConfig(accessToken, spreadsheetId, payload, userRole);
+        if (ok && localUpdatedAt === 0) {
+          saveZLibraryConfig({ ...localCurrent, ...payload });
+        }
+        return { syncedConfig: payload, hasUpdatedLocal: false, hasUpdatedRemote: ok };
+      }
+      return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
+    }
+
+    // Remote mới hơn -> kéo về local (giữ quota cục bộ)
+    const shouldPullRemote =
+      remoteUpdatedAt > localUpdatedAt ||
+      (remoteUpdatedAt === localUpdatedAt && !localHasSession && remoteHasSession) ||
+      (remoteUpdatedAt === localUpdatedAt && !localShared.enabled && remoteShared.enabled);
+
+    if (shouldPullRemote) {
+      const mergedLocal = saveZLibraryConfig({
+        ...localCurrent,
+        enabled: remoteShared.enabled,
+        mirrorUrl: remoteShared.mirrorUrl,
+        remixUserId: remoteShared.remixUserId,
+        remixUserKey: remoteShared.remixUserKey,
+        email: remoteShared.email,
+        preferVietnamese: remoteShared.preferVietnamese !== false,
+        updatedAt: remoteUpdatedAt,
+      });
+      return {
+        syncedConfig: toSharedZLibraryConfig(mergedLocal),
+        hasUpdatedLocal: true,
+        hasUpdatedRemote: false,
+      };
+    }
+
+    // Local mới hơn (hoặc local có session mà remote chưa có) -> đẩy lên Sheet nếu có quyền ghi
+    const shouldPushLocal =
+      canWrite &&
+      (localUpdatedAt > remoteUpdatedAt ||
+        (localUpdatedAt === remoteUpdatedAt && localHasSession && !remoteHasSession));
+
+    if (shouldPushLocal) {
+      const payload: SharedZLibraryConfig = {
+        ...localShared,
+        updatedAt: localUpdatedAt > 0 ? localUpdatedAt : Date.now(),
+      };
+      const ok = await saveZLibraryConfigToSheetConfig(accessToken, spreadsheetId, payload, userRole);
+      return { syncedConfig: payload, hasUpdatedLocal: false, hasUpdatedRemote: ok };
+    }
+
+    return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
+  } catch (err) {
+    log.warn('[DriveSync] syncZLibraryConfigWithSheetConfig thất bại:', err);
+    return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
+  }
 }
 
 /**

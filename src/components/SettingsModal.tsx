@@ -61,6 +61,7 @@ import {
   syncIgnoredDuplicatePairsWithDrive,
   SpreadsheetInfo,
   saveUserApiKeyToSheetConfig,
+  saveZLibraryConfigToSheetConfig,
   fetchUserApiKeysFromSheetConfig,
   fetchAllSharedApiKeys,
 } from '../services/driveSyncService';
@@ -2085,7 +2086,36 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             />
 
             {!IS_BUILD_AAB && (
-              <ZLibrarySettingsSection isOpen={isOpen} />
+              <ZLibrarySettingsSection
+                isOpen={isOpen}
+                isDriveConnected={Boolean(spreadsheetInfo?.id)}
+                canSyncToDrive={Boolean(
+                  spreadsheetInfo?.id &&
+                  currentUser &&
+                  (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR'),
+                )}
+                onSyncConfig={async (nextConfig) => {
+                  if (
+                    !currentUser ||
+                    (currentUser.userRole !== 'ADMIN' && currentUser.userRole !== 'EDITOR') ||
+                    !spreadsheetInfo?.id
+                  ) {
+                    return false;
+                  }
+                  const token = await getAccessToken();
+                  if (!token || !spreadsheetInfo?.id) return false;
+                  const ok = await saveZLibraryConfigToSheetConfig(
+                    token,
+                    spreadsheetInfo.id,
+                    nextConfig,
+                    currentUser.userRole,
+                  );
+                  if (ok) {
+                    showToast('Đã đồng bộ cấu hình Z-Library lên Drive!', 'success');
+                  }
+                  return ok;
+                }}
+              />
             )}
 
             <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">

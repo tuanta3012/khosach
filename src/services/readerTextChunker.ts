@@ -663,6 +663,11 @@ export function chunkEpubChapters(
   });
 }
 
+export const ONLINE_FIRST_CHUNK_MIN_WORDS = 300;
+export const ONLINE_FIRST_CHUNK_TARGET_WORDS = 325;
+export const ONLINE_FIRST_CHUNK_MAX_WORDS = 350;
+const ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS = 240;
+
 export function chunkReaderTextForOnline(
   text: string,
   startOffset = 0,
@@ -671,9 +676,10 @@ export function chunkReaderTextForOnline(
   while (start < text.length && /\s/.test(text[start])) start += 1;
   if (start >= text.length) return [];
 
-  const minWordEnd = findWordBoundary(text, start, 300).end;
-  const targetWordEnd = findWordBoundary(text, start, 450).end;
-  const maxWordEnd = findWordBoundary(text, start, 500).end;
+  const minWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_MIN_WORDS).end;
+  const fallbackMinWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS).end;
+  const targetWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_TARGET_WORDS).end;
+  const maxWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_MAX_WORDS).end;
   let end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
     requireParagraphEnd: true,
     requireBalancedQuotes: true,
@@ -686,6 +692,18 @@ export function chunkReaderTextForOnline(
   }
   if (end < 0) {
     end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
+      requireParagraphEnd: false,
+      requireBalancedQuotes: false,
+    });
+  }
+  if (end < 0) {
+    end = findSentenceBreakCandidate(text, start, fallbackMinWordEnd, targetWordEnd, maxWordEnd, {
+      requireParagraphEnd: false,
+      requireBalancedQuotes: true,
+    });
+  }
+  if (end < 0) {
+    end = findSentenceBreakCandidate(text, start, fallbackMinWordEnd, targetWordEnd, maxWordEnd, {
       requireParagraphEnd: false,
       requireBalancedQuotes: false,
     });
@@ -709,6 +727,10 @@ export const TextChunker = {
   READER_CHUNK_MIN_WORDS,
   READER_CHUNK_TARGET_WORDS,
   READER_CHUNK_MAX_WORDS,
+  ONLINE_FIRST_CHUNK_MIN_WORDS,
+  ONLINE_FIRST_CHUNK_TARGET_WORDS,
+  ONLINE_FIRST_CHUNK_MAX_WORDS,
   chunkReaderText,
+  chunkReaderTextForOnline,
   chunkEpubChapters,
 };

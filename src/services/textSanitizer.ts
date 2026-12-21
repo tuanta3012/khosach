@@ -46,7 +46,7 @@ export const CHAPTER_HEADING_REGEX =
 const RADIO_CHAPTER_HEADING_REGEX =
   /^hồi\s+thứ\s+(?:\d+|[ivxlcdm]+|nhất|nhì|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười)(?:[ \t]*[:.\-–—][ \t]*.*)?$/i;
 const RADIO_FRONT_MATTER_HEADING_REGEX =
-  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách)?|bạt|cảm\s*ơn|kết|người\s*dịch|dịch\s*giả|biên\s*tập|nhà\s*xuất\s*bản|dẫn|đề\s*tặng)|thay\s*lời\s*tựa|giới\s*thiệu\s*sách|dẫn\s*nhập|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|tặng(?:\s+[^.!?…]{1,70})?|đề\s*từ|tóm\s*tắt|mở\s*đầu|nhập\s*đề|kết\s*luận|kết\s*thúc|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|foreword|introduction|afterword)(?:[ \t]*[:：][ \t]*[^.!?…]{0,70})?[ \t]*[.!?…]?[ \t]*$/i;
+  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|bạt|cảm\s*ơn|tri\s*ân|kết|tác\s*giả|người\s*dịch|dịch\s*giả|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|dẫn|đề\s*tặng)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|dẫn\s*nhập|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|tặng(?:\s+[^.!?…]{1,70})?|đề\s*tặng|đề\s*từ|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|mở\s*đầu|nhập\s*đề|kết\s*luận|kết\s*thúc|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface|foreword|introduction|acknowledg(?:e)?ments?|dedication|about\s+(?:the\s+author|this\s+book)|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|afterword|copyright)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*[.!?…]?[ \t]*$/i;
 const RADIO_METADATA_LINE_REGEX =
   /^[ \t]*(?:(?:tác\s*giả|dịch\s*giả|nguồn|chuyển\s*ngữ)\s*[:：][ \t]*.{0,70}|nxb(?:\s*[:：]?\s*.{0,70})?)$/i;
 
@@ -170,6 +170,183 @@ export function isPdfTocPage(text: string): boolean {
   if (lines.length >= 4 && tocLineCount / lines.length >= 0.35) return true;
 
   return false;
+}
+
+const PDF_COPYRIGHT_SIGNAL_REGEX =
+  /(?:©|bản\s*quyền|all\s*rights\s*reserved|isbn\s*[:\-\d]|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|nhà\s*xuất\s*bản|in\s*tại|nộp\s*lưu\s*chiểu|số\s*đăng\s*ký\s*kế\s*hoạch\s*xuất\s*bản|mọi\s*hình\s*thức\s*sao\s*chép|nghiêm\s*cấm\s*in\s*lậu|trình\s*bày\s*bìa|chế\s*bản|biên\s*tập\s*viên)/gi;
+
+const PDF_FRONT_MATTER_SECTION_HEADING_REGEX =
+  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|cảm\s*ơn|tri\s*ân|đề\s*tặng|tác\s*giả|người\s*dịch|dịch\s*giả|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|dẫn)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|đề\s*tặng|đề\s*từ|dẫn\s*nhập|nhập\s*đề|mở\s*đầu|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|preface|foreword|introduction|acknowledg(?:e)?ments?|dedication|about\s+(?:the\s+author|this\s+book)|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|copyright(?:\s+page)?)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*$/i;
+
+const PDF_MAIN_CHAPTER_START_REGEX =
+  /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book)\s+(?:1|0?1|i|một|nhất|thứ\s+nhất|đầu)\b|(?:hồi\s+thứ\s+(?:1|i|nhất|một))\b)/i;
+
+const PDF_ANY_CHAPTER_START_REGEX =
+  /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|nhất|nhì|thứ\s+\S+)\b)/i;
+
+export function isPdfMetadataOrCopyrightPage(text: string): boolean {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return false;
+  const words = cleaned.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+  if (words > 220) return false;
+
+  const matches = cleaned.match(PDF_COPYRIGHT_SIGNAL_REGEX);
+  const uniqueSignals = new Set((matches || []).map((m) => m.toLowerCase().replace(/\s+/g, ' ')));
+  if (uniqueSignals.size >= 2) return true;
+  if (uniqueSignals.size >= 1 && words <= 45) return true;
+  return false;
+}
+
+export function isPdfFrontMatterStartLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 100 || isDialogueLine(trimmed)) return false;
+  if (PDF_ANY_CHAPTER_START_REGEX.test(trimmed)) return false;
+  return PDF_FRONT_MATTER_SECTION_HEADING_REGEX.test(trimmed);
+}
+
+export function isPdfMainChapterStartLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 120 || isDialogueLine(trimmed)) return false;
+  if (/[,;]$/.test(trimmed)) return false;
+  return PDF_MAIN_CHAPTER_START_REGEX.test(trimmed) || PDF_ANY_CHAPTER_START_REGEX.test(trimmed);
+}
+
+function getLeadingNonEmptyLines(text: string, count = 4): string[] {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !STANDALONE_PAGE_NUMBER_REGEX.test(line))
+    .slice(0, count);
+}
+
+function countSpeakableWordsInText(text: string): number {
+  return String(text || '')
+    .split(/\s+/)
+    .filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
+}
+
+/**
+ * Lọc bỏ các trang đầu sách (bìa, thông tin xuất bản/bản quyền, mục lục,
+ * lời giới thiệu, lời mở đầu, lời nói đầu, lời tựa, lời cảm ơn, đề tặng, về tác giả...)
+ * trước khi đưa vào bước làm sạch & TTS, đồng bộ với hành vi lọc frontmatter của EPUB.
+ */
+export function selectPdfBodyPages(
+  pages: PdfPageInput[],
+): { bodyPages: PdfPageInput[]; skippedPageNumbers: number[] } {
+  const skippedPageNumbers: number[] = [];
+  if (pages.length === 0) {
+    return { bodyPages: [], skippedPageNumbers };
+  }
+
+  // Bước 1: luôn loại bỏ trang rỗng, mục lục và trang bản quyền/xuất bản
+  const nonMetaPages: PdfPageInput[] = [];
+  for (const page of pages) {
+    const trimmed = String(page.text || '').trim();
+    if (!trimmed || !hasSpeakableCharacters(trimmed) || isPdfTocPage(trimmed) || isPdfMetadataOrCopyrightPage(trimmed)) {
+      skippedPageNumbers.push(page.pageNumber);
+      continue;
+    }
+    nonMetaPages.push(page);
+  }
+
+  if (nonMetaPages.length <= 1) {
+    return {
+      bodyPages: nonMetaPages.length > 0 ? nonMetaPages : pages.filter((p) => hasSpeakableCharacters(p.text || '')),
+      skippedPageNumbers,
+    };
+  }
+
+  const scanLimit = Math.min(
+    nonMetaPages.length,
+    Math.min(30, Math.max(10, Math.ceil(nonMetaPages.length * 0.35))),
+  );
+
+  // Tìm trang bắt đầu Chương 1 / Phần 1 / Hồi 1 đầu tiên trong vùng đầu sách
+  let firstChapterIdx = -1;
+  for (let i = 0; i < scanLimit; i += 1) {
+    const headLines = getLeadingNonEmptyLines(nonMetaPages[i].text, 4);
+    if (headLines.some((line) => PDF_MAIN_CHAPTER_START_REGEX.test(line))) {
+      firstChapterIdx = i;
+      break;
+    }
+  }
+  if (firstChapterIdx < 0) {
+    for (let i = 0; i < scanLimit; i += 1) {
+      const headLines = getLeadingNonEmptyLines(nonMetaPages[i].text, 4);
+      if (headLines.some((line) => isPdfMainChapterStartLine(line))) {
+        firstChapterIdx = i;
+        break;
+      }
+    }
+  }
+
+  const leadingSkipIndices = new Set<number>();
+
+  if (firstChapterIdx > 0) {
+    // Có mốc Chương/Phần rõ ràng: kiểm tra xem các trang trước đó có phải bìa/giới thiệu/lời mở đầu không
+    let inFrontMatterSection = false;
+    for (let i = 0; i < firstChapterIdx; i += 1) {
+      const text = nonMetaPages[i].text;
+      const headLines = getLeadingNonEmptyLines(text, 4);
+      const wordCount = countSpeakableWordsInText(text);
+      const startsFrontMatter = headLines.some((line) => isPdfFrontMatterStartLine(line));
+      const isShortTitleOrCover = wordCount <= 30 && !/[.!?…]\s*$/.test(text.trim());
+
+      if (startsFrontMatter) {
+        inFrontMatterSection = true;
+        leadingSkipIndices.add(i);
+      } else if (inFrontMatterSection || isShortTitleOrCover) {
+        leadingSkipIndices.add(i);
+      } else if (i === 0 && wordCount <= 60) {
+        leadingSkipIndices.add(i);
+      }
+    }
+  } else {
+    // Không có mốc Chương 1 rõ ràng trong đầu sách: chỉ bỏ các trang đầu mở bằng tiêu đề frontmatter tường minh
+    let inFrontMatterSection = false;
+    for (let i = 0; i < Math.min(scanLimit, 8); i += 1) {
+      const headLines = getLeadingNonEmptyLines(nonMetaPages[i].text, 3);
+      const startsFrontMatter = headLines.some((line) => isPdfFrontMatterStartLine(line));
+      const wordCount = countSpeakableWordsInText(nonMetaPages[i].text);
+      const isShortTitleOrCover = i === 0 && wordCount <= 30 && !/[.!?…]\s*$/.test(nonMetaPages[i].text.trim());
+
+      if (startsFrontMatter) {
+        inFrontMatterSection = true;
+        leadingSkipIndices.add(i);
+      } else if (isShortTitleOrCover) {
+        leadingSkipIndices.add(i);
+      } else if (inFrontMatterSection && i < Math.min(scanLimit, 6)) {
+        // Nếu trang kế tiếp là trang mới dài (nội dung chính), dừng lại nếu không còn dấu hiệu frontmatter
+        const endsWithShortSignature =
+          nonMetaPages[i].text.trim().length < 900 ||
+          headLines.some((line) => RADIO_METADATA_LINE_REGEX.test(line));
+        if (endsWithShortSignature && nonMetaPages.length > i + 1) {
+          leadingSkipIndices.add(i);
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Bảo vệ: tuyệt đối không bỏ sạch toàn bộ nội dung sách
+  if (leadingSkipIndices.size >= nonMetaPages.length) {
+    return { bodyPages: nonMetaPages, skippedPageNumbers };
+  }
+
+  const bodyPages: PdfPageInput[] = [];
+  for (let i = 0; i < nonMetaPages.length; i += 1) {
+    if (leadingSkipIndices.has(i)) {
+      skippedPageNumbers.push(nonMetaPages[i].pageNumber);
+    } else {
+      bodyPages.push(nonMetaPages[i]);
+    }
+  }
+
+  return { bodyPages, skippedPageNumbers };
 }
 
 function isDialogueLine(line: string): boolean {
@@ -680,7 +857,10 @@ export function cleanPdfPagesWithMap(
 
   for (let p = emitStart; p <= emitEnd; p += 1) {
     const page = parsedPages[p];
-    if (isPdfTocPage(page.rawLines.join('\n'))) {
+    if (
+      isPdfTocPage(page.rawLines.join('\n')) ||
+      (options.stripChapterHeaders && isPdfMetadataOrCopyrightPage(page.rawLines.join('\n')))
+    ) {
       removedHeadersFooters += page.rawLines.length;
       continue;
     }
@@ -1322,6 +1502,10 @@ export const TextSanitizer = {
   isEpubBlockTag,
   isTocLine,
   isPdfTocPage,
+  isPdfMetadataOrCopyrightPage,
+  isPdfFrontMatterStartLine,
+  isPdfMainChapterStartLine,
+  selectPdfBodyPages,
   isChapterHeadingLine,
   TOC_HEADING_REGEX,
   TOC_LINE_REGEX,

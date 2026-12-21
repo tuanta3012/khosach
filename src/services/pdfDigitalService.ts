@@ -1,4 +1,5 @@
 import { log } from '../utils/logger';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
@@ -767,7 +768,7 @@ export async function ensureAssetsExtracted(
   const bytesCopy = new Uint8Array(pdfBuffer.slice(0));
   const loadingTask = pdfjsLib.getDocument({
     data: bytesCopy,
-    isImageDecoderSupported: false,
+    ...getPdfjsDocumentAssetOptions(),
   } as any);
   try {
     const pdfDoc = await loadingTask.promise;

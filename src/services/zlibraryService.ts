@@ -1,19 +1,25 @@
 import { Capacitor, CapacitorHttp, type PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker, type DownloadEbookToFolderResult } from '@khosach/ebook-folder-picker';
 import type { BookRecord, EbookRecord } from '../types';
-import { normalizeForComparison } from '../utils/fuzzyMatcher';
+import { isTrueDuplicate, normalizeForComparison } from '../utils/fuzzyMatcher';
+import { LANGUAGE_DISPLAY_NAMES, normalizeMetadataLanguageCode } from '../utils/languageDetection';
 import { log } from '../utils/logger';
 
 export const ZLIBRARY_CONFIG_STORAGE_KEY = 'khosach_zlibrary_config_v1';
 export const ZLIBRARY_CONFIG_CHANGED_EVENT = 'khosach:zlib-config-changed';
 export const DEFAULT_ZLIBRARY_MIRROR_URL = 'https://z-lib.sk';
 
-export interface ZLibraryConfig {
+export interface SharedZLibraryConfig {
   enabled: boolean;
   mirrorUrl: string;
   remixUserId: string;
   remixUserKey: string;
   email: string;
+  preferVietnamese?: boolean;
+  updatedAt?: number;
+}
+
+export interface ZLibraryConfig extends SharedZLibraryConfig {
   quotaUsed?: number | null;
   quotaLimit?: number | null;
   quotaRemaining?: number | null;
@@ -241,10 +247,51 @@ export function createDefaultZLibraryConfig(): ZLibraryConfig {
     remixUserId: '',
     remixUserKey: '',
     email: '',
+    preferVietnamese: true,
+    updatedAt: 0,
     quotaUsed: null,
     quotaLimit: null,
     quotaRemaining: null,
     quotaCheckedAt: undefined,
+  };
+}
+
+export function normalizeSharedZLibraryConfig(raw: unknown): SharedZLibraryConfig | null {
+  if (!isRecord(raw)) return null;
+  const hasAnyField =
+    'enabled' in raw ||
+    'mirrorUrl' in raw ||
+    'remixUserId' in raw ||
+    'remixUserKey' in raw ||
+    'email' in raw ||
+    'preferVietnamese' in raw;
+  if (!hasAnyField) return null;
+  return {
+    enabled: raw.enabled === true,
+    mirrorUrl: typeof raw.mirrorUrl === 'string' && raw.mirrorUrl.trim()
+      ? raw.mirrorUrl.trim()
+      : DEFAULT_ZLIBRARY_MIRROR_URL,
+    remixUserId: typeof raw.remixUserId === 'string' ? raw.remixUserId.trim() : '',
+    remixUserKey: typeof raw.remixUserKey === 'string' ? raw.remixUserKey.trim() : '',
+    email: typeof raw.email === 'string' ? raw.email.trim() : '',
+    preferVietnamese: raw.preferVietnamese !== false,
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? raw.updatedAt
+      : 0,
+  };
+}
+
+export function toSharedZLibraryConfig(config: SharedZLibraryConfig): SharedZLibraryConfig {
+  return {
+    enabled: config.enabled === true,
+    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+    remixUserId: (config.remixUserId || '').trim(),
+    remixUserKey: (config.remixUserKey || '').trim(),
+    email: (config.email || '').trim(),
+    preferVietnamese: config.preferVietnamese !== false,
+    updatedAt: typeof config.updatedAt === 'number' && Number.isFinite(config.updatedAt) && config.updatedAt > 0
+      ? config.updatedAt
+      : 0,
   };
 }
 
@@ -270,6 +317,10 @@ export function loadZLibraryConfig(): ZLibraryConfig {
       remixUserId: typeof parsed.remixUserId === 'string' ? parsed.remixUserId.trim() : '',
       remixUserKey: typeof parsed.remixUserKey === 'string' ? parsed.remixUserKey.trim() : '',
       email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+      preferVietnamese: parsed.preferVietnamese !== false,
+      updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) && parsed.updatedAt > 0
+        ? parsed.updatedAt
+        : 0,
       quotaUsed: typeof parsed.quotaUsed === 'number' && Number.isFinite(parsed.quotaUsed) ? parsed.quotaUsed : null,
       quotaLimit: typeof parsed.quotaLimit === 'number' && Number.isFinite(parsed.quotaLimit) ? parsed.quotaLimit : null,
       quotaRemaining: typeof parsed.quotaRemaining === 'number' && Number.isFinite(parsed.quotaRemaining) ? parsed.quotaRemaining : null,
@@ -288,6 +339,10 @@ export function saveZLibraryConfig(config: ZLibraryConfig): ZLibraryConfig {
     remixUserId: (config.remixUserId || '').trim(),
     remixUserKey: (config.remixUserKey || '').trim(),
     email: (config.email || '').trim(),
+    preferVietnamese: config.preferVietnamese !== false,
+    updatedAt: typeof config.updatedAt === 'number' && Number.isFinite(config.updatedAt) && config.updatedAt > 0
+      ? config.updatedAt
+      : 0,
     quotaUsed: typeof config.quotaUsed === 'number' && Number.isFinite(config.quotaUsed) ? config.quotaUsed : null,
     quotaLimit: typeof config.quotaLimit === 'number' && Number.isFinite(config.quotaLimit) ? config.quotaLimit : null,
     quotaRemaining: typeof config.quotaRemaining === 'number' && Number.isFinite(config.quotaRemaining) ? config.quotaRemaining : null,
@@ -515,11 +570,174 @@ export function normalizeZLibrarySearchResponse(
   };
 }
 
+const VIETNAMESE_DIACRITIC_REGEX =
+  /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i;
+const UNIQUE_VIETNAMESE_DIACRITIC_REGEX =
+  /[ăâđêôơưảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỷỹỵ]/i;
+
+export function hasVietnameseDiacritics(value?: string): boolean {
+  if (!value) return false;
+  return VIETNAMESE_DIACRITIC_REGEX.test(value.normalize('NFC'));
+}
+
+export function isVietnameseBookItem(
+  item: Pick<ZLibraryBookItem, 'language' | 'title' | 'author'>,
+): boolean {
+  const normalizedLang = normalizeMetadataLanguageCode(item.language);
+  if (normalizedLang === 'vi') return true;
+  if (UNIQUE_VIETNAMESE_DIACRITIC_REGEX.test((item.title || '').normalize('NFC'))) {
+    return true;
+  }
+  if (normalizedLang) return false;
+  return hasVietnameseDiacritics(item.title);
+}
+
+export function formatZLibraryLanguageLabel(language?: string): string | undefined {
+  const trimmed = language?.trim();
+  if (!trimmed) return undefined;
+  const code = normalizeMetadataLanguageCode(trimmed);
+  if (code) {
+    return LANGUAGE_DISPLAY_NAMES[code];
+  }
+  return trimmed;
+}
+
+function normalizeAccentedExact(raw: string): string {
+  return raw
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function rankZLibraryResults(
+  items: readonly ZLibraryBookItem[],
+  query: string,
+  options: {
+    prioritizeVietnamese?: boolean;
+    vietnameseSourceIds?: ReadonlySet<string>;
+  } = {},
+): ZLibraryBookItem[] {
+  const prioritizeVietnamese = options.prioritizeVietnamese !== false;
+  const viIds = options.vietnameseSourceIds;
+  const nfcQuery = query.normalize('NFC').trim();
+  const queryHasDiacritics = hasVietnameseDiacritics(nfcQuery);
+  const queryExact = normalizeAccentedExact(nfcQuery);
+  const queryExactTokens = queryExact ? queryExact.split(/\s+/).filter(Boolean) : [];
+  const queryPlain = normalizeForComparison(nfcQuery);
+  const queryPlainTokens = queryPlain ? queryPlain.split(/\s+/).filter(Boolean) : [];
+
+  const scored = items.map((item, originalIndex) => {
+    const extKey = item.externalSourceId.trim().toLowerCase();
+    const fromViPass = Boolean(viIds?.has(extKey));
+    const langCode = normalizeMetadataLanguageCode(item.language);
+    const isViConfirmed = langCode === 'vi' || fromViPass;
+    const isVi = fromViPass || isVietnameseBookItem(item);
+
+    const titleExact = normalizeAccentedExact(item.title || '');
+    const authorExact = normalizeAccentedExact(item.author || '');
+    const combinedExact = `${titleExact} ${authorExact}`.trim();
+
+    const titlePlain = normalizeForComparison(item.title || '');
+    const authorPlain = normalizeForComparison(item.author || '');
+    const combinedPlain = `${titlePlain} ${authorPlain}`.trim();
+
+    let accentedMatchTier = 0;
+    if (queryHasDiacritics && queryExact) {
+      if (titleExact === queryExact) {
+        accentedMatchTier = 4;
+      } else if (titleExact.includes(queryExact)) {
+        accentedMatchTier = 3;
+      } else if (
+        queryExactTokens.length > 0 &&
+        queryExactTokens.every((token) => combinedExact.includes(token))
+      ) {
+        accentedMatchTier = 2;
+      } else if (authorExact.includes(queryExact)) {
+        accentedMatchTier = 1;
+      }
+    }
+
+    let plainMatchTier = 0;
+    if (queryPlain) {
+      if (titlePlain === queryPlain) {
+        plainMatchTier = 4;
+      } else if (titlePlain.includes(queryPlain)) {
+        plainMatchTier = 3;
+      } else if (
+        queryPlainTokens.length > 0 &&
+        queryPlainTokens.every((token) => combinedPlain.includes(token))
+      ) {
+        plainMatchTier = 2;
+      } else if (authorPlain.includes(queryPlain)) {
+        plainMatchTier = 1;
+      }
+    }
+
+    const titleHasDiacritics = hasVietnameseDiacritics(item.title);
+
+    return {
+      item,
+      originalIndex,
+      isVi,
+      isViConfirmed,
+      accentedMatchTier,
+      plainMatchTier,
+      titleHasDiacritics,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (prioritizeVietnamese && a.isVi !== b.isVi) {
+      return a.isVi ? -1 : 1;
+    }
+    if (queryHasDiacritics && a.accentedMatchTier !== b.accentedMatchTier) {
+      return b.accentedMatchTier - a.accentedMatchTier;
+    }
+    if (a.plainMatchTier !== b.plainMatchTier) {
+      return b.plainMatchTier - a.plainMatchTier;
+    }
+    if (prioritizeVietnamese && a.titleHasDiacritics !== b.titleHasDiacritics) {
+      return a.titleHasDiacritics ? -1 : 1;
+    }
+    if (prioritizeVietnamese && a.isViConfirmed !== b.isViConfirmed) {
+      return a.isViConfirmed ? -1 : 1;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return scored.map((entry) => entry.item);
+}
+
+export function buildZLibrarySearchFormBody(
+  query: string,
+  options: { page: number; limit: number; language?: string },
+): string {
+  const entries: Array<[string, string]> = [
+    ['message', query.normalize('NFC').trim()],
+    ['order', 'bestmatch'],
+    ['page', String(Math.max(1, options.page))],
+    ['limit', String(Math.min(30, Math.max(5, options.limit)))],
+    ['extensions[]', 'epub'],
+    ['extensions[]', 'pdf'],
+  ];
+  if (options.language?.trim()) {
+    entries.push(['languages[]', options.language.trim().toLowerCase()]);
+  }
+  return encodeFormBody(entries);
+}
+
 function buildTitleAuthorKey(title: string, author: string): string {
   const normTitle = normalizeForComparison(title || '');
   const normAuthor = normalizeForComparison(author || '');
   if (!normTitle) return '';
   return `${normTitle}||${normAuthor}`;
+}
+
+function isUnknownAuthor(author?: string): boolean {
+  const norm = normalizeForComparison(author || '');
+  return !norm || norm === 'chua ro' || norm === 'khuyet danh' || norm === 'unknown' || norm === 'dang cap nhat';
 }
 
 export function dedupeZLibraryResults(
@@ -529,7 +747,7 @@ export function dedupeZLibraryResults(
 ): ZLibraryBookItem[] {
   const ebookByExternalId = new Map<string, EbookRecord>();
   const ebookByTitleAuthor = new Map<string, EbookRecord>();
-  const ebookByTitleOnly = new Map<string, EbookRecord>();
+  const ebookByTitleOnly = new Map<string, EbookRecord[]>();
 
   for (const ebook of localEbooks) {
     if (ebook.externalSourceId) {
@@ -540,8 +758,10 @@ export function dedupeZLibraryResults(
       ebookByTitleAuthor.set(taKey, ebook);
     }
     const normTitle = normalizeForComparison(ebook.title || '');
-    if (normTitle && !ebookByTitleOnly.has(normTitle)) {
-      ebookByTitleOnly.set(normTitle, ebook);
+    if (normTitle) {
+      const bucket = ebookByTitleOnly.get(normTitle) || [];
+      bucket.push(ebook);
+      ebookByTitleOnly.set(normTitle, bucket);
     }
   }
 
@@ -563,38 +783,77 @@ export function dedupeZLibraryResults(
 
     const matchedById = ebookByExternalId.get(extKey);
     const taKey = buildTitleAuthorKey(item.title, item.author);
-    const matchedEbook = matchedById || (taKey ? ebookByTitleAuthor.get(taKey) : undefined);
+    const matchedEbookExact = matchedById || (taKey ? ebookByTitleAuthor.get(taKey) : undefined);
 
-    if (matchedEbook) {
+    if (matchedEbookExact) {
       results.push({
         ...item,
         alreadyInLibrary: true,
-        matchedLocalBookId: matchedEbook.id,
+        matchedLocalBookId: matchedEbookExact.id,
         matchedLocalKind: 'ebook',
       });
       continue;
     }
 
-    const matchedPaper = taKey ? paperByTitleAuthor.get(taKey) : undefined;
+    // Fuzzy duplicate check against local ebooks (handles edition notes & inverted author names)
+    let matchedEbookFuzzy: EbookRecord | undefined;
+    for (const ebook of localEbooks) {
+      const dup = isTrueDuplicate(
+        { title: item.title, author: item.author },
+        { title: ebook.title, author: ebook.author },
+      );
+      if (dup.isDuplicate && dup.score >= 90) {
+        matchedEbookFuzzy = ebook;
+        break;
+      }
+    }
+
+    if (matchedEbookFuzzy) {
+      results.push({
+        ...item,
+        alreadyInLibrary: true,
+        matchedLocalBookId: matchedEbookFuzzy.id,
+        matchedLocalKind: 'ebook',
+      });
+      continue;
+    }
+
+    // Weak title-only fallback when either side has unknown author and exact title matches
+    const normTitle = normalizeForComparison(item.title || '');
+    const titleCandidates = normTitle.length >= 6 ? ebookByTitleOnly.get(normTitle) : undefined;
+    const weakMatch = titleCandidates?.find(
+      (candidate) => isUnknownAuthor(candidate.author) || isUnknownAuthor(item.author),
+    );
+    if (weakMatch) {
+      results.push({
+        ...item,
+        alreadyInLibrary: true,
+        matchedLocalBookId: weakMatch.id,
+        matchedLocalKind: 'ebook',
+      });
+      continue;
+    }
+
+    // Match against local paper books so users can keep seeing them and download an ebook edition
+    let matchedPaper = taKey ? paperByTitleAuthor.get(taKey) : undefined;
+    if (!matchedPaper) {
+      for (const book of localBooks) {
+        const dup = isTrueDuplicate(
+          { title: item.title, author: item.author },
+          { title: book.title, author: book.author },
+        );
+        if (dup.isDuplicate && dup.score >= 90) {
+          matchedPaper = book;
+          break;
+        }
+      }
+    }
     if (matchedPaper) {
       results.push({
         ...item,
         alreadyInLibrary: false,
         matchedLocalBookId: matchedPaper.id,
         matchedLocalKind: 'paper',
-      });
-      continue;
-    }
-
-    // Weak title-only fallback only when local ebook has unknown author and exact title matches
-    const normTitle = normalizeForComparison(item.title || '');
-    const weakMatch = normTitle.length >= 6 ? ebookByTitleOnly.get(normTitle) : undefined;
-    if (weakMatch && (!weakMatch.author || normalizeForComparison(weakMatch.author) === 'chua ro')) {
-      results.push({
-        ...item,
-        alreadyInLibrary: true,
-        matchedLocalBookId: weakMatch.id,
-        matchedLocalKind: 'ebook',
       });
       continue;
     }
@@ -606,6 +865,12 @@ export function dedupeZLibraryResults(
   }
 
   return results;
+}
+
+export function filterZLibraryResultsNotInEbookLibrary(
+  items: readonly ZLibraryBookItem[],
+): ZLibraryBookItem[] {
+  return items.filter((item) => !item.alreadyInLibrary);
 }
 
 export function formatZLibraryError(error: unknown): string {
@@ -627,14 +892,36 @@ export function formatZLibraryError(error: unknown): string {
   if (lower.includes('429') || lower.includes('quota') || lower.includes('daily limit') || lower.includes('hết lượt tải')) {
     return 'Đã hết lượt tải trong ngày trên tài khoản Z-Library.';
   }
+  if (
+    /\b(?:301|302|303|307|308)\b/.test(lower) ||
+    lower.includes('chuyển hướng') ||
+    lower.includes('redirect')
+  ) {
+    return 'Địa chỉ Z-Library đang chuyển hướng hoặc tạm đổi máy chủ. Hãy thử lại hoặc đổi Mirror URL khác trong Cài đặt.';
+  }
+  if (
+    /\b(?:500|502|503|504)\b/.test(lower) ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout')
+  ) {
+    return 'Máy chủ Z-Library đang bận hoặc tạm thời gián đoạn. Vui lòng thử lại sau ít phút hoặc đổi Mirror URL khác.';
+  }
+  if (/\b404\b/.test(lower) || lower.includes('not found')) {
+    return 'Không tìm thấy sách hoặc liên kết tải này trên Z-Library.';
+  }
   if (lower.includes('captcha') || lower.includes('cloudflare')) {
     return 'Mirror yêu cầu CAPTCHA/Cloudflare. Hãy đổi Mirror URL hoặc thử lại sau.';
   }
   if (lower.includes('unable to resolve host') || lower.includes('enotfound') || lower.includes('unknownhost')) {
     return 'Không phân giải được Mirror URL. Kiểm tra lại tên miền hoặc kết nối mạng.';
   }
-  if (rawMessage.trim()) {
-    return rawMessage.trim();
+  const cleaned = rawMessage
+    .replace(/\s*\(HTTP\s*\d{3}\)\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned) {
+    return cleaned;
   }
   return 'Không thể kết nối Z-Library. Vui lòng kiểm tra Mirror URL và mạng.';
 }
@@ -660,13 +947,23 @@ async function eapiRequest(options: {
 
 function checkHttpStatus(status: number, contextLabel: string): void {
   if (status >= 200 && status < 300) return;
+  log.warn(`[ZLibrary] ${contextLabel} trả về mã HTTP ${status}`);
   if (status === 401 || status === 403) {
-    throw new Error(`Phiên đăng nhập Z-Library hết hạn hoặc không hợp lệ (HTTP ${status}).`);
+    throw new Error('Phiên đăng nhập Z-Library hết hạn hoặc bị chặn. Vui lòng đăng nhập lại trong Cài đặt.');
   }
   if (status === 429) {
-    throw new Error('Đã vượt quá giới hạn truy cập Z-Library (HTTP 429).');
+    throw new Error('Đã hết lượt truy cập hoặc tải sách trong ngày. Vui lòng thử lại sau.');
   }
-  throw new Error(`${contextLabel} thất bại (HTTP ${status}).`);
+  if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+    throw new Error('Địa chỉ Z-Library đang chuyển hướng hoặc tạm đổi máy chủ. Hãy thử lại hoặc đổi Mirror URL khác trong Cài đặt.');
+  }
+  if (status === 404) {
+    throw new Error('Không tìm thấy sách hoặc dữ liệu này trên Z-Library.');
+  }
+  if (status >= 500 && status <= 599) {
+    throw new Error('Máy chủ Z-Library đang bận hoặc tạm thời gián đoạn. Vui lòng thử lại sau ít phút hoặc đổi Mirror URL khác.');
+  }
+  throw new Error(`${contextLabel} không thành công. Vui lòng thử lại sau.`);
 }
 
 export async function fetchZLibraryDomains(mirrorUrl: string): Promise<string[]> {
@@ -789,29 +1086,15 @@ export async function testZLibraryConnection(config: ZLibraryConfig): Promise<ZL
   };
 }
 
-export async function searchZLibraryBooks(
+async function executeZLibrarySearchPass(
   config: ZLibraryConfig,
+  origin: string,
   query: string,
-  page = 1,
-  limit = 20,
+  page: number,
+  limit: number,
+  language?: string,
 ): Promise<ZLibrarySearchResult> {
-  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
-  const cleanQuery = query.trim();
-  if (cleanQuery.length < 2) {
-    return { items: [], totalCount: 0, page, mirrorUrl: origin };
-  }
-  if (!hasZLibrarySession(config)) {
-    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
-  }
-
-  const formBody = encodeFormBody([
-    ['message', cleanQuery],
-    ['page', String(Math.max(1, page))],
-    ['limit', String(Math.min(30, Math.max(5, limit)))],
-    ['extensions[]', 'epub'],
-    ['extensions[]', 'pdf'],
-  ]);
-
+  const formBody = buildZLibrarySearchFormBody(query, { page, limit, language });
   const response = await eapiRequest({
     url: `${origin}/eapi/book/search`,
     method: 'POST',
@@ -822,6 +1105,87 @@ export async function searchZLibraryBooks(
   });
   checkHttpStatus(response.status, 'Tìm kiếm Z-Library');
   return normalizeZLibrarySearchResponse(response.data, origin, page);
+}
+
+export async function searchZLibraryBooks(
+  config: ZLibraryConfig,
+  query: string,
+  page = 1,
+  limit = 20,
+): Promise<ZLibrarySearchResult> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  const cleanQuery = query.normalize('NFC').trim();
+  if (cleanQuery.length < 2) {
+    return { items: [], totalCount: 0, page, mirrorUrl: origin };
+  }
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const prioritizeVietnamese = config.preferVietnamese !== false;
+  if (!prioritizeVietnamese) {
+    const result = await executeZLibrarySearchPass(config, origin, cleanQuery, page, limit);
+    return {
+      ...result,
+      items: rankZLibraryResults(result.items, cleanQuery, { prioritizeVietnamese: false }),
+    };
+  }
+
+  // Two-pass parallel search: prioritize Vietnamese books first, then supplement with all languages
+  const [viSettled, allSettled] = await Promise.allSettled([
+    executeZLibrarySearchPass(config, origin, cleanQuery, page, limit, 'vietnamese'),
+    executeZLibrarySearchPass(config, origin, cleanQuery, page, limit),
+  ]);
+
+  if (viSettled.status === 'rejected' && allSettled.status === 'rejected') {
+    throw viSettled.reason ?? allSettled.reason;
+  }
+
+  const viResult = viSettled.status === 'fulfilled' ? viSettled.value : null;
+  const allResult = allSettled.status === 'fulfilled' ? allSettled.value : null;
+
+  if (viSettled.status === 'rejected') {
+    log.warn('[ZLibrary] Truy vấn ưu tiên tiếng Việt thất bại, dùng kết quả tổng hợp:', viSettled.reason);
+  }
+  if (allSettled.status === 'rejected') {
+    log.warn('[ZLibrary] Truy vấn ngôn ngữ khác thất bại, giữ kết quả tiếng Việt:', allSettled.reason);
+  }
+
+  const vietnameseSourceIds = new Set<string>();
+  const mergedItems: ZLibraryBookItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of viResult?.items ?? []) {
+    const key = item.externalSourceId.trim().toLowerCase();
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    vietnameseSourceIds.add(key);
+    mergedItems.push(item);
+  }
+
+  for (const item of allResult?.items ?? []) {
+    const key = item.externalSourceId.trim().toLowerCase();
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    mergedItems.push(item);
+  }
+
+  const rankedItems = rankZLibraryResults(mergedItems, cleanQuery, {
+    prioritizeVietnamese: true,
+    vietnameseSourceIds,
+  });
+  const totalCount = Math.max(
+    viResult?.totalCount ?? 0,
+    allResult?.totalCount ?? 0,
+    rankedItems.length,
+  );
+
+  return {
+    items: rankedItems,
+    totalCount,
+    page,
+    mirrorUrl: origin,
+  };
 }
 
 export async function resolveZLibraryDownloadUrl(

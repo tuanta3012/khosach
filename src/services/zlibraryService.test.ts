@@ -3,12 +3,21 @@ import test from 'node:test';
 import type { BookRecord, EbookRecord } from '../types';
 import {
   buildExternalSourceId,
+  buildZLibrarySearchFormBody,
   dedupeZLibraryResults,
+  filterZLibraryResultsNotInEbookLibrary,
   formatFileSizeLabel,
+  formatZLibraryError,
+  formatZLibraryLanguageLabel,
+  hasVietnameseDiacritics,
+  isVietnameseBookItem,
   normalizeAndValidateHttpsUrl,
+  normalizeSharedZLibraryConfig,
   normalizeZLibrarySearchResponse,
   parseCookiePair,
+  rankZLibraryResults,
   sanitizeDownloadFileName,
+  toSharedZLibraryConfig,
   validateDownloadUrl,
 } from './zlibraryService';
 
@@ -204,4 +213,201 @@ test('dedupeZLibraryResults matches local ebooks by externalSourceId and title+a
   assert.equal(deduped[2].matchedLocalKind, 'paper');
   assert.equal(deduped[3].alreadyInLibrary, false);
   assert.equal(deduped[3].matchedLocalBookId, undefined);
+});
+
+test('buildZLibrarySearchFormBody normalizes Vietnamese NFC query and sets priority params', () => {
+  const nfdQuery = 'Đắc Nhân Tâm'.normalize('NFD');
+  const body = buildZLibrarySearchFormBody(nfdQuery, {
+    page: 1,
+    limit: 20,
+    language: 'vietnamese',
+  });
+  const params = new URLSearchParams(body);
+  assert.equal(params.get('message'), 'Đắc Nhân Tâm'.normalize('NFC'));
+  assert.equal(params.get('order'), 'bestmatch');
+  assert.deepEqual(params.getAll('extensions[]'), ['epub', 'pdf']);
+  assert.deepEqual(params.getAll('languages[]'), ['vietnamese']);
+});
+
+test('language helpers identify Vietnamese books accurately', () => {
+  assert.equal(hasVietnameseDiacritics('Đắc Nhân Tâm'), true);
+  assert.equal(hasVietnameseDiacritics('Clean Code'), false);
+  assert.equal(isVietnameseBookItem({ title: 'Sapiens', author: 'Harari', language: 'vietnamese' }), true);
+  assert.equal(isVietnameseBookItem({ title: 'Nhà Giả Kim', author: 'Paulo Coelho', language: 'English' }), true);
+  assert.equal(isVietnameseBookItem({ title: 'The Alchemist', author: 'Paulo Coelho', language: 'English' }), false);
+  assert.equal(formatZLibraryLanguageLabel('vietnamese'), 'Tiếng Việt');
+  assert.equal(formatZLibraryLanguageLabel('English'), 'Tiếng Anh');
+});
+
+test('rankZLibraryResults prioritizes Vietnamese books and exact accented keywords first', () => {
+  const ranked = rankZLibraryResults(
+    [
+      {
+        id: '1',
+        hash: 'h1',
+        externalSourceId: 'zlibrary:1:h1',
+        title: 'Su ky Tu Ma Thien',
+        author: 'Tư Mã Thiên',
+        format: 'pdf',
+        language: 'English',
+      },
+      {
+        id: '2',
+        hash: 'h2',
+        externalSourceId: 'zlibrary:2:h2',
+        title: 'Sư Ký Đời Người',
+        author: 'Nguyễn A',
+        format: 'epub',
+        language: 'Vietnamese',
+      },
+      {
+        id: '3',
+        hash: 'h3',
+        externalSourceId: 'zlibrary:3:h3',
+        title: 'Sử Ký Tư Mã Thiên (Tái bản)',
+        author: 'Tư Mã Thiên',
+        format: 'epub',
+        language: 'Vietnamese',
+      },
+      {
+        id: '4',
+        hash: 'h4',
+        externalSourceId: 'zlibrary:4:h4',
+        title: 'Sử Ký',
+        author: 'Tư Mã Thiên',
+        format: 'epub',
+        language: 'Vietnamese',
+      },
+      {
+        id: '5',
+        hash: 'h5',
+        externalSourceId: 'zlibrary:5:h5',
+        title: 'Shiji: Records of the Grand Historian',
+        author: 'Sima Qian',
+        format: 'epub',
+        language: 'English',
+      },
+    ],
+    'Sử Ký',
+    { prioritizeVietnamese: true },
+  );
+
+  assert.deepEqual(
+    ranked.map((item) => item.id),
+    ['4', '3', '2', '1', '5'],
+  );
+});
+
+test('filterZLibraryResultsNotInEbookLibrary hides ebooks but preserves paper books', () => {
+  const localEbooks: EbookRecord[] = [
+    {
+      id: 'eb-1',
+      title: 'Đắc Nhân Tâm',
+      author: 'Dale Carnegie',
+      filePath: 'dac-nhan-tam.epub',
+      format: 'epub',
+      fileAvailable: true,
+    },
+  ];
+  const localBooks: BookRecord[] = [
+    {
+      id: 'paper-1',
+      title: 'Nhà Giả Kim',
+      author: 'Paulo Coelho',
+    },
+  ];
+
+  const deduped = dedupeZLibraryResults(
+    [
+      {
+        id: '10',
+        hash: 'aa',
+        externalSourceId: 'zlibrary:10:aa',
+        title: 'Đắc Nhân Tâm (Tái bản 2023)',
+        author: 'Dale Carnegie',
+        format: 'epub',
+      },
+      {
+        id: '11',
+        hash: 'bb',
+        externalSourceId: 'zlibrary:11:bb',
+        title: 'Nhà Giả Kim (Tái bản 2020)',
+        author: 'Paulo Coelho',
+        format: 'pdf',
+      },
+      {
+        id: '12',
+        hash: 'cc',
+        externalSourceId: 'zlibrary:12:cc',
+        title: 'Tuổi Trẻ Đáng Giá Bao Nhiêu',
+        author: 'Rosie Nguyễn',
+        format: 'epub',
+      },
+    ],
+    localEbooks,
+    localBooks,
+  );
+
+  const visible = filterZLibraryResultsNotInEbookLibrary(deduped);
+  assert.deepEqual(visible.map((item) => item.id), ['11', '12']);
+  assert.equal(visible[0].matchedLocalKind, 'paper');
+  assert.equal(visible[0].alreadyInLibrary, false);
+  assert.equal(visible[1].matchedLocalKind, undefined);
+});
+
+test('normalizeSharedZLibraryConfig and toSharedZLibraryConfig preserve shared fields and omit quota data', () => {
+  assert.equal(normalizeSharedZLibraryConfig(null), null);
+  assert.equal(normalizeSharedZLibraryConfig({}), null);
+
+  const normalized = normalizeSharedZLibraryConfig({
+    enabled: true,
+    mirrorUrl: ' https://z-lib.sk ',
+    remixUserId: ' 12345 ',
+    remixUserKey: ' abcdef ',
+    email: ' family@example.com ',
+    preferVietnamese: false,
+    updatedAt: 1700000000000,
+    quotaUsed: 3,
+    quotaLimit: 10,
+  });
+
+  assert.deepEqual(normalized, {
+    enabled: true,
+    mirrorUrl: 'https://z-lib.sk',
+    remixUserId: '12345',
+    remixUserKey: 'abcdef',
+    email: 'family@example.com',
+    preferVietnamese: false,
+    updatedAt: 1700000000000,
+  });
+
+  const payload = toSharedZLibraryConfig({
+    enabled: true,
+    mirrorUrl: 'https://z-lib.sk',
+    remixUserId: '12345',
+    remixUserKey: 'abcdef',
+    email: 'family@example.com',
+    preferVietnamese: true,
+    updatedAt: 1700000005000,
+    quotaUsed: 5,
+    quotaLimit: 10,
+  } as Parameters<typeof toSharedZLibraryConfig>[0]);
+
+  assert.equal('quotaUsed' in payload, false);
+  assert.equal('quotaLimit' in payload, false);
+  assert.equal(payload.updatedAt, 1700000005000);
+});
+
+test('formatZLibraryError replaces HTTP 307, 502, and 404 codes with friendly Vietnamese messages', () => {
+  const err307 = formatZLibraryError(new Error('Tải tệp thất bại (HTTP 307).'));
+  assert.equal(err307.includes('307'), false);
+  assert.match(err307, /chuyển hướng|Mirror URL/i);
+
+  const err502 = formatZLibraryError(new Error('Tìm kiếm thất bại (HTTP 502).'));
+  assert.equal(err502.includes('502'), false);
+  assert.match(err502, /đang bận|gián đoạn/i);
+
+  const err404 = formatZLibraryError(new Error('HTTP 404 Not Found'));
+  assert.equal(err404.includes('404'), false);
+  assert.match(err404, /Không tìm thấy/i);
 });

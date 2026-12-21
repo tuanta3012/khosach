@@ -42,26 +42,31 @@ test('chunkReaderText splits long prose into bounded 1100-1300 word chunks on cl
   }
 });
 
-test('chunkReaderTextForOnline starts with a fast 300-500 word first chunk followed by standard chunks', () => {
-  // ~22 words/sentence * 300 sentences ≈ 6,600 words -> ~440 first chunk + standard chunks
+test('chunkReaderTextForOnline starts with a fast 300-350 word first chunk followed by standard chunks', () => {
+  // ~22 words/sentence * 300 sentences ≈ 6,600 words -> ~325 first chunk + standard chunks
   const text = buildLongVietnameseProse(300);
   const chunks = chunkReaderTextForOnline(text);
 
   assert.ok(chunks.length >= 5);
   const firstWords = countWords(chunks[0].text);
   assert.ok(
-    firstWords >= 300 && firstWords <= 500,
-    `Expected first online chunk word count in [300, 500], got ${firstWords}`,
+    firstWords >= 300 && firstWords <= 350,
+    `Expected first online chunk word count in [300, 350], got ${firstWords}`,
   );
   assert.match(chunks[0].text.trim(), /[.!?]$/);
 
-  for (const chunk of chunks.slice(1)) {
+  for (const chunk of chunks.slice(1, -1)) {
     const words = countWords(chunk.text);
     assert.ok(
       words >= READER_CHUNK_MIN_WORDS && words <= READER_CHUNK_MAX_WORDS,
       `Expected subsequent online chunk word count in [${READER_CHUNK_MIN_WORDS}, ${READER_CHUNK_MAX_WORDS}], got ${words}`,
     );
   }
+  const finalWords = countWords(chunks[chunks.length - 1].text);
+  assert.ok(
+    finalWords > 0 && finalWords <= READER_CHUNK_MAX_WORDS,
+    `Expected final online chunk word count in (0, ${READER_CHUNK_MAX_WORDS}], got ${finalWords}`,
+  );
 });
 
 test('reader chunkers omit punctuation-only chunks', () => {

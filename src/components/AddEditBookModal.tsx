@@ -30,9 +30,23 @@ interface AddEditBookModalProps {
   categories: string[];
   books?: BookRecord[];
   ebookFilePaths?: string[];
+  ebookFormats?: Array<'epub' | 'pdf'>;
   hasPaper?: boolean;
   hasEbook?: boolean;
   onOpenEbook?: (filePath: string) => void;
+}
+
+function detectEbookFormatFromPath(filePath: string): 'epub' | 'pdf' | null {
+  const clean = filePath.split(/[?#]/, 1)[0].trim().toLowerCase();
+  if (clean.endsWith('.pdf')) return 'pdf';
+  if (clean.endsWith('.epub')) return 'epub';
+  return null;
+}
+
+function getEbookActionLabel(format: 'epub' | 'pdf' | null): string {
+  if (format === 'pdf') return 'Mở PDF';
+  if (format === 'epub') return 'Mở EPUB';
+  return 'Mở Ebook';
 }
 
 export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
@@ -43,6 +57,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   categories,
   books = [],
   ebookFilePaths = [],
+  ebookFormats = [],
   hasPaper = false,
   hasEbook = false,
   onOpenEbook,
@@ -564,26 +579,40 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               </div>
             ) : (
               <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between shrink-0">
-                {initialBook && (hasEbook || ebookFilePaths.length > 0) ? (
-                  <button
-                    type="button"
-                    data-ebook-path={ebookFilePaths[0]}
-                    data-ebook-paths={JSON.stringify(ebookFilePaths)}
-                    title={ebookFilePaths.join('\n')}
-                    aria-label="Mở ebook"
-                    onClick={() => {
-                      if (ebookFilePaths.length === 1 && onOpenEbook) {
-                        onOpenEbook(ebookFilePaths[0]);
-                      } else {
-                        setShowEbookPathsDialog(true);
-                      }
-                    }}
-                    className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
-                  >
-                    <FileText className="w-4 h-4 text-violet-700" />
-                    Ebook
-                  </button>
-                ) : <span />}
+                {initialBook && (hasEbook || ebookFilePaths.length > 0) ? (() => {
+                  const detectedFormats = new Set<'epub' | 'pdf'>();
+                  ebookFilePaths.forEach((fp, idx) => {
+                    const fmt = detectEbookFormatFromPath(fp) || ebookFormats[idx] || null;
+                    if (fmt) detectedFormats.add(fmt);
+                  });
+                  if (detectedFormats.size === 0) {
+                    ebookFormats.forEach((fmt) => {
+                      if (fmt === 'epub' || fmt === 'pdf') detectedFormats.add(fmt);
+                    });
+                  }
+                  const singleFormat = detectedFormats.size === 1 ? Array.from(detectedFormats)[0] : null;
+                  const ebookButtonLabel = getEbookActionLabel(singleFormat);
+                  return (
+                    <button
+                      type="button"
+                      data-ebook-path={ebookFilePaths[0]}
+                      data-ebook-paths={JSON.stringify(ebookFilePaths)}
+                      title={ebookFilePaths.join('\n')}
+                      aria-label={ebookButtonLabel}
+                      onClick={() => {
+                        if (ebookFilePaths.length === 1 && onOpenEbook) {
+                          onOpenEbook(ebookFilePaths[0]);
+                        } else {
+                          setShowEbookPathsDialog(true);
+                        }
+                      }}
+                      className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
+                    >
+                      <FileText className="w-4 h-4 text-violet-700" />
+                      {ebookButtonLabel}
+                    </button>
+                  );
+                })() : <span />}
                 <button
                   type="button"
                   onClick={onClose}
@@ -627,20 +656,25 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               </button>
             </header>
             <div className="max-h-[55vh] space-y-2 overflow-y-auto p-4">
-              {ebookFilePaths.length > 0 ? ebookFilePaths.map((filePath) => (
-                <button
-                  key={filePath}
-                  type="button"
-                  onClick={() => {
-                    setShowEbookPathsDialog(false);
-                    onOpenEbook?.(filePath);
-                  }}
-                  className="flex w-full items-center gap-3 rounded-lg bg-slate-50 p-2.5 text-left text-xs text-slate-700 hover:bg-emerald-50"
-                >
-                  <span className="min-w-0 flex-1 break-all font-mono">{filePath}</span>
-                  <span className="shrink-0 font-sans font-bold text-emerald-700">Đọc</span>
-                </button>
-              )) : (
+              {ebookFilePaths.length > 0 ? ebookFilePaths.map((filePath, idx) => {
+                const rowFormat = detectEbookFormatFromPath(filePath) || ebookFormats[idx] || null;
+                return (
+                  <button
+                    key={filePath}
+                    type="button"
+                    onClick={() => {
+                      setShowEbookPathsDialog(false);
+                      onOpenEbook?.(filePath);
+                    }}
+                    className="flex w-full items-center gap-3 rounded-lg bg-slate-50 p-2.5 text-left text-xs text-slate-700 hover:bg-emerald-50"
+                  >
+                    <span className="min-w-0 flex-1 break-all font-mono">{filePath}</span>
+                    <span className="shrink-0 font-sans font-bold text-emerald-700">
+                      {getEbookActionLabel(rowFormat)}
+                    </span>
+                  </button>
+                );
+              }) : (
                 <p className="text-sm text-slate-600">
                   Chưa có đường dẫn ebook đã lưu. Hãy đối chiếu lại thư mục trong Cài đặt.
                 </p>

@@ -936,7 +936,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             role="search"
             onSubmit={(e) => e.preventDefault()}
             autoComplete="off"
-            className="relative flex-1"
+            className="relative flex-1 min-w-0"
           >
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
@@ -954,7 +954,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               value={globalFilter}
               onChange={(e) => handleFilterChange(e.target.value)}
               placeholder="Tìm tên sách, tác giả..."
-              className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm bg-slate-50 focus:bg-white border border-slate-200 focus:border-[#0284C7] rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:outline-none transition font-medium [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:hidden"
+              className="w-full min-h-[40px] pl-9 pr-9 py-2 text-sm bg-slate-50 focus:bg-white border border-slate-200 focus:border-[#0284C7] rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:outline-none transition font-medium [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:hidden"
             />
             {globalFilter && (
               <button
@@ -1011,18 +1011,19 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
 
         {/* Live Search Header or Category Horizontal Scroll */}
         {isSearching ? (
-          <div className="flex items-center justify-between text-xs bg-sky-50 px-3 py-1.5 rounded-xl border border-sky-200/80">
-            <span className="font-bold text-[#0284C7] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#0284C7]" />
-              <span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-sky-50 px-3 py-1.5 rounded-xl border border-sky-200/80">
+            <span className="font-bold text-[#0284C7] flex min-w-0 items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#0284C7]" />
+              <span className="truncate">
                 Tìm thấy <strong className="text-[#0369a1] font-black">{filteredData.length}</strong> cuốn
               </span>
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <SortSelectDropdown value={sortBy} onChange={handleSortChange} className="shrink-0" />
               <button
+                type="button"
                 onClick={() => handleFilterChange('')}
-                className="text-[11px] font-bold text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                className="shrink-0 whitespace-nowrap text-[11px] font-bold text-slate-500 hover:text-slate-800 underline cursor-pointer"
               >
                 Thoát
               </button>
@@ -1149,7 +1150,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
           <div
             className={
               viewMode === 'grid' && filteredData.length > 0
-                ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5 sm:gap-3.5'
+                ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5'
                 : 'space-y-1'
             }
           >
@@ -1175,7 +1176,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         setSelectedBookIds(new Set([book.id]));
                       }}
                       onClick={() => handleBookClick(book.id, book)}
-                      className={`group bg-white border rounded-2xl p-2 shadow-2xs transition flex flex-col cursor-pointer active:scale-[0.98] relative ${
+                      className={`group bg-white border rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative ${
                         isMultiSelectMode && selectedBookIds.has(book.id)
                           ? 'border-emerald-500 ring-2 ring-emerald-400 bg-emerald-50/40'
                           : 'border-slate-200/90 hover:border-emerald-300'
@@ -1203,7 +1204,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         size="grid"
                       />
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
-                        <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2">
+                        <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2 break-words">
                           {book.title}
                         </h2>
                         {book.author && (
@@ -1488,18 +1489,18 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 )}
               </div>
             )}
-            {!IS_BUILD_AAB && (
-              <ZLibrarySearchSection
-                query={globalFilter}
-                viewMode={viewMode}
-                localEbooks={ebooks}
-                localBooks={books}
-                onOpenSettings={onOpenSettings}
-                onOpenEbookReader={onOpenEbookReader}
-                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
-              />
-            )}
           </div>
+          {!IS_BUILD_AAB && (
+            <ZLibrarySearchSection
+              query={globalFilter}
+              viewMode={viewMode}
+              localEbooks={ebooks}
+              localBooks={books}
+              onOpenSettings={onOpenSettings}
+              onOpenEbookReader={onOpenEbookReader}
+              onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+            />
+          )}
             </div>
           ) : (
             <CategoryBubbleChart

@@ -271,6 +271,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const controlsTransitionUntilRef = useRef(0);
   const lastUiLayoutTransitionAtRef = useRef(0);
   const contentGestureStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pdfPinchStateRef = useRef<{
+    initialDistance: number;
+    initialZoom: number;
+    lastRatio: number;
+    midX: number;
+    midY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const pdfPendingScrollRef = useRef<{
+    ratio: number;
+    midX: number;
+    midY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const pdfZoomRef = useRef(1);
+  const suppressReaderClickUntilRef = useRef(0);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
   const progressRestoreRef = useRef<Promise<void> | null>(null);
@@ -371,6 +389,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [theme, setTheme] = useState<ReaderTheme>('light');
   const [fontSize, setFontSize] = useState(18);
   const [pdfZoom, setPdfZoom] = useState(1);
+  pdfZoomRef.current = pdfZoom;
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -1526,7 +1545,112 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     if (status !== 'ready') return;
     engineRef.current?.setFontSize(format === 'pdf' ? pdfZoom : fontSize);
+    if (format === 'pdf' && pdfPendingScrollRef.current && contentRef.current) {
+      const pending = pdfPendingScrollRef.current;
+      pdfPendingScrollRef.current = null;
+      const el = contentRef.current;
+      const applyScroll = () => {
+        el.scrollLeft = Math.max(0, (pending.scrollLeft + pending.midX) * pending.ratio - pending.midX);
+        el.scrollTop = Math.max(0, (pending.scrollTop + pending.midY) * pending.ratio - pending.midY);
+      };
+      window.requestAnimationFrame(() => window.requestAnimationFrame(applyScroll));
+    }
   }, [fontSize, format, pdfZoom, status]);
+
+  useEffect(() => {
+    if (format !== 'pdf') return;
+    const container = contentRef.current;
+    if (!container) return;
+
+    const getPinchMetrics = (touches: TouchList) => {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const dx = t1.clientX - t0.clientX;
+      const dy = t1.clientY - t0.clientY;
+      const rect = container.getBoundingClientRect();
+      return {
+        distance: Math.max(10, Math.hypot(dx, dy)),
+        midX: (t0.clientX + t1.clientX) / 2 - rect.left,
+        midY: (t0.clientY + t1.clientY) / 2 - rect.top,
+      };
+    };
+
+    const handleTouchStart = (event: TouchEvent) => {
+      if (event.touches.length === 2) {
+        const metrics = getPinchMetrics(event.touches);
+        pdfPinchStateRef.current = {
+          initialDistance: metrics.distance,
+          initialZoom: pdfZoomRef.current,
+          lastRatio: 1,
+          midX: metrics.midX,
+          midY: metrics.midY,
+          scrollLeft: container.scrollLeft,
+          scrollTop: container.scrollTop,
+        };
+        suppressReaderClickUntilRef.current = Date.now() + 500;
+        container.style.touchAction = 'none';
+      }
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      const state = pdfPinchStateRef.current;
+      if (!state || event.touches.length < 2) return;
+      event.preventDefault();
+      const metrics = getPinchMetrics(event.touches);
+      const rawZoom = state.initialZoom * (metrics.distance / state.initialDistance);
+      const clampedZoom = Math.min(3, Math.max(1, rawZoom));
+      const previewRatio = clampedZoom / Math.max(1, state.initialZoom);
+      state.lastRatio = previewRatio;
+      const canvas = canvasRef.current;
+      if (canvas) {
+        canvas.style.transformOrigin = '0 0';
+        canvas.style.transform = `scale(${previewRatio})`;
+      }
+    };
+
+    const finishPinch = () => {
+      const state = pdfPinchStateRef.current;
+      if (!state) return;
+      pdfPinchStateRef.current = null;
+      container.style.touchAction = '';
+      const canvas = canvasRef.current;
+      if (canvas) {
+        canvas.style.transform = '';
+        canvas.style.transformOrigin = '';
+      }
+      suppressReaderClickUntilRef.current = Date.now() + 400;
+      const nextZoom = Math.min(3, Math.max(1, Number((state.initialZoom * state.lastRatio).toFixed(2))));
+      const effectiveRatio = nextZoom / Math.max(1, state.initialZoom);
+      if (Math.abs(effectiveRatio - 1) > 0.01) {
+        pdfPendingScrollRef.current = {
+          ratio: effectiveRatio,
+          midX: state.midX,
+          midY: state.midY,
+          scrollLeft: state.scrollLeft,
+          scrollTop: state.scrollTop,
+        };
+        setPdfZoom(nextZoom);
+      }
+    };
+
+    const handleTouchEnd = (event: TouchEvent) => {
+      if (pdfPinchStateRef.current && event.touches.length < 2) {
+        finishPinch();
+      }
+    };
+
+    container.addEventListener('touchstart', handleTouchStart, { passive: true });
+    container.addEventListener('touchmove', handleTouchMove, { passive: false });
+    container.addEventListener('touchend', handleTouchEnd, { passive: true });
+    container.addEventListener('touchcancel', finishPinch, { passive: true });
+    return () => {
+      container.style.touchAction = '';
+      container.removeEventListener('touchstart', handleTouchStart);
+      container.removeEventListener('touchmove', handleTouchMove);
+      container.removeEventListener('touchend', handleTouchEnd);
+      container.removeEventListener('touchcancel', finishPinch);
+    };
+  }, [format]);
 
   useEffect(() => {
     const contentElement = contentRef.current;
@@ -1630,7 +1754,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const engine = engineRef.current;
     if (!engine) return;
     if (format === 'pdf') {
-      const nextZoom = Math.min(2.2, Math.max(0.7, pdfZoom + direction * 0.15));
+      const nextZoom = Math.min(3, Math.max(1, Number((pdfZoom + direction * 0.25).toFixed(2))));
       setPdfZoom(nextZoom);
       return;
     }
@@ -4319,7 +4443,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             const startOffset = savedTts?.locator === source.locator
               ? Math.max(source.startOffset, savedTts.offset)
               : source.startOffset;
-            const unit = await prepareReaderUnit(source, startOffset);
+            const unit = await prepareReaderUnit(source, startOffset, true);
             if (!isCurrentIntent()) return;
             ttsUnitsRef.current = [unit];
             ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
@@ -5512,8 +5636,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <div
             ref={contentRef}
-            className={`reader-content relative min-h-0 flex-1 box-border overscroll-contain touch-pan-y ${
-              format === 'pdf' ? 'overflow-auto scroll-auto' : 'overflow-hidden'
+            className={`reader-content relative min-h-0 flex-1 box-border overscroll-contain ${
+              format === 'pdf'
+                ? 'overflow-auto scroll-auto touch-pan-x touch-pan-y'
+                : 'overflow-hidden touch-pan-y'
             }`}
             onPointerDown={(event) => {
               userInteractedRef.current = true;
@@ -5588,6 +5714,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }
             }}
             onClick={(event) => {
+              if (Date.now() < suppressReaderClickUntilRef.current) return;
               if (
                 event.target instanceof Element &&
                 event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')
@@ -5606,8 +5733,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
           >
             {format === 'pdf' ? (
-              <div className="flex min-h-full justify-center p-4">
-                <canvas ref={canvasRef} className="h-auto max-w-none shadow-lg" />
+              <div className="box-border flex min-h-full w-fit min-w-full items-start justify-center p-4">
+                <canvas ref={canvasRef} className="h-auto max-w-none shadow-lg will-change-transform" />
               </div>
             ) : (
               <canvas ref={canvasRef} className="hidden" />

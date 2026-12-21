@@ -11,6 +11,7 @@ import {
   cleanPdfPagesWithMap,
   hasSpeakableCharacters,
   isPdfTocPage,
+  selectPdfBodyPages,
 } from './textSanitizer';
 import {
   defaultAudioBookStorage,
@@ -22,6 +23,7 @@ import {
   ocrScannedPdfPageWithCoordinator,
 } from './geminiService';
 import { log } from '../utils/logger';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
   try {
@@ -471,7 +473,10 @@ export async function extractPdfPagesForAudioBook(
   const ocrPage = params.ocrPageFn || ocrScannedPdfPageWithCoordinator;
 
   const clonedData = new Uint8Array(pdfBuffer.slice(0));
-  const loadingTask = pdfjsLib.getDocument({ data: clonedData });
+  const loadingTask = pdfjsLib.getDocument({
+    data: clonedData,
+    ...getPdfjsDocumentAssetOptions(),
+  });
   const pdfDoc = await loadingTask.promise;
 
   try {
@@ -608,9 +613,17 @@ export async function extractPdfPagesForAudioBook(
       cleanInputs.push({ pageNumber, text: pageText });
     }
 
-    const sanitized = cleanPdfPagesWithMap(cleanInputs, {
-      stripChapterHeaders: true,
-    });
+    const { bodyPages, skippedPageNumbers: frontMatterSkipped } = selectPdfBodyPages(cleanInputs);
+    for (const p of frontMatterSkipped) {
+      if (!skippedPages.includes(p)) skippedPages.push(p);
+    }
+
+    const sanitized = cleanPdfPagesWithMap(
+      bodyPages.length > 0 ? bodyPages : cleanInputs,
+      {
+        stripChapterHeaders: true,
+      },
+    );
 
     const { chapterMetadata, chapterChunks } = buildPdfChapterStructureFromSanitizedText(
       sanitized.text,

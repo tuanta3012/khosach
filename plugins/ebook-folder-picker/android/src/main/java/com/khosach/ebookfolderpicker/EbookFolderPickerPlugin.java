@@ -2481,12 +2481,21 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                 if (responseCode < 200 || responseCode >= 300) {
                     if (responseCode == 401 || responseCode == 403) {
-                        throw new IllegalStateException("Phiên đăng nhập Z-Library hết hạn hoặc bị chặn (HTTP " + responseCode + ").");
+                        throw new IllegalStateException("Phiên đăng nhập Z-Library hết hạn hoặc bị chặn. Vui lòng đăng nhập lại trong Cài đặt.");
+                    }
+                    if (responseCode == 404) {
+                        throw new IllegalStateException("Không tìm thấy tệp sách này trên Z-Library.");
                     }
                     if (responseCode == 429) {
-                        throw new IllegalStateException("Đã vượt quá giới hạn tải tạm thời (HTTP 429).");
+                        throw new IllegalStateException("Đã hết lượt tải tạm thời trong ngày. Vui lòng thử lại sau.");
                     }
-                    throw new IllegalStateException("Không thể tải tệp sách (HTTP " + responseCode + ").");
+                    if (responseCode == 307 || responseCode == 308) {
+                        throw new IllegalStateException("Địa chỉ tải sách đang chuyển hướng hoặc tạm đổi máy chủ. Hãy thử lại hoặc đổi Mirror URL.");
+                    }
+                    if (responseCode >= 500 && responseCode <= 599) {
+                        throw new IllegalStateException("Máy chủ Z-Library đang bận hoặc tạm thời gián đoạn. Vui lòng thử lại sau.");
+                    }
+                    throw new IllegalStateException("Không thể tải tệp sách lúc này. Vui lòng thử lại sau.");
                 }
 
                 String contentType = connection.getContentType();

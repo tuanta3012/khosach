@@ -100,6 +100,7 @@ import {
   saveKnownSpreadsheet,
   saveUserApiKeyToSheetConfig,
   syncUserApiKeyWithSheetConfig,
+  syncZLibraryConfigWithSheetConfig,
   fetchAllSharedApiKeys,
   syncSheetConfigVaultName,
   saveCategoriesListToSheetConfig,
@@ -1382,61 +1383,77 @@ export default function App() {
     const now = Date.now();
     let savedRecord: EbookRecord | null = null;
 
+    const currentEbooksSnapshot = ebookBooksRef.current;
+    const existingSnapshot = currentEbooksSnapshot.find((ebook) =>
+      normalizePath(ebook.filePath) === normalizedRel ||
+      (ebook.externalSourceId && ebook.externalSourceId === payload.item.externalSourceId),
+    );
+    const optimisticRecord: EbookRecord = existingSnapshot
+      ? {
+          ...existingSnapshot,
+          title: existingSnapshot.title || payload.item.title,
+          author: existingSnapshot.author && existingSnapshot.author !== 'Chưa rõ' ? existingSnapshot.author : payload.item.author,
+          publisher: existingSnapshot.publisher || payload.item.publisher || '',
+          summary: existingSnapshot.summary || payload.item.description,
+          cover_url: existingSnapshot.cover_url || payload.item.coverUrl,
+          filePath: relPath,
+          format: payload.item.format,
+          externalSourceId: payload.item.externalSourceId,
+          fileAvailable: true,
+          fileModifiedAt: payload.modifiedAt || existingSnapshot.fileModifiedAt || now,
+          updated_at: now,
+        }
+      : {
+          id: `ebook_zlib_${payload.item.id}_${now}`,
+          title: payload.item.title,
+          author: payload.item.author || 'Chưa rõ',
+          category: 'Chung',
+          publisher: payload.item.publisher || '',
+          ...(payload.item.description ? { summary: payload.item.description } : {}),
+          ...(payload.item.coverUrl ? { cover_url: payload.item.coverUrl } : {}),
+          created_at: now,
+          updated_at: now,
+          filePath: relPath,
+          format: payload.item.format,
+          externalSourceId: payload.item.externalSourceId,
+          fileAvailable: true,
+          fileModifiedAt: payload.modifiedAt || now,
+        };
+
+    const optimisticList = existingSnapshot
+      ? currentEbooksSnapshot.map((ebook) => (ebook.id === existingSnapshot.id ? optimisticRecord : ebook))
+      : [optimisticRecord, ...currentEbooksSnapshot];
+    ebookBooksRef.current = optimisticList;
+    setEbookBooks(optimisticList);
+    const selectionKey = folderUri || selection.folderName;
+    if (selectionKey) saveCachedEbookLibrary(selectionKey, optimisticList);
+    savedRecord = optimisticRecord;
+    recordLibraryTabInteraction('ebook', now);
+
+    // Chạy nền việc ghi ebook_library.json và đồng bộ lại thư mục để không chặn thông báo tải thành công 100%
     const task = ebookMutationQueueRef.current.then(async () => {
       const currentEbooks = ebookBooksRef.current;
       const existing = currentEbooks.find((ebook) =>
+        ebook.id === optimisticRecord.id ||
         normalizePath(ebook.filePath) === normalizedRel ||
         (ebook.externalSourceId && ebook.externalSourceId === payload.item.externalSourceId),
       );
-      const nextRecord: EbookRecord = existing
-        ? {
-            ...existing,
-            title: existing.title || payload.item.title,
-            author: existing.author && existing.author !== 'Chưa rõ' ? existing.author : payload.item.author,
-            publisher: existing.publisher || payload.item.publisher || '',
-            summary: existing.summary || payload.item.description,
-            cover_url: existing.cover_url || payload.item.coverUrl,
-            filePath: relPath,
-            format: payload.item.format,
-            externalSourceId: payload.item.externalSourceId,
-            fileAvailable: true,
-            fileModifiedAt: payload.modifiedAt || existing.fileModifiedAt || now,
-            updated_at: now,
-          }
-        : {
-            id: `ebook_zlib_${payload.item.id}_${now}`,
-            title: payload.item.title,
-            author: payload.item.author || 'Chưa rõ',
-            category: 'Chung',
-            publisher: payload.item.publisher || '',
-            ...(payload.item.description ? { summary: payload.item.description } : {}),
-            ...(payload.item.coverUrl ? { cover_url: payload.item.coverUrl } : {}),
-            created_at: now,
-            updated_at: now,
-            filePath: relPath,
-            format: payload.item.format,
-            externalSourceId: payload.item.externalSourceId,
-            fileAvailable: true,
-            fileModifiedAt: payload.modifiedAt || now,
-          };
-
       const nextList = existing
-        ? currentEbooks.map((ebook) => (ebook.id === existing.id ? nextRecord : ebook))
-        : [nextRecord, ...currentEbooks];
+        ? currentEbooks.map((ebook) => (ebook.id === existing.id ? { ...existing, ...optimisticRecord, id: existing.id } : ebook))
+        : [optimisticRecord, ...currentEbooks];
       const savedLibrary = await saveEbookLibrary(folderUri, nextList);
       ebookBooksRef.current = savedLibrary.books;
       setEbookBooks(savedLibrary.books);
-      const selectionKey = folderUri || selection.folderName;
       if (selectionKey) saveCachedEbookLibrary(selectionKey, savedLibrary.books);
-      savedRecord = savedLibrary.books.find((ebook) => ebook.id === nextRecord.id) || nextRecord;
+      await refreshEbookLibrary(true, undefined, undefined, undefined, { silentWhenUnchanged: true });
     });
 
-    ebookMutationQueueRef.current = task.then(() => undefined, () => undefined);
-    await task;
-    recordLibraryTabInteraction('ebook', now);
-    void refreshEbookLibrary(true, undefined, undefined, undefined, { silentWhenUnchanged: true }).catch((error) => {
-      log.warn('[ZLibrary] Không thể làm mới thư viện ebook sau khi tải:', error);
-    });
+    ebookMutationQueueRef.current = task.then(
+      () => undefined,
+      (error) => {
+        log.warn('[ZLibrary] Không thể cập nhật JSON kho ebook nền sau khi tải:', error);
+      },
+    );
     return savedRecord;
   }, []);
   const autoNormalizeAttemptsRef = useRef(new Set<string>());
@@ -1786,6 +1803,12 @@ export default function App() {
                 setSettings((prev) => ({ ...prev, categoriesList: catRes.syncedCategories }));
               }
             } catch {}
+
+            try {
+              await syncZLibraryConfigWithSheetConfig(token, activeSheet.id, role);
+            } catch (err) {
+              log.warn('[AutoConnect] Đồng bộ cấu hình Z-Library thất bại:', err);
+            }
           })();
 
           lastWorkspaceCheckAtRef.current = Date.now();
@@ -2108,6 +2131,15 @@ export default function App() {
               }
             } catch (err) {
               log.warn('[Sync] Đồng bộ danh sách thể loại trong 2-way sync thất bại:', err);
+            }
+
+            try {
+              const zlibRes = await syncZLibraryConfigWithSheetConfig(token, sheetInfo.id, activeRole);
+              if (zlibRes.hasUpdatedLocal) {
+                configUpdatedLocal = true;
+              }
+            } catch (err) {
+              log.warn('[Sync] Đồng bộ cấu hình Z-Library trong 2-way sync thất bại:', err);
             }
           })();
 
@@ -4374,6 +4406,14 @@ export default function App() {
           ? (ebookBooks.find((ebook) => ebook.id === editingBook.id)
             ? [`${loadLocalEbookSelection().folderName}/${ebookBooks.find((ebook) => ebook.id === editingBook.id)?.filePath || ''}`]
             : ebookFilePathsByBookId[editingBook.id] || [])
+          : []}
+        ebookFormats={editingBook
+          ? (() => {
+              const matched = ebookBooks.find((ebook) => ebook.id === editingBook.id);
+              if (matched?.format) return [matched.format];
+              const paths = ebookFilePathsByBookId[editingBook.id] || [];
+              return paths.map((p) => (p.toLowerCase().endsWith('.pdf') ? 'pdf' : 'epub'));
+            })()
           : []}
         hasPaper={editingBook
           ? !ebookBooks.some((ebook) => ebook.id === editingBook.id) ||

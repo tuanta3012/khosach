@@ -7,8 +7,10 @@ import {
   cleanPdfPagesWithMap,
   findEpubFootnoteCutoffElements,
   isEpubBlockTag,
+  isPdfMetadataOrCopyrightPage,
   isPdfTocPage,
   normalizeForSpeechWithMap,
+  selectPdfBodyPages,
   shouldIgnoreEpubElement,
 } from './textSanitizer';
 import {
@@ -20,6 +22,7 @@ import {
 } from './epubContentExtractor';
 import { findNormalizedExcerptMatchOffset } from './audioBookService';
 import { hasExceededDragThreshold } from '../utils/readerViewHelpers';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   pdfWorkerUrl,
@@ -2865,6 +2868,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private lastRenderedWidth = 0;
   private contents: ReaderContentsItem[] = [];
   private readonly rawPageTextCache = new Map<number, string>();
+  private frontMatterSkippedPagesCache: Set<number> | null = null;
 
   constructor(
     private readonly container: HTMLElement,
@@ -2873,7 +2877,10 @@ class PdfReaderEngine implements BookReaderEngine {
   ) {}
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
-    this.loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(source.slice(0)) });
+    this.loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(source.slice(0)),
+      ...getPdfjsDocumentAssetOptions(),
+    });
     const document = await this.loadingTask.promise;
     if (this.destroyed) {
       await this.loadingTask.destroy();
@@ -2904,6 +2911,7 @@ class PdfReaderEngine implements BookReaderEngine {
     if (this.document && this.currentPage < this.document.numPages) {
       this.currentPage += 1;
       this.container.scrollTop = 0;
+      this.container.scrollLeft = 0;
       await this.renderPage();
     }
   }
@@ -2912,6 +2920,7 @@ class PdfReaderEngine implements BookReaderEngine {
     if (this.currentPage > 1) {
       this.currentPage -= 1;
       this.container.scrollTop = 0;
+      this.container.scrollLeft = 0;
       await this.renderPage();
     }
   }
@@ -2921,6 +2930,7 @@ class PdfReaderEngine implements BookReaderEngine {
     if (!this.document || !Number.isFinite(page)) return;
     this.currentPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
     this.container.scrollTop = 0;
+    this.container.scrollLeft = 0;
     await this.renderPage();
   }
 
@@ -2955,7 +2965,9 @@ class PdfReaderEngine implements BookReaderEngine {
   }
 
   setFontSize(zoom: number): void {
-    this.zoom = Math.min(2.2, Math.max(0.7, zoom));
+    const nextZoom = Math.min(3, Math.max(1, zoom));
+    if (Math.abs(nextZoom - this.zoom) < 0.005) return;
+    this.zoom = nextZoom;
     void this.renderPage().catch((error: unknown) => {
       if (!this.destroyed) log.error('[Reader] Không thể phóng to trang PDF:', error);
     });
@@ -3000,9 +3012,32 @@ class PdfReaderEngine implements BookReaderEngine {
     return snippets.join('\n').slice(0, 1500);
   }
 
+  private async getLeadingFrontMatterSkippedPages(): Promise<Set<number>> {
+    if (this.frontMatterSkippedPagesCache) return this.frontMatterSkippedPagesCache;
+    const document = this.document;
+    if (!document) return new Set();
+
+    const scanCount = Math.min(document.numPages, 25);
+    const pages: Array<{ pageNumber: number; text: string }> = [];
+    for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+      pages.push({
+        pageNumber,
+        text: await this.extractPdfPageRawText(pageNumber),
+      });
+    }
+    const { skippedPageNumbers } = selectPdfBodyPages(pages);
+    const skipped = new Set(skippedPageNumbers);
+    this.frontMatterSkippedPagesCache = skipped;
+    return skipped;
+  }
+
   private async getCleanedPageText(pageNumber: number): Promise<string> {
     const document = this.document;
     if (!document || pageNumber < 1 || pageNumber > document.numPages) return '';
+    if (pageNumber <= 25) {
+      const skippedFrontMatter = await this.getLeadingFrontMatterSkippedPages();
+      if (skippedFrontMatter.has(pageNumber)) return '';
+    }
     const contextStart = Math.max(1, pageNumber - 2);
     const contextEnd = Math.min(document.numPages, pageNumber + 2);
     const contextPages: Array<{ pageNumber: number; text: string }> = [];
@@ -3013,6 +3048,7 @@ class PdfReaderEngine implements BookReaderEngine {
       });
     }
     const sanitized = cleanPdfPagesWithMap(contextPages, {
+      stripChapterHeaders: true,
       emitPageRange: {
         startIndex: pageNumber - contextStart,
         endIndex: pageNumber - contextStart,
@@ -3207,11 +3243,23 @@ class PdfReaderEngine implements BookReaderEngine {
     const document = this.document;
     if (!document || anchorPage < 1 || anchorPage > document.numPages) return null;
 
-    // Bỏ qua các trang ảnh/trống hoặc trang Mục lục khi bắt đầu hoặc chuyển sang vùng lân cận
+    const skippedFrontMatter = anchorPage <= 25 || direction > 0
+      ? await this.getLeadingFrontMatterSkippedPages()
+      : new Set<number>();
+
+    // Bỏ qua các trang ảnh/trống, Mục lục, bản quyền hoặc phần giới thiệu/lời mở đầu khi bắt đầu hoặc chuyển vùng
     let firstNonEmptyPage = anchorPage;
     while (firstNonEmptyPage >= 1 && firstNonEmptyPage <= document.numPages) {
       const probe = await this.extractPdfPageRawText(firstNonEmptyPage);
-      if (probe.trim().length > 0 && !isPdfTocPage(probe)) break;
+      const isSkippedFrontMatter = firstNonEmptyPage <= 25 && skippedFrontMatter.has(firstNonEmptyPage);
+      if (
+        probe.trim().length > 0 &&
+        !isPdfTocPage(probe) &&
+        !isPdfMetadataOrCopyrightPage(probe) &&
+        !isSkippedFrontMatter
+      ) {
+        break;
+      }
       firstNonEmptyPage += direction;
     }
     if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages) return null;
@@ -3228,7 +3276,11 @@ class PdfReaderEngine implements BookReaderEngine {
         : collectedPages[0] - probeOffset;
       if (nextPage < 1 || nextPage > document.numPages) break;
       const raw = await this.extractPdfPageRawText(nextPage);
-      if (isPdfTocPage(raw)) {
+      if (
+        isPdfTocPage(raw) ||
+        isPdfMetadataOrCopyrightPage(raw) ||
+        (nextPage <= 25 && skippedFrontMatter.has(nextPage))
+      ) {
         probeOffset += 1;
         continue;
       }
@@ -3262,6 +3314,7 @@ class PdfReaderEngine implements BookReaderEngine {
     }
 
     const sanitized = cleanPdfPagesWithMap(contextPages, {
+      stripChapterHeaders: true,
       emitPageRange: {
         startIndex: unitStartPage - contextStart,
         endIndex: unitEndPage - contextStart,
