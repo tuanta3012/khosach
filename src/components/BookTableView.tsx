@@ -1085,7 +1085,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
                       selectedCategory === 'RECOMMENDED'
                         ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:text-emerald-300 font-medium'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
                     <Compass className="w-3.5 h-3.5" />
