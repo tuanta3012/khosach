@@ -19,6 +19,8 @@ import {
   sanitizeDownloadFileName,
   toSharedZLibraryConfig,
   validateDownloadUrl,
+  clearZLibraryRecommendationsCache,
+  ZLIBRARY_RECOMMENDATION_CRITERIA_LIST,
 } from './zlibraryService';
 
 test('normalizeAndValidateHttpsUrl accepts public HTTPS origins and rejects unsafe URLs', () => {
@@ -411,3 +413,30 @@ test('formatZLibraryError replaces HTTP 307, 502, and 404 codes with friendly Vi
   assert.equal(err404.includes('404'), false);
   assert.match(err404, /Không tìm thấy/i);
 });
+
+test('ZLIBRARY_RECOMMENDATION_CRITERIA_LIST contains all 4 required criteria', () => {
+  const ids = ZLIBRARY_RECOMMENDATION_CRITERIA_LIST.map((c) => c.id);
+  assert.deepEqual(ids, ['classic_vn', 'popular', 'newest', 'trending']);
+  assert.equal(typeof clearZLibraryRecommendationsCache, 'function');
+  clearZLibraryRecommendationsCache();
+});
+
+test('buildZLibrarySearchFormBody encodes custom order and year filters', () => {
+  const body = buildZLibrarySearchFormBody('Tuổi thơ dữ dội', {
+    page: 2,
+    limit: 25,
+    language: 'vietnamese',
+    order: 'popular',
+    yearFrom: 2020,
+    yearTo: 2026,
+  });
+  const decoded = decodeURIComponent(body);
+  assert.match(decoded, /message=Tuổi thơ dữ dội/);
+  assert.match(decoded, /order=popular/);
+  assert.match(decoded, /page=2/);
+  assert.match(decoded, /limit=25/);
+  assert.match(decoded, /languages\[\]=vietnamese/);
+  assert.match(decoded, /yearFrom=2020/);
+  assert.match(decoded, /yearTo=2026/);
+});
+

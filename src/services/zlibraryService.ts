@@ -33,6 +33,37 @@ export interface ZLibraryQuota {
   checkedAt: number;
 }
 
+export type ZLibraryRecommendationCriteria = 'classic_vn' | 'popular' | 'newest' | 'trending';
+
+export interface ZLibraryRecommendationCriteriaOption {
+  id: ZLibraryRecommendationCriteria;
+  label: string;
+  description: string;
+}
+
+export const ZLIBRARY_RECOMMENDATION_CRITERIA_LIST: readonly ZLibraryRecommendationCriteriaOption[] = [
+  {
+    id: 'classic_vn',
+    label: 'Tiếng Việt kinh điển',
+    description: 'Tác phẩm văn học, ấn bản kinh điển tiếng Việt hoặc bản dịch chọn lọc',
+  },
+  {
+    id: 'popular',
+    label: 'Tải nhiều nhất',
+    description: 'Sách có lượt tải và quan tâm cao nhất',
+  },
+  {
+    id: 'newest',
+    label: 'Mới cập nhật',
+    description: 'Ấn bản EPUB/PDF mới được đưa lên hệ thống',
+  },
+  {
+    id: 'trending',
+    label: 'Xu hướng',
+    description: 'Tựa sách đang được tìm kiếm và trao đổi sôi nổi gần đây',
+  },
+];
+
 export interface ZLibraryBookItem {
   id: string;
   hash: string;
@@ -296,6 +327,7 @@ export function toSharedZLibraryConfig(config: SharedZLibraryConfig): SharedZLib
 }
 
 function notifyConfigChanged(): void {
+  clearZLibraryRecommendationsCache();
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(ZLIBRARY_CONFIG_CHANGED_EVENT));
   }
@@ -712,18 +744,31 @@ export function rankZLibraryResults(
 
 export function buildZLibrarySearchFormBody(
   query: string,
-  options: { page: number; limit: number; language?: string },
+  options: {
+    page: number;
+    limit: number;
+    language?: string;
+    order?: string;
+    yearFrom?: number;
+    yearTo?: number;
+  },
 ): string {
   const entries: Array<[string, string]> = [
     ['message', query.normalize('NFC').trim()],
-    ['order', 'bestmatch'],
+    ['order', options.order || 'bestmatch'],
     ['page', String(Math.max(1, options.page))],
-    ['limit', String(Math.min(30, Math.max(5, options.limit)))],
+    ['limit', String(Math.min(50, Math.max(5, options.limit)))],
     ['extensions[]', 'epub'],
     ['extensions[]', 'pdf'],
   ];
   if (options.language?.trim()) {
     entries.push(['languages[]', options.language.trim().toLowerCase()]);
+  }
+  if (options.yearFrom && Number.isFinite(options.yearFrom)) {
+    entries.push(['yearFrom', String(Math.round(options.yearFrom))]);
+  }
+  if (options.yearTo && Number.isFinite(options.yearTo)) {
+    entries.push(['yearTo', String(Math.round(options.yearTo))]);
   }
   return encodeFormBody(entries);
 }
@@ -1092,9 +1137,24 @@ async function executeZLibrarySearchPass(
   query: string,
   page: number,
   limit: number,
-  language?: string,
+  optionsOrLang?: string | {
+    language?: string;
+    order?: string;
+    yearFrom?: number;
+    yearTo?: number;
+  },
 ): Promise<ZLibrarySearchResult> {
-  const formBody = buildZLibrarySearchFormBody(query, { page, limit, language });
+  const opts = typeof optionsOrLang === 'string'
+    ? { language: optionsOrLang }
+    : (optionsOrLang || {});
+  const formBody = buildZLibrarySearchFormBody(query, {
+    page,
+    limit,
+    language: opts.language,
+    order: opts.order,
+    yearFrom: opts.yearFrom,
+    yearTo: opts.yearTo,
+  });
   const response = await eapiRequest({
     url: `${origin}/eapi/book/search`,
     method: 'POST',
@@ -1186,6 +1246,158 @@ export async function searchZLibraryBooks(
     page,
     mirrorUrl: origin,
   };
+}
+
+const RECOMMENDATIONS_CACHE_TTL_MS = 15 * 60 * 1000;
+const recommendationsCache = new Map<string, { timestamp: number; result: ZLibrarySearchResult }>();
+
+export function clearZLibraryRecommendationsCache(): void {
+  recommendationsCache.clear();
+}
+
+export async function fetchZLibraryRecommendations(
+  config: ZLibraryConfig,
+  criteria: ZLibraryRecommendationCriteria,
+  options: {
+    page?: number;
+    limit?: number;
+    forceRefresh?: boolean;
+    languageMode?: 'vietnamese' | 'all';
+    keyword?: string;
+  } = {},
+): Promise<ZLibrarySearchResult> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const page = Math.max(1, options.page || 1);
+  const limit = Math.min(40, Math.max(10, options.limit || 24));
+  const languageMode = options.languageMode || 'vietnamese';
+  const rawKeyword = (options.keyword || '').normalize('NFC').trim();
+  const cacheKey = `${origin}|${criteria}|${page}|${limit}|${languageMode}|${rawKeyword.toLowerCase()}`;
+
+  if (!options.forceRefresh) {
+    const cached = recommendationsCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < RECOMMENDATIONS_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  const isViOnly = languageMode === 'vietnamese';
+  const languageParam = isViOnly ? 'vietnamese' : undefined;
+
+  let query = rawKeyword;
+  let order = 'popular';
+  let yearFrom: number | undefined;
+
+  if (criteria === 'classic_vn') {
+    query = rawKeyword || 'kinh điển';
+    order = 'popular';
+  } else if (criteria === 'popular') {
+    query = rawKeyword || '';
+    order = 'popular';
+  } else if (criteria === 'newest') {
+    query = rawKeyword || '';
+    order = 'date';
+  } else if (criteria === 'trending') {
+    query = rawKeyword || '';
+    order = 'popular';
+    const currentYear = new Date().getFullYear();
+    yearFrom = currentYear - 3;
+  }
+
+  let result = await executeZLibrarySearchPass(config, origin, query, page, limit, {
+    language: languageParam,
+    order,
+    yearFrom,
+  });
+
+  // Fallback 1: If trending with yearFrom yielded 0 items, retry without year filter
+  if (result.items.length === 0 && yearFrom) {
+    result = await executeZLibrarySearchPass(config, origin, query, page, limit, {
+      language: languageParam,
+      order,
+    });
+  }
+
+  // Fallback 2: If popular or newest with empty query yielded 0 items on a mirror that requires a query, try broad keyword
+  if (result.items.length === 0 && !rawKeyword) {
+    const fallbackKeyword = isViOnly ? 'tiểu thuyết' : 'novel';
+    result = await executeZLibrarySearchPass(config, origin, fallbackKeyword, page, limit, {
+      language: languageParam,
+      order,
+    });
+  }
+
+  // Rank / prioritize Vietnamese books when in vietnamese mode
+  let finalItems = result.items;
+  if (isViOnly) {
+    finalItems = rankZLibraryResults(finalItems, query || 'sách', { prioritizeVietnamese: true });
+  }
+
+  const finalResult: ZLibrarySearchResult = {
+    ...result,
+    items: finalItems,
+  };
+
+  recommendationsCache.set(cacheKey, {
+    timestamp: Date.now(),
+    result: finalResult,
+  });
+
+  return finalResult;
+}
+
+export async function fetchZLibraryBookDetail(
+  config: ZLibraryConfig,
+  item: Pick<ZLibraryBookItem, 'id' | 'hash'>,
+): Promise<{
+  description?: string;
+  publisher?: string;
+  year?: string;
+  coverUrl?: string;
+  language?: string;
+}> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  if (!hasZLibrarySession(config)) {
+    return {};
+  }
+  try {
+    const endpoint = `${origin}/eapi/book/${encodeURIComponent(item.id)}/${encodeURIComponent(item.hash)}`;
+    const response = await eapiRequest({
+      url: endpoint,
+      method: 'GET',
+      headers: buildEapiHeaders(config),
+      connectTimeout: 8000,
+      readTimeout: 12000,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      return {};
+    }
+    const payload = parseJsonResponse(response.data);
+    const bookObj = isRecord(payload.book) ? payload.book : isRecord(payload) ? payload : null;
+    if (!bookObj) return {};
+
+    const rawDesc = typeof bookObj.description === 'string' ? bookObj.description.trim() : '';
+    const cleanDesc = rawDesc ? rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
+    const publisher = typeof bookObj.publisher === 'string' && bookObj.publisher.trim() ? bookObj.publisher.trim() : undefined;
+    const yearValue = bookObj.year !== undefined && bookObj.year !== null ? String(bookObj.year).trim() : '';
+    const year = yearValue && yearValue !== '0' ? yearValue : undefined;
+    const coverUrl = normalizeCoverUrl(bookObj.cover, origin);
+    const language = typeof bookObj.language === 'string' && bookObj.language.trim() ? bookObj.language.trim() : undefined;
+
+    return {
+      ...(cleanDesc ? { description: cleanDesc } : {}),
+      ...(publisher ? { publisher } : {}),
+      ...(year ? { year } : {}),
+      ...(coverUrl ? { coverUrl } : {}),
+      ...(language ? { language } : {}),
+    };
+  } catch (err) {
+    log.warn('[ZLibrary] Không thể lấy thông tin chi tiết bổ sung của sách:', err);
+    return {};
+  }
 }
 
 export async function resolveZLibraryDownloadUrl(

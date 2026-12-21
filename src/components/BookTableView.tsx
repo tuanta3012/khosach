@@ -20,6 +20,7 @@ import {
   FolderOpen,
   Headphones,
   CheckCircle2,
+  Compass,
 } from "lucide-react";
 import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
@@ -55,6 +56,7 @@ import {
 } from "../services/geminiService";
 import { IS_BUILD_AAB } from "../config/buildConfig";
 import { ZLibrarySearchSection } from "./ZLibrarySearchSection";
+import { ZLibraryRecommendationsSection } from "./ZLibraryRecommendationsSection";
 import type { ZLibraryBookItem } from "../services/zlibraryService";
 
 let sessionInitialTabInteractions: { paper: number; ebook: number } | null = null;
@@ -306,11 +308,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     }),
   ], [combinedBooks, ebooks, paperById]);
   const isEbookView = selectedCategory === 'Ebook';
+  const isRecommendedView = selectedCategory === 'RECOMMENDED';
   const viewBooks = isEbookView
     ? ebooks
     : selectedCategory === 'ALL'
       ? books
-      : combinedBooks;
+      : isRecommendedView
+        ? []
+        : combinedBooks;
 
   const isEbookRecord = (book: BookRecord): book is EbookRecord =>
     'format' in book && (book.format === 'epub' || book.format === 'pdf');
@@ -556,7 +561,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const filterCategories = useMemo(() => {
     const merged = new Set<string>(categories);
     Object.keys(categoryCounts).forEach((cat) => merged.add(cat));
-    return Array.from(merged).filter((cat) => cat !== 'Ebook');
+    return Array.from(merged).filter((cat) => cat !== 'Ebook' && cat !== 'RECOMMENDED');
   }, [categories, categoryCounts]);
 
   const ebookCount = useMemo(
@@ -571,11 +576,13 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     if (selectedCategory !== "ALL") {
       result = selectedCategory === 'Ebook'
         ? result
-        : result.filter((book) => {
-            const pairedEbook = ebooksByPaperId.get(book.id);
-            return getCategoryDisplayValue(book.category) === selectedCategory ||
-              Boolean(pairedEbook && getCategoryDisplayValue(pairedEbook.category) === selectedCategory);
-          });
+        : selectedCategory === 'RECOMMENDED'
+          ? []
+          : result.filter((book) => {
+              const pairedEbook = ebooksByPaperId.get(book.id);
+              return getCategoryDisplayValue(book.category) === selectedCategory ||
+                Boolean(pairedEbook && getCategoryDisplayValue(pairedEbook.category) === selectedCategory);
+            });
     }
 
     const getBookTime = (b: BookRecord) => {
@@ -775,6 +782,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       lockPrimaryTabOrder();
       recordLibraryTabInteraction(tab, Date.now());
     }
+    if (cat === 'RECOMMENDED' && viewMode === 'chart') {
+      setViewMode('grid');
+    }
     setSelectedCategory(cat);
   };
 
@@ -921,7 +931,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     });
   }, [globalFilter]);
 
-  const isSearching = Boolean(globalFilter.trim());
+  const isSearching = Boolean(globalFilter.trim()) && selectedCategory !== 'RECOMMENDED';
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
@@ -1043,7 +1053,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       <button
                         key="tab-paper"
                         onClick={() => handleCategorySelect('ALL')}
-                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold shrink-0 transition ${
+                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold shrink-0 transition cursor-pointer ${
                           selectedCategory === 'ALL'
                             ? 'bg-[#10B981] text-white shadow-xs'
                             : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -1058,7 +1068,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       key="tab-ebook"
                       onClick={() => handleCategorySelect('Ebook')}
-                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
+                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium shrink-0 transition cursor-pointer ${
                         selectedCategory === 'Ebook'
                           ? 'bg-[#10B981] text-white font-bold shadow-xs'
                           : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -1068,6 +1078,20 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     </button>
                   );
                 })}
+                {!IS_BUILD_AAB && (
+                  <button
+                    key="tab-recommended"
+                    onClick={() => handleCategorySelect('RECOMMENDED')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                      selectedCategory === 'RECOMMENDED'
+                        ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:text-emerald-300 font-medium'
+                    }`}
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Đề xuất</span>
+                  </button>
+                )}
                 {filterCategories.map((cat) => {
                   const count = categoryCounts[cat] || 0;
                   if (count === 0) return null;
@@ -1100,7 +1124,18 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
           className="book-library-scroll-area absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y pr-3 pb-2"
         >
           {viewMode !== 'chart' ? (
-            <div className="space-y-2.5 pb-2">
+            selectedCategory === 'RECOMMENDED' ? (
+              <ZLibraryRecommendationsSection
+                localEbooks={ebooks}
+                localBooks={books}
+                onOpenSettings={onOpenSettings}
+                onOpenEbookReader={onOpenEbookReader}
+                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+                searchFilterQuery={globalFilter}
+                viewMode={viewMode}
+              />
+            ) : (
+              <div className="space-y-2.5 pb-2">
               {isMultiSelectMode && (
                 <div className="flex items-center justify-between bg-emerald-50 border border-emerald-300 px-3 py-2 rounded-xl mb-2 animate-in fade-in duration-150 text-xs shadow-xs">
                   <div className="flex items-center gap-2 font-bold text-emerald-800">
@@ -1502,6 +1537,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             />
           )}
             </div>
+            )
           ) : (
             <CategoryBubbleChart
               books={combinedBooks}
