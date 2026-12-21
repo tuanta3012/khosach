@@ -60,15 +60,26 @@ export function setupBackButtonListener(onRootBack?: (exitApp: () => void) => vo
     }
   };
 
+  let disposed = false;
   let removeListener: (() => void) | null = null;
-  if (Capacitor.isNativePlatform() || (typeof window !== 'undefined' && 'Capacitor' in window)) {
+  if (Capacitor.isNativePlatform()) {
     try {
       const promise = CapApp.addListener('backButton', () => {
         handleBackEvent();
       });
-      removeListener = () => {
-        promise.then((sub) => sub.remove()).catch(() => {});
-      };
+      promise
+        .then((sub) => {
+          if (disposed) {
+            void sub.remove().catch(() => {});
+          } else {
+            removeListener = () => {
+              void sub.remove().catch(() => {});
+            };
+          }
+        })
+        .catch((err) => {
+          log.warn('[BackButton] Không thể gắn listener Capacitor backButton:', err);
+        });
     } catch (err) {
       log.warn('[BackButton] Không thể gắn listener Capacitor backButton:', err);
     }
@@ -85,6 +96,7 @@ export function setupBackButtonListener(onRootBack?: (exitApp: () => void) => vo
   }
 
   return () => {
+    disposed = true;
     isListenerAttached = false;
     if (removeListener) removeListener();
     if (typeof window !== 'undefined') {

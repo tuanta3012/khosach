@@ -63,8 +63,9 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
   };
 
   // 1. Lắng nghe qua Capacitor App (trên thiết bị Android / iOS Native)
+  let disposed = false;
   let removeCapacitorListener: (() => void) | null = null;
-  if (Capacitor.isNativePlatform() || (typeof window !== 'undefined' && 'Capacitor' in window)) {
+  if (Capacitor.isNativePlatform()) {
     try {
       const listenerPromise = CapApp.addListener('appStateChange', (state) => {
         if (!state.isActive) {
@@ -73,9 +74,19 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
           void handleAppResumed(true);
         }
       });
-      removeCapacitorListener = () => {
-        listenerPromise.then((handle) => handle.remove()).catch(() => {});
-      };
+      listenerPromise
+        .then((handle) => {
+          if (disposed) {
+            void handle.remove().catch(() => {});
+          } else {
+            removeCapacitorListener = () => {
+              void handle.remove().catch(() => {});
+            };
+          }
+        })
+        .catch((capErr) => {
+          log.warn('[AppLifecycle] Không thể đăng ký CapApp.addListener:', capErr);
+        });
     } catch (capErr) {
       log.warn('[AppLifecycle] Không thể đăng ký CapApp.addListener:', capErr);
     }
@@ -108,6 +119,7 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
   }
 
   return () => {
+    disposed = true;
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     if (!isNative) {
       window.removeEventListener('blur', handleBlur);

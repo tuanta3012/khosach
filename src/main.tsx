@@ -6,6 +6,26 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { ToastProvider } from './context/ToastContext.tsx';
 import './index.css';
 
+const VITE_PRELOAD_RELOAD_KEY = 'khosach_vite_preload_reloaded';
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    try {
+      if (!sessionStorage.getItem(VITE_PRELOAD_RELOAD_KEY)) {
+        sessionStorage.setItem(VITE_PRELOAD_RELOAD_KEY, '1');
+        event.preventDefault();
+        window.location.reload();
+      }
+    } catch {
+      // Ignore storage access errors in restricted iframes
+    }
+  });
+  window.addEventListener('load', () => {
+    try {
+      sessionStorage.removeItem(VITE_PRELOAD_RELOAD_KEY);
+    } catch {}
+  });
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>

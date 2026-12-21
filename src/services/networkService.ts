@@ -12,6 +12,29 @@ export interface DetailedNetworkStatus {
  * Thiết bị được coi là KHÔNG CÓ MẠNG nếu không có cả Wifi lẫn Mobile Data.
  */
 export async function getNetworkStatus(): Promise<DetailedNetworkStatus> {
+  if (!Capacitor.isNativePlatform()) {
+    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    const nav = typeof navigator !== 'undefined'
+      ? (navigator as Navigator & {
+          connection?: { type?: string; effectiveType?: string };
+          mozConnection?: { type?: string; effectiveType?: string };
+          webkitConnection?: { type?: string; effectiveType?: string };
+        })
+      : undefined;
+    const connection = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
+    const rawType = connection?.type || connection?.effectiveType;
+    const connectionType = !isOnline
+      ? 'none'
+      : rawType === 'wifi' || rawType === 'ethernet' || rawType === 'wimax'
+        ? 'wifi'
+        : rawType === 'cellular' || rawType === 'bluetooth' || rawType === '2g' || rawType === '3g' || rawType === '4g'
+          ? 'cellular'
+          : 'unknown';
+    return {
+      hasPhysicalConnection: isOnline,
+      connectionType,
+    };
+  }
   try {
     const status: ConnectionStatus = await Network.getStatus();
     const hasPhysicalConnection = Boolean(
@@ -273,34 +296,47 @@ export function setupNetworkRecoveryListener(onInternetRestored: () => void): ()
     }
   }).catch(() => undefined);
 
-  // Đăng ký Capacitor Network Listener
+  // Đăng ký Capacitor Network Listener (chỉ trên thiết bị Native; Web dùng online/offline listener)
+  let disposed = false;
   let removeCapacitorListener: (() => void) | null = null;
-  try {
-    const listenerPromise = Network.addListener('networkStatusChange', (status) => {
-      if (!status.connected || status.connectionType === 'none') {
-        lastKnownConnected = false;
-        lastKnownConnectionType = 'none';
-        needsRecoveryVerification = true;
-        clearTimers();
-        return;
-      }
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const listenerPromise = Network.addListener('networkStatusChange', (status) => {
+        if (!status.connected || status.connectionType === 'none') {
+          lastKnownConnected = false;
+          lastKnownConnectionType = 'none';
+          needsRecoveryVerification = true;
+          clearTimers();
+          return;
+        }
 
-      const isGenuineTransition =
-        lastKnownConnected === false ||
-        (lastKnownConnectionType !== null && lastKnownConnectionType !== status.connectionType) ||
-        needsRecoveryVerification;
-      lastKnownConnected = true;
-      lastKnownConnectionType = status.connectionType;
+        const isGenuineTransition =
+          lastKnownConnected === false ||
+          (lastKnownConnectionType !== null && lastKnownConnectionType !== status.connectionType) ||
+          needsRecoveryVerification;
+        lastKnownConnected = true;
+        lastKnownConnectionType = status.connectionType;
 
-      if (isGenuineTransition) {
-        scheduleConnectionCheck();
-      }
-    });
-    removeCapacitorListener = () => {
-      listenerPromise.then((handle) => handle.remove()).catch(() => {});
-    };
-  } catch (err) {
-    log.warn('[Network] Lỗi đăng ký Network.addListener:', err);
+        if (isGenuineTransition) {
+          scheduleConnectionCheck();
+        }
+      });
+      listenerPromise
+        .then((handle) => {
+          if (disposed) {
+            void handle.remove().catch(() => {});
+          } else {
+            removeCapacitorListener = () => {
+              void handle.remove().catch(() => {});
+            };
+          }
+        })
+        .catch((err) => {
+          log.warn('[Network] Lỗi đăng ký Network.addListener:', err);
+        });
+    } catch (err) {
+      log.warn('[Network] Lỗi đăng ký Network.addListener:', err);
+    }
   }
 
   // Đăng ký Web Event Listener
@@ -322,6 +358,7 @@ export function setupNetworkRecoveryListener(onInternetRestored: () => void): ()
   window.addEventListener('online', onOnline);
 
   return () => {
+    disposed = true;
     window.removeEventListener('offline', onOffline);
     window.removeEventListener('online', onOnline);
     clearTimers();
