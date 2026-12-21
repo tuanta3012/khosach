@@ -2535,11 +2535,12 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                         long now = System.currentTimeMillis();
                         int percent = totalBytes > 0
-                            ? (int) Math.min(100L, Math.round((downloadedBytes * 100.0) / totalBytes))
+                            ? (int) Math.min(99L, Math.round((downloadedBytes * 100.0) / totalBytes))
                             : -1;
                         if (
                             !requestId.isEmpty() &&
-                            (now - lastProgressEmit >= 250 || (percent >= 0 && percent != lastPercent && percent >= 100))
+                            now - lastProgressEmit >= 250 &&
+                            (percent < 0 || percent != lastPercent)
                         ) {
                             JSObject progress = new JSObject();
                             progress.put("requestId", requestId);

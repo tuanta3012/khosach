@@ -54,6 +54,7 @@ interface ZLibrarySearchSectionProps {
 interface ItemDownloadState {
   status: 'downloading' | 'error' | 'done';
   percent?: number;
+  saving?: boolean;
   error?: string;
   savedEbookId?: string;
 }
@@ -203,11 +204,14 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           setDownloadStates((prev) => {
             const current = prev[item.externalSourceId];
             if (!current || current.status !== 'downloading') return prev;
+            const isSaving = progress.percent >= 100;
+            const nextPercent = progress.percent >= 0 ? Math.min(99, progress.percent) : undefined;
             return {
               ...prev,
               [item.externalSourceId]: {
                 status: 'downloading',
-                percent: progress.percent >= 0 ? progress.percent : undefined,
+                percent: nextPercent,
+                saving: isSaving,
               },
             };
           });
@@ -315,9 +319,11 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         >
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
           <span>
-            {typeof dlState?.percent === 'number'
-              ? `Đang tải ${dlState.percent}%`
-              : 'Đang tải...'}
+            {dlState?.saving
+              ? 'Đang lưu...'
+              : typeof dlState?.percent === 'number'
+                ? `Đang tải ${dlState.percent}%`
+                : 'Đang tải...'}
           </span>
         </button>
       );

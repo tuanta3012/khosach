@@ -143,14 +143,12 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       if (result.warning) {
         setStatusMessage({
           type: 'warning',
-          text: `Mirror phản hồi tốt (${result.domains.length} domain), nhưng phiên tài khoản báo lỗi: ${result.warning}`,
+          text: `Mirror OK (${result.domains.length} domain), lỗi phiên: ${result.warning}`,
         });
       } else {
         setStatusMessage({
           type: 'success',
-          text: result.quota
-            ? `Kết nối thành công tới ${validatedMirror}. Tìm thấy ${result.domains.length} mirror.`
-            : `Mirror ${validatedMirror} phản hồi tốt (${result.domains.length} domain).`,
+          text: `Kết nối OK (${result.domains.length} mirror).`,
         });
       }
     } catch (error) {
@@ -190,7 +188,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       );
       setStatusMessage({
         type: 'success',
-        text: `Đã đăng nhập ${session.email}. Mật khẩu không được lưu trên thiết bị.`,
+        text: `Đã đăng nhập ${session.email}.`,
       });
     } catch (error) {
       log.warn('[ZLibrary] Đăng nhập thất bại:', error);
@@ -211,7 +209,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     if (!nextUserId || !nextUserKey) {
       setStatusMessage({
         type: 'error',
-        text: 'Cần đủ cả remix_userid và remix_userkey để lưu phiên Z-Library.',
+        text: 'Cần đủ remix_userid và remix_userkey.',
       });
       return;
     }
@@ -229,7 +227,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     setUserIdInput(nextUserId);
     setUserKeyInput(nextUserKey);
     setCookieInput('');
-    setStatusMessage({ type: 'success', text: 'Đã lưu cookie Z-Library trên thiết bị.' });
+    setStatusMessage({ type: 'success', text: 'Đã lưu cookie.' });
 
     try {
       const quota = await fetchZLibraryProfile(updated);
@@ -244,7 +242,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       log.warn('[ZLibrary] Không lấy được quota sau khi lưu cookie:', error);
       setStatusMessage({
         type: 'warning',
-        text: `Đã lưu cookie nhưng chưa kiểm tra được hạn mức: ${formatZLibraryError(error)}`,
+        text: `Đã lưu cookie, lỗi hạn mức: ${formatZLibraryError(error)}`,
       });
     }
   };
@@ -261,7 +259,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
         quotaRemaining: quota.remaining,
         quotaCheckedAt: quota.checkedAt,
       });
-      setStatusMessage({ type: 'success', text: 'Đã cập nhật hạn mức tải trong ngày.' });
+      setStatusMessage({ type: 'success', text: 'Đã cập nhật hạn mức.' });
     } catch (error) {
       log.warn('[ZLibrary] Không thể làm mới hạn mức:', error);
       setStatusMessage({ type: 'error', text: formatZLibraryError(error) });
@@ -283,7 +281,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
         log.warn('[ZLibrary] Đồng bộ đăng xuất Z-Library lên Drive thất bại:', err);
       });
     }
-    setStatusMessage({ type: 'success', text: 'Đã xóa phiên Z-Library khỏi thiết bị.' });
+    setStatusMessage({ type: 'success', text: 'Đã đăng xuất.' });
   };
 
   const quotaSummary = (() => {
@@ -291,7 +289,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       const remaining = typeof config.quotaRemaining === 'number'
         ? config.quotaRemaining
         : Math.max(0, config.quotaLimit - config.quotaUsed);
-      return `Đã tải ${config.quotaUsed}/${config.quotaLimit} · Còn ${remaining} lượt hôm nay`;
+      return `${config.quotaUsed}/${config.quotaLimit} · Còn ${remaining} lượt`;
     }
     return null;
   })();
@@ -325,7 +323,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                 ? isSignedIn
                   ? `Đang bật · ${config.email || `ID ${config.remixUserId}`}`
                   : 'Đang bật · Chưa đăng nhập'
-                : 'Đang tắt · Chỉ lưu cục bộ trên máy'}
+                : 'Đang tắt'}
             </p>
           </div>
         </button>
@@ -351,29 +349,24 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       {isExpanded && (
         <div className="space-y-3 border-t border-slate-100 bg-slate-50/60 p-3">
           {!isNative && (
-            <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>
-                Bản xem trước web bị trình duyệt chặn CORS khi gọi EAPI. Chức năng tìm và tải hoạt động đầy đủ trên Android APK.
-              </span>
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>Chỉ hoạt động đầy đủ trên Android APK.</span>
             </div>
           )}
 
-          <p className="text-[11px] leading-relaxed text-slate-500">
+          <p className="text-[11px] text-slate-500">
             {isDriveConnected
               ? canSyncToDrive
-                ? 'Cấu hình (mirror, tùy chọn tiếng Việt, phiên đăng nhập) tự động đồng bộ qua tab Config trên Google Drive để cả gia đình dùng chung. Mật khẩu không bao giờ được lưu.'
-                : 'Đang dùng chung cấu hình Z-Library từ tab Config trên Google Drive (chế độ chỉ xem).'
-              : 'Mật khẩu không bao giờ được lưu; chỉ giữ cookie phiên cục bộ. Khi liên kết Google Drive, cấu hình sẽ tự động đồng bộ cho cả gia đình.'}
+                ? 'Tự đồng bộ qua Drive Config · Không lưu mật khẩu.'
+                : 'Dùng chung từ Drive Config (chỉ xem).'
+              : 'Không lưu mật khẩu · Tự đồng bộ khi gắn Drive.'}
           </p>
 
           <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
-            <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold text-slate-800">Ưu tiên sách tiếng Việt</p>
-              <p className="text-[11px] leading-snug text-slate-500">
-                Tìm sách tiếng Việt & khớp từ khóa có dấu trước, rồi mới hiển thị ngôn ngữ khác.
-              </p>
-            </div>
+            <p className="min-w-0 flex-1 text-xs font-semibold text-slate-800">
+              Ưu tiên sách tiếng Việt
+            </p>
             <button
               type="button"
               role="switch"
@@ -394,7 +387,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
 
           <div className="space-y-1.5">
             <label htmlFor="zlib-mirror-url" className="block text-xs font-semibold text-slate-700">
-              Mirror URL (HTTPS)
+              Mirror URL
             </label>
             <div className="flex gap-2">
               <input
@@ -420,7 +413,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
             </div>
             {suggestedDomains.length > 1 && (
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[11px] text-slate-500">
-                <span>Mirror gợi ý:</span>
+                <span>Gợi ý:</span>
                 {suggestedDomains.slice(0, 4).map((domain) => (
                   <button
                     key={domain}
@@ -498,7 +491,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   authTab === 'cookie' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
                 }`}
               >
-                Dán Cookie
+                Cookie
               </button>
             </div>
 
@@ -509,7 +502,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   autoComplete="off"
                   value={emailInput}
                   onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="Email Z-Library"
+                  placeholder="Email"
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
                 />
                 <input
@@ -517,7 +510,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   autoComplete="off"
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Mật khẩu (chỉ dùng lấy phiên, không lưu)"
+                  placeholder="Mật khẩu"
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
                 />
                 <button
@@ -527,7 +520,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
                 >
                   {isLoggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-                  <span>Đăng nhập & lưu phiên</span>
+                  <span>Đăng nhập</span>
                 </button>
               </div>
             ) : (
@@ -536,7 +529,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   rows={2}
                   value={cookieInput}
                   onChange={(e) => setCookieInput(e.target.value)}
-                  placeholder="Dán chuỗi: remix_userid=...; remix_userkey=..."
+                  placeholder="remix_userid=...; remix_userkey=..."
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
                 />
                 <div className="grid grid-cols-2 gap-2">
@@ -563,7 +556,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700"
                 >
                   <KeyRound className="h-4 w-4" />
-                  <span>Lưu cookie phiên</span>
+                  <span>Lưu cookie</span>
                 </button>
               </div>
             )}

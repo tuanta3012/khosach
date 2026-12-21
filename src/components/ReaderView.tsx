@@ -275,17 +275,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     initialDistance: number;
     initialZoom: number;
     lastRatio: number;
-    midX: number;
-    midY: number;
-    scrollLeft: number;
-    scrollTop: number;
-  } | null>(null);
-  const pdfPendingScrollRef = useRef<{
-    ratio: number;
-    midX: number;
-    midY: number;
-    scrollLeft: number;
-    scrollTop: number;
+    startClientX: number;
+    startClientY: number;
+    lastMidX: number;
+    lastMidY: number;
+    anchor: { pageNumber: number; ratioX: number; ratioY: number } | null;
+    slots: Array<{ el: HTMLElement; rect: DOMRect }>;
   } | null>(null);
   const pdfZoomRef = useRef(1);
   const suppressReaderClickUntilRef = useRef(0);
@@ -1179,6 +1174,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 updatedAt: Date.now(),
               });
             },
+            ...(format === 'pdf'
+              ? {
+                  pdfOcrContext: {
+                    folderUri,
+                    bookDir: audioBookDir,
+                    onStatus: (message: string) => {
+                      if (!cancelled && speechAbortRef.current && !speechAbortRef.current.signal.aborted) {
+                        updateTtsPlayerState('loading', message);
+                      }
+                    },
+                  },
+                }
+              : {}),
           }),
           90000,
           'Quá thời gian phân tích ebook. Tệp có thể bị lỗi hoặc quá lớn.',
@@ -1545,16 +1553,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     if (status !== 'ready') return;
     engineRef.current?.setFontSize(format === 'pdf' ? pdfZoom : fontSize);
-    if (format === 'pdf' && pdfPendingScrollRef.current && contentRef.current) {
-      const pending = pdfPendingScrollRef.current;
-      pdfPendingScrollRef.current = null;
-      const el = contentRef.current;
-      const applyScroll = () => {
-        el.scrollLeft = Math.max(0, (pending.scrollLeft + pending.midX) * pending.ratio - pending.midX);
-        el.scrollTop = Math.max(0, (pending.scrollTop + pending.midY) * pending.ratio - pending.midY);
-      };
-      window.requestAnimationFrame(() => window.requestAnimationFrame(applyScroll));
-    }
   }, [fontSize, format, pdfZoom, status]);
 
   useEffect(() => {
@@ -1568,24 +1566,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const dx = t1.clientX - t0.clientX;
       const dy = t1.clientY - t0.clientY;
       const rect = container.getBoundingClientRect();
+      const clientX = (t0.clientX + t1.clientX) / 2;
+      const clientY = (t0.clientY + t1.clientY) / 2;
       return {
         distance: Math.max(10, Math.hypot(dx, dy)),
-        midX: (t0.clientX + t1.clientX) / 2 - rect.left,
-        midY: (t0.clientY + t1.clientY) / 2 - rect.top,
+        clientX,
+        clientY,
+        midX: clientX - rect.left,
+        midY: clientY - rect.top,
       };
     };
 
     const handleTouchStart = (event: TouchEvent) => {
       if (event.touches.length === 2) {
         const metrics = getPinchMetrics(event.touches);
+        const containerRect = container.getBoundingClientRect();
+        const slotElements = Array.from(
+          container.querySelectorAll<HTMLElement>('[data-pdf-page]'),
+        );
+        const visibleSlots: Array<{ el: HTMLElement; rect: DOMRect }> = [];
+        for (const el of slotElements) {
+          const r = el.getBoundingClientRect();
+          if (r.bottom >= containerRect.top - 120 && r.top <= containerRect.bottom + 120) {
+            visibleSlots.push({ el, rect: r });
+          }
+        }
+        const anchor = engineRef.current?.getVisiblePageAnchor?.(metrics.midX, metrics.midY) ?? null;
         pdfPinchStateRef.current = {
           initialDistance: metrics.distance,
           initialZoom: pdfZoomRef.current,
           lastRatio: 1,
-          midX: metrics.midX,
-          midY: metrics.midY,
-          scrollLeft: container.scrollLeft,
-          scrollTop: container.scrollTop,
+          startClientX: metrics.clientX,
+          startClientY: metrics.clientY,
+          lastMidX: metrics.midX,
+          lastMidY: metrics.midY,
+          anchor,
+          slots: visibleSlots,
         };
         suppressReaderClickUntilRef.current = Date.now() + 500;
         container.style.touchAction = 'none';
@@ -1601,10 +1617,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const clampedZoom = Math.min(3, Math.max(1, rawZoom));
       const previewRatio = clampedZoom / Math.max(1, state.initialZoom);
       state.lastRatio = previewRatio;
-      const canvas = canvasRef.current;
-      if (canvas) {
-        canvas.style.transformOrigin = '0 0';
-        canvas.style.transform = `scale(${previewRatio})`;
+      state.lastMidX = metrics.midX;
+      state.lastMidY = metrics.midY;
+      for (const { el, rect } of state.slots) {
+        const localX = state.startClientX - rect.left;
+        const localY = state.startClientY - rect.top;
+        const tx = (metrics.clientX - rect.left) - localX * previewRatio;
+        const ty = (metrics.clientY - rect.top) - localY * previewRatio;
+        el.style.transformOrigin = '0 0';
+        el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${previewRatio})`;
+        el.style.zIndex = '2';
       }
     };
 
@@ -1613,22 +1635,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!state) return;
       pdfPinchStateRef.current = null;
       container.style.touchAction = '';
-      const canvas = canvasRef.current;
-      if (canvas) {
-        canvas.style.transform = '';
-        canvas.style.transformOrigin = '';
+      for (const { el } of state.slots) {
+        el.style.transform = '';
+        el.style.transformOrigin = '';
+        el.style.zIndex = '';
       }
-      suppressReaderClickUntilRef.current = Date.now() + 400;
+      suppressReaderClickUntilRef.current = Date.now() + 450;
       const nextZoom = Math.min(3, Math.max(1, Number((state.initialZoom * state.lastRatio).toFixed(2))));
-      const effectiveRatio = nextZoom / Math.max(1, state.initialZoom);
-      if (Math.abs(effectiveRatio - 1) > 0.01) {
-        pdfPendingScrollRef.current = {
-          ratio: effectiveRatio,
-          midX: state.midX,
-          midY: state.midY,
-          scrollLeft: state.scrollLeft,
-          scrollTop: state.scrollTop,
-        };
+      if (Math.abs(nextZoom - state.initialZoom) > 0.005) {
+        engineRef.current?.setZoomAtPoint?.(
+          nextZoom,
+          state.anchor
+            ? {
+                ...state.anchor,
+                viewportX: state.lastMidX,
+                viewportY: state.lastMidY,
+              }
+            : undefined,
+        );
+        pdfZoomRef.current = nextZoom;
         setPdfZoom(nextZoom);
       }
     };
@@ -1805,13 +1830,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     let combinedWordCount = countWords(initialSource.text);
     let cursor = initialSource.id;
 
-    while (combinedWordCount < 1500) {
-      const adjacent = await engine.getAdjacentTextUnit(cursor, direction);
-      if (!adjacent) break;
-      cursor = adjacent.id;
-      if (direction > 0) sources.push(adjacent);
-      else sources.unshift(adjacent);
-      combinedWordCount += countWords(adjacent.text);
+    // Với PDF scan cần OCR trực tiếp, không gom thêm nhiều trang trước khi phát chunk đầu tiên để giảm độ trễ
+    if (!initialSource.usesOcr) {
+      while (combinedWordCount < 1500) {
+        const adjacent = await engine.getAdjacentTextUnit(cursor, direction, {
+          signal: speechAbortRef.current?.signal,
+        });
+        if (!adjacent) break;
+        cursor = adjacent.id;
+        if (direction > 0) sources.push(adjacent);
+        else sources.unshift(adjacent);
+        combinedWordCount += countWords(adjacent.text);
+        if (adjacent.usesOcr) break;
+      }
     }
 
     if (sources.length === 1) {
@@ -1969,7 +2000,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (units[unitIndex + 1]) return { unit: units[unitIndex + 1], index: unitIndex + 1 };
       const current = units[unitIndex];
       if (!current || unitIndex !== units.length - 1) return null;
-      const source = await engineRef.current?.getAdjacentTextUnit(current.lastSourceId, 1);
+      const source = await engineRef.current?.getAdjacentTextUnit(current.lastSourceId, 1, {
+        signal: speechAbortRef.current?.signal,
+        onStatus: (message) => {
+          if (
+            speechAbortRef.current &&
+            !speechAbortRef.current.signal.aborted &&
+            ttsPlayerStatusRef.current === 'loading'
+          ) {
+            updateTtsPlayerState('loading', message);
+          }
+        },
+      });
       if (!source) {
         log.tts('playlist.adjacent-unit.none', {
           direction: 1,
@@ -1996,7 +2038,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     const current = units[unitIndex];
     if (!current || unitIndex !== 0) return null;
-    const source = await engineRef.current?.getAdjacentTextUnit(current.source.id, -1);
+    const source = await engineRef.current?.getAdjacentTextUnit(current.source.id, -1, {
+      signal: speechAbortRef.current?.signal,
+    });
     if (!source) return null;
     const previous = await prepareReaderUnit(source, source.startOffset, false, -1);
     if (!previous.chunks.length) return null;
@@ -3902,7 +3946,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (!ttsUnitsRef.current.length) {
         const engine = engineRef.current;
-        const source = await engine?.getCurrentTextUnit().catch(() => null);
+        const source = await engine?.getCurrentTextUnit({
+          signal: controller.signal,
+          onStatus: (message) => {
+            if (!controller.signal.aborted) {
+              updateTtsPlayerState('loading', message);
+            }
+          },
+        });
         if (controller.signal.aborted) return;
         if (!source?.text.trim()) throw new Error('Sách không có nội dung văn bản đọc được từ vị trí hiện tại.');
         const savedTts = ttsPositionRef.current;
@@ -4436,7 +4487,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
 
           if (!ttsUnitsRef.current.length) {
-            const source = await engineRef.current?.getCurrentTextUnit().catch(() => null);
+            const source = await engineRef.current?.getCurrentTextUnit({
+              signal: speechAbortRef.current?.signal,
+              onStatus: (message) => {
+                if (isCurrentIntent()) {
+                  updateTtsPlayerState('loading', message);
+                }
+              },
+            });
             if (!isCurrentIntent()) return;
             if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
             const savedTts = ttsPositionRef.current;
@@ -5676,6 +5734,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               contentGestureStartRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
             }}
             onTouchMove={(event) => {
+              if (pdfPinchStateRef.current || event.touches.length >= 2) return;
               const touch = event.touches[0];
               if (!touch) return;
               const current = { x: touch.clientX, y: touch.clientY };
@@ -5732,13 +5791,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }
             }}
           >
-            {format === 'pdf' ? (
-              <div className="box-border flex min-h-full w-fit min-w-full items-start justify-center p-4">
-                <canvas ref={canvasRef} className="h-auto max-w-none shadow-lg will-change-transform" />
-              </div>
-            ) : (
-              <canvas ref={canvasRef} className="hidden" />
-            )}
+            <canvas ref={canvasRef} className="hidden" />
           </div>
 
           {showFloatingAudioPill && (

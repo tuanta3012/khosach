@@ -239,7 +239,7 @@ export async function buildPdfChapterTitleLookup(
   return pageTitleMap;
 }
 
-async function readPdfOcrCache(
+export async function readPdfOcrCache(
   storage: AudioBookStorageBackend,
   folderUri: string | undefined,
   bookDir: string | undefined,
@@ -276,7 +276,7 @@ async function readPdfOcrCache(
   }
 }
 
-async function writePdfOcrCache(
+export async function writePdfOcrCache(
   storage: AudioBookStorageBackend,
   folderUri: string | undefined,
   bookDir: string | undefined,

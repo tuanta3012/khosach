@@ -45,6 +45,7 @@ import {
   GEMINI_35_RPM_LIMIT,
   getModelWorkerCount,
   geminiApiCoordinator,
+  type GeminiRequestPriority,
 } from './readerTtsCoordinator';
 import { checkRealInternetAccess } from './networkService';
 
@@ -2433,6 +2434,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
   pageNumber: number;
   totalPages: number;
   abortSignal?: AbortSignal;
+  priority?: GeminiRequestPriority;
 }): Promise<{ text: string; usedModel: string; usedKey: string }> {
   if (params.abortSignal?.aborted) {
     throw new DOMException('Đã hủy OCR PDF.', 'AbortError');
@@ -2480,7 +2482,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     models: [DIALOGUE_MODEL],
     estimatedTokens: Math.ceil((PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION.length + promptText.length) / 2) + 2_800,
     signal: params.abortSignal,
-    priority: 'background',
+    priority: params.priority ?? 'background',
     execute: (activeKey, activeModel) =>
       callServerGeminiGenerate({
         key: activeKey,

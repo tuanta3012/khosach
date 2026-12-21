@@ -23,6 +23,19 @@ import {
 import { findNormalizedExcerptMatchOffset } from './audioBookService';
 import { hasExceededDragThreshold } from '../utils/readerViewHelpers';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
+import {
+  detectPdfPageNeedsOcr,
+  extractRawTextFromPdfPage,
+  readPdfOcrCache,
+  writePdfOcrCache,
+  type PdfOcrCacheRecord,
+} from './audioBookPdfExtractor';
+import { defaultAudioBookStorage } from './audioBookStorage';
+import { renderPdfPageForVision } from './pdfDigitalService';
+import {
+  getEffectiveGeminiKeys,
+  ocrScannedPdfPageWithCoordinator,
+} from './geminiService';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   pdfWorkerUrl,
@@ -53,6 +66,7 @@ export interface ReaderTextUnit {
   locator: string;
   text: string;
   startOffset: number;
+  usesOcr?: boolean;
   pageSpans?: Array<{
     pageNumber: number;
     startOffset: number;
@@ -70,9 +84,29 @@ export interface ReaderAnchorPosition {
   visibleExcerpt?: string;
 }
 
+export interface ReaderPdfOcrContext {
+  folderUri?: string;
+  bookDir?: string;
+  onStatus?: (message: string) => void;
+}
+
+export interface ReaderTextUnitOptions {
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
+}
+
+export interface ReaderZoomAnchor {
+  pageNumber: number;
+  ratioX: number;
+  ratioY: number;
+  viewportX: number;
+  viewportY: number;
+}
+
 export interface BookOpenOptions {
   cachedLocations?: string | null;
   onLocationsGenerated?: (locationsJson: string) => void;
+  pdfOcrContext?: ReaderPdfOcrContext;
 }
 
 export interface BookReaderEngine {
@@ -102,10 +136,20 @@ export interface BookReaderEngine {
     },
   ): Promise<{ location: ReaderLocation; scrolled: boolean } | null>;
   setFontSize(size: number): void;
+  setZoomAtPoint?(zoom: number, anchor?: ReaderZoomAnchor): void;
+  getVisiblePageAnchor?(viewportX: number, viewportY: number): {
+    pageNumber: number;
+    ratioX: number;
+    ratioY: number;
+  } | null;
   setTheme(theme: ReaderTheme): void;
   getCurrentText(): Promise<string>;
-  getCurrentTextUnit(): Promise<ReaderTextUnit | null>;
-  getAdjacentTextUnit(sourceId: string, direction: -1 | 1): Promise<ReaderTextUnit | null>;
+  getCurrentTextUnit(options?: ReaderTextUnitOptions): Promise<ReaderTextUnit | null>;
+  getAdjacentTextUnit(
+    sourceId: string,
+    direction: -1 | 1,
+    options?: ReaderTextUnitOptions,
+  ): Promise<ReaderTextUnit | null>;
   getSampleText?(): Promise<string>;
   getContents(): ReaderContentsItem[];
 }
@@ -2857,9 +2901,13 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 }
 class PdfReaderEngine implements BookReaderEngine {
+  private static readonly PAGE_GAP_PX = 16;
+  private static readonly PAGE_PADDING_PX = 16;
+  private static readonly RENDER_BUFFER_PAGES = 1;
+  private static readonly EVICT_BUFFER_PAGES = 3;
+
   private document: PDFDocumentProxy | null = null;
   private loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
-  private renderTask: RenderTask | null = null;
   private currentPage = 1;
   private zoom = 1;
   private theme: ReaderTheme = 'light';
@@ -2869,6 +2917,27 @@ class PdfReaderEngine implements BookReaderEngine {
   private contents: ReaderContentsItem[] = [];
   private readonly rawPageTextCache = new Map<number, string>();
   private frontMatterSkippedPagesCache: Set<number> | null = null;
+  private pdfOcrContext: ReaderPdfOcrContext | null = null;
+  private ocrCache: PdfOcrCacheRecord | null = null;
+  private ocrCacheLoadPromise: Promise<PdfOcrCacheRecord> | null = null;
+
+  private pagesRoot: HTMLDivElement | null = null;
+  private pageSlots: HTMLDivElement[] = [];
+  private defaultPageSize: { width: number; height: number } = { width: 595, height: 842 };
+  private readonly pageMetrics = new Map<number, { width: number; height: number }>();
+  private readonly renderedPages = new Map<number, { canvas: HTMLCanvasElement; renderKey: string }>();
+  private readonly activeRenderTasks = new Map<number, { task: RenderTask; renderKey: string }>();
+  private scrollRafId: number | null = null;
+  private suppressScrollTrackingUntil = 0;
+  private lastEmittedPage = 0;
+  private readonly handleScroll = () => {
+    if (this.destroyed || !this.document) return;
+    if (this.scrollRafId !== null) return;
+    this.scrollRafId = window.requestAnimationFrame(() => {
+      this.scrollRafId = null;
+      this.updateVisiblePageFromScroll();
+    });
+  };
 
   constructor(
     private readonly container: HTMLElement,
@@ -2876,7 +2945,12 @@ class PdfReaderEngine implements BookReaderEngine {
     private readonly onLocationChange: (location: ReaderLocation) => void,
   ) {}
 
-  async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
+  async open(
+    source: ArrayBuffer,
+    savedLocator: string | null,
+    options?: BookOpenOptions,
+  ): Promise<void> {
+    this.pdfOcrContext = options?.pdfOcrContext ?? null;
     this.loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(source.slice(0)),
       ...getPdfjsDocumentAssetOptions(),
@@ -2892,46 +2966,92 @@ class PdfReaderEngine implements BookReaderEngine {
       ? Math.min(this.document.numPages, Math.max(1, Math.floor(savedPage)))
       : 1;
     this.contents = await this.loadOutline(this.document);
-    await this.renderPage();
+
+    // Đọc kích thước trang đầu để tạo khung cuộn liên tục tức thì
+    try {
+      const firstPage = await this.document.getPage(1);
+      if (this.destroyed) return;
+      const vp = firstPage.getViewport({ scale: 1 });
+      if (vp.width > 0 && vp.height > 0) {
+        this.defaultPageSize = { width: vp.width, height: vp.height };
+        this.pageMetrics.set(1, { width: vp.width, height: vp.height });
+      }
+    } catch (error) {
+      log.warn('[Reader] Không thể đọc kích thước trang 1 PDF:', error);
+    }
+
+    // Thử đọc trước kích thước của trang đích nếu khác trang 1
+    if (this.currentPage !== 1) {
+      try {
+        const targetPage = await this.document.getPage(this.currentPage);
+        if (this.destroyed) return;
+        const vp = targetPage.getViewport({ scale: 1 });
+        if (vp.width > 0 && vp.height > 0) {
+          this.pageMetrics.set(this.currentPage, { width: vp.width, height: vp.height });
+        }
+      } catch {
+        // Dùng kích thước mặc định từ trang 1
+      }
+    }
+
+    this.mountPageSlots();
+    this.applySlotSizes(false);
+    this.container.addEventListener('scroll', this.handleScroll, { passive: true });
+    this.scrollToPageSlot(this.currentPage, 0, 'auto');
+    this.lastEmittedPage = this.currentPage;
+    this.scheduleRenderWindow(this.currentPage);
+    this.onLocationChange({
+      locator: String(this.currentPage),
+      progress: (this.currentPage - 1) / Math.max(1, document.numPages - 1),
+      current: this.currentPage,
+      total: document.numPages,
+    });
   }
 
   destroy(): void {
     this.destroyed = true;
     this.renderGeneration += 1;
-    this.renderTask?.cancel();
-    this.renderTask = null;
+    if (this.scrollRafId !== null) {
+      window.cancelAnimationFrame(this.scrollRafId);
+      this.scrollRafId = null;
+    }
+    this.container.removeEventListener('scroll', this.handleScroll);
+    this.cancelAllRenderTasks();
+    this.evictAllRenderedCanvases();
+    this.pagesRoot?.remove();
+    this.pagesRoot = null;
+    this.pageSlots = [];
+    this.pageMetrics.clear();
     void this.loadingTask?.destroy();
     this.document = null;
     this.rawPageTextCache.clear();
+    this.ocrCache = null;
+    this.ocrCacheLoadPromise = null;
+    this.frontMatterSkippedPagesCache = null;
     this.canvas.width = 0;
     this.canvas.height = 0;
   }
 
   async next(): Promise<void> {
     if (this.document && this.currentPage < this.document.numPages) {
-      this.currentPage += 1;
-      this.container.scrollTop = 0;
-      this.container.scrollLeft = 0;
-      await this.renderPage();
+      await this.goTo(String(this.currentPage + 1));
     }
   }
 
   async previous(): Promise<void> {
     if (this.currentPage > 1) {
-      this.currentPage -= 1;
-      this.container.scrollTop = 0;
-      this.container.scrollLeft = 0;
-      await this.renderPage();
+      await this.goTo(String(this.currentPage - 1));
     }
   }
 
   async goTo(locator: string): Promise<void> {
     const page = Number(locator);
     if (!this.document || !Number.isFinite(page)) return;
-    this.currentPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
-    this.container.scrollTop = 0;
-    this.container.scrollLeft = 0;
-    await this.renderPage();
+    const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    this.currentPage = targetPage;
+    this.scrollToPageSlot(targetPage, 0, 'auto');
+    this.scheduleRenderWindow(targetPage);
+    this.emitCurrentLocation();
   }
 
   async syncTtsPosition(locator: string, unitFraction = 0): Promise<void> {
@@ -2940,54 +3060,133 @@ class PdfReaderEngine implements BookReaderEngine {
     const page = Number(locator);
     if (!Number.isFinite(page)) return;
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    const slot = this.pageSlots[targetPage - 1];
+    if (!slot) return;
+
+    const clampedFraction = Math.min(1, Math.max(0, unitFraction));
     if (targetPage !== this.currentPage) {
-      await this.goTo(String(targetPage));
+      this.currentPage = targetPage;
+      this.scrollToPageSlot(targetPage, clampedFraction, 'auto');
+      this.scheduleRenderWindow(targetPage);
+      this.emitCurrentLocation();
       return;
     }
-    const scrollable = this.container.scrollHeight - this.container.clientHeight;
-    if (scrollable > 24) {
-      const clampedFraction = Math.min(1, Math.max(0, unitFraction));
-      const desiredTop = Math.round(scrollable * clampedFraction);
-      if (Math.abs(desiredTop - this.container.scrollTop) > this.container.clientHeight * 0.35) {
-        this.container.scrollTo({ top: desiredTop, behavior: 'smooth' });
-      }
+
+    const desiredTop = Math.max(
+      0,
+      slot.offsetTop - PdfReaderEngine.PAGE_PADDING_PX + Math.round(slot.offsetHeight * clampedFraction),
+    );
+    if (Math.abs(desiredTop - this.container.scrollTop) > this.container.clientHeight * 0.35) {
+      this.suppressScrollTrackingUntil = Date.now() + 450;
+      this.container.scrollTo({ top: desiredTop, behavior: 'smooth' });
     }
   }
 
   async goToProgress(progress: number): Promise<void> {
     if (!this.document) return;
-    this.currentPage = Math.min(
+    const targetPage = Math.min(
       this.document.numPages,
       Math.max(1, Math.round(Math.min(1, Math.max(0, progress)) * (this.document.numPages - 1)) + 1),
     );
-    this.container.scrollTop = 0;
-    await this.renderPage();
+    await this.goTo(String(targetPage));
+  }
+
+  getVisiblePageAnchor(viewportX: number, viewportY: number): {
+    pageNumber: number;
+    ratioX: number;
+    ratioY: number;
+  } | null {
+    if (!this.pageSlots.length) return null;
+    const containerRect = this.container.getBoundingClientRect();
+    const clientX = containerRect.left + viewportX;
+    const clientY = containerRect.top + viewportY;
+    const targetContentY = this.container.scrollTop + viewportY;
+    const idx = this.findClosestSlotIndex(targetContentY);
+    const slot = this.pageSlots[idx];
+    if (!slot) return null;
+    const rect = slot.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    return {
+      pageNumber: idx + 1,
+      ratioX: (clientX - rect.left) / width,
+      ratioY: (clientY - rect.top) / height,
+    };
+  }
+
+  setZoomAtPoint(zoom: number, anchor?: ReaderZoomAnchor): void {
+    if (!this.document || this.destroyed || !this.pageSlots.length) return;
+    const nextZoom = Math.min(3, Math.max(1, Number(zoom.toFixed(2))));
+    const resolvedAnchor: ReaderZoomAnchor = anchor ?? {
+      ...(this.getVisiblePageAnchor(
+        this.container.clientWidth / 2,
+        this.container.clientHeight / 2,
+      ) ?? {
+        pageNumber: this.currentPage,
+        ratioX: 0.5,
+        ratioY: 0.5,
+      }),
+      viewportX: this.container.clientWidth / 2,
+      viewportY: this.container.clientHeight / 2,
+    };
+
+    if (Math.abs(nextZoom - this.zoom) < 0.005) return;
+    this.zoom = nextZoom;
+    this.suppressScrollTrackingUntil = Date.now() + 250;
+    this.applySlotSizes(true);
+
+    const slot = this.pageSlots[Math.min(this.pageSlots.length - 1, Math.max(0, resolvedAnchor.pageNumber - 1))];
+    if (slot) {
+      const nextScrollLeft = Math.max(
+        0,
+        slot.offsetLeft + slot.offsetWidth * resolvedAnchor.ratioX - resolvedAnchor.viewportX,
+      );
+      const nextScrollTop = Math.max(
+        0,
+        slot.offsetTop + slot.offsetHeight * resolvedAnchor.ratioY - resolvedAnchor.viewportY,
+      );
+      this.container.scrollLeft = nextScrollLeft;
+      this.container.scrollTop = nextScrollTop;
+    }
+
+    const activePage = Math.min(this.document.numPages, Math.max(1, resolvedAnchor.pageNumber));
+    this.currentPage = activePage;
+    this.scheduleRenderWindow(activePage);
   }
 
   setFontSize(zoom: number): void {
-    const nextZoom = Math.min(3, Math.max(1, zoom));
-    if (Math.abs(nextZoom - this.zoom) < 0.005) return;
-    this.zoom = nextZoom;
-    void this.renderPage().catch((error: unknown) => {
-      if (!this.destroyed) log.error('[Reader] Không thể phóng to trang PDF:', error);
-    });
+    this.setZoomAtPoint(zoom);
   }
 
   resize(): void {
-    const availableWidth = Math.max(240, this.container.clientWidth - 32);
+    if (!this.document || this.destroyed || !this.pageSlots.length) return;
+    const availableWidth = Math.max(240, this.container.clientWidth - PdfReaderEngine.PAGE_PADDING_PX * 2);
     if (this.lastRenderedWidth > 0 && Math.abs(availableWidth - this.lastRenderedWidth) < 2) {
       return;
     }
-    void this.renderPage().catch((error: unknown) => {
-      if (!this.destroyed) log.error('[Reader] Không thể đổi kích thước trang PDF:', error);
-    });
+    const anchor = this.getVisiblePageAnchor(
+      this.container.clientWidth / 2,
+      this.container.clientHeight / 2,
+    );
+    this.suppressScrollTrackingUntil = Date.now() + 250;
+    this.applySlotSizes(true);
+    if (anchor) {
+      const slot = this.pageSlots[anchor.pageNumber - 1];
+      if (slot) {
+        this.container.scrollTop = Math.max(
+          0,
+          slot.offsetTop + slot.offsetHeight * anchor.ratioY - this.container.clientHeight / 2,
+        );
+      }
+    }
+    this.scheduleRenderWindow(this.currentPage);
   }
 
   setTheme(theme: ReaderTheme): void {
+    if (this.theme === theme) return;
     this.theme = theme;
-    void this.renderPage().catch((error: unknown) => {
-      if (!this.destroyed) log.error('[Reader] Không thể đổi nền trang PDF:', error);
-    });
+    this.updateSlotThemeStyles();
+    this.scheduleRenderWindow(this.currentPage);
   }
 
   getContents(): ReaderContentsItem[] {
@@ -2997,12 +3196,13 @@ class PdfReaderEngine implements BookReaderEngine {
   async getSampleText(): Promise<string> {
     const document = this.document;
     if (!document || this.destroyed) return '';
+    await this.loadOcrCache();
     const snippets: string[] = [];
     let totalLength = 0;
     const maxPages = Math.min(document.numPages, 12);
     for (let page = 1; page <= maxPages && totalLength < 1200; page += 1) {
       if (this.destroyed) break;
-      const raw = await this.extractPdfPageRawText(page);
+      const raw = await this.extractPdfPageRawText(page, { allowOcr: false });
       const trimmed = raw.trim();
       if (!trimmed || isPdfTocPage(trimmed)) continue;
       const slice = trimmed.slice(0, 1200 - totalLength);
@@ -3012,19 +3212,50 @@ class PdfReaderEngine implements BookReaderEngine {
     return snippets.join('\n').slice(0, 1500);
   }
 
+  private async loadOcrCache(): Promise<PdfOcrCacheRecord> {
+    if (this.ocrCache) return this.ocrCache;
+    if (this.ocrCacheLoadPromise) return this.ocrCacheLoadPromise;
+    const document = this.document;
+    const totalPages = document?.numPages || 0;
+    this.ocrCacheLoadPromise = readPdfOcrCache(
+      defaultAudioBookStorage,
+      this.pdfOcrContext?.folderUri,
+      this.pdfOcrContext?.bookDir,
+      totalPages,
+    ).then((loaded) => {
+      this.ocrCache = loaded;
+      return loaded;
+    }).catch(() => {
+      const empty: PdfOcrCacheRecord = {
+        version: 1,
+        totalPages,
+        updatedAt: Date.now(),
+        pages: {},
+      };
+      this.ocrCache = empty;
+      return empty;
+    });
+    return this.ocrCacheLoadPromise;
+  }
+
   private async getLeadingFrontMatterSkippedPages(): Promise<Set<number>> {
     if (this.frontMatterSkippedPagesCache) return this.frontMatterSkippedPagesCache;
     const document = this.document;
     if (!document) return new Set();
+    await this.loadOcrCache();
 
     const scanCount = Math.min(document.numPages, 25);
     const pages: Array<{ pageNumber: number; text: string }> = [];
     for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
       pages.push({
         pageNumber,
-        text: await this.extractPdfPageRawText(pageNumber),
+        text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
       });
     }
+    // Nếu toàn bộ 25 trang đầu đều chưa có text số (PDF scan chưa OCR), chưa chốt cache để tránh bỏ sót
+    const hasAnyDigitalText = pages.some((p) => p.text.trim().length > 0);
+    if (!hasAnyDigitalText) return new Set();
+
     const { skippedPageNumbers } = selectPdfBodyPages(pages);
     const skipped = new Set(skippedPageNumbers);
     this.frontMatterSkippedPagesCache = skipped;
@@ -3034,6 +3265,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private async getCleanedPageText(pageNumber: number): Promise<string> {
     const document = this.document;
     if (!document || pageNumber < 1 || pageNumber > document.numPages) return '';
+    await this.loadOcrCache();
     if (pageNumber <= 25) {
       const skippedFrontMatter = await this.getLeadingFrontMatterSkippedPages();
       if (skippedFrontMatter.has(pageNumber)) return '';
@@ -3044,7 +3276,7 @@ class PdfReaderEngine implements BookReaderEngine {
     for (let p = contextStart; p <= contextEnd; p += 1) {
       contextPages.push({
         pageNumber: p,
-        text: await this.extractPdfPageRawText(p),
+        text: await this.extractPdfPageRawText(p, { allowOcr: false }),
       });
     }
     const sanitized = cleanPdfPagesWithMap(contextPages, {
@@ -3057,16 +3289,22 @@ class PdfReaderEngine implements BookReaderEngine {
     return sanitized.text;
   }
 
+  private getPageIntraScrollFraction(pageNumber: number): number {
+    const slot = this.pageSlots[pageNumber - 1];
+    if (!slot) return 0;
+    const slotHeight = Math.max(1, slot.offsetHeight);
+    const offsetInside = this.container.scrollTop - (slot.offsetTop - PdfReaderEngine.PAGE_PADDING_PX);
+    if (offsetInside <= 12) return 0;
+    return Math.min(0.95, Math.max(0, offsetInside / slotHeight));
+  }
+
   async getCurrentAnchorPosition(): Promise<ReaderAnchorPosition | null> {
     const document = this.document;
     if (!document || this.destroyed) return null;
     const page = this.currentPage;
     const cleanText = await this.getCleanedPageText(page);
     if (this.destroyed) return null;
-    const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
-    const scrollFraction = scrollable > 24
-      ? Math.min(1, Math.max(0, this.container.scrollTop / scrollable))
-      : 0;
+    const scrollFraction = this.getPageIntraScrollFraction(page);
     const charOffset = cleanText.length > 0
       ? Math.min(cleanText.length, Math.max(0, Math.round(cleanText.length * scrollFraction)))
       : 0;
@@ -3122,23 +3360,28 @@ class PdfReaderEngine implements BookReaderEngine {
     );
     if (!resolved) return null;
     const targetPage = resolved.current || this.currentPage;
+    const slot = this.pageSlots[targetPage - 1];
     let scrolled = false;
-    if (targetPage !== this.currentPage) {
-      await this.goTo(String(targetPage));
-      scrolled = true;
-    }
-    const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
-    if (scrollable > 24) {
-      const targetFraction = Math.min(1, Math.max(0, resolved.locatorProgress ?? 0));
-      const desiredTop = Math.round(scrollable * targetFraction);
+    const targetFraction = Math.min(1, Math.max(0, resolved.locatorProgress ?? 0));
+    if (slot) {
+      const desiredTop = Math.max(
+        0,
+        slot.offsetTop - PdfReaderEngine.PAGE_PADDING_PX + Math.round(slot.offsetHeight * targetFraction),
+      );
       const outOfViewThreshold = options?.onlyIfOutOfView ? this.container.clientHeight * 0.35 : 8;
-      if (Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold) {
+      if (targetPage !== this.currentPage || Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold) {
+        this.currentPage = targetPage;
+        this.suppressScrollTrackingUntil = Date.now() + (smooth ? 450 : 120);
         this.container.scrollTo({
           top: desiredTop,
           behavior: smooth ? 'smooth' : 'auto',
         });
+        this.scheduleRenderWindow(targetPage);
         scrolled = true;
       }
+    } else if (targetPage !== this.currentPage) {
+      await this.goTo(String(targetPage));
+      scrolled = true;
     }
     return { location: resolved, scrolled };
   }
@@ -3148,15 +3391,16 @@ class PdfReaderEngine implements BookReaderEngine {
     return unit?.text.slice(unit.startOffset) || '';
   }
 
-  async getCurrentTextUnit(): Promise<ReaderTextUnit | null> {
+  async getCurrentTextUnit(options?: ReaderTextUnitOptions): Promise<ReaderTextUnit | null> {
     const document = this.document;
     if (!document) return null;
-    return this.buildPdfTextUnit(this.currentPage, 1);
+    return this.buildPdfTextUnit(this.currentPage, 1, options, 'playback');
   }
 
   async getAdjacentTextUnit(
     sourceId: string,
     direction: -1 | 1,
+    options?: ReaderTextUnitOptions,
   ): Promise<ReaderTextUnit | null> {
     const raw = sourceId.replace(/^pdf:/, '');
     const parts = raw.split('-').map(Number);
@@ -3164,123 +3408,210 @@ class PdfReaderEngine implements BookReaderEngine {
     const targetAnchor = parts.length >= 2
       ? (direction > 0 ? parts[1] + 1 : parts[0] - 1)
       : parts[0] + direction;
-    return this.buildPdfTextUnit(targetAnchor, direction);
+    return this.buildPdfTextUnit(targetAnchor, direction, options, 'prefetch');
   }
 
-  private async extractPdfPageRawText(pageNumber: number): Promise<string> {
+  private async extractPdfPageRawText(
+    pageNumber: number,
+    options?: {
+      allowOcr?: boolean;
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    },
+  ): Promise<string> {
+    const result = await this.extractPdfPageTextWithMeta(pageNumber, options);
+    return result.text;
+  }
+
+  private async extractPdfPageTextWithMeta(
+    pageNumber: number,
+    options?: {
+      allowOcr?: boolean;
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+      ocrPriority?: 'playback' | 'prefetch' | 'background';
+    },
+  ): Promise<{ text: string; usedLiveOcr: boolean }> {
     const document = this.document;
-    if (!document || pageNumber < 1 || pageNumber > document.numPages) return '';
-    const cached = this.rawPageTextCache.get(pageNumber);
-    if (cached !== undefined) return cached;
-
-    const page = await document.getPage(pageNumber);
-    const textContent = await page.getTextContent();
-    let lines = '';
-    let lastY: number | null = null;
-    let lastEndX: number | null = null;
-    let lastHeight = 12;
-    let prevEndedWithEOL = false;
-
-    for (const rawItem of textContent.items) {
-      if (!('str' in rawItem)) continue;
-      const item = rawItem as {
-        str: string;
-        hasEOL?: boolean;
-        transform?: number[];
-        width?: number;
-        height?: number;
-      };
-      const str = item.str ?? '';
-      const transform = Array.isArray(item.transform) ? item.transform : null;
-      const x = transform ? Number(transform[4] ?? 0) : null;
-      const y = transform ? Number(transform[5] ?? 0) : null;
-      const height = Math.max(8, Math.abs(item.height || (transform ? Number(transform[0] ?? 12) : 12) || 12));
-
-      if (lines.length > 0) {
-        const dy = y !== null && lastY !== null ? Math.abs(y - lastY) : 0;
-        const lineBreakByY = y !== null && lastY !== null && dy > Math.max(3, lastHeight * 0.45);
-        if (prevEndedWithEOL || lineBreakByY) {
-          if (y !== null && lastY !== null && dy > Math.max(lastHeight, height) * 1.65) {
-            lines += '\n\n';
-          } else if (!lines.endsWith('\n')) {
-            lines += '\n';
-          }
-        } else if (
-          str.length > 0 &&
-          !/^\s/.test(str) &&
-          !/\s$/.test(lines) &&
-          x !== null &&
-          lastEndX !== null &&
-          x - lastEndX > Math.max(1.5, lastHeight * 0.16)
-        ) {
-          lines += ' ';
-        }
-      }
-
-      lines += str;
-      if (y !== null) lastY = y;
-      if (x !== null) {
-        lastEndX = x + Math.max(0, Number(item.width ?? 0));
-      } else {
-        lastEndX = null;
-      }
-      lastHeight = height;
-      prevEndedWithEOL = Boolean(item.hasEOL);
+    if (!document || pageNumber < 1 || pageNumber > document.numPages) {
+      return { text: '', usedLiveOcr: false };
+    }
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
     }
 
-    const cleanedLines = lines
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .trim();
-    this.rawPageTextCache.set(pageNumber, cleanedLines);
-    return cleanedLines;
+    const cached = this.rawPageTextCache.get(pageNumber);
+    if (cached !== undefined) {
+      return { text: cached, usedLiveOcr: false };
+    }
+
+    const ocrCache = await this.loadOcrCache();
+    const cachedOcrEntry = ocrCache.pages[String(pageNumber)];
+    if (cachedOcrEntry && typeof cachedOcrEntry.text === 'string' && cachedOcrEntry.text.trim()) {
+      this.rawPageTextCache.set(pageNumber, cachedOcrEntry.text);
+      return { text: cachedOcrEntry.text, usedLiveOcr: false };
+    }
+
+    const page = await document.getPage(pageNumber);
+    const cleanedDigital = await extractRawTextFromPdfPage(page);
+
+    if (!options?.allowOcr) {
+      if (cleanedDigital) {
+        this.rawPageTextCache.set(pageNumber, cleanedDigital);
+      }
+      return { text: cleanedDigital, usedLiveOcr: false };
+    }
+
+    const inspection = await detectPdfPageNeedsOcr(page, cleanedDigital);
+    if (!inspection.hasRenderableContent) {
+      this.rawPageTextCache.set(pageNumber, '');
+      return { text: '', usedLiveOcr: false };
+    }
+    if (!inspection.needsOcr) {
+      this.rawPageTextCache.set(pageNumber, cleanedDigital);
+      return { text: cleanedDigital, usedLiveOcr: false };
+    }
+
+    if (cachedOcrEntry && typeof cachedOcrEntry.text === 'string') {
+      this.rawPageTextCache.set(pageNumber, cachedOcrEntry.text);
+      return { text: cachedOcrEntry.text, usedLiveOcr: false };
+    }
+
+    if (getEffectiveGeminiKeys().length === 0) {
+      throw new Error(
+        'Sách PDF dạng scan cần Gemini API Key trong Cài đặt để nhận diện chữ (OCR) trước khi nghe online.',
+      );
+    }
+
+    const notifyStatus = options?.onStatus ?? this.pdfOcrContext?.onStatus;
+    notifyStatus?.(`Đang nhận diện chữ trang scan ${pageNumber}/${document.numPages}…`);
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
+    }
+
+    const rendered = await renderPdfPageForVision(document, pageNumber);
+    if (options?.signal?.aborted) {
+      throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
+    }
+
+    const ocrResult = await ocrScannedPdfPageWithCoordinator({
+      imageBase64: rendered.base64,
+      imageMimeType: rendered.mimeType,
+      pageNumber,
+      totalPages: document.numPages,
+      abortSignal: options?.signal,
+      priority: options?.ocrPriority ?? 'playback',
+    });
+    const extractedText = (ocrResult.text || '').trim();
+    this.rawPageTextCache.set(pageNumber, extractedText);
+    ocrCache.pages[String(pageNumber)] = {
+      text: extractedText,
+      updatedAt: Date.now(),
+    };
+    ocrCache.updatedAt = Date.now();
+    if (this.pdfOcrContext?.bookDir) {
+      void writePdfOcrCache(
+        defaultAudioBookStorage,
+        this.pdfOcrContext.folderUri,
+        this.pdfOcrContext.bookDir,
+        ocrCache,
+      );
+    }
+    return { text: extractedText, usedLiveOcr: true };
   }
 
   private async buildPdfTextUnit(
     anchorPage: number,
     direction: -1 | 1,
+    options?: ReaderTextUnitOptions,
+    ocrPriority: 'playback' | 'prefetch' | 'background' = 'playback',
   ): Promise<ReaderTextUnit | null> {
     const document = this.document;
     if (!document || anchorPage < 1 || anchorPage > document.numPages) return null;
+    await this.loadOcrCache();
 
     const skippedFrontMatter = anchorPage <= 25 || direction > 0
       ? await this.getLeadingFrontMatterSkippedPages()
       : new Set<number>();
 
+    const maxOcrProbePages = 12;
+    let ocrProbeCount = 0;
+    let usedLiveOcr = false;
+
     // Bỏ qua các trang ảnh/trống, Mục lục, bản quyền hoặc phần giới thiệu/lời mở đầu khi bắt đầu hoặc chuyển vùng
     let firstNonEmptyPage = anchorPage;
+    let firstPageText = '';
     while (firstNonEmptyPage >= 1 && firstNonEmptyPage <= document.numPages) {
-      const probe = await this.extractPdfPageRawText(firstNonEmptyPage);
+      if (options?.signal?.aborted) {
+        throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
+      }
       const isSkippedFrontMatter = firstNonEmptyPage <= 25 && skippedFrontMatter.has(firstNonEmptyPage);
+      if (isSkippedFrontMatter) {
+        firstNonEmptyPage += direction;
+        continue;
+      }
+      const probeResult = await this.extractPdfPageTextWithMeta(firstNonEmptyPage, {
+        allowOcr: true,
+        signal: options?.signal,
+        onStatus: options?.onStatus,
+        ocrPriority,
+      });
+      if (probeResult.usedLiveOcr) {
+        usedLiveOcr = true;
+        ocrProbeCount += 1;
+      }
+      const probe = probeResult.text;
       if (
         probe.trim().length > 0 &&
         !isPdfTocPage(probe) &&
-        !isPdfMetadataOrCopyrightPage(probe) &&
-        !isSkippedFrontMatter
+        !isPdfMetadataOrCopyrightPage(probe)
       ) {
+        firstPageText = probe;
         break;
+      }
+      if (ocrProbeCount >= maxOcrProbePages) {
+        return null;
       }
       firstNonEmptyPage += direction;
     }
-    if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages) return null;
+    if (firstNonEmptyPage < 1 || firstNonEmptyPage > document.numPages || !firstPageText) return null;
 
-    const maxPagesPerUnit = 6;
-    const targetRawChars = 4800;
+    // Với PDF scan cần OCR trực tiếp, chỉ gom tối đa 2 trang mỗi lượt để phát chunk đầu tiên nhanh nhất
+    const maxPagesPerUnit = usedLiveOcr ? 2 : 6;
+    const targetRawChars = usedLiveOcr ? 2400 : 4800;
     const collectedPages: number[] = [firstNonEmptyPage];
-    let roughLength = (await this.extractPdfPageRawText(firstNonEmptyPage)).length;
+    let roughLength = firstPageText.length;
 
     let probeOffset = 1;
-    while (collectedPages.length < maxPagesPerUnit && roughLength < targetRawChars) {
+    while (
+      collectedPages.length < maxPagesPerUnit &&
+      roughLength < targetRawChars &&
+      (!usedLiveOcr || ocrProbeCount < maxOcrProbePages)
+    ) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
+      }
       const nextPage = direction > 0
         ? collectedPages[collectedPages.length - 1] + probeOffset
         : collectedPages[0] - probeOffset;
       if (nextPage < 1 || nextPage > document.numPages) break;
-      const raw = await this.extractPdfPageRawText(nextPage);
-      if (
-        isPdfTocPage(raw) ||
-        isPdfMetadataOrCopyrightPage(raw) ||
-        (nextPage <= 25 && skippedFrontMatter.has(nextPage))
-      ) {
+      if (nextPage <= 25 && skippedFrontMatter.has(nextPage)) {
+        probeOffset += 1;
+        continue;
+      }
+      const nextResult = await this.extractPdfPageTextWithMeta(nextPage, {
+        allowOcr: true,
+        signal: options?.signal,
+        onStatus: options?.onStatus,
+        ocrPriority,
+      });
+      if (nextResult.usedLiveOcr) {
+        usedLiveOcr = true;
+        ocrProbeCount += 1;
+      }
+      const raw = nextResult.text;
+      if (!raw.trim() || isPdfTocPage(raw) || isPdfMetadataOrCopyrightPage(raw)) {
         probeOffset += 1;
         continue;
       }
@@ -3297,6 +3628,7 @@ class PdfReaderEngine implements BookReaderEngine {
     const unitEndPage = collectedPages[collectedPages.length - 1];
 
     // Mở rộng cửa sổ ngữ cảnh tối thiểu 5 trang (nếu sách đủ dài) để phát hiện Header/Footer lặp >= 3 trang
+    // Không gọi OCR trên các trang ngữ cảnh lân cận để tránh phát sinh thêm chi phí/độ trễ không cần thiết
     let contextStart = Math.max(1, unitStartPage - 2);
     let contextEnd = Math.min(document.numPages, unitEndPage + 2);
     while (contextEnd - contextStart + 1 < Math.min(5, document.numPages)) {
@@ -3309,7 +3641,7 @@ class PdfReaderEngine implements BookReaderEngine {
     for (let pageNumber = contextStart; pageNumber <= contextEnd; pageNumber += 1) {
       contextPages.push({
         pageNumber,
-        text: await this.extractPdfPageRawText(pageNumber),
+        text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
       });
     }
 
@@ -3323,8 +3655,8 @@ class PdfReaderEngine implements BookReaderEngine {
 
     if (!sanitized.text.trim()) {
       const nextAnchor = direction > 0 ? unitEndPage + 1 : unitStartPage - 1;
-      if (nextAnchor >= 1 && nextAnchor <= document.numPages) {
-        return this.buildPdfTextUnit(nextAnchor, direction);
+      if (nextAnchor >= 1 && nextAnchor <= document.numPages && ocrProbeCount < maxOcrProbePages) {
+        return this.buildPdfTextUnit(nextAnchor, direction, options);
       }
       return null;
     }
@@ -3354,12 +3686,11 @@ class PdfReaderEngine implements BookReaderEngine {
 
     let initialStartOffset = 0;
     if (direction > 0 && firstNonEmptyPage === this.currentPage) {
-      const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
-      if (scrollable > 40 && this.container.scrollTop > 24) {
+      const scrollFrac = this.getPageIntraScrollFraction(firstNonEmptyPage);
+      if (scrollFrac > 0.03) {
         const currentSpan = pageSpans.get(firstNonEmptyPage);
         if (currentSpan) {
           const spanLen = currentSpan.end - currentSpan.start;
-          const scrollFrac = Math.min(0.95, Math.max(0, this.container.scrollTop / scrollable));
           initialStartOffset = Math.max(
             0,
             Math.min(Math.max(0, currentSpan.end - 1), currentSpan.start + Math.round(spanLen * scrollFrac)),
@@ -3373,6 +3704,7 @@ class PdfReaderEngine implements BookReaderEngine {
       locator: String(unitStartPage),
       text,
       startOffset: initialStartOffset,
+      ...(usedLiveOcr ? { usesOcr: true } : {}),
       ...(pageSpansArray.length > 0 ? { pageSpans: pageSpansArray } : {}),
       positionAtOffset: async (offset) => {
         const clamped = Math.min(Math.max(0, offset), Math.max(0, text.length - 1));
@@ -3411,52 +3743,324 @@ class PdfReaderEngine implements BookReaderEngine {
     };
   }
 
-  private async renderPage(): Promise<void> {
-    const document = this.document;
-    if (!document || this.destroyed) return;
-    const generation = ++this.renderGeneration;
-    this.renderTask?.cancel();
-    const page: PDFPageProxy = await document.getPage(this.currentPage);
-    if (generation !== this.renderGeneration || this.destroyed) return;
-
-    const baseViewport = page.getViewport({ scale: 1 });
-    const availableWidth = Math.max(240, this.container.clientWidth - 32);
-    this.lastRenderedWidth = availableWidth;
-    const fitScale = availableWidth / baseViewport.width;
-    const deviceScale = Math.min(window.devicePixelRatio || 1, 2);
-    const viewport = page.getViewport({ scale: fitScale * this.zoom * deviceScale });
-    const context = this.canvas.getContext('2d');
-    if (!context) throw new Error('Không thể khởi tạo vùng hiển thị PDF.');
-
-    this.canvas.width = Math.ceil(viewport.width);
-    this.canvas.height = Math.ceil(viewport.height);
-    this.canvas.style.width = `${viewport.width / deviceScale}px`;
-    this.canvas.style.height = `${viewport.height / deviceScale}px`;
-
-    const background = this.theme === 'dark'
+  private getThemeBackground(): string {
+    return this.theme === 'dark'
       ? '#0f172a'
       : this.theme === 'sepia'
         ? '#f4ecd8'
         : '#ffffff';
+  }
+
+  private mountPageSlots(): void {
+    const document = this.document;
+    if (!document) return;
+    this.pagesRoot?.remove();
+    const root = window.document.createElement('div');
+    root.setAttribute('data-pdf-pages', 'true');
+    root.style.boxSizing = 'border-box';
+    root.style.display = 'flex';
+    root.style.flexDirection = 'column';
+    root.style.alignItems = 'center';
+    root.style.gap = `${PdfReaderEngine.PAGE_GAP_PX}px`;
+    root.style.padding = `${PdfReaderEngine.PAGE_PADDING_PX}px`;
+    root.style.width = 'fit-content';
+    root.style.minWidth = '100%';
+    root.style.minHeight = '100%';
+
+    const bg = this.getThemeBackground();
+    const slots: HTMLDivElement[] = [];
+    for (let i = 1; i <= document.numPages; i += 1) {
+      const slot = window.document.createElement('div');
+      slot.setAttribute('data-pdf-page', String(i));
+      slot.style.position = 'relative';
+      slot.style.flexShrink = '0';
+      slot.style.backgroundColor = bg;
+      slot.style.boxShadow = '0 10px 25px -10px rgba(15, 23, 42, 0.25)';
+      slot.style.overflow = 'hidden';
+      slot.style.borderRadius = '2px';
+      root.appendChild(slot);
+      slots.push(slot);
+    }
+
+    this.container.appendChild(root);
+    this.pagesRoot = root;
+    this.pageSlots = slots;
+  }
+
+  private updateSlotThemeStyles(): void {
+    const bg = this.getThemeBackground();
+    for (const slot of this.pageSlots) {
+      slot.style.backgroundColor = bg;
+    }
+  }
+
+  private getSlotPixelSize(pageNumber: number, availableWidth: number): { width: number; height: number } {
+    const metrics = this.pageMetrics.get(pageNumber) ?? this.defaultPageSize;
+    const fitScale = availableWidth / Math.max(1, metrics.width);
+    return {
+      width: Math.max(120, Math.round(metrics.width * fitScale * this.zoom)),
+      height: Math.max(120, Math.round(metrics.height * fitScale * this.zoom)),
+    };
+  }
+
+  private applySlotSizes(updateCanvasCss: boolean): void {
+    const availableWidth = Math.max(
+      240,
+      this.container.clientWidth - PdfReaderEngine.PAGE_PADDING_PX * 2,
+    );
+    this.lastRenderedWidth = availableWidth;
+    for (let i = 0; i < this.pageSlots.length; i += 1) {
+      const pageNumber = i + 1;
+      const slot = this.pageSlots[i];
+      const { width, height } = this.getSlotPixelSize(pageNumber, availableWidth);
+      slot.style.width = `${width}px`;
+      slot.style.height = `${height}px`;
+      if (updateCanvasCss) {
+        const rendered = this.renderedPages.get(pageNumber);
+        if (rendered) {
+          rendered.canvas.style.width = `${width}px`;
+          rendered.canvas.style.height = `${height}px`;
+        }
+      }
+    }
+  }
+
+  private scrollToPageSlot(pageNumber: number, intraFraction: number, behavior: ScrollBehavior): void {
+    const slot = this.pageSlots[pageNumber - 1];
+    if (!slot) return;
+    const clampedFrac = Math.min(1, Math.max(0, intraFraction));
+    const targetTop = Math.max(
+      0,
+      slot.offsetTop - PdfReaderEngine.PAGE_PADDING_PX + Math.round(slot.offsetHeight * clampedFrac),
+    );
+    this.suppressScrollTrackingUntil = Date.now() + 200;
+    this.container.scrollTo({
+      top: targetTop,
+      left: 0,
+      behavior,
+    });
+  }
+
+  private findClosestSlotIndex(contentY: number): number {
+    const slots = this.pageSlots;
+    if (!slots.length) return 0;
+    let lo = 0;
+    let hi = slots.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (slots[mid].offsetTop <= contentY) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
+  private updateVisiblePageFromScroll(): void {
+    if (!this.document || !this.pageSlots.length) return;
+    const probeY = this.container.scrollTop + this.container.clientHeight * 0.4;
+    const visibleIdx = this.findClosestSlotIndex(probeY);
+    const visiblePage = visibleIdx + 1;
+    if (visiblePage !== this.currentPage) {
+      this.currentPage = visiblePage;
+      if (Date.now() >= this.suppressScrollTrackingUntil && visiblePage !== this.lastEmittedPage) {
+        this.emitCurrentLocation();
+      }
+    }
+    this.scheduleRenderWindow(visiblePage);
+  }
+
+  private emitCurrentLocation(): void {
+    if (!this.document) return;
+    this.lastEmittedPage = this.currentPage;
+    this.onLocationChange({
+      locator: String(this.currentPage),
+      progress: (this.currentPage - 1) / Math.max(1, this.document.numPages - 1),
+      current: this.currentPage,
+      total: this.document.numPages,
+    });
+  }
+
+  private getRenderWindowRange(centerPage: number): { start: number; end: number } {
+    const document = this.document;
+    if (!document) return { start: 1, end: 0 };
+    const topEdge = this.container.scrollTop - this.container.clientHeight * 0.5;
+    const bottomEdge = this.container.scrollTop + this.container.clientHeight * 1.5;
+    const topIdx = this.findClosestSlotIndex(Math.max(0, topEdge));
+    const bottomIdx = this.findClosestSlotIndex(Math.max(0, bottomEdge));
+    const start = Math.max(1, Math.min(centerPage - PdfReaderEngine.RENDER_BUFFER_PAGES, topIdx + 1));
+    const end = Math.min(
+      document.numPages,
+      Math.max(centerPage + PdfReaderEngine.RENDER_BUFFER_PAGES, bottomIdx + 1),
+    );
+    return { start, end };
+  }
+
+  private scheduleRenderWindow(centerPage: number): void {
+    const document = this.document;
+    if (!document || this.destroyed) return;
+    const { start, end } = this.getRenderWindowRange(centerPage);
+    const evictStart = Math.max(1, start - PdfReaderEngine.EVICT_BUFFER_PAGES);
+    const evictEnd = Math.min(document.numPages, end + PdfReaderEngine.EVICT_BUFFER_PAGES);
+
+    for (const [pageNumber, entry] of Array.from(this.renderedPages.entries())) {
+      if (pageNumber < evictStart || pageNumber > evictEnd) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+        entry.canvas.remove();
+        this.renderedPages.delete(pageNumber);
+      }
+    }
+    for (const [pageNumber, active] of Array.from(this.activeRenderTasks.entries())) {
+      if (pageNumber < evictStart || pageNumber > evictEnd) {
+        active.task.cancel();
+        this.activeRenderTasks.delete(pageNumber);
+      }
+    }
+
+    // Ưu tiên render trang hiện tại trước, sau đó mới tới các trang kế cận
+    const orderedPages: number[] = [];
+    if (centerPage >= start && centerPage <= end) orderedPages.push(centerPage);
+    for (let page = start; page <= end; page += 1) {
+      if (page !== centerPage) orderedPages.push(page);
+    }
+    for (const pageNumber of orderedPages) {
+      void this.renderSlotCanvas(pageNumber);
+    }
+  }
+
+  private async renderSlotCanvas(pageNumber: number): Promise<void> {
+    const document = this.document;
+    const slot = this.pageSlots[pageNumber - 1];
+    if (!document || !slot || this.destroyed) return;
+
+    const generation = this.renderGeneration;
+    const availableWidth = Math.max(
+      240,
+      this.container.clientWidth - PdfReaderEngine.PAGE_PADDING_PX * 2,
+    );
+    const deviceScale = Math.min(window.devicePixelRatio || 1, 2);
+    const expectedSize = this.getSlotPixelSize(pageNumber, availableWidth);
+    const renderKey = `${this.zoom.toFixed(2)}|${this.theme}|${expectedSize.width}x${expectedSize.height}|${deviceScale.toFixed(2)}`;
+
+    const existingRendered = this.renderedPages.get(pageNumber);
+    if (existingRendered && existingRendered.renderKey === renderKey) {
+      return;
+    }
+    const existingActive = this.activeRenderTasks.get(pageNumber);
+    if (existingActive && existingActive.renderKey === renderKey) {
+      return;
+    }
+    if (existingActive) {
+      existingActive.task.cancel();
+      this.activeRenderTasks.delete(pageNumber);
+    }
+
+    let page: PDFPageProxy;
+    try {
+      page = await document.getPage(pageNumber);
+    } catch (error) {
+      if (!this.destroyed) log.warn(`[Reader] Không thể tải trang PDF ${pageNumber}:`, error);
+      return;
+    }
+    if (this.destroyed || generation !== this.renderGeneration) return;
+
+    const baseViewport = page.getViewport({ scale: 1 });
+    const prevMetrics = this.pageMetrics.get(pageNumber);
+    if (
+      !prevMetrics ||
+      Math.abs(prevMetrics.width - baseViewport.width) > 1 ||
+      Math.abs(prevMetrics.height - baseViewport.height) > 1
+    ) {
+      const prevHeight = slot.offsetHeight;
+      const wasAboveViewport = slot.offsetTop + prevHeight < this.container.scrollTop + 8;
+      this.pageMetrics.set(pageNumber, { width: baseViewport.width, height: baseViewport.height });
+      const resized = this.getSlotPixelSize(pageNumber, availableWidth);
+      slot.style.width = `${resized.width}px`;
+      slot.style.height = `${resized.height}px`;
+      if (wasAboveViewport && Math.abs(resized.height - prevHeight) > 1) {
+        this.container.scrollTop = Math.max(0, this.container.scrollTop + (resized.height - prevHeight));
+      }
+    }
+
+    const slotSize = this.getSlotPixelSize(pageNumber, availableWidth);
+    const fitScale = availableWidth / Math.max(1, baseViewport.width);
+    const effectiveRenderKey = `${this.zoom.toFixed(2)}|${this.theme}|${slotSize.width}x${slotSize.height}|${deviceScale.toFixed(2)}`;
+    const afterCheck = this.renderedPages.get(pageNumber);
+    if (afterCheck && afterCheck.renderKey === effectiveRenderKey) return;
+
+    const viewport = page.getViewport({ scale: fitScale * this.zoom * deviceScale });
+    const offscreen = window.document.createElement('canvas');
+    offscreen.width = Math.max(1, Math.ceil(viewport.width));
+    offscreen.height = Math.max(1, Math.ceil(viewport.height));
+    offscreen.style.display = 'block';
+    offscreen.style.width = `${slotSize.width}px`;
+    offscreen.style.height = `${slotSize.height}px`;
+    const context = offscreen.getContext('2d');
+    if (!context) return;
+
     const renderTask = page.render({
-      canvas: this.canvas,
+      canvas: offscreen,
       canvasContext: context,
       viewport,
-      background,
+      background: this.getThemeBackground(),
     });
-    this.renderTask = renderTask;
+    this.activeRenderTasks.set(pageNumber, { task: renderTask, renderKey: effectiveRenderKey });
+
     try {
       await renderTask.promise;
-      if (generation !== this.renderGeneration || this.destroyed) return;
-      this.onLocationChange({
-        locator: String(this.currentPage),
-        progress: (this.currentPage - 1) / Math.max(1, document.numPages - 1),
-        current: this.currentPage,
-        total: document.numPages,
-      });
+      if (this.destroyed || generation !== this.renderGeneration) {
+        offscreen.width = 0;
+        offscreen.height = 0;
+        return;
+      }
+      const latestActive = this.activeRenderTasks.get(pageNumber);
+      if (latestActive && latestActive.task !== renderTask) {
+        offscreen.width = 0;
+        offscreen.height = 0;
+        return;
+      }
+
+      const previous = this.renderedPages.get(pageNumber);
+      slot.appendChild(offscreen);
+      if (previous) {
+        previous.canvas.width = 0;
+        previous.canvas.height = 0;
+        previous.canvas.remove();
+      }
+      this.renderedPages.set(pageNumber, { canvas: offscreen, renderKey: effectiveRenderKey });
+    } catch (error) {
+      offscreen.width = 0;
+      offscreen.height = 0;
+      const errName = error && typeof error === 'object' && 'name' in error
+        ? String((error as { name?: unknown }).name)
+        : '';
+      if (errName !== 'RenderingCancelledException' && !this.destroyed) {
+        log.warn(`[Reader] Không thể vẽ trang PDF ${pageNumber}:`, error);
+      }
     } finally {
-      if (this.renderTask === renderTask) this.renderTask = null;
+      const currentActive = this.activeRenderTasks.get(pageNumber);
+      if (currentActive?.task === renderTask) {
+        this.activeRenderTasks.delete(pageNumber);
+      }
     }
+  }
+
+  private cancelAllRenderTasks(): void {
+    for (const active of this.activeRenderTasks.values()) {
+      active.task.cancel();
+    }
+    this.activeRenderTasks.clear();
+  }
+
+  private evictAllRenderedCanvases(): void {
+    for (const entry of this.renderedPages.values()) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+      entry.canvas.remove();
+    }
+    this.renderedPages.clear();
   }
 
   private async loadOutline(document: PDFDocumentProxy): Promise<ReaderContentsItem[]> {
