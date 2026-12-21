@@ -274,3 +274,294 @@ export async function runPdfOcrWithRecitationFallback(params: {
 
   return { text: '' };
 }
+
+export interface PdfUnitPageExtraction {
+  text: string;
+  usedLiveOcr: boolean;
+  isScannedOcr: boolean;
+  cacheMiss?: boolean;
+}
+
+export interface CollectPdfTextUnitPagesParams {
+  anchorPage: number;
+  direction: -1 | 1;
+  totalPages: number;
+  ocrPriority: 'playback' | 'prefetch' | 'background';
+  maxOcrProbePages?: number;
+  isSkippedFrontMatterPage?: (pageNumber: number) => boolean;
+  isNonBodyPage?: (text: string) => boolean;
+  signal?: AbortSignal;
+  extractPage: (
+    pageNumber: number,
+    options: { allowOcr: boolean; cachedOnly?: boolean },
+  ) => Promise<PdfUnitPageExtraction>;
+}
+
+export interface CollectPdfTextUnitPagesResult {
+  firstNonEmptyPage: number;
+  collectedPages: number[];
+  skippedPages: Set<number>;
+  usedLiveOcr: boolean;
+  usedScannedOcr: boolean;
+  ocrProbeCount: number;
+}
+
+export async function collectPdfTextUnitPages(
+  params: CollectPdfTextUnitPagesParams,
+): Promise<CollectPdfTextUnitPagesResult | null> {
+  const {
+    anchorPage,
+    direction,
+    totalPages,
+    ocrPriority,
+    signal,
+    extractPage,
+  } = params;
+  if (totalPages < 1 || anchorPage < 1 || anchorPage > totalPages) return null;
+
+  const maxOcrProbePages = params.maxOcrProbePages ?? 12;
+  const isSkippedFrontMatter = params.isSkippedFrontMatterPage ?? (() => false);
+  const isNonBodyPage = params.isNonBodyPage ?? (() => false);
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy đọc nội dung PDF.', 'AbortError');
+    }
+  };
+
+  let ocrProbeCount = 0;
+  let usedLiveOcr = false;
+  let usedScannedOcr = false;
+  const skippedPages = new Set<number>();
+
+  let firstNonEmptyPage = anchorPage;
+  let firstPageText = '';
+  while (firstNonEmptyPage >= 1 && firstNonEmptyPage <= totalPages) {
+    checkAborted();
+    if (firstNonEmptyPage <= 25 && isSkippedFrontMatter(firstNonEmptyPage)) {
+      skippedPages.add(firstNonEmptyPage);
+      firstNonEmptyPage += direction;
+      continue;
+    }
+    const probeResult = await extractPage(firstNonEmptyPage, { allowOcr: true });
+    if (probeResult.usedLiveOcr) {
+      usedLiveOcr = true;
+      ocrProbeCount += 1;
+    }
+    if (probeResult.isScannedOcr) {
+      usedScannedOcr = true;
+    }
+    const probe = probeResult.text;
+    if (probe.trim().length > 0 && !isNonBodyPage(probe)) {
+      firstPageText = probe;
+      break;
+    }
+    skippedPages.add(firstNonEmptyPage);
+    if (ocrProbeCount >= maxOcrProbePages) {
+      return null;
+    }
+    firstNonEmptyPage += direction;
+  }
+
+  if (firstNonEmptyPage < 1 || firstNonEmptyPage > totalPages || !firstPageText) {
+    return null;
+  }
+
+  const isScannedUnit = usedLiveOcr || usedScannedOcr;
+  const collectedPages: number[] = [firstNonEmptyPage];
+  let roughLength = firstPageText.length;
+
+  const appendCollectedPage = (pageNumber: number, textLen: number) => {
+    if (direction > 0) collectedPages.push(pageNumber);
+    else collectedPages.unshift(pageNumber);
+    roughLength += textLen;
+  };
+
+  if (!isScannedUnit) {
+    const maxPagesPerUnit = 6;
+    const targetRawChars = 4800;
+    let probePage = firstNonEmptyPage + direction;
+    while (
+      collectedPages.length < maxPagesPerUnit &&
+      roughLength < targetRawChars &&
+      probePage >= 1 &&
+      probePage <= totalPages
+    ) {
+      checkAborted();
+      if (probePage <= 25 && isSkippedFrontMatter(probePage)) {
+        skippedPages.add(probePage);
+        probePage += direction;
+        continue;
+      }
+      const nextResult = await extractPage(probePage, { allowOcr: true });
+      if (nextResult.usedLiveOcr) {
+        usedLiveOcr = true;
+        ocrProbeCount += 1;
+      }
+      if (nextResult.isScannedOcr) {
+        usedScannedOcr = true;
+      }
+      const raw = nextResult.text;
+      if (!raw.trim() || isNonBodyPage(raw)) {
+        skippedPages.add(probePage);
+        probePage += direction;
+        continue;
+      }
+      appendCollectedPage(probePage, raw.length);
+      probePage += direction;
+    }
+  } else if (ocrPriority === 'playback') {
+    // Với lúc mới bấm Play: ưu tiên phát nhanh nhất có thể.
+    // Nếu trang đầu quá ngắn (< 600 ký tự), cho phép OCR thêm tối đa 1 trang.
+    // Nếu đã >= 600 ký tự, chỉ ghép thêm các trang ĐÃ CÓ SẴN trong cache OCR (0ms chờ live OCR).
+    if (firstPageText.length < 600) {
+      let probePage = firstNonEmptyPage + direction;
+      while (
+        collectedPages.length < 2 &&
+        roughLength < 1200 &&
+        ocrProbeCount < maxOcrProbePages &&
+        probePage >= 1 &&
+        probePage <= totalPages
+      ) {
+        checkAborted();
+        if (probePage <= 25 && isSkippedFrontMatter(probePage)) {
+          skippedPages.add(probePage);
+          probePage += direction;
+          continue;
+        }
+        const nextResult = await extractPage(probePage, { allowOcr: true });
+        if (nextResult.usedLiveOcr) {
+          usedLiveOcr = true;
+          ocrProbeCount += 1;
+        }
+        if (nextResult.isScannedOcr) {
+          usedScannedOcr = true;
+        }
+        const raw = nextResult.text;
+        if (!raw.trim() || isNonBodyPage(raw)) {
+          skippedPages.add(probePage);
+          probePage += direction;
+          continue;
+        }
+        appendCollectedPage(probePage, raw.length);
+        probePage += direction;
+      }
+    } else {
+      const maxCachedPages = 3;
+      const targetCachedChars = 4200;
+      const softMaxChars = 5400;
+      let probePage = firstNonEmptyPage + direction;
+      while (
+        collectedPages.length < maxCachedPages &&
+        roughLength < targetCachedChars &&
+        probePage >= 1 &&
+        probePage <= totalPages
+      ) {
+        checkAborted();
+        if (probePage <= 25 && isSkippedFrontMatter(probePage)) {
+          skippedPages.add(probePage);
+          probePage += direction;
+          continue;
+        }
+        const nextResult = await extractPage(probePage, { allowOcr: false, cachedOnly: true });
+        if (nextResult.cacheMiss) break;
+        const raw = nextResult.text;
+        if (!raw.trim() || isNonBodyPage(raw)) {
+          skippedPages.add(probePage);
+          probePage += direction;
+          continue;
+        }
+        if (roughLength >= 3600 && roughLength + raw.length > softMaxChars) {
+          break;
+        }
+        appendCollectedPage(probePage, raw.length);
+        probePage += direction;
+      }
+    }
+  } else {
+    // Chế độ prefetch / background khi nghe liên tục: gom 3-4 trang (~4.200 ký tự ≈ 4-5 phút)
+    // và OCR song song theo lô (tối đa 3 luồng đồng thời) để tránh chunk ngắn ~60-90s.
+    const maxPagesPerUnit = 4;
+    const targetRawChars = 4200;
+    const softMaxRawChars = 5400;
+    const minBeforeSoftStop = 3600;
+    const batchConcurrency = 3;
+    let probePage = firstNonEmptyPage + direction;
+    let hitSoftCap = false;
+
+    while (
+      !hitSoftCap &&
+      collectedPages.length < maxPagesPerUnit &&
+      roughLength < targetRawChars &&
+      ocrProbeCount < maxOcrProbePages &&
+      probePage >= 1 &&
+      probePage <= totalPages
+    ) {
+      checkAborted();
+      const avgCharsPerPage = Math.max(850, Math.round(roughLength / collectedPages.length));
+      const remainingTarget = Math.max(0, targetRawChars - roughLength);
+      const pageRoom = maxPagesPerUnit - collectedPages.length;
+      const probeBudget = maxOcrProbePages - ocrProbeCount;
+      const neededPages = Math.min(
+        pageRoom,
+        probeBudget,
+        Math.max(1, Math.ceil(remainingTarget / avgCharsPerPage)),
+      );
+
+      const candidates: number[] = [];
+      while (candidates.length < neededPages && probePage >= 1 && probePage <= totalPages) {
+        if (probePage <= 25 && isSkippedFrontMatter(probePage)) {
+          skippedPages.add(probePage);
+          probePage += direction;
+          continue;
+        }
+        candidates.push(probePage);
+        probePage += direction;
+      }
+      if (!candidates.length) break;
+
+      const results = new Array<PdfUnitPageExtraction>(candidates.length);
+      for (let offset = 0; offset < candidates.length; offset += batchConcurrency) {
+        checkAborted();
+        const slice = candidates.slice(offset, offset + batchConcurrency);
+        const sliceResults = await Promise.all(
+          slice.map((pageNumber) => extractPage(pageNumber, { allowOcr: true })),
+        );
+        for (let j = 0; j < sliceResults.length; j += 1) {
+          results[offset + j] = sliceResults[j];
+        }
+      }
+
+      for (let i = 0; i < candidates.length; i += 1) {
+        const candidatePage = candidates[i];
+        const nextResult = results[i];
+        if (nextResult.usedLiveOcr) {
+          usedLiveOcr = true;
+          ocrProbeCount += 1;
+        }
+        if (nextResult.isScannedOcr) {
+          usedScannedOcr = true;
+        }
+        const raw = nextResult.text;
+        if (!raw.trim() || isNonBodyPage(raw)) {
+          skippedPages.add(candidatePage);
+          continue;
+        }
+        if (roughLength >= minBeforeSoftStop && roughLength + raw.length > softMaxRawChars) {
+          hitSoftCap = true;
+          break;
+        }
+        appendCollectedPage(candidatePage, raw.length);
+      }
+    }
+  }
+
+  return {
+    firstNonEmptyPage,
+    collectedPages,
+    skippedPages,
+    usedLiveOcr,
+    usedScannedOcr,
+    ocrProbeCount,
+  };
+}
+

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  collectPdfTextUnitPages,
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
@@ -188,3 +189,69 @@ test('selectScannedPdfCachedFrontMatterPages only skips cached frontmatter and n
   // Empty cache -> never skips anything
   assert.deepEqual(selectScannedPdfCachedFrontMatterPages([]), []);
 });
+
+test('collectPdfTextUnitPages keeps playback fast without extra live OCR when page >= 600 chars, while appending cached pages', async () => {
+  const cachedPages = new Map<number, string>([
+    [10, 'A'.repeat(772)],
+    [11, 'B'.repeat(1374)],
+  ]);
+  const liveOcrPages: number[] = [];
+
+  const res = await collectPdfTextUnitPages({
+    anchorPage: 10,
+    direction: 1,
+    totalPages: 50,
+    ocrPriority: 'playback',
+    extractPage: async (pageNumber, opts) => {
+      if (cachedPages.has(pageNumber)) {
+        return { text: cachedPages.get(pageNumber)!, usedLiveOcr: false, isScannedOcr: true };
+      }
+      if (opts.cachedOnly || !opts.allowOcr) {
+        return { text: '', usedLiveOcr: false, isScannedOcr: false, cacheMiss: true };
+      }
+      liveOcrPages.push(pageNumber);
+      return { text: 'C'.repeat(1400), usedLiveOcr: true, isScannedOcr: true };
+    },
+  });
+
+  assert.ok(res);
+  assert.deepEqual(res.collectedPages, [10, 11]);
+  assert.deepEqual(liveOcrPages, []);
+});
+
+test('collectPdfTextUnitPages batches multiple scanned pages in parallel for prefetch continuous reading', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const pages = new Map<number, string>([
+    [11, 'A'.repeat(1380)],
+    [12, 'B'.repeat(1450)],
+    [13, 'TOC_PAGE'],
+    [14, 'C'.repeat(1420)],
+    [15, 'D'.repeat(1500)],
+  ]);
+
+  const res = await collectPdfTextUnitPages({
+    anchorPage: 11,
+    direction: 1,
+    totalPages: 50,
+    ocrPriority: 'prefetch',
+    isNonBodyPage: (text) => text === 'TOC_PAGE',
+    extractPage: async (pageNumber) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, pageNumber === 12 ? 20 : 5));
+      inFlight -= 1;
+      return {
+        text: pages.get(pageNumber) || 'Z'.repeat(1300),
+        usedLiveOcr: true,
+        isScannedOcr: true,
+      };
+    },
+  });
+
+  assert.ok(res);
+  assert.ok(maxInFlight >= 2, `Expected concurrent OCR batching, got maxInFlight=${maxInFlight}`);
+  assert.deepEqual(res.collectedPages, [11, 12, 14]);
+  assert.equal(res.skippedPages.has(13), true);
+});
+

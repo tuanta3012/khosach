@@ -295,7 +295,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                     return;
                 }
 
-                service.queueNextFile(
+                boolean queued = service.queueNextFileSync(
                     playbackId.trim(),
                     afterPlaybackId.trim(),
                     tempFile.getAbsolutePath(),
@@ -304,7 +304,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 );
 
                 JSObject res = new JSObject();
-                res.put("queued", true);
+                res.put("queued", queued);
                 call.resolve(res);
             } catch (Exception error) {
                 deleteFileQuietly(tempFile);

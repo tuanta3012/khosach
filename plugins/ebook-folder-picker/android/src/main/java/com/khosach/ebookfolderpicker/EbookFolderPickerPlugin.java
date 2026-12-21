@@ -731,9 +731,9 @@ public class EbookFolderPickerPlugin extends Plugin {
             boolean muxerStarted = false;
             try {
                 try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE);
                 } catch (Exception ignored) {
-                    // Bỏ qua nếu thiết bị không cho phép hạ thread priority
+                    // Bỏ qua nếu thiết bị không cho phép chỉnh thread priority
                 }
                 ensureAudioCompressionActive(cancellation);
                 String pendingBase64 = base64Holder[0];

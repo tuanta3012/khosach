@@ -368,6 +368,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const prefetchedAudioRef = useRef<{
     key: string;
     promise: ReturnType<typeof generateReaderTtsAudio>;
+    resolved?: boolean;
     preAssignedPlaybackId?: string;
     preQueuedBase64?: string;
   } | null>(null);
@@ -1819,6 +1820,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const combineEpubReaderUnits = async (
     initialSource: ReaderTextUnit,
     direction: -1 | 1,
+    isSessionStart = false,
   ): Promise<{
     source: ReaderTextUnit;
     lastSourceId: string;
@@ -1851,7 +1853,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     let combinedWordCount = countWords(initialSource.text);
     let cursor = initialSource.id;
 
-    // Với PDF scan cần OCR trực tiếp, không gom thêm nhiều trang trước khi phát chunk đầu tiên để giảm độ trễ
+    // Khi mới bấm Play trên PDF scan, giữ 1 unit để phát ngay lập tức;
+    // khi đang nghe liên tục (prefetch), chỉ gom thêm nếu unit OCR vừa tạo vẫn quá ngắn (< 750 từ).
     if (!initialSource.usesOcr) {
       while (combinedWordCount < 1500) {
         const adjacent = await engine.getAdjacentTextUnit(cursor, direction, {
@@ -1863,6 +1866,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         else sources.unshift(adjacent);
         combinedWordCount += countWords(adjacent.text);
         if (adjacent.usesOcr) break;
+      }
+    } else if (!isSessionStart && combinedWordCount < 750) {
+      const adjacent = await engine.getAdjacentTextUnit(cursor, direction, {
+        signal: speechAbortRef.current?.signal,
+      });
+      if (adjacent) {
+        if (direction > 0) sources.push(adjacent);
+        else sources.unshift(adjacent);
       }
     }
 
@@ -1912,7 +1923,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     isSessionStart = false,
     direction: -1 | 1 = 1,
   ): Promise<PreparedReaderUnit> => {
-    const combined = await combineEpubReaderUnits(source, direction);
+    const combined = await combineEpubReaderUnits(source, direction, isSessionStart);
     source = combined.source;
     if (direction < 0) startOffset = source.startOffset;
     if (startOffset >= source.text.length) {
@@ -2174,6 +2185,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     chunkIndex: number,
   ): {
     promise: ReturnType<typeof generateReaderTtsAudio>;
+    resolved?: boolean;
     preAssignedPlaybackId?: string;
     preQueuedBase64?: string;
   } => {
@@ -2192,7 +2204,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       promise: trackTtsChunkDownload(
         generateReaderTtsAudio(
           chunk.text,
-          getEffectiveTtsSettings(ttsSettings),
+          getEffectiveTtsSettings(ttsSettingsRef.current),
           signal,
           {
             bookId: resolvedBookId,
@@ -2476,23 +2488,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       startFraction?: number;
       base64?: string;
       preAssignedPlaybackId?: string;
+      isPreQueued?: boolean;
+      onPlaybackIdAssigned?: (playbackId: string) => void;
+      onNativePlaybackStarted?: (playbackId: string) => void;
       isCopyrightRewrite?: boolean;
     },
   ): Promise<void> => {
     if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
 
     if (isNativeBackgroundAudio) {
-      const base64 = context?.base64 || await blobToBase64(audioBlob);
-      if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
-      const bookTitle = title || filePath.split('/').pop() || 'Kho sách';
-      const subtitle = context?.subtitle || 'Đang phát đọc sách';
-
-      // Assign playbackId upfront BEFORE registering listeners to prevent early-event drop races.
+      // Assign playbackId upfront BEFORE async base64 / listener registration to prevent races.
       let activePlaybackId = context?.preAssignedPlaybackId || createPlaybackUuid();
-      let usedPreAssignedFallback = !context?.preAssignedPlaybackId;
+      let usedPreAssignedFallback = !context?.isPreQueued;
       let fallbackFromPlaybackId: string | null = null;
       let fallbackDispatching = false;
+      let cachedBase64 = context?.base64 || '';
       nativePlaybackIdRef.current = activePlaybackId;
+      context?.onPlaybackIdAssigned?.(activePlaybackId);
+      if (!context?.isPreQueued && !cachedBase64) {
+        cachedBase64 = await blobToBase64(audioBlob);
+        if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+      }
+      const bookTitle = title || filePath.split('/').pop() || 'Kho sách';
+      const subtitle = context?.subtitle || 'Đang phát đọc sách';
       const listeners: Array<{ remove: () => Promise<void> }> = [];
       let cleanedUp = false;
 
@@ -2543,12 +2561,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           fallbackDispatching = true;
           activePlaybackId = nextId;
           nativePlaybackIdRef.current = nextId;
+          context?.onPlaybackIdAssigned?.(nextId);
           if (activeNativePlaybackRef.current?.playbackId === previousId) {
             activeNativePlaybackRef.current.playbackId = nextId;
           }
           return { previousId, nextId };
         };
         const startDirectPlayAudio = async () => {
+          if (settled) return;
+          if (signal.aborted) {
+            handleAbort();
+            return;
+          }
+          const base64ToPlay = cachedBase64 || await blobToBase64(audioBlob);
+          cachedBase64 = base64ToPlay;
           if (settled) return;
           if (signal.aborted) {
             handleAbort();
@@ -2563,7 +2589,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           try {
             await BackgroundReaderAudio.playAudio({
               playbackId: activePlaybackId,
-              base64,
+              base64: base64ToPlay,
               mimeType: audioBlob.type || 'audio/wav',
               title: bookTitle,
               subtitle,
@@ -2571,6 +2597,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 ? { startTimeSec: context.startTimeSec }
                 : {}),
             });
+            context?.onNativePlaybackStarted?.(activePlaybackId);
           } finally {
             fallbackDispatching = false;
             fallbackFromPlaybackId = null;
@@ -2725,7 +2752,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               return;
             }
 
-            if (context?.preAssignedPlaybackId && !usedPreAssignedFallback) {
+            if (context?.isPreQueued && context?.preAssignedPlaybackId && !usedPreAssignedFallback) {
               const liveState = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
               if (settled) return;
               if (signal.aborted) {
@@ -2794,6 +2821,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           context?.isCopyrightRewrite,
                         );
                       }
+                      context?.onNativePlaybackStarted?.(activePlaybackId);
                       return;
                     }
                   } else {
@@ -2808,11 +2836,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         context?.isCopyrightRewrite,
                       );
                     }
+                    context?.onNativePlaybackStarted?.(activePlaybackId);
                     return;
                   }
                 }
               } else {
-                switchToFallbackPlaybackId();
+                const { previousId, nextId } = switchToFallbackPlaybackId();
+                log.tts('audio.playback.queued-fallback', {
+                  format,
+                  playbackId: previousId,
+                  fallbackPlaybackId: nextId,
+                  reason: liveState?.playbackId ? `mismatch:${liveState.playbackId}` : 'no-live-state',
+                  native: true,
+                });
               }
             }
 
@@ -3623,30 +3659,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           locator: chunk.locator,
           offset: chunk.resumeOffset,
         });
-        const isPreQueued = Boolean(
-          prefetchedAudioRef.current &&
-          prefetchedAudioRef.current.key === getAudioKey(chunk) &&
-          prefetchedAudioRef.current.preAssignedPlaybackId,
-        );
-        if (!isPreQueued) {
-          updateTtsPlayerState('loading', 'Đang tải âm thanh…');
-          if (isNativeBackgroundAudio) {
-            void BackgroundReaderAudio.updateMetadata({
-              title: bookTitle,
-              subtitle: `${label} · Đang tải âm thanh…`,
-              state: 'loading',
-            }).catch(() => undefined);
-          }
-          await saveTtsPosition(chunk);
-        } else {
-          void saveTtsPosition(chunk);
-        }
         const chunkAudioEntry = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex);
+        const isPreQueued = Boolean(chunkAudioEntry.preAssignedPlaybackId);
+        void saveTtsPosition(chunk);
+
+        let chunkLoadingHintTimer: number | null = null;
+        if (!isPreQueued && !chunkAudioEntry.resolved && ttsPlayerStatusRef.current !== 'loading') {
+          chunkLoadingHintTimer = window.setTimeout(() => {
+            if (controller.signal.aborted) return;
+            updateTtsPlayerState('loading', 'Đang tải âm thanh…');
+            if (isNativeBackgroundAudio) {
+              void BackgroundReaderAudio.updateMetadata({
+                title: bookTitle,
+                subtitle: `${label} · Đang tải âm thanh…`,
+                state: 'loading',
+              }).catch(() => undefined);
+            }
+          }, 120);
+        }
+
         currentChunkDownloadRef.current = true;
         let audio: Awaited<typeof chunkAudioEntry.promise>;
         try {
           audio = await chunkAudioEntry.promise;
         } finally {
+          if (chunkLoadingHintTimer !== null) {
+            window.clearTimeout(chunkLoadingHintTimer);
+          }
           currentChunkDownloadRef.current = false;
         }
         if (controller.signal.aborted) return;
@@ -3656,6 +3695,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           prefetchedAudioRef.current = {
             key: getAudioKey(chunk),
             promise: Promise.resolve(audio),
+            resolved: true,
           };
           setTtsNextChunkProgress(null);
           nativePlaybackIdRef.current = null;
@@ -3676,7 +3716,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
 
-        const currentPlaybackId = chunkAudioEntry.preAssignedPlaybackId || createPlaybackUuid();
+        let currentPlaybackId = chunkAudioEntry.preAssignedPlaybackId || createPlaybackUuid();
+        let resolveNativePlaybackStarted!: () => void;
+        const nativePlaybackStartedPromise = isNativeBackgroundAudio
+          ? new Promise<void>((resolve) => {
+              resolveNativePlaybackStarted = resolve;
+            })
+          : Promise.resolve();
 
         let nextChunkPrefetchPromise: Promise<Awaited<ReturnType<typeof generateReaderTtsAudio>>> | null = null;
         let nextChunkPrefetchError: unknown = null;
@@ -3692,7 +3738,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           const promise = trackTtsChunkDownload(
             generateReaderTtsAudio(
               next.chunk.text,
-              getEffectiveTtsSettings(ttsSettings),
+              getEffectiveTtsSettings(ttsSettingsRef.current),
               controller.signal,
               {
                 priority: 'prefetch',
@@ -3722,23 +3768,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           void promise
             .then(async (prefetchedAudio) => {
               nextPrefetchSettled = true;
+              if (prefetchedAudioRef.current === prefetchEntry) {
+                prefetchEntry.resolved = true;
+              }
               if (!isNativeBackgroundAudio || controller.signal.aborted) return;
-              if (nativePlaybackIdRef.current !== currentPlaybackId) return;
+              await nativePlaybackStartedPromise;
+              if (controller.signal.aborted) return;
+              const targetAfterPlaybackId = currentPlaybackId;
+              if (nativePlaybackIdRef.current !== targetAfterPlaybackId) return;
               const nextBase64 = await blobToBase64(prefetchedAudio.blob);
-              if (controller.signal.aborted || nativePlaybackIdRef.current !== currentPlaybackId) return;
+              if (controller.signal.aborted || nativePlaybackIdRef.current !== targetAfterPlaybackId) return;
               const nextPlaybackId = createPlaybackUuid();
               const queued = await BackgroundReaderAudio.queueNextAudio({
                 playbackId: nextPlaybackId,
-                afterPlaybackId: currentPlaybackId,
+                afterPlaybackId: targetAfterPlaybackId,
                 base64: nextBase64,
                 mimeType: prefetchedAudio.blob.type || 'audio/wav',
                 title: bookTitle,
                 subtitle: nextLabel,
               }).catch(() => ({ queued: false }));
+              log.tts('playlist.prefetch.queue-next', {
+                queued: queued.queued,
+                afterPlaybackId: targetAfterPlaybackId,
+                nextPlaybackId,
+                sourceId: nextUnit?.source.id,
+                chunkIndex: next.cursor.chunkIndex,
+              });
               if (queued.queued && prefetchedAudioRef.current === prefetchEntry) {
                 prefetchEntry.preAssignedPlaybackId = nextPlaybackId;
                 prefetchEntry.preQueuedBase64 = nextBase64;
-                if (activeNativePlaybackRef.current?.playbackId === currentPlaybackId) {
+                if (activeNativePlaybackRef.current?.playbackId === targetAfterPlaybackId) {
                   activeNativePlaybackRef.current.preQueuedNextId = nextPlaybackId;
                 }
               }
@@ -3771,53 +3830,76 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         updateTtsPlayerState('playing', audio.cached
           ? 'Đang phát (đã dùng cache cục bộ).'
           : `Đang phát · ${audio.model}`);
-        await playReaderAudio(audio.blob, controller.signal, {
-          subtitle: label,
-          chunk,
-          unit,
-          preAssignedPlaybackId: currentPlaybackId,
-          base64: chunkAudioEntry.preQueuedBase64,
-          isCopyrightRewrite: audio.isCopyrightRewrite,
-        });
+        try {
+          await playReaderAudio(audio.blob, controller.signal, {
+            subtitle: label,
+            chunk,
+            unit,
+            preAssignedPlaybackId: currentPlaybackId,
+            isPreQueued,
+            onPlaybackIdAssigned: (assignedId) => {
+              currentPlaybackId = assignedId;
+            },
+            onNativePlaybackStarted: () => {
+              resolveNativePlaybackStarted?.();
+            },
+            base64: chunkAudioEntry.preQueuedBase64,
+            isCopyrightRewrite: audio.isCopyrightRewrite,
+          });
+        } finally {
+          resolveNativePlaybackStarted?.();
+        }
         if (controller.signal.aborted) return;
         const needWaitNext = !nextChunkPromiseSettled || (Boolean(nextChunkPrefetchPromise) && !nextPrefetchSettled);
         const waitNextStartedAt = Date.now();
+        let nextLoadingHintTimer: number | null = null;
         if (needWaitNext) {
-          updateTtsPlayerState('loading', 'Đang chuẩn bị đoạn tiếp theo…');
-          if (isNativeBackgroundAudio) {
-            void BackgroundReaderAudio.updateMetadata({
-              title: bookTitle,
-              subtitle: 'Đang chuẩn bị đoạn tiếp theo…',
-              state: 'loading',
-            }).catch(() => undefined);
-          }
-        }
-        const next = await nextChunkPromise;
-        if (!next) {
-          log.tts('playlist.finished', {
-            reason: 'no-adjacent-chunk',
-            sourceId: unit.source.id,
-            unitIndex: cursor.unitIndex,
-            chunkIndex: cursor.chunkIndex,
-          });
-          setTtsNextChunkProgress(null);
-          playbackProgressRef.current = null;
-          setPlaybackProgress(null);
-          if (isNativeBackgroundAudio) {
-            void BackgroundReaderAudio.stopSession().catch(() => undefined);
-          }
-          updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
-          return;
-        }
-        if (nextChunkPrefetchPromise) {
-          try {
-            await nextChunkPrefetchPromise;
-          } catch (error) {
-            nextChunkPrefetchError = nextChunkPrefetchError || error;
-            if (isCopyrightFallbackAbort(error)) {
-              throw error;
+          nextLoadingHintTimer = window.setTimeout(() => {
+            if (controller.signal.aborted) return;
+            updateTtsPlayerState('loading', 'Đang chuẩn bị đoạn tiếp theo…');
+            if (isNativeBackgroundAudio) {
+              void BackgroundReaderAudio.updateMetadata({
+                title: bookTitle,
+                subtitle: 'Đang chuẩn bị đoạn tiếp theo…',
+                state: 'loading',
+              }).catch(() => undefined);
             }
-            log.warn('[Reader TTS] Chunk tiếp theo chưa được tải trước khi chuyển cursor; sẽ thử trực tiếp:', error);
+          }, 120);
+        }
+        let next: Awaited<typeof nextChunkPromise>;
+        try {
+          next = await nextChunkPromise;
+          if (!next) {
+            log.tts('playlist.finished', {
+              reason: 'no-adjacent-chunk',
+              sourceId: unit.source.id,
+              unitIndex: cursor.unitIndex,
+              chunkIndex: cursor.chunkIndex,
+            });
+            setTtsNextChunkProgress(null);
+            playbackProgressRef.current = null;
+            setPlaybackProgress(null);
+            if (isNativeBackgroundAudio) {
+              void BackgroundReaderAudio.stopSession().catch(() => undefined);
+            }
+            updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
+            return;
+          }
+          if (nextChunkPrefetchPromise) {
+            try {
+              await nextChunkPrefetchPromise;
+            } catch (error) {
+              nextChunkPrefetchError = nextChunkPrefetchError || error;
+              if (isCopyrightFallbackAbort(error)) {
+                throw error;
+              }
+              log.warn('[Reader TTS] Chunk tiếp theo chưa được tải trước khi chuyển cursor; sẽ thử trực tiếp:', error);
+            }
+          }
+        } finally {
+          if (nextLoadingHintTimer !== null) {
+            window.clearTimeout(nextLoadingHintTimer);
+            nextLoadingHintTimer = null;
           }
         }
         if (needWaitNext) {

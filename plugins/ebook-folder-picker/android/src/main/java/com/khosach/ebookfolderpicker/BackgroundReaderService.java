@@ -697,27 +697,63 @@ public class BackgroundReaderService extends Service {
         String title,
         String subtitle
     ) {
+        mainHandler.post(() -> queueNextFileOnMain(playbackId, afterPlaybackId, filePath, title, subtitle));
+    }
+
+    public boolean queueNextFileSync(
+        String playbackId,
+        String afterPlaybackId,
+        String filePath,
+        String title,
+        String subtitle
+    ) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return queueNextFileOnMain(playbackId, afterPlaybackId, filePath, title, subtitle);
+        }
+        final AtomicReference<Boolean> resultRef = new AtomicReference<>(false);
+        final CountDownLatch latch = new CountDownLatch(1);
         mainHandler.post(() -> {
-            if (
-                !isOfflineQueueActive() &&
-                playbackId != null &&
-                !playbackId.isEmpty() &&
-                afterPlaybackId != null &&
-                afterPlaybackId.equals(currentPlaybackId) &&
-                ("playing".equals(currentState) || "paused".equals(currentState) || "loading".equals(currentState))
-            ) {
-                if (!singleQueuedFilePath.isEmpty() && !singleQueuedFilePath.equals(filePath)) {
-                    deleteTempAudioFileIfOwned(singleQueuedFilePath);
-                }
-                singleQueuedPlaybackId = playbackId;
-                singleQueuedAfterPlaybackId = afterPlaybackId;
-                singleQueuedFilePath = filePath != null ? filePath : "";
-                singleQueuedTitle = title != null && !title.trim().isEmpty() ? title.trim() : currentTitle;
-                singleQueuedSubtitle = subtitle != null && !subtitle.trim().isEmpty() ? subtitle.trim() : currentSubtitle;
-            } else {
-                deleteTempAudioFileIfOwned(filePath);
+            try {
+                resultRef.set(queueNextFileOnMain(playbackId, afterPlaybackId, filePath, title, subtitle));
+            } finally {
+                latch.countDown();
             }
         });
+        try {
+            latch.await(450, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        return Boolean.TRUE.equals(resultRef.get());
+    }
+
+    private boolean queueNextFileOnMain(
+        String playbackId,
+        String afterPlaybackId,
+        String filePath,
+        String title,
+        String subtitle
+    ) {
+        if (
+            !isOfflineQueueActive() &&
+            playbackId != null &&
+            !playbackId.isEmpty() &&
+            afterPlaybackId != null &&
+            afterPlaybackId.equals(currentPlaybackId) &&
+            ("playing".equals(currentState) || "paused".equals(currentState) || "loading".equals(currentState))
+        ) {
+            if (!singleQueuedFilePath.isEmpty() && !singleQueuedFilePath.equals(filePath)) {
+                deleteTempAudioFileIfOwned(singleQueuedFilePath);
+            }
+            singleQueuedPlaybackId = playbackId;
+            singleQueuedAfterPlaybackId = afterPlaybackId;
+            singleQueuedFilePath = filePath != null ? filePath : "";
+            singleQueuedTitle = title != null && !title.trim().isEmpty() ? title.trim() : currentTitle;
+            singleQueuedSubtitle = subtitle != null && !subtitle.trim().isEmpty() ? subtitle.trim() : currentSubtitle;
+            return true;
+        }
+        deleteTempAudioFileIfOwned(filePath);
+        return false;
     }
 
     public void startOfflineQueue(
