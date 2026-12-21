@@ -2419,6 +2419,92 @@ export async function executeEpubFlashLiteWithKey(params: {
   };
 }
 
+const PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION = [
+  'You are a high-precision multilingual OCR engine for audiobooks.',
+  'Extract ONLY readable body prose from the PDF page image in exact natural reading order and in its original language.',
+  'Preserve paragraph breaks with blank lines. Do NOT translate, summarize, or explain.',
+  'Omit running headers, running footers, standalone page numbers, watermarks, URLs, and decorative footnote markers.',
+  'If the page contains only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
+].join(' ');
+
+export async function ocrScannedPdfPageWithCoordinator(params: {
+  imageBase64: string;
+  imageMimeType?: 'image/jpeg' | 'image/png';
+  pageNumber: number;
+  totalPages: number;
+  abortSignal?: AbortSignal;
+}): Promise<{ text: string; usedModel: string; usedKey: string }> {
+  if (params.abortSignal?.aborted) {
+    throw new DOMException('Đã hủy OCR PDF.', 'AbortError');
+  }
+
+  const keys = getEffectiveGeminiKeys();
+  if (!keys.length) {
+    throw new Error('Chưa thiết lập Gemini API Key trong Cài đặt để OCR trang PDF scan.');
+  }
+
+  let cleanBase64 = params.imageBase64 || '';
+  let resolvedMime = params.imageMimeType || 'image/jpeg';
+  if (cleanBase64.includes(';base64,')) {
+    const split = cleanBase64.split(';base64,');
+    resolvedMime = (split[0].replace('data:', '') as 'image/jpeg' | 'image/png') || resolvedMime;
+    cleanBase64 = split[1];
+  }
+  if (!cleanBase64) {
+    return { text: '', usedModel: DIALOGUE_MODEL, usedKey: '' };
+  }
+
+  const promptText = `Extract clean body prose from scanned PDF page ${params.pageNumber}/${params.totalPages} in its original language for audiobook narration:`;
+  const contents = [
+    {
+      role: 'user',
+      parts: [
+        { text: promptText },
+        {
+          inlineData: {
+            data: cleanBase64,
+            mimeType: resolvedMime,
+          },
+        },
+      ],
+    },
+  ];
+  const config = {
+    systemInstruction: PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION,
+    temperature: 0.1,
+    maxOutputTokens: 4096,
+  };
+
+  const { result, key, model } = await geminiApiCoordinator.executeAcrossModels({
+    keys: getEffectiveGeminiKeys,
+    models: [DIALOGUE_MODEL],
+    estimatedTokens: Math.ceil((PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION.length + promptText.length) / 2) + 2_800,
+    signal: params.abortSignal,
+    priority: 'background',
+    execute: (activeKey, activeModel) =>
+      callServerGeminiGenerate({
+        key: activeKey,
+        model: activeModel,
+        contents,
+        config,
+        timeoutMs: 48_000,
+        abortSignal: params.abortSignal,
+      }),
+  });
+
+  const rawText = String(result?.text || '')
+    .replace(/^```(?:txt|text|markdown)?\s*|\s*```$/gi, '')
+    .trim();
+  if (!rawText || /^\[EMPTY_PAGE\]$/i.test(rawText)) {
+    return { text: '', usedModel: model, usedKey: key };
+  }
+  return {
+    text: rawText.replace(/\[EMPTY_PAGE\]/gi, '').trim(),
+    usedModel: model,
+    usedKey: key,
+  };
+}
+
 /**
  * Thực thi 1 request dịch trang PDF Digital bằng AI Vision (kèm ảnh trang + lớp text neo)
  * dùng chung bộ điều tiết RPM/RPD trên duy nhất gemini-3.5-flash-lite.

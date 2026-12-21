@@ -68,3 +68,13 @@ test('reader chunkers omit punctuation-only chunks', () => {
   assert.deepEqual(chunkReaderText('-----'), []);
   assert.deepEqual(chunkReaderTextForOnline('………'), []);
 });
+
+test('reader chunker handles CJK prose with fullwidth punctuation boundaries', () => {
+  const cjkSentence = '这是关于现代文学史的一段重要描述。我们应当在历史的长河中仔细审视每一个细节。';
+  const cjkText = Array.from({ length: 60 }).fill(cjkSentence).join('');
+  const chunks = chunkReaderText(cjkText);
+  assert.ok(chunks.length >= 1);
+  assert.ok(chunks[0].text.length <= READER_CHUNK_MAX_LENGTH);
+  assert.match(chunks[0].text.trim(), /[。！？]$/);
+});
+

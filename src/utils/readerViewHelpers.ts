@@ -88,6 +88,14 @@ function doesChunkMatchAnchor(
   if (epubMatch && Number(epubMatch[1]) !== anchor.spineIndex) {
     return false;
   }
+  const pdfMatch = chunk.unitId.match(/^pdf:(\d+)(?:-(\d+))?$/);
+  if (pdfMatch) {
+    const startPage = Number(pdfMatch[1]);
+    const endPage = pdfMatch[2] ? Number(pdfMatch[2]) : startPage;
+    if (anchor.spineIndex < startPage || anchor.spineIndex > endPage) {
+      return false;
+    }
+  }
   return anchor.charOffset >= chunk.startOffset - tolerance && anchor.charOffset <= chunk.endOffset + tolerance;
 }
 

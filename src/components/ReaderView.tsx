@@ -64,6 +64,7 @@ import {
   generateReaderTtsAudio,
   loadReaderTtsSettings,
   readReaderTtsCachedAudio,
+  resolveEffectiveTtsSettings,
   saveReaderTtsSettings,
   type ReaderTtsSettings,
 } from '../services/readerTtsService';
@@ -123,10 +124,20 @@ import {
   type OnlineChunkSourceSpan,
 } from '../utils/readerViewHelpers';
 import {
+  DEFAULT_FOREIGN_VOICE_GENDER,
+  FOREIGN_VOICE_OPTIONS,
+  getForeignVoiceForGender,
   getTtsVoicePreset,
   suggestTtsVoicePreset,
   TTS_VOICE_PRESETS,
 } from '../config/ttsVoicePresets';
+import {
+  detectLanguageFromText,
+  getLanguageDisplayLabel,
+  resolveEffectiveLanguageCode,
+  type BookLanguageCode,
+  type LanguageOverrideMode,
+} from '../utils/languageDetection';
 import {
   buildOfflineQueueItems,
   formatOfflineChunkLabel,
@@ -238,9 +249,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const format = useMemo(() => getReaderFormat(filePath), [filePath]);
   const safeTitle = title || filePath.split('/').pop() || 'Ebook';
   const resolvedBookId = bookId || filePath;
+  const isAudioBookFormat = format === 'epub' || format === 'pdf';
   const audioBookDir = useMemo(
-    () => (format === 'epub' ? sanitizeAudioBookFolderName(safeTitle, resolvedBookId) : ''),
-    [format, resolvedBookId, safeTitle],
+    () => (isAudioBookFormat ? sanitizeAudioBookFolderName(safeTitle, resolvedBookId) : ''),
+    [isAudioBookFormat, resolvedBookId, safeTitle],
   );
   const resolvedAudioBookDirRef = useRef<string>(audioBookDir);
   useEffect(() => {
@@ -367,6 +379,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [ttsSettings, setTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
   const ttsSettingsRef = useRef(ttsSettings);
   ttsSettingsRef.current = ttsSettings;
+  const [detectedBookLanguage, setDetectedBookLanguage] = useState<BookLanguageCode>('vi');
+  const detectedBookLanguageRef = useRef<BookLanguageCode>('vi');
+  detectedBookLanguageRef.current = detectedBookLanguage;
   const [draftTtsSettings, setDraftTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
   const [activeGenderTab, setActiveGenderTab] = useState<'all' | 'male' | 'female'>('all');
@@ -388,12 +403,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   } | null>(null);
   const [scrubbingAudioSec, setScrubbingAudioSec] = useState<number | null>(null);
   const [audioBookManifest, setAudioBookManifest] = useState<AudioBookManifest | null>(() =>
-    format === 'epub' && audioBookDir
+    isAudioBookFormat && audioBookDir
       ? readCachedAudioBookManifest(folderUri, audioBookDir)
       : null,
   );
   const [audioBookAvailability, setAudioBookAvailability] = useState<AudioBookAvailabilityStatus>(() => {
-    if (format !== 'epub' || !audioBookDir) return 'none';
+    if (!isAudioBookFormat || !audioBookDir) return 'none';
     return getAudioBookAvailability(readCachedAudioBookManifest(folderUri, audioBookDir));
   });
   const [audioBookSheetOpen, setAudioBookSheetOpen] = useState(false);
@@ -403,7 +418,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     () => loadAudioBookCompressionMode(),
   );
   const [audioBookDownload, setAudioBookDownload] = useState<AudioBookDownloadProgressSnapshot>(() => {
-    if (format !== 'epub' || !audioBookDir) {
+    if (!isAudioBookFormat || !audioBookDir) {
       return {
         state: 'idle',
         completedChunks: 0,
@@ -475,7 +490,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   useEffect(() => {
-    if (!controlsVisible || format !== 'epub' || status !== 'ready') return;
+    if (!controlsVisible || !isAudioBookFormat || status !== 'ready') return;
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') return;
     if (!offlineManifestRef.current) return;
     if (userSyncTimerRef.current !== null) return;
@@ -621,7 +636,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     overrideChunkIndex?: number,
   ): ReaderAudioResumePosition | undefined => {
     const manifest = offlineManifestRef.current;
-    if (format !== 'epub' || !manifest || !manifest.chunks.length) {
+    if (!isAudioBookFormat || !manifest || !manifest.chunks.length) {
       return undefined;
     }
     const progressSnapshot = playbackProgressRef.current;
@@ -682,7 +697,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const markEbookCompleted = () => {
-    if (format !== 'epub' || ebookCompletedRef.current) return;
+    if (!isAudioBookFormat || ebookCompletedRef.current) return;
     const completedAt = Date.now();
     ebookCompletedRef.current = true;
     ebookCompletedAtRef.current = completedAt;
@@ -833,7 +848,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       if (
-        format === 'epub' &&
+        isAudioBookFormat &&
         isBookProgressCompleted(nextLocation.progress, nextLocation.current, nextLocation.total)
       ) {
         markEbookCompleted();
@@ -847,7 +862,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         (ttsPlayerStatusRef.current === 'playing' ||
           ttsPlayerStatusRef.current === 'loading' ||
           ttsPlayerStatusRef.current === 'paused' ||
-          (format === 'epub' && Boolean(offlineManifestRef.current)))
+          (isAudioBookFormat && Boolean(offlineManifestRef.current)))
       ) {
         if (userSyncTimerRef.current !== null) window.clearTimeout(userSyncTimerRef.current);
         userSyncTimerRef.current = window.setTimeout(() => {
@@ -890,7 +905,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         (ttsPlayerStatusRef.current === 'playing' ||
           ttsPlayerStatusRef.current === 'loading' ||
           ttsPlayerStatusRef.current === 'paused' ||
-          (format === 'epub' && Boolean(offlineManifestRef.current)))
+          (isAudioBookFormat && Boolean(offlineManifestRef.current)))
       ) {
         if (userSyncTimerRef.current !== null) window.clearTimeout(userSyncTimerRef.current);
         userSyncTimerRef.current = window.setTimeout(() => {
@@ -950,6 +965,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setContents([]);
       setContentsOpen(false);
       setSelectedTocLocator('');
+      setDetectedBookLanguage('vi');
+      detectedBookLanguageRef.current = 'vi';
       setLocation({ locator: '', progress: 0 });
       updateLoadingStage('Đang chuẩn bị mở ebook…');
       log.info(`[Reader][${attemptId}] event=open format=${format}`);
@@ -978,7 +995,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         const initialNativeBookDir = resolvedAudioBookDirRef.current || audioBookDir;
         const nativeAudioPromise =
-          isNativeBackgroundAudio && format === 'epub' && folderUri && initialNativeBookDir
+          isNativeBackgroundAudio && isAudioBookFormat && folderUri && initialNativeBookDir
             ? BackgroundReaderAudio.getLastOfflinePosition({
                 folderUri,
                 bookDir: initialNativeBookDir,
@@ -1057,7 +1074,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
         }
         if (cancelled) return;
-        epubBufferRef.current = format === 'epub' ? source : null;
+        epubBufferRef.current = isAudioBookFormat ? source : null;
 
         const [savedProgress, cachedLocationsEntry, nativeAudioPosition] = await Promise.all([
           progressPromise,
@@ -1078,7 +1095,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           typeof savedProgress?.completedAt === 'number' && Number.isFinite(savedProgress.completedAt)
             ? savedProgress.completedAt
             : undefined;
-        if (format === 'epub') {
+        if (isAudioBookFormat) {
           const resolvedResume = selectLatestAudioResumePosition({
             indexedDbAudio: savedProgress?.format === format ? savedProgress.audio : null,
             nativePosition: nativeAudioPosition,
@@ -1195,20 +1212,37 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setStatus('ready');
         log.info(`[Reader][${attemptId}] event=ready format=${format}`);
 
+        void (activeEngine.getSampleText ? activeEngine.getSampleText() : Promise.resolve(''))
+          .then((sampleText) => {
+            if (cancelled) return;
+            const trimmedSample = sampleText.trim();
+            const detected = trimmedSample.length >= 40
+              ? detectLanguageFromText(trimmedSample)
+              : detectLanguageFromText(trimmedSample || safeTitle);
+            detectedBookLanguageRef.current = detected;
+            setDetectedBookLanguage(detected);
+          })
+          .catch(() => {
+            if (cancelled) return;
+            const fallbackDetected = detectLanguageFromText(safeTitle);
+            detectedBookLanguageRef.current = fallbackDetected;
+            setDetectedBookLanguage(fallbackDetected);
+          });
+
         const openedAt = Date.now();
         recordLibraryTabInteraction('ebook', openedAt);
         void recordReaderOpened(fileKey, format, openedAt).catch((error: unknown) => {
           log.error('[ReaderProgress] Không thể cập nhật thời gian mở sách:', error);
           if (!cancelled) setSaveError('Không lưu được thời gian mở sách.');
         });
-        if (format === 'epub' && onReaderOpened) {
+        if (isAudioBookFormat && onReaderOpened) {
           void onReaderOpened(openedAt).catch((error: unknown) => {
             log.error('[ReaderProgress] Không thể lưu thời gian mở ebook vào JSON:', error);
             if (!cancelled) setSaveError('Không lưu được nhật ký mở ebook vào file JSON.');
           });
         }
 
-        if (format === 'epub' && audioBookDir) {
+        if (isAudioBookFormat && audioBookDir) {
           const cachedManifest =
             offlineManifestRef.current ||
             readCachedAudioBookManifest(folderUri, audioBookDir);
@@ -1554,7 +1588,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
       uiTransitionSuppressSyncUntilRef.current = 0;
       const statusNow = ttsPlayerStatusRef.current;
-      const hasOfflineEpub = format === 'epub' && Boolean(offlineManifestRef.current);
+      const hasOfflineEpub = isAudioBookFormat && Boolean(offlineManifestRef.current);
       if (!hasOfflineEpub && statusNow !== 'playing' && statusNow !== 'loading') {
         cancelTtsSession(true, 'idle', '');
       }
@@ -1605,8 +1639,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const parseSpineIndexFromUnitId = (unitId: string): number => {
-    const match = unitId.match(/^epub:(\d+)$/);
-    return match ? Number(match[1]) : -1;
+    const epubMatch = unitId.match(/^epub:(\d+)$/);
+    if (epubMatch) return Number(epubMatch[1]);
+    const pdfMatch = unitId.match(/^pdf:(\d+)(?:-(\d+))?$/);
+    if (pdfMatch) return Number(pdfMatch[1]);
+    return -1;
   };
 
   const combineEpubReaderUnits = async (
@@ -1617,7 +1654,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     lastSourceId: string;
     ranges: Array<{ source: ReaderTextUnit; start: number; end: number }>;
   }> => {
-    if (format !== 'epub' || !initialSource.id.startsWith('epub:')) {
+    if (
+      !isAudioBookFormat ||
+      (!initialSource.id.startsWith('epub:') && !initialSource.id.startsWith('pdf:'))
+    ) {
       return {
         source: initialSource,
         lastSourceId: initialSource.id,
@@ -1636,7 +1676,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     const sources = [initialSource];
     const countWords = (value: string) =>
-      (value.match(/\S+/g) || []).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+      (value.match(/[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[^\s\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+/g) || [])
+        .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
     let combinedWordCount = countWords(initialSource.text);
     let cursor = initialSource.id;
 
@@ -1728,16 +1769,39 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const position = await source.positionAtOffset(chunk.startOffset);
       const overlappedSpans: OnlineChunkSourceSpan[] = [];
       for (const range of combined.ranges) {
-        const overlapStart = Math.max(chunk.startOffset, range.start);
-        const overlapEnd = Math.min(chunk.endOffset, range.end);
-        if (overlapEnd > overlapStart || (chunk.startOffset === chunk.endOffset && chunk.startOffset >= range.start && chunk.startOffset <= range.end)) {
-          overlappedSpans.push({
-            unitId: range.source.id,
-            spineIndex: parseSpineIndexFromUnitId(range.source.id),
-            startOffset: Math.max(0, overlapStart - range.start),
-            endOffset: Math.max(0, overlapEnd - range.start),
-            textLength: range.source.text.length,
-          });
+        if (range.source.pageSpans?.length) {
+          for (const pageSpan of range.source.pageSpans) {
+            const absStart = range.start + pageSpan.startOffset;
+            const absEnd = range.start + pageSpan.endOffset;
+            const overlapStart = Math.max(chunk.startOffset, absStart);
+            const overlapEnd = Math.min(chunk.endOffset, absEnd);
+            if (
+              overlapEnd > overlapStart ||
+              (chunk.startOffset === chunk.endOffset &&
+                chunk.startOffset >= absStart &&
+                chunk.startOffset <= absEnd)
+            ) {
+              overlappedSpans.push({
+                unitId: range.source.id,
+                spineIndex: pageSpan.pageNumber,
+                startOffset: Math.max(0, overlapStart - absStart),
+                endOffset: Math.max(0, overlapEnd - absStart),
+                textLength: Math.max(1, pageSpan.endOffset - pageSpan.startOffset),
+              });
+            }
+          }
+        } else {
+          const overlapStart = Math.max(chunk.startOffset, range.start);
+          const overlapEnd = Math.min(chunk.endOffset, range.end);
+          if (overlapEnd > overlapStart || (chunk.startOffset === chunk.endOffset && chunk.startOffset >= range.start && chunk.startOffset <= range.end)) {
+            overlappedSpans.push({
+              unitId: range.source.id,
+              spineIndex: parseSpineIndexFromUnitId(range.source.id),
+              startOffset: Math.max(0, overlapStart - range.start),
+              endOffset: Math.max(0, overlapEnd - range.start),
+              textLength: range.source.text.length,
+            });
+          }
         }
       }
       const primaryRange = overlappedSpans[0];
@@ -2059,7 +2123,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setLocation(resolved);
 
     if (
-      format === 'epub' &&
+      isAudioBookFormat &&
       isBookProgressCompleted(resolved.progress, resolved.current, resolved.total)
     ) {
       markEbookCompleted();
@@ -3595,7 +3659,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     try {
       let manifest = offlineManifestRef.current;
-      if (format === 'epub' && audioBookDir && !manifest) {
+      if (isAudioBookFormat && audioBookDir && !manifest) {
         try {
           const inspection = await resolveAudioBookPackage(
             folderUri,
@@ -3633,7 +3697,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           log.warn('[Reader TTS] Không thể đối chiếu lại manifest offline trước khi phát:', error);
         }
       }
-      if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+      if (isAudioBookFormat && manifest && manifest.chunks.length > 0) {
         const hasOfflineAudio = manifest.chunks.some((entry) =>
           entry.status === 'done' && Boolean(entry.filePath),
         );
@@ -3770,7 +3834,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const manifest = offlineManifestRef.current;
     const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
-    if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+    if (isAudioBookFormat && manifest && manifest.chunks.length > 0) {
       if (allowSavedAudioResumeRef.current && !manualActionInFlightRef.current && !userInteractedRef.current) {
         return;
       }
@@ -3918,7 +3982,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!wasPlaying && !isPaused) return;
     if (recentUiLayoutTransition && !manualActionInFlightRef.current) return;
 
-    const anchor = format === 'epub'
+    const anchor = isAudioBookFormat
       ? await engine.getCurrentAnchorPosition?.().catch(() => null)
       : null;
     if (requestId !== syncAudioRequestIdRef.current) return;
@@ -4191,7 +4255,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const navDirection: -1 | 1 = netDelta < 0 ? -1 : 1;
         try {
           const manifest = offlineManifestRef.current;
-          if (format === 'epub' && manifest && manifest.chunks.length > 0) {
+          if (isAudioBookFormat && manifest && manifest.chunks.length > 0) {
             const currentIndex = offlineChunkIndexRef.current;
             const rawTargetIndex = currentIndex + netDelta;
             if (netDelta !== 0 && ((rawTargetIndex < 0 && currentIndex === 0) || (rawTargetIndex >= manifest.totalChunks && currentIndex === manifest.totalChunks - 1))) {
@@ -4317,6 +4381,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     );
   };
 
+  const getForeignPreviewSample = (lang: BookLanguageCode): { text: string; phraseLabel: string } => {
+    switch (lang) {
+      case 'zh':
+        return { text: '你好，欢迎收听这本有声书。', phraseLabel: 'Tiếng Trung' };
+      case 'ja':
+        return { text: 'こんにちは。この本の朗読をお聴きください。', phraseLabel: 'Tiếng Nhật' };
+      case 'ko':
+        return { text: '안녕하세요. 이 책의 오디오북을 함께 들어보세요.', phraseLabel: 'Tiếng Hàn' };
+      case 'fr':
+        return { text: 'Bonjour, bienvenue pour écouter ce livre avec une voix naturelle.', phraseLabel: 'Tiếng Pháp' };
+      case 'de':
+        return { text: 'Hallo, willkommen beim Anhören dieses Buches mit einer klaren Stimme.', phraseLabel: 'Tiếng Đức' };
+      case 'es':
+        return { text: 'Hola, bienvenido a escuchar este libro con una voz clara y natural.', phraseLabel: 'Tiếng Tây Ban Nha' };
+      default:
+        return { text: 'Hello, welcome to listening to this book in a clear natural voice.', phraseLabel: getLanguageDisplayLabel(lang) };
+    }
+  };
+
   const startVoicePreview = async (
     voiceOverride?: string,
     settingsOverride: ReaderTtsSettings = draftTtsSettings,
@@ -4326,35 +4409,58 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       voicePreviewActiveRef.current = false;
       return;
     }
-    const previewVoice = voiceOverride || settingsOverride[
-      settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
-    ];
+    const effectiveLang = resolveEffectiveLanguageCode(
+      detectedBookLanguageRef.current,
+      settingsOverride.languageOverride,
+    );
+    const isForeignPreview = effectiveLang !== 'vi';
+    const previewVoice = isForeignPreview
+      ? voiceOverride || getForeignVoiceForGender(settingsOverride.foreignGender)
+      : voiceOverride || settingsOverride[
+          settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
+        ];
     voicePreviewActiveRef.current = true;
     log.tts('voice-preview.start', {
       format,
       narratorVoice: previewVoice,
-      mode: settingsOverride.mode,
+      mode: isForeignPreview ? 'single' : settingsOverride.mode,
+      languageCode: effectiveLang,
     });
     cancelTtsSession(false, 'loading', `Đang tạo giọng thử (${previewVoice})…`);
     const controller = new AbortController();
     speechAbortRef.current = controller;
     try {
+      const foreignSample = isForeignPreview ? getForeignPreviewSample(effectiveLang) : null;
+      const previewText = foreignSample
+        ? foreignSample.text
+        : 'Xin chào, mời bạn cùng lắng nghe câu chuyện bằng giọng đọc miền Bắc.';
+      const previewSettings = isForeignPreview
+        ? resolveEffectiveTtsSettings(
+            { ...settingsOverride, singleVoice: previewVoice },
+            effectiveLang,
+          )
+        : {
+            ...settingsOverride,
+            languageCode: 'vi' as BookLanguageCode,
+            singleVoice: previewVoice,
+            narratorVoice: previewVoice,
+            mode: 'single' as const,
+          };
       const result = await generateReaderTtsAudio(
-        'Xin chào, mời bạn cùng lắng nghe câu chuyện bằng giọng đọc miền Bắc.',
-        {
-          ...settingsOverride,
-          singleVoice: previewVoice,
-          narratorVoice: previewVoice,
-          mode: 'single',
-        },
+        previewText,
+        previewSettings,
         controller.signal,
         { awaitCacheWrite: true, requireCacheWrite: true, cachePurpose: 'voice-preview' },
       );
       if (controller.signal.aborted) return;
       updateTtsPlayerState('playing', 'Đang phát thử giọng…');
       const voiceInfo = READER_TTS_VOICES.find((voice) => voice.id === previewVoice);
+      const foreignInfo = FOREIGN_VOICE_OPTIONS.find((opt) => opt.voiceId === previewVoice);
+      const previewSubtitle = isForeignPreview
+        ? `Nghe thử · ${foreignInfo?.label || previewVoice} (${foreignSample?.phraseLabel || getLanguageDisplayLabel(effectiveLang)})`
+        : `Nghe thử · ${previewVoice} (${voiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'}) · Giọng miền Bắc`;
       await playReaderAudio(result.blob, controller.signal, {
-        subtitle: `Nghe thử · ${previewVoice} (${voiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'}) · Giọng miền Bắc`,
+        subtitle: previewSubtitle,
       });
       if (!controller.signal.aborted) {
         log.tts('voice-preview.success', { audioBytes: result.blob.size, model: result.model });
@@ -4387,16 +4493,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const getEffectiveTtsSettings = (base: ReaderTtsSettings = ttsSettings): ReaderTtsSettings => {
     const suggestedPreset = suggestTtsVoicePreset(category);
-    return !base.presetManuallySelected && suggestedPreset
+    const presetResolved = !base.presetManuallySelected && suggestedPreset
       ? applyReaderVoicePreset(base, suggestedPreset.id, false)
       : { ...base };
+    const effectiveLanguage = resolveEffectiveLanguageCode(
+      detectedBookLanguageRef.current,
+      presetResolved.languageOverride,
+    );
+    return resolveEffectiveTtsSettings(presetResolved, effectiveLanguage);
   };
 
   const openTtsSettings = () => {
     if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
       cancelTtsSession(false, 'paused', 'Đã tạm dừng để cấu hình giọng đọc.');
     }
-    const settings = getEffectiveTtsSettings(ttsSettings);
+    const suggestedPreset = suggestTtsVoicePreset(category);
+    const settings = !ttsSettings.presetManuallySelected && suggestedPreset
+      ? applyReaderVoicePreset(ttsSettings, suggestedPreset.id, false)
+      : { ...ttsSettings };
     setDraftTtsSettings(settings);
     setManualVoiceLocked(false);
     if (settings.mode === 'dialogue') {
@@ -4442,7 +4556,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     voiceOverride?: AudioBookVoiceConfig,
     options?: { continueOnPaused400?: boolean; paused400Policy?: 'pause' | 'skip' },
   ) => {
-    if (format !== 'epub' || !audioBookDir) return;
+    if (!isAudioBookFormat || !audioBookDir) return;
     if (downloadAbortRef.current) return;
 
     setTextReadingFallbackNotice(null);
@@ -4555,6 +4669,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
           }
           if (snapshot.manifest) {
+            const manifestLang = snapshot.manifest.voiceConfig?.languageCode;
+            if (
+              manifestLang &&
+              manifestLang !== detectedBookLanguageRef.current &&
+              (!ttsSettingsRef.current.languageOverride || ttsSettingsRef.current.languageOverride === 'auto')
+            ) {
+              detectedBookLanguageRef.current = manifestLang;
+              setDetectedBookLanguage(manifestLang);
+            }
             offlineManifestRef.current = snapshot.manifest;
             setAudioBookManifest(snapshot.manifest);
             setAudioBookAvailability(getAudioBookAvailability(snapshot.manifest));
@@ -5539,7 +5662,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               className="z-10 shrink-0 border-t border-slate-200 bg-white px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)]"
               style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
             >
-              {format === 'epub' && isDownloadingAudioBook && !audioBookSheetOpen && (
+              {isAudioBookFormat && isDownloadingAudioBook && !audioBookSheetOpen && (
                 <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50/80 px-2.5 py-2">
                   <button
                     type="button"
@@ -5642,7 +5765,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   >
                     <ChevronRight className="h-5 w-5" />
                   </button>
-                  {format === 'epub' && (
+                  {isAudioBookFormat && (
                     <button
                       type="button"
                       onClick={openAudioBookSheet}
@@ -5871,12 +5994,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         )}
       </div>
       {ttsSettingsOpen && (() => {
+        const draftLanguageOverride: LanguageOverrideMode = draftTtsSettings.languageOverride || 'auto';
+        const effectiveDraftLanguage = resolveEffectiveLanguageCode(
+          detectedBookLanguage,
+          draftLanguageOverride,
+        );
+        const isForeignDraft = effectiveDraftLanguage !== 'vi';
+        const selectedForeignGender = draftTtsSettings.foreignGender || DEFAULT_FOREIGN_VOICE_GENDER;
+        const selectedForeignOption = FOREIGN_VOICE_OPTIONS.find(
+          (opt) => opt.gender === selectedForeignGender,
+        ) || FOREIGN_VOICE_OPTIONS[0];
         const currentRole = draftTtsSettings.mode === 'dialogue'
           ? activeVoiceRole
           : 'singleVoice';
-        const selectedVoiceId = currentRole === 'singleVoice'
-          ? draftTtsSettings.singleVoice
-          : draftTtsSettings[currentRole];
+        const selectedVoiceId = isForeignDraft
+          ? selectedForeignOption.voiceId
+          : currentRole === 'singleVoice'
+            ? draftTtsSettings.singleVoice
+            : draftTtsSettings[currentRole];
         const selectedPreset = getTtsVoicePreset(draftTtsSettings.presetId);
         const suggestedPreset = suggestTtsVoicePreset(category);
         const dialogueVoices = [
@@ -5960,173 +6095,253 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </header>
 
               <div className={`min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-2.5 ${palette.surface}`}>
-                <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
-                  {([
-                    { value: 'single' as const, label: 'Độc thoại' },
-                    { value: 'dialogue' as const, label: 'Hội thoại' },
-                  ]).map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      aria-pressed={draftTtsSettings.mode === option.value}
-                      onClick={() => updateDraftTtsSettings({ mode: option.value })}
-                      className={`min-h-9 rounded-lg px-2 text-xs font-bold transition ${
-                        draftTtsSettings.mode === option.value
-                          ? 'bg-[#0284C7] text-white shadow-sm'
-                          : palette.buttonMuted
-                      }`}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {TTS_VOICE_PRESETS.map((preset) => {
-                    const active = preset.id === draftTtsSettings.presetId;
-                    const isSuggested = suggestedPreset?.id === preset.id;
-                    const shortLabel = PRESET_SHORT_LABELS[preset.id] || preset.name;
-                    return (
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className={`text-xs font-bold ${palette.text}`}>Ngôn ngữ đọc</span>
+                    <span className={`text-[11px] font-medium ${palette.muted}`}>
+                      Nhận dạng: {getLanguageDisplayLabel(detectedBookLanguage)}
+                    </span>
+                  </div>
+                  <div className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${palette.raised}`}>
+                    {([
+                      { value: 'auto' as const, label: 'Tự động' },
+                      { value: 'vi' as const, label: 'Tiếng Việt' },
+                      { value: 'foreign' as const, label: 'Ngoại ngữ' },
+                    ]).map((opt) => (
                       <button
-                        key={preset.id}
+                        key={opt.value}
                         type="button"
-                        aria-pressed={active}
-                        aria-label={`Áp dụng preset ${preset.name}${isSuggested ? ', gợi ý theo thể loại sách' : ''}`}
-                        onClick={() => {
-                          stopVoicePreview('Đã dừng nghe thử để áp dụng preset.');
-                          setManualVoiceLocked(false);
-                          setActiveGenderTab('all');
-                          setDraftTtsSettings((current) => applyReaderVoicePreset(current, preset.id, true));
-                        }}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
-                          active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                        aria-pressed={draftLanguageOverride === opt.value}
+                        onClick={() => updateDraftTtsSettings({ languageOverride: opt.value })}
+                        className={`min-h-10 rounded-lg px-2 text-xs font-bold transition ${
+                          draftLanguageOverride === opt.value
+                            ? 'bg-[#0284C7] text-white shadow-sm'
+                            : palette.buttonMuted
                         }`}
                       >
-                        <span>{shortLabel}</span>
-                        {isSuggested && (
-                          <span className="text-[9px] font-extrabold text-amber-500" title="Gợi ý theo thể loại">
-                            ★
-                          </span>
-                        )}
+                        {opt.label}
                       </button>
-                    );
-                  })}
+                    ))}
+                  </div>
                 </div>
 
-                {draftTtsSettings.mode === 'dialogue' && (
-                  <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
-                    {([
-                      { key: 'narratorVoice' as const, label: 'Dẫn chuyện', voiceId: draftTtsSettings.narratorVoice },
-                      { key: 'character1Voice' as const, label: 'Nhân vật chính', voiceId: draftTtsSettings.character1Voice },
-                    ]).map((role) => {
-                      const roleVoice = READER_TTS_VOICES.find((voice) => voice.id === role.voiceId);
-                      const active = activeVoiceRole === role.key;
-                      return (
-                        <button
-                          key={role.key}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => {
-                            stopVoicePreview('Đã dừng nghe thử.');
-                            setActiveVoiceRole(role.key);
-                          }}
-                          className={`flex min-h-9 flex-col items-center justify-center rounded-lg px-1 py-1 text-center transition ${
-                            active ? 'bg-[#0284C7] text-white shadow-xs' : palette.buttonMuted
-                          }`}
-                        >
-                          <span className="text-[10px] font-bold">{role.label}</span>
-                          <span className={`max-w-full truncate text-[9px] ${active ? 'text-sky-100' : palette.muted}`}>
-                            {roleVoice?.name || role.voiceId}
-                          </span>
-                        </button>
-                      );
-                    })}
+                {isForeignDraft ? (
+                  <div className="space-y-2 pb-10">
+                    <p className={`text-[11px] leading-relaxed ${palette.muted}`}>
+                      Sách ngoại ngữ ({getLanguageDisplayLabel(effectiveDraftLanguage)}) sử dụng giọng đọc phổ biến tự nhiên theo ngôn ngữ gốc của sách.
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {FOREIGN_VOICE_OPTIONS.map((option) => {
+                        const active = option.gender === selectedForeignGender;
+                        const badgeColor = option.gender === 'male'
+                          ? theme === 'dark' ? 'bg-blue-950 text-blue-200 border-blue-800' : 'bg-blue-50 text-blue-700 border-blue-200'
+                          : theme === 'dark' ? 'bg-pink-950 text-pink-200 border-pink-800' : 'bg-pink-50 text-pink-700 border-pink-200';
+                        return (
+                          <button
+                            key={option.gender}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => updateDraftTtsSettings({ foreignGender: option.gender })}
+                            className={`flex min-h-[60px] flex-col justify-center rounded-xl border px-3 py-2.5 text-left transition ${
+                              active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                            }`}
+                          >
+                            <span className="flex items-center justify-between gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate text-xs font-extrabold">{option.label}</span>
+                                <span className={`shrink-0 rounded-full border px-1.5 py-0 text-[9px] font-bold leading-4 ${badgeColor}`}>
+                                  {option.voiceId}
+                                </span>
+                              </span>
+                              {active && <Check className="h-4 w-4 shrink-0 text-[#0284C7]" />}
+                            </span>
+                            <span className={`mt-1 block text-[11px] leading-snug ${palette.muted}`}>
+                              {option.description}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
-
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className={`truncate text-xs font-bold ${palette.text}`}>
-                      {draftTtsSettings.mode === 'dialogue'
-                        ? activeVoiceRole === 'narratorVoice'
-                          ? 'Giọng dẫn chuyện'
-                          : 'Giọng nhân vật chính'
-                        : 'Giọng đọc'}
-                    </span>
-                    <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
+                ) : (
+                  <>
+                    <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
                       {([
-                        { id: 'all' as const, label: 'Tất cả' },
-                        { id: 'male' as const, label: 'Nam' },
-                        { id: 'female' as const, label: 'Nữ' },
-                      ]).map((filter) => (
+                        { value: 'single' as const, label: 'Độc thoại' },
+                        { value: 'dialogue' as const, label: 'Hội thoại' },
+                      ]).map((option) => (
                         <button
-                          key={filter.id}
+                          key={option.value}
                           type="button"
-                          aria-pressed={activeGenderTab === filter.id}
-                          onClick={() => {
-                            setActiveGenderTab(filter.id);
-                            if (filter.id !== 'all') {
-                              applyGenderPresetVoice(filter.id);
-                            }
-                          }}
-                          className={`min-h-7 rounded-md px-2 text-[11px] font-bold transition ${
-                            activeGenderTab === filter.id
-                              ? 'bg-[#0284C7] text-white shadow-xs'
+                          aria-pressed={draftTtsSettings.mode === option.value}
+                          onClick={() => updateDraftTtsSettings({ mode: option.value })}
+                          className={`min-h-9 rounded-lg px-2 text-xs font-bold transition ${
+                            draftTtsSettings.mode === option.value
+                              ? 'bg-[#0284C7] text-white shadow-sm'
                               : palette.buttonMuted
                           }`}
                         >
-                          {filter.label}
+                          {option.label}
                         </button>
                       ))}
                     </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5 pb-16">
-                    {filteredVoices.map((voice) => {
-                      const active = voice.id === selectedVoiceId;
-                      const isMale = voice.gender === 'male';
-                      const voiceColor = isMale
-                        ? theme === 'dark' ? 'bg-blue-950 text-blue-200 border-blue-800' : 'bg-blue-50 text-blue-700 border-blue-200'
-                        : theme === 'dark' ? 'bg-pink-950 text-pink-200 border-pink-800' : 'bg-pink-50 text-pink-700 border-pink-200';
-                      const unavailable = unavailableVoiceIds.includes(voice.id) && voice.id !== selectedVoiceId;
-                      return (
-                        <button
-                          key={voice.id}
-                          type="button"
-                          aria-pressed={active}
-                          disabled={unavailable}
-                          onClick={() => updateDraftTtsSettings(
-                            currentRole === 'singleVoice'
-                              ? { singleVoice: voice.id }
-                              : currentRole === 'character1Voice'
-                                ? { character1Voice: voice.id, characterVoice: voice.id }
-                                : { [currentRole]: voice.id },
-                          )}
-                          className={`flex flex-col justify-center rounded-xl border px-2.5 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                            active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
-                          }`}
-                        >
-                          <span className="flex items-center justify-between gap-1">
-                            <span className="flex min-w-0 items-center gap-1">
-                              <span className="truncate text-xs font-extrabold">{voice.name}</span>
-                              <span className={`shrink-0 rounded-full border px-1.5 py-0 text-[9px] font-bold leading-4 ${voiceColor}`}>
-                                {isMale ? 'Nam' : 'Nữ'}
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {TTS_VOICE_PRESETS.map((preset) => {
+                        const active = preset.id === draftTtsSettings.presetId;
+                        const isSuggested = suggestedPreset?.id === preset.id;
+                        const shortLabel = PRESET_SHORT_LABELS[preset.id] || preset.name;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            aria-pressed={active}
+                            aria-label={`Áp dụng preset ${preset.name}${isSuggested ? ', gợi ý theo thể loại sách' : ''}`}
+                            onClick={() => {
+                              stopVoicePreview('Đã dừng nghe thử để áp dụng preset.');
+                              setManualVoiceLocked(false);
+                              setActiveGenderTab('all');
+                              setDraftTtsSettings((current) => applyReaderVoicePreset(current, preset.id, true));
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                              active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                            }`}
+                          >
+                            <span>{shortLabel}</span>
+                            {isSuggested && (
+                              <span className="text-[9px] font-extrabold text-amber-500" title="Gợi ý theo thể loại">
+                                ★
                               </span>
-                            </span>
-                            {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#0284C7]" />}
-                          </span>
-                          <span className={`mt-0.5 block truncate text-[10px] leading-tight ${palette.muted}`}>
-                            {voice.tone}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {draftTtsSettings.mode === 'dialogue' && (
+                      <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
+                        {([
+                          { key: 'narratorVoice' as const, label: 'Dẫn chuyện', voiceId: draftTtsSettings.narratorVoice },
+                          { key: 'character1Voice' as const, label: 'Nhân vật chính', voiceId: draftTtsSettings.character1Voice },
+                        ]).map((role) => {
+                          const roleVoice = READER_TTS_VOICES.find((voice) => voice.id === role.voiceId);
+                          const active = activeVoiceRole === role.key;
+                          return (
+                            <button
+                              key={role.key}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                stopVoicePreview('Đã dừng nghe thử.');
+                                setActiveVoiceRole(role.key);
+                              }}
+                              className={`flex min-h-9 flex-col items-center justify-center rounded-lg px-1 py-1 text-center transition ${
+                                active ? 'bg-[#0284C7] text-white shadow-xs' : palette.buttonMuted
+                              }`}
+                            >
+                              <span className="text-[10px] font-bold">{role.label}</span>
+                              <span className={`max-w-full truncate text-[9px] ${active ? 'text-sky-100' : palette.muted}`}>
+                                {roleVoice?.name || role.voiceId}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className={`truncate text-xs font-bold ${palette.text}`}>
+                          {draftTtsSettings.mode === 'dialogue'
+                            ? activeVoiceRole === 'narratorVoice'
+                              ? 'Giọng dẫn chuyện'
+                              : 'Giọng nhân vật chính'
+                            : 'Giọng đọc'}
+                        </span>
+                        <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
+                          {([
+                            { id: 'all' as const, label: 'Tất cả' },
+                            { id: 'male' as const, label: 'Nam' },
+                            { id: 'female' as const, label: 'Nữ' },
+                          ]).map((filter) => (
+                            <button
+                              key={filter.id}
+                              type="button"
+                              aria-pressed={activeGenderTab === filter.id}
+                              onClick={() => {
+                                setActiveGenderTab(filter.id);
+                                if (filter.id !== 'all') {
+                                  applyGenderPresetVoice(filter.id);
+                                }
+                              }}
+                              className={`min-h-7 rounded-md px-2 text-[11px] font-bold transition ${
+                                activeGenderTab === filter.id
+                                  ? 'bg-[#0284C7] text-white shadow-xs'
+                                  : palette.buttonMuted
+                              }`}
+                            >
+                              {filter.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 pb-16">
+                        {filteredVoices.map((voice) => {
+                          const active = voice.id === selectedVoiceId;
+                          const isMale = voice.gender === 'male';
+                          const voiceColor = isMale
+                            ? theme === 'dark' ? 'bg-blue-950 text-blue-200 border-blue-800' : 'bg-blue-50 text-blue-700 border-blue-200'
+                            : theme === 'dark' ? 'bg-pink-950 text-pink-200 border-pink-800' : 'bg-pink-50 text-pink-700 border-pink-200';
+                          const unavailable = unavailableVoiceIds.includes(voice.id) && voice.id !== selectedVoiceId;
+                          return (
+                            <button
+                              key={voice.id}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={unavailable}
+                              onClick={() => updateDraftTtsSettings(
+                                currentRole === 'singleVoice'
+                                  ? { singleVoice: voice.id }
+                                  : currentRole === 'character1Voice'
+                                    ? { character1Voice: voice.id, characterVoice: voice.id }
+                                    : { [currentRole]: voice.id },
+                              )}
+                              className={`flex flex-col justify-center rounded-xl border px-2.5 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                                active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                              }`}
+                            >
+                              <span className="flex items-center justify-between gap-1">
+                                <span className="flex min-w-0 items-center gap-1">
+                                  <span className="truncate text-xs font-extrabold">{voice.name}</span>
+                                  <span className={`shrink-0 rounded-full border px-1.5 py-0 text-[9px] font-bold leading-4 ${voiceColor}`}>
+                                    {isMale ? 'Nam' : 'Nữ'}
+                                  </span>
+                                </span>
+                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#0284C7]" />}
+                              </span>
+                              <span className={`mt-0.5 block truncate text-[10px] leading-tight ${palette.muted}`}>
+                                {voice.tone}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               <footer className={`shrink-0 border-t px-3 pt-2 ${palette.border} ${palette.surface}`}>
                 <p className={`mb-1.5 truncate text-[11px] ${palette.muted}`}>
-                  <span className={`font-bold ${palette.text}`}>{PRESET_SHORT_LABELS[selectedPreset.id] || selectedPreset.name}</span> · {presetVoiceSummary}
+                  {isForeignDraft ? (
+                    <>
+                      <span className={`font-bold ${palette.text}`}>{getLanguageDisplayLabel(effectiveDraftLanguage)}</span> · {selectedForeignOption.label} ({selectedForeignOption.voiceId})
+                    </>
+                  ) : (
+                    <>
+                      <span className={`font-bold ${palette.text}`}>{PRESET_SHORT_LABELS[selectedPreset.id] || selectedPreset.name}</span> · {presetVoiceSummary}
+                    </>
+                  )}
                 </p>
                 {ttsPlayerMessage && (
                   <p
@@ -6227,9 +6442,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const char1VoiceId = displayVoiceConfig.character1Voice || displayVoiceConfig.characterVoice;
         const char1Obj = READER_TTS_VOICES.find((v) => v.id === char1VoiceId);
         const singleObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.singleVoice);
-        const voiceSummary = displayVoiceConfig.mode === 'dialogue'
-          ? `Hội thoại · Dẫn: ${narratorObj?.name || displayVoiceConfig.narratorVoice} · Nhân vật chính: ${char1Obj?.name || char1VoiceId}`
-          : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
+        const displayVoiceLanguage = displayVoiceConfig.languageCode || 'vi';
+        const voiceSummary = displayVoiceLanguage !== 'vi'
+          ? `${getLanguageDisplayLabel(displayVoiceLanguage)} · Giọng ${(displayVoiceConfig.foreignGender || 'female') === 'male' ? 'Nam' : 'Nữ'} phổ biến (${displayVoiceConfig.singleVoice})`
+          : displayVoiceConfig.mode === 'dialogue'
+            ? `Hội thoại · Dẫn: ${narratorObj?.name || displayVoiceConfig.narratorVoice} · Nhân vật chính: ${char1Obj?.name || char1VoiceId}`
+            : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
         const activePreset = getAudioBookCompressionPreset(audioBookCompressionMode);
         const compressionModes: AudioBookCompressionMode[] = ['light', 'medium', 'max'];
         const displayedRawModel =
@@ -6264,7 +6482,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             : audioBookDownload.state === 'preparing'
               ? (displayTotalChunks > 0
                   ? `Đang kiểm tra ${displayTotalChunks} đoạn…`
-                  : 'Đang phân tích chương EPUB…')
+                  : (format === 'pdf' ? 'Đang phân tích và OCR trang PDF…' : 'Đang phân tích chương EPUB…'))
               : isDownloadingAudioBook
                 ? (activeAudioBookChunk > 0
                     ? `Đang xử lý đoạn ${activeAudioBookChunk}/${displayTotalChunks || 0} · ~${audioBookDownload.currentChunkPercent || 0}%`

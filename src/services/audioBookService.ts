@@ -34,7 +34,20 @@ import {
   type ReaderTtsCacheIdentityScope,
   type ReaderTtsSettings,
 } from './readerTtsService';
-import { DEFAULT_TTS_VOICE_PRESET, getTtsVoicePreset } from '../config/ttsVoicePresets';
+import type { PdfAudioBookExtractProgress } from './audioBookPdfExtractor';
+import {
+  DEFAULT_FOREIGN_VOICE_GENDER,
+  DEFAULT_TTS_VOICE_PRESET,
+  type ForeignVoiceGender,
+  getForeignVoiceForGender,
+  getTtsVoicePreset,
+} from '../config/ttsVoicePresets';
+import {
+  type BookLanguageCode,
+  detectLanguageFromText,
+  type LanguageOverrideMode,
+  resolveEffectiveLanguageCode,
+} from '../utils/languageDetection';
 import {
   FALLBACK_TTS_MODEL,
   PRIMARY_TTS_MODEL,
@@ -154,6 +167,9 @@ export interface AudioBookVoiceConfig {
   stylePrompt?: string;
   character1Voice?: string;
   character2Voice?: string;
+  languageCode?: BookLanguageCode;
+  languageOverride?: LanguageOverrideMode;
+  foreignGender?: ForeignVoiceGender;
 }
 
 export function isVoiceConfigEqual(
@@ -161,6 +177,10 @@ export function isVoiceConfigEqual(
   b?: AudioBookVoiceConfig | null,
 ): boolean {
   if (!a || !b) return a === b;
+  const aLang = a.languageCode || 'vi';
+  const bLang = b.languageCode || 'vi';
+  const aForeign = a.foreignGender || DEFAULT_FOREIGN_VOICE_GENDER;
+  const bForeign = b.foreignGender || DEFAULT_FOREIGN_VOICE_GENDER;
   return (
     a.mode === b.mode &&
     a.singleVoice === b.singleVoice &&
@@ -170,7 +190,9 @@ export function isVoiceConfigEqual(
     a.presetId === b.presetId &&
     a.stylePrompt === b.stylePrompt &&
     a.character1Voice === b.character1Voice &&
-    a.character2Voice === b.character2Voice
+    a.character2Voice === b.character2Voice &&
+    aLang === bLang &&
+    (aLang === 'vi' || aForeign === bForeign)
   );
 }
 
@@ -276,6 +298,7 @@ export interface AudioBookDownloadProgressSnapshot {
 export interface AudioBookBlueprint {
   manifest: AudioBookManifest;
   scripts: string[];
+  detectedLanguageSample?: string;
 }
 
 export function formatAudioBookChunkEntryId(
@@ -325,9 +348,13 @@ export function compareAudioBookChunkOrder(a: AudioBookChunkEntry, b: AudioBookC
 }
 
 export function toAudioBookVoiceConfig(settings: ReaderTtsSettings): AudioBookVoiceConfig {
+  const languageCode = settings.languageCode || 'vi';
+  const foreignGender = settings.foreignGender || DEFAULT_FOREIGN_VOICE_GENDER;
+  const resolvedMode = languageCode === 'vi' ? (settings.mode === 'dialogue' ? 'dialogue' : 'single') : 'single';
+  const resolvedSingleVoice = languageCode === 'vi' ? settings.singleVoice : getForeignVoiceForGender(foreignGender);
   return {
-    mode: settings.mode === 'dialogue' ? 'dialogue' : 'single',
-    singleVoice: settings.singleVoice,
+    mode: resolvedMode,
+    singleVoice: resolvedSingleVoice,
     narratorVoice: settings.narratorVoice,
     characterVoice: settings.characterVoice,
     stylePreset: settings.stylePreset,
@@ -336,6 +363,9 @@ export function toAudioBookVoiceConfig(settings: ReaderTtsSettings): AudioBookVo
     stylePrompt: settings.stylePrompt,
     character1Voice: settings.character1Voice,
     character2Voice: settings.character2Voice,
+    languageCode,
+    languageOverride: settings.languageOverride || 'auto',
+    foreignGender,
   };
 }
 
@@ -351,11 +381,16 @@ export function voiceConfigToReaderTtsSettings(
     voicePreset.characterVoices[0];
   const character2Voice = config.character2Voice || baseSettings?.character2Voice ||
     voicePreset.characterVoices[1];
+  const languageCode = config.languageCode || baseSettings?.languageCode || 'vi';
+  const foreignGender = config.foreignGender || baseSettings?.foreignGender || DEFAULT_FOREIGN_VOICE_GENDER;
+  const isForeign = languageCode !== 'vi';
 
   return {
-    mode: config.mode === 'dialogue' ? 'dialogue' : 'single',
+    mode: isForeign ? 'single' : config.mode === 'dialogue' ? 'dialogue' : 'single',
     region: 'north',
-    singleVoice: config.singleVoice || baseSettings?.singleVoice || DEFAULT_TTS_VOICE_PRESET.singleVoice,
+    singleVoice: isForeign
+      ? getForeignVoiceForGender(foreignGender)
+      : config.singleVoice || baseSettings?.singleVoice || DEFAULT_TTS_VOICE_PRESET.singleVoice,
     narratorVoice: config.narratorVoice || baseSettings?.narratorVoice || voicePreset.narratorVoice,
     characterVoice: character1Voice,
     character1Voice,
@@ -365,6 +400,9 @@ export function voiceConfigToReaderTtsSettings(
     presetManuallySelected: config.presetManuallySelected ?? baseSettings?.presetManuallySelected ?? false,
     stylePrompt: config.stylePrompt || baseSettings?.stylePrompt || voicePreset.stylePrompt,
     style: preset.style,
+    languageCode,
+    languageOverride: config.languageOverride || baseSettings?.languageOverride || 'auto',
+    foreignGender,
   };
 }
 
@@ -853,6 +891,72 @@ export async function buildAudioBookBlueprintFromEpub(
     chunkCount: blueprint.manifest.totalChunks,
   });
   return blueprint;
+}
+
+export async function buildAudioBookBlueprintFromPdf(
+  pdfBuffer: ArrayBuffer,
+  params: {
+    folderUri?: string;
+    bookId: string;
+    bookTitle: string;
+    sourceFilePath: string;
+    bookDir?: string;
+    voiceConfig: AudioBookVoiceConfig;
+    compressionMode?: AudioBookCompressionMode;
+    storage?: AudioBookStorageBackend;
+    signal?: AbortSignal;
+    onProgress?: (progress: PdfAudioBookExtractProgress) => void;
+  },
+): Promise<AudioBookBlueprint> {
+  const bookDir =
+    params.bookDir || sanitizeAudioBookFolderName(params.bookTitle, params.bookId || params.sourceFilePath);
+  const { extractPdfPagesForAudioBook } = await import('./audioBookPdfExtractor');
+  const extracted = await extractPdfPagesForAudioBook(pdfBuffer, {
+    folderUri: params.folderUri,
+    bookDir,
+    bookId: params.bookId,
+    storage: params.storage,
+    signal: params.signal,
+    onProgress: params.onProgress,
+  });
+
+  const detectedLanguage = extracted.detectedLanguageSample
+    ? detectLanguageFromText(extracted.detectedLanguageSample)
+    : params.voiceConfig.languageCode || 'vi';
+  const effectiveLanguage = resolveEffectiveLanguageCode(
+    detectedLanguage,
+    params.voiceConfig.languageOverride,
+  );
+  const resolvedVoiceConfig: AudioBookVoiceConfig =
+    effectiveLanguage !== 'vi'
+      ? {
+          ...params.voiceConfig,
+          languageCode: effectiveLanguage,
+          mode: 'single',
+          singleVoice: getForeignVoiceForGender(params.voiceConfig.foreignGender),
+        }
+      : {
+          ...params.voiceConfig,
+          languageCode: 'vi',
+        };
+
+  const blueprint = buildBlueprintFromChapterChunks(
+    {
+      bookId: params.bookId,
+      bookTitle: params.bookTitle || extracted.title || 'Sách nói PDF',
+      sourceFilePath: params.sourceFilePath,
+      bookDir,
+      voiceConfig: resolvedVoiceConfig,
+      compressionMode: params.compressionMode,
+    },
+    extracted.chapterMetadata,
+    extracted.chapterChunks,
+  );
+
+  return {
+    ...blueprint,
+    detectedLanguageSample: extracted.detectedLanguageSample,
+  };
 }
 
 export interface ViewportManifestAnchor {
@@ -1489,6 +1593,8 @@ export async function loadOrRebuildAudioBookScripts(params: {
   epubBuffer?: ArrayBuffer | null;
   onSourceBufferReturned?: (buffer: ArrayBuffer) => void;
   storage?: AudioBookStorageBackend;
+  signal?: AbortSignal;
+  onExtractProgress?: (progress: PdfAudioBookExtractProgress) => void;
 }): Promise<string[]> {
   const storage = params.storage || defaultAudioBookStorage;
   const raw = await storage.readTextFile(params.folderUri, params.bookDir, AUDIOBOOK_SCRIPTS_FILE);
@@ -1499,20 +1605,33 @@ export async function loadOrRebuildAudioBookScripts(params: {
         return parsed.map((item) => (typeof item === 'string' ? item : String(item || '')));
       }
     } catch {
-      // Fall back to EPUB extraction if scripts.json was corrupted
+      // Fall back to source extraction if scripts.json was corrupted
     }
   }
   if (!params.epubBuffer) {
-    throw new Error('Không có nội dung EPUB hoặc bản lưu kịch bản để tiếp tục tải.');
+    throw new Error('Không có nội dung sách hoặc bản lưu kịch bản để tiếp tục tải.');
   }
-  const rebuilt = await buildAudioBookBlueprintFromEpub(params.epubBuffer, {
-    bookId: params.manifest.bookId,
-    bookTitle: params.manifest.bookTitle,
-    sourceFilePath: params.manifest.sourceFilePath,
-    bookDir: params.bookDir,
-    voiceConfig: params.manifest.voiceConfig,
-    onSourceBufferReturned: params.onSourceBufferReturned,
-  });
+  const isPdfSource = params.manifest.sourceFilePath.toLowerCase().endsWith('.pdf');
+  const rebuilt = isPdfSource
+    ? await buildAudioBookBlueprintFromPdf(params.epubBuffer, {
+        folderUri: params.folderUri,
+        bookId: params.manifest.bookId,
+        bookTitle: params.manifest.bookTitle,
+        sourceFilePath: params.manifest.sourceFilePath,
+        bookDir: params.bookDir,
+        voiceConfig: params.manifest.voiceConfig,
+        storage,
+        signal: params.signal,
+        onProgress: params.onExtractProgress,
+      })
+    : await buildAudioBookBlueprintFromEpub(params.epubBuffer, {
+        bookId: params.manifest.bookId,
+        bookTitle: params.manifest.bookTitle,
+        sourceFilePath: params.manifest.sourceFilePath,
+        bookDir: params.bookDir,
+        voiceConfig: params.manifest.voiceConfig,
+        onSourceBufferReturned: params.onSourceBufferReturned,
+      });
   await storage.writeTextFile(
     params.folderUri,
     params.bookDir,
@@ -1877,6 +1996,9 @@ export async function runAudioBookDownload(
       throwIfDownloadAborted(params.signal);
     }
 
+    const isPdfSource = params.sourceFilePath.toLowerCase().endsWith('.pdf');
+    let blueprintDetectedLanguage: BookLanguageCode | undefined;
+
     params.onProgress({
       state: 'preparing',
       completedChunks: manifest?.completedChunks || 0,
@@ -1885,7 +2007,11 @@ export async function runAudioBookDownload(
       avgChunkDurationMs: manifest?.avgChunkDurationMs || 0,
       estimatedRemainingMs: null,
       currentChunkIndex: 0,
-      message: manifest ? 'Đang kiểm tra các đoạn còn thiếu…' : 'Đang phân tích cấu trúc chương sách EPUB…',
+      message: manifest
+        ? 'Đang kiểm tra các đoạn còn thiếu…'
+        : isPdfSource
+          ? 'Đang phân tích và OCR nội dung PDF…'
+          : 'Đang phân tích cấu trúc chương sách EPUB…',
       manifest,
     });
 
@@ -1901,17 +2027,51 @@ export async function runAudioBookDownload(
     if (!canReuseExistingBlueprint || !manifest) {
       throwIfDownloadAborted(params.signal);
       if (!params.epubBuffer) {
-        throw new Error('Không tìm thấy dữ liệu EPUB đang mở để tách chương tải sách nói.');
+        throw new Error(
+          isPdfSource
+            ? 'Không tìm thấy dữ liệu PDF đang mở để tách trang và OCR tải sách nói.'
+            : 'Không tìm thấy dữ liệu EPUB đang mở để tách chương tải sách nói.',
+        );
       }
-      const blueprint = await buildAudioBookBlueprintFromEpub(params.epubBuffer, {
-        bookId: params.bookId,
-        bookTitle: params.bookTitle,
-        sourceFilePath: params.sourceFilePath,
-        bookDir: params.bookDir,
-        voiceConfig: params.voiceConfig,
-        compressionMode: params.compressionMode,
-        onSourceBufferReturned: params.onSourceBufferReturned,
-      });
+      const blueprint = isPdfSource
+        ? await buildAudioBookBlueprintFromPdf(params.epubBuffer, {
+            folderUri: params.folderUri,
+            bookId: params.bookId,
+            bookTitle: params.bookTitle,
+            sourceFilePath: params.sourceFilePath,
+            bookDir: params.bookDir,
+            voiceConfig: params.voiceConfig,
+            compressionMode: params.compressionMode,
+            storage,
+            signal: params.signal,
+            onProgress: (extractProgress) => {
+              if (params.signal.aborted) return;
+              params.onProgress({
+                state: 'preparing',
+                completedChunks: 0,
+                totalChunks: 0,
+                percent:
+                  extractProgress.stage === 'ocr' && extractProgress.ocrPagesTotal > 0
+                    ? Math.round((extractProgress.ocrPagesCompleted / extractProgress.ocrPagesTotal) * 100)
+                    : 0,
+                avgChunkDurationMs: 0,
+                estimatedRemainingMs: null,
+                currentChunkIndex: 0,
+                message: extractProgress.message,
+                manifest,
+              });
+            },
+          })
+        : await buildAudioBookBlueprintFromEpub(params.epubBuffer, {
+            bookId: params.bookId,
+            bookTitle: params.bookTitle,
+            sourceFilePath: params.sourceFilePath,
+            bookDir: params.bookDir,
+            voiceConfig: params.voiceConfig,
+            compressionMode: params.compressionMode,
+            onSourceBufferReturned: params.onSourceBufferReturned,
+          });
+      blueprintDetectedLanguage = blueprint.manifest.voiceConfig.languageCode;
       throwIfDownloadAborted(params.signal);
       manifest = blueprint.manifest;
       scripts = blueprint.scripts;
@@ -1954,6 +2114,21 @@ export async function runAudioBookDownload(
         epubBuffer: params.epubBuffer,
         onSourceBufferReturned: params.onSourceBufferReturned,
         storage,
+        signal: params.signal,
+        onExtractProgress: (extractProgress) => {
+          if (params.signal.aborted) return;
+          params.onProgress({
+            state: 'preparing',
+            completedChunks: manifest?.completedChunks || 0,
+            totalChunks: manifest?.totalChunks || 0,
+            percent: manifest?.totalChunks ? Math.round(((manifest.completedChunks || 0) / manifest.totalChunks) * 100) : 0,
+            avgChunkDurationMs: manifest?.avgChunkDurationMs || 0,
+            estimatedRemainingMs: null,
+            currentChunkIndex: 0,
+            message: extractProgress.message,
+            manifest,
+          });
+        },
       });
       throwIfDownloadAborted(params.signal);
     }
@@ -2283,7 +2458,25 @@ export async function runAudioBookDownload(
         const chapterInfo = entry.chapterTitle ? ` · ${entry.chapterTitle}` : '';
 
         // Dynamically pick up any voice updates saved during this session
-        const currentVoiceConfig = params.getVoiceConfig ? params.getVoiceConfig() : params.voiceConfig;
+        const rawCurrentVoiceConfig = params.getVoiceConfig ? params.getVoiceConfig() : params.voiceConfig;
+        const effectiveBlueprintLang =
+          blueprintDetectedLanguage &&
+          rawCurrentVoiceConfig.languageOverride !== 'vi' &&
+          rawCurrentVoiceConfig.languageOverride !== 'foreign'
+            ? blueprintDetectedLanguage
+            : rawCurrentVoiceConfig.languageCode || manifest!.voiceConfig.languageCode || 'vi';
+        const currentVoiceConfig: AudioBookVoiceConfig =
+          effectiveBlueprintLang !== 'vi'
+            ? {
+                ...rawCurrentVoiceConfig,
+                languageCode: effectiveBlueprintLang,
+                mode: 'single',
+                singleVoice: getForeignVoiceForGender(rawCurrentVoiceConfig.foreignGender),
+              }
+            : {
+                ...rawCurrentVoiceConfig,
+                languageCode: 'vi',
+              };
         if (!isVoiceConfigEqual(manifest!.voiceConfig, currentVoiceConfig)) {
           manifest!.voiceConfig = { ...currentVoiceConfig };
           manifestMutationRevision += 1;

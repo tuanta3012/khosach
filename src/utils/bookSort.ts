@@ -22,7 +22,7 @@ export function shuffleBookIds(
 }
 
 function isEbookRecord(book: BookRecord): book is EbookRecord {
-  return 'filePath' in book && 'format' in book && book.format === 'epub';
+  return 'filePath' in book && 'format' in book && (book.format === 'epub' || book.format === 'pdf');
 }
 
 function getRecentTimestamp(

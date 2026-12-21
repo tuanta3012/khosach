@@ -102,6 +102,8 @@ import {
   markAiFieldsComplete,
 } from '../utils/normalizationProgress';
 import { GeminiApiKeySection } from './GeminiApiKeySection';
+import { ZLibrarySettingsSection } from './ZLibrarySettingsSection';
+import { IS_BUILD_AAB } from '../config/buildConfig';
 
 export type { TitleAuthorProposal };
 
@@ -2081,6 +2083,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               onAddKey={handleAddKey}
               onClearKeyGroup={handleClearKeyGroup}
             />
+
+            {!IS_BUILD_AAB && (
+              <ZLibrarySettingsSection isOpen={isOpen} />
+            )}
 
             <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
               {([

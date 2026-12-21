@@ -53,6 +53,9 @@ import {
   reclassifyBookCategories,
   ensureGeminiAccessAvailable,
 } from "../services/geminiService";
+import { IS_BUILD_AAB } from "../config/buildConfig";
+import { ZLibrarySearchSection } from "./ZLibrarySearchSection";
+import type { ZLibraryBookItem } from "../services/zlibraryService";
 
 let sessionInitialTabInteractions: { paper: number; ebook: number } | null = null;
 let sessionLockedPrimaryTabs: readonly [PrimaryLibraryTab, PrimaryLibraryTab] | null = null;
@@ -90,6 +93,14 @@ interface BookTableViewProps {
   onOpenImportModal: () => void;
   onSwitchToScanner?: () => void;
   onOpenSettingsKey?: () => void;
+  onOpenSettings?: () => void;
+  onOpenEbookReader?: (ebook: EbookRecord) => void;
+  onRegisterDownloadedEbook?: (payload: {
+    fileName: string;
+    relativePath: string;
+    modifiedAt?: number;
+    item: ZLibraryBookItem;
+  }) => Promise<EbookRecord | null>;
   userRole?: UserRole;
   appMode?: "offline" | "online";
   isSyncingDrive?: boolean;
@@ -134,6 +145,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   onOpenImportModal,
   onSwitchToScanner,
   onOpenSettingsKey,
+  onOpenSettings,
+  onOpenEbookReader,
+  onRegisterDownloadedEbook,
   onBatchDeleteBooks,
   userRole,
 }) => {
@@ -201,7 +215,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         return next;
       });
     } else {
-      const clickedIsEbook = 'format' in book && book.format === 'epub';
+      const clickedIsEbook = 'format' in book && (book.format === 'epub' || book.format === 'pdf');
       const tab = clickedIsEbook ? 'ebook' : 'paper';
       lockPrimaryTabOrder();
       recordLibraryTabInteraction(tab, Date.now());
@@ -299,7 +313,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       : combinedBooks;
 
   const isEbookRecord = (book: BookRecord): book is EbookRecord =>
-    'format' in book && book.format === 'epub';
+    'format' in book && (book.format === 'epub' || book.format === 'pdf');
   const hasEbook = (book: BookRecord) =>
     isEbookRecord(book) || ebookBookIdSet.has(book.id) || ebooksByPaperId.has(book.id);
   const hasPaper = (book: BookRecord) =>
@@ -1473,6 +1487,17 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                   </button>
                 )}
               </div>
+            )}
+            {!IS_BUILD_AAB && (
+              <ZLibrarySearchSection
+                query={globalFilter}
+                viewMode={viewMode}
+                localEbooks={ebooks}
+                localBooks={books}
+                onOpenSettings={onOpenSettings}
+                onOpenEbookReader={onOpenEbookReader}
+                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+              />
             )}
           </div>
             </div>

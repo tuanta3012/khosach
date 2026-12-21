@@ -19,7 +19,8 @@ export interface BookRecord {
 
 export interface EbookRecord extends BookRecord {
   filePath: string;
-  format: 'epub';
+  format: 'epub' | 'pdf';
+  externalSourceId?: string;
   pairedBookId?: string;
   lastOpenedAt?: number;
   lastLocator?: string;

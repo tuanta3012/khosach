@@ -1,0 +1,937 @@
+import { Capacitor, CapacitorHttp, type PluginListenerHandle } from '@capacitor/core';
+import { EbookFolderPicker, type DownloadEbookToFolderResult } from '@khosach/ebook-folder-picker';
+import type { BookRecord, EbookRecord } from '../types';
+import { normalizeForComparison } from '../utils/fuzzyMatcher';
+import { log } from '../utils/logger';
+
+export const ZLIBRARY_CONFIG_STORAGE_KEY = 'khosach_zlibrary_config_v1';
+export const ZLIBRARY_CONFIG_CHANGED_EVENT = 'khosach:zlib-config-changed';
+export const DEFAULT_ZLIBRARY_MIRROR_URL = 'https://z-lib.sk';
+
+export interface ZLibraryConfig {
+  enabled: boolean;
+  mirrorUrl: string;
+  remixUserId: string;
+  remixUserKey: string;
+  email: string;
+  quotaUsed?: number | null;
+  quotaLimit?: number | null;
+  quotaRemaining?: number | null;
+  quotaCheckedAt?: number;
+}
+
+export interface ZLibraryQuota {
+  used: number | null;
+  limit: number | null;
+  remaining: number | null;
+  checkedAt: number;
+}
+
+export interface ZLibraryBookItem {
+  id: string;
+  hash: string;
+  externalSourceId: string;
+  title: string;
+  author: string;
+  format: 'epub' | 'pdf';
+  fileSizeBytes?: number;
+  fileSizeLabel?: string;
+  year?: string;
+  language?: string;
+  publisher?: string;
+  coverUrl?: string;
+  description?: string;
+  downloadEndpoint?: string;
+  alreadyInLibrary?: boolean;
+  matchedLocalBookId?: string;
+  matchedLocalKind?: 'ebook' | 'paper';
+}
+
+export interface ZLibrarySearchResult {
+  items: ZLibraryBookItem[];
+  totalCount: number;
+  page: number;
+  mirrorUrl: string;
+}
+
+export interface ZLibraryDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface ZLibraryTestResult {
+  ok: boolean;
+  mirrorUrl: string;
+  domains: string[];
+  quota: ZLibraryQuota | null;
+  warning?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isDisallowedHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::1' ||
+    host === '::' ||
+    host === '0.0.0.0'
+  ) {
+    return true;
+  }
+
+  // IPv6 loopback / link-local / unique local
+  if (host.includes(':')) {
+    const firstSegment = host.split(':')[0] || '';
+    if (
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      firstSegment === '0' ||
+      host.startsWith('::ffff:')
+    ) {
+      if (host.startsWith('::ffff:')) {
+        const mapped = host.slice('::ffff:'.length);
+        return isDisallowedHostname(mapped);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // IPv4 literal check
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((part) => Number(part));
+    if (octets.some((num) => !Number.isInteger(num) || num < 0 || num > 255)) return true;
+    const [b0, b1] = octets;
+    if (b0 === 0 || b0 === 10 || b0 === 127) return true;
+    if (b0 === 169 && b1 === 254) return true;
+    if (b0 === 172 && b1 >= 16 && b1 <= 31) return true;
+    if (b0 === 192 && b1 === 168) return true;
+    if (b0 === 100 && b1 >= 64 && b1 <= 127) return true;
+    if (b0 >= 224) return true;
+  }
+
+  return false;
+}
+
+export function normalizeAndValidateHttpsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Vui lòng nhập Mirror URL của Z-Library.');
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('Mirror URL không hợp lệ.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Chỉ chấp nhận Mirror URL dùng giao thức HTTPS an toàn.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Mirror URL không được chứa thông tin đăng nhập.');
+  }
+  if (isDisallowedHostname(parsed.hostname)) {
+    throw new Error('Không cho phép kết nối tới địa chỉ nội bộ hoặc localhost.');
+  }
+  return parsed.origin;
+}
+
+export function validateDownloadUrl(rawUrl: string, baseMirrorUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Thiếu liên kết tải sách từ Z-Library.');
+  }
+  const baseOrigin = normalizeAndValidateHttpsUrl(baseMirrorUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, baseOrigin);
+  } catch {
+    throw new Error('Liên kết tải sách không hợp lệ.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Chỉ chấp nhận liên kết tải sách qua HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Liên kết tải sách không được chứa thông tin xác thực.');
+  }
+  if (isDisallowedHostname(parsed.hostname)) {
+    throw new Error('Liên kết tải trỏ tới địa chỉ nội bộ không hợp lệ.');
+  }
+  return parsed.toString();
+}
+
+export function parseCookiePair(input: string): { remixUserId: string; remixUserKey: string } {
+  const cleaned = input
+    .trim()
+    .replace(/^cookie\s*:\s*/i, '')
+    .replace(/[\r\n]+/g, '; ');
+  let remixUserId = '';
+  let remixUserKey = '';
+
+  const segments = cleaned.split(';');
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const rawKey = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const rawVal = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+    if (!rawVal) continue;
+    if (rawKey === 'remix_userid' || rawKey === 'remix-userid' || rawKey === 'userid') {
+      remixUserId = rawVal;
+    } else if (rawKey === 'remix_userkey' || rawKey === 'remix-userkey' || rawKey === 'userkey') {
+      remixUserKey = rawVal;
+    }
+  }
+
+  return { remixUserId, remixUserKey };
+}
+
+export function buildExternalSourceId(id: string | number, hash: string): string {
+  return `zlibrary:${String(id).trim()}:${hash.trim()}`;
+}
+
+export function sanitizeDownloadFileName(
+  title: string,
+  author: string | undefined,
+  format: 'epub' | 'pdf',
+): string {
+  const cleanPart = (value: string) =>
+    value
+      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/g, '')
+      .trim();
+
+  const safeTitle = cleanPart(title) || 'ebook-download';
+  const safeAuthor = author && author !== 'Chưa rõ' ? cleanPart(author) : '';
+  const combined = safeAuthor ? `${safeTitle} - ${safeAuthor}` : safeTitle;
+  const truncated = combined.length > 130 ? combined.slice(0, 130).trim() : combined;
+  return `${truncated}.${format}`;
+}
+
+export function formatFileSizeLabel(bytes?: number, fallbackLabel?: string): string | undefined {
+  if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0) {
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
+    }
+    if (bytes >= 1024) {
+      return `${Math.round(bytes / 1024)} KB`;
+    }
+    return `${Math.round(bytes)} B`;
+  }
+  const clean = fallbackLabel?.trim();
+  return clean ? clean : undefined;
+}
+
+export function createDefaultZLibraryConfig(): ZLibraryConfig {
+  return {
+    enabled: false,
+    mirrorUrl: DEFAULT_ZLIBRARY_MIRROR_URL,
+    remixUserId: '',
+    remixUserKey: '',
+    email: '',
+    quotaUsed: null,
+    quotaLimit: null,
+    quotaRemaining: null,
+    quotaCheckedAt: undefined,
+  };
+}
+
+function notifyConfigChanged(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(ZLIBRARY_CONFIG_CHANGED_EVENT));
+  }
+}
+
+export function loadZLibraryConfig(): ZLibraryConfig {
+  const defaults = createDefaultZLibraryConfig();
+  try {
+    if (typeof localStorage === 'undefined') return defaults;
+    const raw = localStorage.getItem(ZLIBRARY_CONFIG_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return defaults;
+    return {
+      enabled: parsed.enabled === true,
+      mirrorUrl: typeof parsed.mirrorUrl === 'string' && parsed.mirrorUrl.trim()
+        ? parsed.mirrorUrl.trim()
+        : DEFAULT_ZLIBRARY_MIRROR_URL,
+      remixUserId: typeof parsed.remixUserId === 'string' ? parsed.remixUserId.trim() : '',
+      remixUserKey: typeof parsed.remixUserKey === 'string' ? parsed.remixUserKey.trim() : '',
+      email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+      quotaUsed: typeof parsed.quotaUsed === 'number' && Number.isFinite(parsed.quotaUsed) ? parsed.quotaUsed : null,
+      quotaLimit: typeof parsed.quotaLimit === 'number' && Number.isFinite(parsed.quotaLimit) ? parsed.quotaLimit : null,
+      quotaRemaining: typeof parsed.quotaRemaining === 'number' && Number.isFinite(parsed.quotaRemaining) ? parsed.quotaRemaining : null,
+      quotaCheckedAt: typeof parsed.quotaCheckedAt === 'number' && Number.isFinite(parsed.quotaCheckedAt) ? parsed.quotaCheckedAt : undefined,
+    };
+  } catch (error) {
+    log.warn('[ZLibrary] Không thể đọc cấu hình cục bộ:', error);
+    return defaults;
+  }
+}
+
+export function saveZLibraryConfig(config: ZLibraryConfig): ZLibraryConfig {
+  const safeConfig: ZLibraryConfig = {
+    enabled: config.enabled === true,
+    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+    remixUserId: (config.remixUserId || '').trim(),
+    remixUserKey: (config.remixUserKey || '').trim(),
+    email: (config.email || '').trim(),
+    quotaUsed: typeof config.quotaUsed === 'number' && Number.isFinite(config.quotaUsed) ? config.quotaUsed : null,
+    quotaLimit: typeof config.quotaLimit === 'number' && Number.isFinite(config.quotaLimit) ? config.quotaLimit : null,
+    quotaRemaining: typeof config.quotaRemaining === 'number' && Number.isFinite(config.quotaRemaining) ? config.quotaRemaining : null,
+    quotaCheckedAt: typeof config.quotaCheckedAt === 'number' && Number.isFinite(config.quotaCheckedAt) ? config.quotaCheckedAt : undefined,
+  };
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ZLIBRARY_CONFIG_STORAGE_KEY, JSON.stringify(safeConfig));
+    }
+  } catch (error) {
+    log.warn('[ZLibrary] Không thể lưu cấu hình cục bộ:', error);
+  }
+  notifyConfigChanged();
+  return safeConfig;
+}
+
+export function clearZLibrarySession(current?: ZLibraryConfig): ZLibraryConfig {
+  const base = current ?? loadZLibraryConfig();
+  return saveZLibraryConfig({
+    ...base,
+    remixUserId: '',
+    remixUserKey: '',
+    email: '',
+    quotaUsed: null,
+    quotaLimit: null,
+    quotaRemaining: null,
+    quotaCheckedAt: undefined,
+  });
+}
+
+export function hasZLibrarySession(config: Pick<ZLibraryConfig, 'remixUserId' | 'remixUserKey'>): boolean {
+  return Boolean(config.remixUserId.trim() && config.remixUserKey.trim());
+}
+
+export function isZLibraryConfigured(config: ZLibraryConfig): boolean {
+  if (!config.enabled || !hasZLibrarySession(config)) return false;
+  try {
+    normalizeAndValidateHttpsUrl(config.mirrorUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildCookieHeader(config: Pick<ZLibraryConfig, 'remixUserId' | 'remixUserKey'>): string {
+  const parts: string[] = [];
+  if (config.remixUserId.trim()) parts.push(`remix_userid=${config.remixUserId.trim()}`);
+  if (config.remixUserKey.trim()) parts.push(`remix_userkey=${config.remixUserKey.trim()}`);
+  return parts.join('; ');
+}
+
+function buildEapiHeaders(
+  config?: Pick<ZLibraryConfig, 'remixUserId' | 'remixUserKey'>,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'Mozilla/5.0 (Linux; Android 14) KhoSach/1.0',
+    ...extra,
+  };
+  if (config && hasZLibrarySession(config)) {
+    headers['remix-userid'] = config.remixUserId.trim();
+    headers['remix-userkey'] = config.remixUserKey.trim();
+    headers.Cookie = buildCookieHeader(config);
+  }
+  return headers;
+}
+
+function encodeFormBody(entries: Array<[string, string]>): string {
+  return entries
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join('&');
+}
+
+function parseJsonResponse(rawData: unknown): Record<string, unknown> {
+  if (isRecord(rawData)) return rawData;
+  if (typeof rawData === 'string') {
+    const trimmed = rawData.trim();
+    if (!trimmed) {
+      throw new Error('Mirror trả về phản hồi rỗng.');
+    }
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.includes('captcha') ||
+      lower.includes('cloudflare') ||
+      lower.includes('just a moment') ||
+      lower.includes('cf-browser-verification')
+    ) {
+      throw new Error('Mirror yêu cầu xác minh CAPTCHA/Cloudflare. Hãy đổi mirror hoặc đăng nhập lại.');
+    }
+    if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+      throw new Error('Mirror trả về trang HTML thay vì dữ liệu EAPI. Kiểm tra lại Mirror URL hoặc phiên đăng nhập.');
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) return parsed;
+    } catch {
+      throw new Error('Phản hồi từ Z-Library không đúng định dạng JSON.');
+    }
+  }
+  throw new Error('Phản hồi từ Z-Library không hợp lệ.');
+}
+
+function extractQuotaFromObject(obj: unknown, checkedAt = Date.now()): ZLibraryQuota | null {
+  if (!isRecord(obj)) return null;
+  const user = isRecord(obj.user) ? obj.user : obj;
+  const usedRaw = user.downloads_today ?? user.downloadsToday;
+  const limitRaw = user.downloads_limit ?? user.downloadsLimit;
+  const used = typeof usedRaw === 'number' && Number.isFinite(usedRaw)
+    ? usedRaw
+    : typeof usedRaw === 'string' && usedRaw.trim() !== '' && Number.isFinite(Number(usedRaw))
+      ? Number(usedRaw)
+      : null;
+  const limit = typeof limitRaw === 'number' && Number.isFinite(limitRaw)
+    ? limitRaw
+    : typeof limitRaw === 'string' && limitRaw.trim() !== '' && Number.isFinite(Number(limitRaw))
+      ? Number(limitRaw)
+      : null;
+  if (used === null && limit === null) return null;
+  const remaining = used !== null && limit !== null ? Math.max(0, limit - used) : null;
+  return { used, limit, remaining, checkedAt };
+}
+
+function normalizeCoverUrl(raw: unknown, mirrorUrl: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('data:')) return undefined;
+  try {
+    const resolved = new URL(trimmed, mirrorUrl);
+    if (resolved.protocol !== 'https:') return undefined;
+    if (isDisallowedHostname(resolved.hostname)) return undefined;
+    return resolved.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeZLibrarySearchResponse(
+  rawData: unknown,
+  mirrorUrl: string,
+  fallbackPage = 1,
+): ZLibrarySearchResult {
+  const payload = parseJsonResponse(rawData);
+  if (payload.success === 0) {
+    const message = typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Không thể tìm sách trên Z-Library.';
+    throw new Error(message);
+  }
+
+  const rawBooks = Array.isArray(payload.books) ? payload.books : [];
+  const items: ZLibraryBookItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const entry of rawBooks) {
+    if (!isRecord(entry)) continue;
+    const ext = typeof entry.extension === 'string' ? entry.extension.trim().toLowerCase() : '';
+    if (ext !== 'epub' && ext !== 'pdf') continue;
+    const id = entry.id !== undefined && entry.id !== null ? String(entry.id).trim() : '';
+    const hash = typeof entry.hash === 'string' ? entry.hash.trim() : '';
+    const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+    if (!id || !hash || !title) continue;
+
+    const externalSourceId = buildExternalSourceId(id, hash);
+    if (seenKeys.has(externalSourceId)) continue;
+    seenKeys.add(externalSourceId);
+
+    const fileSizeBytes = typeof entry.filesize === 'number' && Number.isFinite(entry.filesize)
+      ? entry.filesize
+      : typeof entry.filesize === 'string' && Number.isFinite(Number(entry.filesize))
+        ? Number(entry.filesize)
+        : undefined;
+    const fileSizeLabel = formatFileSizeLabel(
+      fileSizeBytes,
+      typeof entry.filesizeString === 'string' ? entry.filesizeString : undefined,
+    );
+    const author = typeof entry.author === 'string' && entry.author.trim()
+      ? entry.author.trim()
+      : 'Chưa rõ';
+    const yearValue = entry.year !== undefined && entry.year !== null ? String(entry.year).trim() : '';
+    const year = yearValue && yearValue !== '0' ? yearValue : undefined;
+    const language = typeof entry.language === 'string' && entry.language.trim()
+      ? entry.language.trim()
+      : undefined;
+    const publisher = typeof entry.publisher === 'string' && entry.publisher.trim()
+      ? entry.publisher.trim()
+      : undefined;
+    const description = typeof entry.description === 'string' && entry.description.trim()
+      ? entry.description.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      : undefined;
+
+    items.push({
+      id,
+      hash,
+      externalSourceId,
+      title,
+      author,
+      format: ext,
+      ...(fileSizeBytes ? { fileSizeBytes } : {}),
+      ...(fileSizeLabel ? { fileSizeLabel } : {}),
+      ...(year ? { year } : {}),
+      ...(language ? { language } : {}),
+      ...(publisher ? { publisher } : {}),
+      ...(normalizeCoverUrl(entry.cover, mirrorUrl) ? { coverUrl: normalizeCoverUrl(entry.cover, mirrorUrl) } : {}),
+      ...(description ? { description } : {}),
+      ...(typeof entry.dl === 'string' && entry.dl.trim() ? { downloadEndpoint: entry.dl.trim() } : {}),
+    });
+  }
+
+  const pagination = isRecord(payload.pagination) ? payload.pagination : null;
+  const totalRaw = pagination?.total_items ?? payload.total_items;
+  const totalCount = typeof totalRaw === 'number' && Number.isFinite(totalRaw)
+    ? totalRaw
+    : typeof totalRaw === 'string' && Number.isFinite(Number(totalRaw))
+      ? Number(totalRaw)
+      : items.length;
+  const pageRaw = pagination?.current;
+  const page = typeof pageRaw === 'number' && Number.isFinite(pageRaw) ? pageRaw : fallbackPage;
+
+  return {
+    items,
+    totalCount,
+    page,
+    mirrorUrl,
+  };
+}
+
+function buildTitleAuthorKey(title: string, author: string): string {
+  const normTitle = normalizeForComparison(title || '');
+  const normAuthor = normalizeForComparison(author || '');
+  if (!normTitle) return '';
+  return `${normTitle}||${normAuthor}`;
+}
+
+export function dedupeZLibraryResults(
+  items: readonly ZLibraryBookItem[],
+  localEbooks: readonly EbookRecord[],
+  localBooks: readonly BookRecord[] = [],
+): ZLibraryBookItem[] {
+  const ebookByExternalId = new Map<string, EbookRecord>();
+  const ebookByTitleAuthor = new Map<string, EbookRecord>();
+  const ebookByTitleOnly = new Map<string, EbookRecord>();
+
+  for (const ebook of localEbooks) {
+    if (ebook.externalSourceId) {
+      ebookByExternalId.set(ebook.externalSourceId.trim().toLowerCase(), ebook);
+    }
+    const taKey = buildTitleAuthorKey(ebook.title, ebook.author);
+    if (taKey && !ebookByTitleAuthor.has(taKey)) {
+      ebookByTitleAuthor.set(taKey, ebook);
+    }
+    const normTitle = normalizeForComparison(ebook.title || '');
+    if (normTitle && !ebookByTitleOnly.has(normTitle)) {
+      ebookByTitleOnly.set(normTitle, ebook);
+    }
+  }
+
+  const paperByTitleAuthor = new Map<string, BookRecord>();
+  for (const book of localBooks) {
+    const taKey = buildTitleAuthorKey(book.title, book.author);
+    if (taKey && !paperByTitleAuthor.has(taKey)) {
+      paperByTitleAuthor.set(taKey, book);
+    }
+  }
+
+  const seenExternalIds = new Set<string>();
+  const results: ZLibraryBookItem[] = [];
+
+  for (const item of items) {
+    const extKey = item.externalSourceId.trim().toLowerCase();
+    if (seenExternalIds.has(extKey)) continue;
+    seenExternalIds.add(extKey);
+
+    const matchedById = ebookByExternalId.get(extKey);
+    const taKey = buildTitleAuthorKey(item.title, item.author);
+    const matchedEbook = matchedById || (taKey ? ebookByTitleAuthor.get(taKey) : undefined);
+
+    if (matchedEbook) {
+      results.push({
+        ...item,
+        alreadyInLibrary: true,
+        matchedLocalBookId: matchedEbook.id,
+        matchedLocalKind: 'ebook',
+      });
+      continue;
+    }
+
+    const matchedPaper = taKey ? paperByTitleAuthor.get(taKey) : undefined;
+    if (matchedPaper) {
+      results.push({
+        ...item,
+        alreadyInLibrary: false,
+        matchedLocalBookId: matchedPaper.id,
+        matchedLocalKind: 'paper',
+      });
+      continue;
+    }
+
+    // Weak title-only fallback only when local ebook has unknown author and exact title matches
+    const normTitle = normalizeForComparison(item.title || '');
+    const weakMatch = normTitle.length >= 6 ? ebookByTitleOnly.get(normTitle) : undefined;
+    if (weakMatch && (!weakMatch.author || normalizeForComparison(weakMatch.author) === 'chua ro')) {
+      results.push({
+        ...item,
+        alreadyInLibrary: true,
+        matchedLocalBookId: weakMatch.id,
+        matchedLocalKind: 'ebook',
+      });
+      continue;
+    }
+
+    results.push({
+      ...item,
+      alreadyInLibrary: false,
+    });
+  }
+
+  return results;
+}
+
+export function formatZLibraryError(error: unknown): string {
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    !Capacitor.isNativePlatform() &&
+    (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('cors'))
+  ) {
+    return 'Bản xem trước web bị trình duyệt chặn CORS khi gọi Z-Library. Vui lòng dùng trên Android APK.';
+  }
+  if (lower.includes('abort') || lower.includes('timeout') || lower.includes('timed out')) {
+    return 'Kết nối Z-Library quá thời gian chờ. Hãy thử lại hoặc đổi mirror khác.';
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized') || lower.includes('forbidden')) {
+    return 'Phiên đăng nhập Z-Library hết hạn hoặc bị chặn. Vui lòng đăng nhập lại trong Cài đặt.';
+  }
+  if (lower.includes('429') || lower.includes('quota') || lower.includes('daily limit') || lower.includes('hết lượt tải')) {
+    return 'Đã hết lượt tải trong ngày trên tài khoản Z-Library.';
+  }
+  if (lower.includes('captcha') || lower.includes('cloudflare')) {
+    return 'Mirror yêu cầu CAPTCHA/Cloudflare. Hãy đổi Mirror URL hoặc thử lại sau.';
+  }
+  if (lower.includes('unable to resolve host') || lower.includes('enotfound') || lower.includes('unknownhost')) {
+    return 'Không phân giải được Mirror URL. Kiểm tra lại tên miền hoặc kết nối mạng.';
+  }
+  if (rawMessage.trim()) {
+    return rawMessage.trim();
+  }
+  return 'Không thể kết nối Z-Library. Vui lòng kiểm tra Mirror URL và mạng.';
+}
+
+async function eapiRequest(options: {
+  url: string;
+  method: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  data?: string;
+  connectTimeout?: number;
+  readTimeout?: number;
+}) {
+  return CapacitorHttp.request({
+    url: options.url,
+    method: options.method,
+    headers: options.headers,
+    ...(options.data !== undefined ? { data: options.data } : {}),
+    connectTimeout: options.connectTimeout ?? 15000,
+    readTimeout: options.readTimeout ?? 25000,
+    responseType: 'text',
+  });
+}
+
+function checkHttpStatus(status: number, contextLabel: string): void {
+  if (status >= 200 && status < 300) return;
+  if (status === 401 || status === 403) {
+    throw new Error(`Phiên đăng nhập Z-Library hết hạn hoặc không hợp lệ (HTTP ${status}).`);
+  }
+  if (status === 429) {
+    throw new Error('Đã vượt quá giới hạn truy cập Z-Library (HTTP 429).');
+  }
+  throw new Error(`${contextLabel} thất bại (HTTP ${status}).`);
+}
+
+export async function fetchZLibraryDomains(mirrorUrl: string): Promise<string[]> {
+  const origin = normalizeAndValidateHttpsUrl(mirrorUrl);
+  const response = await eapiRequest({
+    url: `${origin}/eapi/info/domains`,
+    method: 'GET',
+    headers: buildEapiHeaders(),
+    connectTimeout: 12000,
+    readTimeout: 15000,
+  });
+  checkHttpStatus(response.status, 'Kiểm tra mirror');
+  const payload = parseJsonResponse(response.data);
+  const rawDomains = Array.isArray(payload.domains) ? payload.domains : [];
+  const validDomains = new Set<string>([origin]);
+  for (const entry of rawDomains) {
+    const domainStr = typeof entry === 'string'
+      ? entry
+      : isRecord(entry) && typeof entry.domain === 'string'
+        ? entry.domain
+        : '';
+    if (!domainStr.trim()) continue;
+    try {
+      validDomains.add(normalizeAndValidateHttpsUrl(domainStr));
+    } catch {
+      // Skip invalid or non-HTTPS domains
+    }
+  }
+  return Array.from(validDomains);
+}
+
+export async function loginZLibrary(
+  mirrorUrl: string,
+  email: string,
+  password: string,
+): Promise<{ remixUserId: string; remixUserKey: string; email: string; quota: ZLibraryQuota | null }> {
+  const origin = normalizeAndValidateHttpsUrl(mirrorUrl);
+  const cleanEmail = email.trim();
+  if (!cleanEmail || !password) {
+    throw new Error('Vui lòng nhập đầy đủ email và mật khẩu Z-Library.');
+  }
+  const response = await eapiRequest({
+    url: `${origin}/eapi/user/login`,
+    method: 'POST',
+    headers: buildEapiHeaders(undefined, {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    }),
+    data: encodeFormBody([
+      ['email', cleanEmail],
+      ['password', password],
+    ]),
+  });
+  checkHttpStatus(response.status, 'Đăng nhập Z-Library');
+  const payload = parseJsonResponse(response.data);
+  if (payload.success === 0) {
+    const msg = typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Email hoặc mật khẩu Z-Library không đúng.';
+    throw new Error(msg);
+  }
+  const user = isRecord(payload.user) ? payload.user : {};
+  const remixUserId = user.id !== undefined && user.id !== null ? String(user.id).trim() : '';
+  const remixUserKey = typeof user.remix_userkey === 'string' ? user.remix_userkey.trim() : '';
+  if (!remixUserId || !remixUserKey) {
+    throw new Error('Đăng nhập không trả về mã phiên hợp lệ (remix_userid/remix_userkey).');
+  }
+  const quota = extractQuotaFromObject(payload);
+  return {
+    remixUserId,
+    remixUserKey,
+    email: typeof user.email === 'string' && user.email.trim() ? user.email.trim() : cleanEmail,
+    quota,
+  };
+}
+
+export async function fetchZLibraryProfile(config: ZLibraryConfig): Promise<ZLibraryQuota> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa đăng nhập hoặc chưa nhập cookie Z-Library.');
+  }
+  const response = await eapiRequest({
+    url: `${origin}/eapi/user/profile`,
+    method: 'GET',
+    headers: buildEapiHeaders(config),
+  });
+  checkHttpStatus(response.status, 'Lấy thông tin tài khoản');
+  const payload = parseJsonResponse(response.data);
+  if (payload.success === 0) {
+    const msg = typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Không thể đọc thông tin hạn mức Z-Library.';
+    throw new Error(msg);
+  }
+  const quota = extractQuotaFromObject(payload);
+  if (!quota) {
+    throw new Error('Không tìm thấy thông tin hạn mức tải trong phản hồi hồ sơ.');
+  }
+  return quota;
+}
+
+export async function testZLibraryConnection(config: ZLibraryConfig): Promise<ZLibraryTestResult> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  const domains = await fetchZLibraryDomains(origin);
+  let quota: ZLibraryQuota | null = null;
+  let warning: string | undefined;
+
+  if (hasZLibrarySession(config)) {
+    try {
+      quota = await fetchZLibraryProfile({ ...config, mirrorUrl: origin });
+    } catch (error) {
+      warning = formatZLibraryError(error);
+    }
+  }
+  return {
+    ok: true,
+    mirrorUrl: origin,
+    domains,
+    quota,
+    ...(warning ? { warning } : {}),
+  };
+}
+
+export async function searchZLibraryBooks(
+  config: ZLibraryConfig,
+  query: string,
+  page = 1,
+  limit = 20,
+): Promise<ZLibrarySearchResult> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  const cleanQuery = query.trim();
+  if (cleanQuery.length < 2) {
+    return { items: [], totalCount: 0, page, mirrorUrl: origin };
+  }
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const formBody = encodeFormBody([
+    ['message', cleanQuery],
+    ['page', String(Math.max(1, page))],
+    ['limit', String(Math.min(30, Math.max(5, limit)))],
+    ['extensions[]', 'epub'],
+    ['extensions[]', 'pdf'],
+  ]);
+
+  const response = await eapiRequest({
+    url: `${origin}/eapi/book/search`,
+    method: 'POST',
+    headers: buildEapiHeaders(config, {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    }),
+    data: formBody,
+  });
+  checkHttpStatus(response.status, 'Tìm kiếm Z-Library');
+  return normalizeZLibrarySearchResponse(response.data, origin, page);
+}
+
+export async function resolveZLibraryDownloadUrl(
+  config: ZLibraryConfig,
+  item: Pick<ZLibraryBookItem, 'id' | 'hash' | 'format' | 'downloadEndpoint'>,
+): Promise<string> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const endpoint = `${origin}/eapi/book/${encodeURIComponent(item.id)}/${encodeURIComponent(item.hash)}/file`;
+  const response = await eapiRequest({
+    url: endpoint,
+    method: 'GET',
+    headers: buildEapiHeaders(config),
+    connectTimeout: 15000,
+    readTimeout: 25000,
+  });
+  checkHttpStatus(response.status, 'Lấy liên kết tải');
+  const payload = parseJsonResponse(response.data);
+  if (payload.success === 0) {
+    const msg = typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim()
+      : 'Không thể lấy liên kết tải cho sách này.';
+    throw new Error(msg);
+  }
+  const fileObj = isRecord(payload.file) ? payload.file : payload;
+  if (fileObj.allowDownload === false) {
+    throw new Error('Tài khoản hiện tại không đủ quyền hoặc đã hết lượt tải sách này.');
+  }
+  const linkCandidate = typeof fileObj.downloadLink === 'string' && fileObj.downloadLink.trim()
+    ? fileObj.downloadLink.trim()
+    : typeof fileObj.download_link === 'string' && fileObj.download_link.trim()
+      ? fileObj.download_link.trim()
+      : '';
+  if (linkCandidate) {
+    return validateDownloadUrl(linkCandidate, origin);
+  }
+  if (item.downloadEndpoint) {
+    return validateDownloadUrl(item.downloadEndpoint, origin);
+  }
+  throw new Error('Z-Library không trả về liên kết tải hợp lệ cho cuốn sách này.');
+}
+
+export async function downloadZLibraryBookToFolder(options: {
+  config: ZLibraryConfig;
+  item: ZLibraryBookItem;
+  folderUri: string;
+  onProgress?: (progress: ZLibraryDownloadProgress) => void;
+}): Promise<DownloadEbookToFolderResult> {
+  const { config, item, folderUri, onProgress } = options;
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+    throw new Error('Tính năng tải trực tiếp vào thư mục ebook chỉ khả dụng trên Android APK.');
+  }
+  if (!folderUri.trim()) {
+    throw new Error('Chưa gắn thư mục ebook trên thiết bị. Hãy chọn thư mục trong Cài đặt.');
+  }
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const downloadUrl = await resolveZLibraryDownloadUrl(config, item);
+  const fileName = sanitizeDownloadFileName(item.title, item.author, item.format);
+  const requestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  log.info('[ZLibrary] Bắt đầu tải stream native', {
+    externalSourceId: item.externalSourceId,
+    format: item.format,
+    fileName,
+  });
+
+  let progressListener: PluginListenerHandle | null = null;
+  let disposed = false;
+  try {
+    if (onProgress) {
+      progressListener = await EbookFolderPicker.addListener('ebookDownloadProgress', (event) => {
+        if (disposed || event.requestId !== requestId) return;
+        onProgress({
+          downloadedBytes: event.downloadedBytes,
+          totalBytes: event.totalBytes,
+          percent: event.percent,
+        });
+      });
+    }
+
+    const result = await EbookFolderPicker.downloadEbookToFolder({
+      uri: folderUri,
+      downloadUrl,
+      fileName,
+      expectedFormat: item.format,
+      requestId,
+      cookieHeader: buildCookieHeader(config),
+      headers: {
+        'remix-userid': config.remixUserId.trim(),
+        'remix-userkey': config.remixUserKey.trim(),
+      },
+    });
+    log.info('[ZLibrary] Đã tải và lưu sách thành công', {
+      externalSourceId: item.externalSourceId,
+      fileName: result.fileName,
+      sizeBytes: result.sizeBytes,
+    });
+    return result;
+  } finally {
+    disposed = true;
+    if (progressListener) {
+      progressListener.remove().catch((err) => {
+        log.warn('[ZLibrary] Không thể đóng listener tiến trình tải:', err);
+      });
+    }
+  }
+}

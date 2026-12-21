@@ -50,8 +50,16 @@ export const READER_CHUNK_MIN_WORDS = 1100;
 export const READER_CHUNK_TARGET_WORDS = 1200;
 export const READER_CHUNK_MAX_WORDS = 1300;
 
+const CJK_SCRIPT_CHAR_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+const WORD_UNIT_REGEX =
+  /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[^\s\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+/g;
+
+function createWordUnitRegex(): RegExp {
+  return new RegExp(WORD_UNIT_REGEX.source, 'g');
+}
+
 function countWordsFrom(text: string, start: number): number {
-  const words = /\S+/g;
+  const words = createWordUnitRegex();
   words.lastIndex = start;
   let wordCount = 0;
   let match: RegExpExecArray | null;
@@ -66,7 +74,7 @@ function findWordBoundary(
   start: number,
   wordLimit: number,
 ): { end: number; exceeded: boolean } {
-  const words = /\S+/g;
+  const words = createWordUnitRegex();
   words.lastIndex = start;
   let wordCount = 0;
   let lastWordEnd = start;
@@ -85,7 +93,7 @@ function findWordBoundary(
 }
 
 function countWordsBetween(text: string, start: number, end: number): number {
-  const words = text.slice(start, end).match(/\S+/g) || [];
+  const words = text.slice(start, end).match(createWordUnitRegex()) || [];
   return words.filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
 }
 
@@ -96,7 +104,7 @@ interface WordRange {
 
 function buildWordRanges(text: string): WordRange[] {
   const ranges: WordRange[] = [];
-  const words = /\S+/g;
+  const words = createWordUnitRegex();
   let match: RegExpExecArray | null;
   while ((match = words.exec(text)) !== null) {
     if (/[\p{L}\p{N}]/u.test(match[0])) {
@@ -150,11 +158,15 @@ function isCompleteSentenceEnd(text: string, index: number): boolean {
   const ch = text[index];
   const next = text[index + 1] ?? '';
 
+  if (/[。！？]/.test(ch)) {
+    return true;
+  }
+
   if (/[.!?\u2026]/.test(ch)) {
     if (!next || /\s/.test(next)) return true;
-    if (/["”’»\)\]]/.test(next)) {
+    if (/["”’»\)\]」』》]/.test(next)) {
       let j = index + 2;
-      while (j < text.length && /["”’»\)\]]/.test(text[j])) {
+      while (j < text.length && /["”’»\)\]」』》]/.test(text[j])) {
         j += 1;
       }
       return j >= text.length || /\s/.test(text[j]);
@@ -163,7 +175,7 @@ function isCompleteSentenceEnd(text: string, index: number): boolean {
   }
 
   // Hỗ trợ ngoặc kép đóng đoạn hội thoại kết thúc câu
-  if (ch === '”' && (index === text.length - 1 || next === '\n')) {
+  if ((ch === '”' || ch === '」' || ch === '』') && (index === text.length - 1 || next === '\n')) {
     return true;
   }
 
@@ -172,9 +184,9 @@ function isCompleteSentenceEnd(text: string, index: number): boolean {
 
 function resolveSentenceBreakEnd(text: string, index: number): number {
   const ch = text[index];
-  if (/[.!?\u2026]/.test(ch)) {
+  if (/[.!?\u2026。！？]/.test(ch)) {
     let end = index + 1;
-    while (end < text.length && /["”’»\)\]]/.test(text[end])) {
+    while (end < text.length && /["”’»\)\]」』》]/.test(text[end])) {
       end += 1;
     }
     return end;
@@ -185,6 +197,7 @@ function resolveSentenceBreakEnd(text: string, index: number): number {
 function isQuoteBalancedSlice(slice: string): boolean {
   let straightQuotes = 0;
   let curlyBalance = 0;
+  let cjkCornerBalance = 0;
   for (let i = 0; i < slice.length; i += 1) {
     const ch = slice[i];
     if (ch === '"') {
@@ -193,9 +206,13 @@ function isQuoteBalancedSlice(slice: string): boolean {
       curlyBalance += 1;
     } else if (ch === '”') {
       curlyBalance = Math.max(0, curlyBalance - 1);
+    } else if (ch === '「' || ch === '『') {
+      cjkCornerBalance += 1;
+    } else if (ch === '」' || ch === '』') {
+      cjkCornerBalance = Math.max(0, cjkCornerBalance - 1);
     }
   }
-  return straightQuotes % 2 === 0 && curlyBalance === 0;
+  return straightQuotes % 2 === 0 && curlyBalance === 0 && cjkCornerBalance === 0;
 }
 
 function findNextChapterHeadingBreak(text: string, start: number, maxEnd: number): number {
@@ -401,7 +418,7 @@ function chunkChapterTextBalanced(
           let bestWordEnd = -1;
           let bestWordScore = Number.POSITIVE_INFINITY;
           for (let index = minEnd; index <= targetEnd; index += 1) {
-            if (index < text.length && !/\s/.test(text[index])) continue;
+            if (index < text.length && !/\s/.test(text[index]) && !CJK_SCRIPT_CHAR_REGEX.test(text[index])) continue;
             const candidateWords = countIndexedWordsBetween(text, wordRanges, start, index);
             if (candidateWords < chunkMinWords || candidateWords > chunkMaxWords) continue;
             const score =
@@ -536,14 +553,14 @@ export function chunkReaderText(
         } else {
           let clauseOrWordBreak = -1;
           for (let index = Math.min(targetEnd, maxEnd - 1); index >= minimumBreak; index -= 1) {
-            if (/[,;:]/.test(text[index]) && /\s/.test(text[index + 1] || ' ')) {
+            if (/[,;:，、；：]/.test(text[index]) && (/\s/.test(text[index + 1] || ' ') || /[,，、]/.test(text[index]))) {
               clauseOrWordBreak = index + 1;
               break;
             }
           }
           if (clauseOrWordBreak < minimumBreak) {
             for (let index = Math.min(targetEnd, maxEnd - 1); index >= minimumBreak; index -= 1) {
-              if (/\s/.test(text[index])) {
+              if (/\s/.test(text[index]) || CJK_SCRIPT_CHAR_REGEX.test(text[index])) {
                 clauseOrWordBreak = index;
                 break;
               }

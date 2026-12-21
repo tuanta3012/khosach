@@ -194,10 +194,10 @@ test('a volume-marked filename does not pair with a different unnumbered volume'
   assert.equal(result.ebooks[0].pairedBookId, undefined);
 });
 
-test('EPUB scanning imports embedded metadata and ignores other formats', () => {
+test('ebook scanning imports EPUB embedded metadata, accepts PDF, and ignores unsupported formats', () => {
   const books = mergeScannedEbookFiles(
     [],
-    ['Library/embedded.epub', 'Library/ignored.pdf'],
+    ['Library/embedded.epub', 'Library/sample.pdf', 'Library/ignored.mobi'],
     'Library',
     [],
     {
@@ -213,13 +213,18 @@ test('EPUB scanning imports embedded metadata and ignores other formats', () => 
     { 'Library/embedded.epub': 12345 },
   );
 
-  assert.equal(books.length, 1);
-  assert.equal(books[0].format, 'epub');
-  assert.equal(books[0].title, 'Tựa sách từ OPF');
-  assert.equal(books[0].author, 'Tác giả OPF');
-  assert.equal(books[0].fileModifiedAt, 12345);
-  assert.equal(isEpubMetadataComplete(books[0]), true);
-  assert.ok(getEpubMetadataSignature(books[0]).includes('https://example.test/cover.png'));
+  assert.equal(books.length, 2);
+  const epubBook = books.find((b) => b.format === 'epub');
+  const pdfBook = books.find((b) => b.format === 'pdf');
+  assert.ok(epubBook);
+  assert.ok(pdfBook);
+  assert.equal(epubBook.title, 'Tựa sách từ OPF');
+  assert.equal(epubBook.author, 'Tác giả OPF');
+  assert.equal(epubBook.fileModifiedAt, 12345);
+  assert.equal(isEpubMetadataComplete(epubBook), true);
+  assert.ok(getEpubMetadataSignature(epubBook).includes('https://example.test/cover.png'));
+  assert.equal(pdfBook.filePath, 'sample.pdf');
+  assert.equal(pdfBook.metadataWritebackStatus, undefined);
 });
 
 test('unchanged EPUB scans preserve JSON records while additions and removals are detected', () => {

@@ -30,15 +30,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const SUPPORTED_EBOOK_PATH_REGEX = /\.(?:epub|pdf)$/i;
+
+export function getEbookFormatFromPath(filePath: string): EbookRecord['format'] | null {
+  const ext = filePath.trim().split('.').pop()?.toLowerCase();
+  if (ext === 'epub' || ext === 'pdf') return ext;
+  return null;
+}
+
+export function isSupportedEbookPath(filePath: string): boolean {
+  return SUPPORTED_EBOOK_PATH_REGEX.test(filePath.trim());
+}
+
 function normalizeEbookRecord(value: unknown): EbookRecord | null {
   if (!isRecord(value)) return null;
   const filePath = typeof value.filePath === 'string' ? value.filePath.trim() : '';
-  const extension = filePath.split('.').pop()?.toLowerCase();
+  const format = getEbookFormatFromPath(filePath);
   if (
     typeof value.id !== 'string' ||
     !value.id ||
     !filePath ||
-    extension !== 'epub' ||
+    !format ||
     typeof value.title !== 'string'
   ) return null;
 
@@ -62,7 +74,10 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
         }
       : {}),
     filePath,
-    format: 'epub',
+    format,
+    ...(typeof value.externalSourceId === 'string' && value.externalSourceId.trim()
+      ? { externalSourceId: value.externalSourceId.trim() }
+      : {}),
     ...(typeof value.pairedBookId === 'string' && value.pairedBookId
       ? { pairedBookId: value.pairedBookId }
       : {}),
@@ -122,10 +137,10 @@ function parseLibraryFile(content: string): EbookLibraryFile {
     if (
       isRecord(entry) &&
       typeof entry.filePath === 'string' &&
-      !/\.epub$/i.test(entry.filePath.trim())
+      !isSupportedEbookPath(entry.filePath)
     ) continue;
     const book = normalizeEbookRecord(entry);
-    if (!book) throw new Error('File ebook-library.json chứa metadata EPUB không hợp lệ.');
+    if (!book) throw new Error('File ebook-library.json chứa metadata ebook không hợp lệ.');
     books.push(book);
   }
   const blockedFiles = parsed.blockedFiles === undefined
@@ -134,7 +149,7 @@ function parseLibraryFile(content: string): EbookLibraryFile {
       parsed.blockedFiles.every((path): path is string => typeof path === 'string')
       ? Array.from(new Set(
           parsed.blockedFiles
-            .filter((path) => /\.epub$/i.test(path))
+            .filter((path) => isSupportedEbookPath(path))
             .map(normalizePath)
             .filter(Boolean),
         ))
@@ -154,7 +169,7 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   const knownFilePaths = parsed.knownFilePaths === undefined
     ? undefined
     : Array.isArray(parsed.knownFilePaths) &&
-      parsed.knownFilePaths.every((path): path is string => typeof path === 'string' && /\.epub$/i.test(path))
+      parsed.knownFilePaths.every((path): path is string => typeof path === 'string' && isSupportedEbookPath(path))
       ? Array.from(new Set(parsed.knownFilePaths.map((path) => path.replace(/\\/g, '/'))))
       : null;
   if (knownFilePaths === null) {
@@ -208,7 +223,7 @@ export function loadCachedEbookLibrary(selection?: LocalEbookSelection | null): 
 export function saveCachedEbookLibrary(selectionKey: string, books: EbookRecord[]): void {
   try {
     if (typeof localStorage === 'undefined' || !selectionKey) return;
-    const validBooks = books.filter((book) => book.format === 'epub' && /\.epub$/i.test(book.filePath));
+    const validBooks = books.filter((book) => (book.format === 'epub' || book.format === 'pdf') && isSupportedEbookPath(book.filePath));
     localStorage.setItem(
       LOCAL_EBOOK_LIBRARY_CACHE_KEY,
       JSON.stringify({
@@ -258,7 +273,7 @@ export async function saveEbookLibrary(
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
-    books: books.filter((book) => book.format === 'epub' && /\.epub$/i.test(book.filePath)),
+    books: books.filter((book) => (book.format === 'epub' || book.format === 'pdf') && isSupportedEbookPath(book.filePath)),
     blockedFiles: Array.from(new Set(
       (blockedFiles ?? existingLibrary?.blockedFiles ?? []).map(normalizePath).filter(Boolean),
     )),
@@ -271,7 +286,7 @@ export async function saveEbookLibrary(
       ? {
           knownFilePaths: Array.from(new Set(
             resolvedKnownFilePaths
-              .filter((path) => /\.epub$/i.test(path))
+              .filter((path) => isSupportedEbookPath(path))
               .map((path) => path.replace(/\\/g, '/')),
           )),
         }
@@ -324,7 +339,7 @@ export function mergeScannedEbookFiles(
   const relativePaths = new Set(
     scannedPaths
       .map((path) => path.replace(/\\/g, '/').replace(new RegExp(`^${escapeRegExp(folderName)}/`), ''))
-      .filter((path) => /\.epub$/i.test(path) && !blockedPathSet.has(normalizePath(path))),
+      .filter((path) => isSupportedEbookPath(path) && !blockedPathSet.has(normalizePath(path))),
   );
   const sourceMetadata = new Map(
     Object.entries(sourceMetadataByPath).map(([path, metadata]) => [normalizePath(path), metadata]),
@@ -401,18 +416,20 @@ export function mergeScannedEbookFiles(
             }
           : {}),
       };
-      if (sourceChanged && extracted && sourceSignature) {
-        const mergedSignature = getEpubMetadataSignature(mergedBook);
-        const metadataMatchesSource = mergedSignature === sourceSignature;
-        mergedBook.metadataWritebackStatus = metadataMatchesSource ? 'synced' : 'pending';
-        mergedBook.metadataWritebackError = undefined;
-        if (metadataMatchesSource) {
-          mergedBook.metadataWritebackSignature = mergedSignature;
+      if (book.format === 'epub') {
+        if (sourceChanged && extracted && sourceSignature) {
+          const mergedSignature = getEpubMetadataSignature(mergedBook);
+          const metadataMatchesSource = mergedSignature === sourceSignature;
+          mergedBook.metadataWritebackStatus = metadataMatchesSource ? 'synced' : 'pending';
+          mergedBook.metadataWritebackError = undefined;
+          if (metadataMatchesSource) {
+            mergedBook.metadataWritebackSignature = mergedSignature;
+          }
+        } else if (sourceChanged) {
+          mergedBook.metadataWritebackStatus = 'error';
+          mergedBook.metadataWritebackError =
+            'EPUB đã thay đổi nhưng chưa đọc được metadata; cần quét lại trước khi ghi đồng bộ.';
         }
-      } else if (sourceChanged) {
-        mergedBook.metadataWritebackStatus = 'error';
-        mergedBook.metadataWritebackError =
-          'EPUB đã thay đổi nhưng chưa đọc được metadata; cần quét lại trước khi ghi đồng bộ.';
       }
       next.set(book.id, mergedBook);
     }
@@ -426,21 +443,22 @@ export function mergeScannedEbookFiles(
     const extracted = sourceMetadata.get(pathKey);
     const sourceFields = metadataToBookFields(extracted || {}, filePath);
     const id = createEbookId();
+    const fileFormat = getEbookFormatFromPath(filePath) || 'epub';
     const newBook: EbookRecord = {
       id,
-      title: sourceFields.title || fileName.replace(/\.epub$/i, '').replace(/[._-]+/g, ' ').trim() || fileName,
+      title: sourceFields.title || fileName.replace(SUPPORTED_EBOOK_PATH_REGEX, '').replace(/[._-]+/g, ' ').trim() || fileName,
       author: sourceFields.author || 'Chưa rõ',
       category: 'Chung',
       publisher: '',
       created_at: now,
       updated_at: now,
       filePath,
-      format: 'epub',
+      format: fileFormat,
       fileAvailable: true,
       ...sourceFields,
       ...(modifiedAt.get(pathKey) ? { fileModifiedAt: modifiedAt.get(pathKey) } : {}),
     };
-    if (extracted) {
+    if (fileFormat === 'epub' && extracted) {
       newBook.metadataWritebackStatus = 'synced';
       newBook.metadataWritebackSignature = getEpubMetadataSignature(newBook);
     }
@@ -868,7 +886,7 @@ export function getScannedEbookPaths(scannedPaths: string[], folderName: string)
           ? normalized.slice(prefix.length)
           : normalized;
       })
-      .filter((path) => /\.epub$/i.test(path)),
+      .filter((path) => isSupportedEbookPath(path)),
   ));
 }
 

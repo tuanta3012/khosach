@@ -50,6 +50,11 @@ export interface ReaderTextUnit {
   locator: string;
   text: string;
   startOffset: number;
+  pageSpans?: Array<{
+    pageNumber: number;
+    startOffset: number;
+    endOffset: number;
+  }>;
   positionAtOffset(offset: number): Promise<ReaderLocation>;
 }
 
@@ -98,6 +103,7 @@ export interface BookReaderEngine {
   getCurrentText(): Promise<string>;
   getCurrentTextUnit(): Promise<ReaderTextUnit | null>;
   getAdjacentTextUnit(sourceId: string, direction: -1 | 1): Promise<ReaderTextUnit | null>;
+  getSampleText?(): Promise<string>;
   getContents(): ReaderContentsItem[];
 }
 
@@ -1569,6 +1575,23 @@ class EpubReaderEngine implements BookReaderEngine {
     return this.contents;
   }
 
+  async getSampleText(): Promise<string> {
+    if (!this.book || this.destroyed) return '';
+    const chunks: string[] = [];
+    let totalLength = 0;
+    const maxSectionsToScan = Math.min(this.spineCount, 24);
+    for (let i = 0; i < maxSectionsToScan && totalLength < 1200; i += 1) {
+      if (this.destroyed) break;
+      const evaluation = await this.evaluateSpineSection(i);
+      if (!evaluation || evaluation.decision !== 'keep') continue;
+      const cleaned = evaluation.cleanedText.trim();
+      if (!cleaned) continue;
+      chunks.push(cleaned.slice(0, 1200 - totalLength));
+      totalLength += cleaned.length;
+    }
+    return chunks.join('\n').slice(0, 1500);
+  }
+
   private getCachedIndexedDocument(
     doc: Document,
     partLabel: string | null,
@@ -2850,7 +2873,7 @@ class PdfReaderEngine implements BookReaderEngine {
   ) {}
 
   async open(source: ArrayBuffer, savedLocator: string | null): Promise<void> {
-    this.loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(source) });
+    this.loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(source.slice(0)) });
     const document = await this.loadingTask.promise;
     if (this.destroyed) {
       await this.loadingTask.destroy();
@@ -2957,6 +2980,131 @@ class PdfReaderEngine implements BookReaderEngine {
 
   getContents(): ReaderContentsItem[] {
     return this.contents;
+  }
+
+  async getSampleText(): Promise<string> {
+    const document = this.document;
+    if (!document || this.destroyed) return '';
+    const snippets: string[] = [];
+    let totalLength = 0;
+    const maxPages = Math.min(document.numPages, 12);
+    for (let page = 1; page <= maxPages && totalLength < 1200; page += 1) {
+      if (this.destroyed) break;
+      const raw = await this.extractPdfPageRawText(page);
+      const trimmed = raw.trim();
+      if (!trimmed || isPdfTocPage(trimmed)) continue;
+      const slice = trimmed.slice(0, 1200 - totalLength);
+      snippets.push(slice);
+      totalLength += slice.length;
+    }
+    return snippets.join('\n').slice(0, 1500);
+  }
+
+  private async getCleanedPageText(pageNumber: number): Promise<string> {
+    const document = this.document;
+    if (!document || pageNumber < 1 || pageNumber > document.numPages) return '';
+    const contextStart = Math.max(1, pageNumber - 2);
+    const contextEnd = Math.min(document.numPages, pageNumber + 2);
+    const contextPages: Array<{ pageNumber: number; text: string }> = [];
+    for (let p = contextStart; p <= contextEnd; p += 1) {
+      contextPages.push({
+        pageNumber: p,
+        text: await this.extractPdfPageRawText(p),
+      });
+    }
+    const sanitized = cleanPdfPagesWithMap(contextPages, {
+      emitPageRange: {
+        startIndex: pageNumber - contextStart,
+        endIndex: pageNumber - contextStart,
+      },
+    });
+    return sanitized.text;
+  }
+
+  async getCurrentAnchorPosition(): Promise<ReaderAnchorPosition | null> {
+    const document = this.document;
+    if (!document || this.destroyed) return null;
+    const page = this.currentPage;
+    const cleanText = await this.getCleanedPageText(page);
+    if (this.destroyed) return null;
+    const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
+    const scrollFraction = scrollable > 24
+      ? Math.min(1, Math.max(0, this.container.scrollTop / scrollable))
+      : 0;
+    const charOffset = cleanText.length > 0
+      ? Math.min(cleanText.length, Math.max(0, Math.round(cleanText.length * scrollFraction)))
+      : 0;
+    const visibleExcerpt = cleanText.slice(charOffset, charOffset + 240).trim();
+    return {
+      spineIndex: page,
+      href: String(page),
+      locator: String(page),
+      charOffset,
+      textLength: cleanText.length,
+      ...(visibleExcerpt ? { visibleExcerpt } : {}),
+    };
+  }
+
+  async resolveSectionOffsetLocation(
+    spineIndex: number,
+    charOffset: number,
+    _textHint?: string,
+    chapterLengthHint?: number,
+  ): Promise<ReaderLocation | null> {
+    const document = this.document;
+    if (!document || this.destroyed) return null;
+    const targetPage = Math.min(document.numPages, Math.max(1, Math.floor(spineIndex || 1)));
+    const pageText = await this.getCleanedPageText(targetPage);
+    if (this.destroyed) return null;
+    const effectiveLen = Math.max(1, pageText.length || chapterLengthHint || 1);
+    const clampedOffset = Math.max(0, Math.min(effectiveLen, Math.round(charOffset)));
+    return {
+      locator: String(targetPage),
+      progress: (targetPage - 1) / Math.max(1, document.numPages - 1),
+      current: targetPage,
+      total: document.numPages,
+      resumeOffset: clampedOffset,
+      locatorProgress: Math.min(1, Math.max(0, clampedOffset / effectiveLen)),
+    };
+  }
+
+  async goToSectionOffset(
+    spineIndex: number,
+    charOffset: number,
+    smooth = false,
+    options?: {
+      textHint?: string;
+      chapterLengthHint?: number;
+      onlyIfOutOfView?: boolean;
+    },
+  ): Promise<{ location: ReaderLocation; scrolled: boolean } | null> {
+    const resolved = await this.resolveSectionOffsetLocation(
+      spineIndex,
+      charOffset,
+      options?.textHint,
+      options?.chapterLengthHint,
+    );
+    if (!resolved) return null;
+    const targetPage = resolved.current || this.currentPage;
+    let scrolled = false;
+    if (targetPage !== this.currentPage) {
+      await this.goTo(String(targetPage));
+      scrolled = true;
+    }
+    const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
+    if (scrollable > 24) {
+      const targetFraction = Math.min(1, Math.max(0, resolved.locatorProgress ?? 0));
+      const desiredTop = Math.round(scrollable * targetFraction);
+      const outOfViewThreshold = options?.onlyIfOutOfView ? this.container.clientHeight * 0.35 : 8;
+      if (Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold) {
+        this.container.scrollTo({
+          top: desiredTop,
+          behavior: smooth ? 'smooth' : 'auto',
+        });
+        scrolled = true;
+      }
+    }
+    return { location: resolved, scrolled };
   }
 
   async getCurrentText(): Promise<string> {
@@ -3140,14 +3288,39 @@ class PdfReaderEngine implements BookReaderEngine {
       }
     }
 
+    const pageSpansArray = Array.from(pageSpans.entries())
+      .map(([pageNumber, span]) => ({
+        pageNumber,
+        startOffset: span.start,
+        endOffset: span.end,
+      }))
+      .sort((a, b) => a.startOffset - b.startOffset);
+
     const text = sanitized.text;
     const totalPages = document.numPages;
+
+    let initialStartOffset = 0;
+    if (direction > 0 && firstNonEmptyPage === this.currentPage) {
+      const scrollable = Math.max(0, this.container.scrollHeight - this.container.clientHeight);
+      if (scrollable > 40 && this.container.scrollTop > 24) {
+        const currentSpan = pageSpans.get(firstNonEmptyPage);
+        if (currentSpan) {
+          const spanLen = currentSpan.end - currentSpan.start;
+          const scrollFrac = Math.min(0.95, Math.max(0, this.container.scrollTop / scrollable));
+          initialStartOffset = Math.max(
+            0,
+            Math.min(Math.max(0, currentSpan.end - 1), currentSpan.start + Math.round(spanLen * scrollFrac)),
+          );
+        }
+      }
+    }
 
     return {
       id: `pdf:${unitStartPage}-${unitEndPage}`,
       locator: String(unitStartPage),
       text,
-      startOffset: 0,
+      startOffset: initialStartOffset,
+      ...(pageSpansArray.length > 0 ? { pageSpans: pageSpansArray } : {}),
       positionAtOffset: async (offset) => {
         const clamped = Math.min(Math.max(0, offset), Math.max(0, text.length - 1));
         let pageNumber = sanitized.pageMap[clamped] || null;

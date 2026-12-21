@@ -107,3 +107,33 @@ function normalizeCategory(value: string): string {
     .toLocaleLowerCase('vi')
     .trim();
 }
+
+export type ForeignVoiceGender = 'female' | 'male';
+
+export interface ForeignVoiceOption {
+  gender: ForeignVoiceGender;
+  voiceId: string;
+  label: string;
+  description: string;
+}
+
+export const FOREIGN_VOICE_OPTIONS: readonly ForeignVoiceOption[] = [
+  {
+    gender: 'female',
+    voiceId: 'Aoede',
+    label: 'Giọng Nữ phổ biến',
+    description: 'Thanh thoát, tự nhiên, rõ lời (Aoede)',
+  },
+  {
+    gender: 'male',
+    voiceId: 'Charon',
+    label: 'Giọng Nam phổ biến',
+    description: 'Trầm ấm, điềm đạm, dễ nghe (Charon)',
+  },
+] as const;
+
+export const DEFAULT_FOREIGN_VOICE_GENDER: ForeignVoiceGender = 'female';
+
+export function getForeignVoiceForGender(gender?: string | null): string {
+  return gender === 'male' ? 'Charon' : 'Aoede';
+}

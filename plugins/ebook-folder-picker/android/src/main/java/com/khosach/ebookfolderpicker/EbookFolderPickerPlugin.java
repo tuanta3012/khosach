@@ -28,6 +28,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -39,6 +44,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -68,11 +74,13 @@ import org.w3c.dom.NodeList;
 @CapacitorPlugin(name = "EbookFolderPicker")
 public class EbookFolderPickerPlugin extends Plugin {
     private static final Set<String> EBOOK_EXTENSIONS = new HashSet<>(Arrays.asList(
-        "epub"
+        "epub",
+        "pdf"
     ));
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService readerCacheExecutor = Executors.newFixedThreadPool(2);
+    private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService metadataWritebackExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioBookIoExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioCompressionExecutor = Executors.newSingleThreadExecutor(runnable -> {
@@ -2288,7 +2296,7 @@ public class EbookFolderPickerPlugin extends Plugin {
             return;
         }
         if (!isSupportedEbook(relativePath)) {
-            call.reject("Kho ebook hiện chỉ hỗ trợ tệp EPUB.");
+            call.reject("Kho ebook hiện chỉ hỗ trợ tệp EPUB và PDF.");
             return;
         }
 
@@ -2377,10 +2385,384 @@ public class EbookFolderPickerPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void downloadEbookToFolder(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String downloadUrl = call.getString("downloadUrl");
+        String rawFileName = call.getString("fileName");
+        String expectedFormatRaw = call.getString("expectedFormat");
+        String requestId = call.getString("requestId", "");
+        String cookieHeader = call.getString("cookieHeader", "");
+        JSObject customHeaders = call.getObject("headers");
+
+        if (uriValue == null || uriValue.trim().isEmpty()) {
+            call.reject("Chưa gắn thư mục ebook trên thiết bị.");
+            return;
+        }
+        if (downloadUrl == null || downloadUrl.trim().isEmpty()) {
+            call.reject("Thiếu liên kết tải sách.");
+            return;
+        }
+        final String expectedFormat = expectedFormatRaw == null
+            ? ""
+            : expectedFormatRaw.trim().toLowerCase(Locale.ROOT);
+        if (!"epub".equals(expectedFormat) && !"pdf".equals(expectedFormat)) {
+            call.reject("Định dạng không được hỗ trợ. Chỉ hỗ trợ EPUB và PDF.");
+            return;
+        }
+
+        final String safeFileName = sanitizeDownloadedFileName(rawFileName, expectedFormat);
+
+        downloadExecutor.execute(() -> {
+            File tempFile = null;
+            HttpURLConnection connection = null;
+            try {
+                URL currentUrl = validateSafeHttpsUrl(downloadUrl.trim());
+                String initialHost = currentUrl.getHost().toLowerCase(Locale.ROOT);
+
+                int redirectCount = 0;
+                final int maxRedirects = 5;
+                int responseCode;
+
+                while (true) {
+                    connection = (HttpURLConnection) currentUrl.openConnection();
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setConnectTimeout(20000);
+                    connection.setReadTimeout(60000);
+                    connection.setRequestMethod("GET");
+                    connection.setRequestProperty("Accept", "application/epub+zip, application/pdf, application/octet-stream, */*");
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) KhoSach/1.0");
+
+                    boolean sameOriginOrParent = isSameOrParentHost(
+                        initialHost,
+                        currentUrl.getHost().toLowerCase(Locale.ROOT)
+                    );
+                    if (sameOriginOrParent) {
+                        if (cookieHeader != null && !cookieHeader.trim().isEmpty()) {
+                            connection.setRequestProperty("Cookie", cookieHeader.trim());
+                        }
+                        if (customHeaders != null) {
+                            Iterator<String> keys = customHeaders.keys();
+                            while (keys.hasNext()) {
+                                String key = keys.next();
+                                if (key == null || key.trim().isEmpty()) continue;
+                                String val = customHeaders.optString(key, "");
+                                if (!val.isEmpty()) {
+                                    connection.setRequestProperty(key, val);
+                                }
+                            }
+                        }
+                    }
+
+                    responseCode = connection.getResponseCode();
+                    if (
+                        responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
+                        responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        responseCode == HttpURLConnection.HTTP_SEE_OTHER ||
+                        responseCode == 307 ||
+                        responseCode == 308
+                    ) {
+                        String location = connection.getHeaderField("Location");
+                        connection.disconnect();
+                        connection = null;
+                        if (location == null || location.trim().isEmpty()) {
+                            throw new IllegalStateException("Máy chủ chuyển hướng nhưng thiếu địa chỉ đích.");
+                        }
+                        redirectCount++;
+                        if (redirectCount > maxRedirects) {
+                            throw new IllegalStateException("Quá nhiều lần chuyển hướng khi tải tệp.");
+                        }
+                        URL resolvedNext = new URL(currentUrl, location.trim());
+                        currentUrl = validateSafeHttpsUrl(resolvedNext.toString());
+                        continue;
+                    }
+                    break;
+                }
+
+                if (responseCode < 200 || responseCode >= 300) {
+                    if (responseCode == 401 || responseCode == 403) {
+                        throw new IllegalStateException("Phiên đăng nhập Z-Library hết hạn hoặc bị chặn (HTTP " + responseCode + ").");
+                    }
+                    if (responseCode == 429) {
+                        throw new IllegalStateException("Đã vượt quá giới hạn tải tạm thời (HTTP 429).");
+                    }
+                    throw new IllegalStateException("Không thể tải tệp sách (HTTP " + responseCode + ").");
+                }
+
+                String contentType = connection.getContentType();
+                String normalizedContentType = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+                if (
+                    normalizedContentType.contains("text/html") ||
+                    normalizedContentType.contains("application/xhtml") ||
+                    normalizedContentType.contains("application/json") ||
+                    normalizedContentType.contains("text/plain")
+                ) {
+                    String snippet = readErrorSnippet(connection.getInputStream());
+                    throw new IllegalStateException(describeInvalidPayload(snippet, normalizedContentType));
+                }
+
+                long totalBytes = connection.getContentLengthLong();
+                tempFile = File.createTempFile("khosach-zlib-", "." + expectedFormat, getContext().getCacheDir());
+                byte[] headerBytes = new byte[512];
+                int headerFilled = 0;
+                long downloadedBytes = 0L;
+                long lastProgressEmit = 0L;
+                int lastPercent = -1;
+
+                try (
+                    InputStream input = connection.getInputStream();
+                    FileOutputStream output = new FileOutputStream(tempFile)
+                ) {
+                    byte[] buffer = new byte[16384];
+                    int bytesRead;
+                    while ((bytesRead = input.read(buffer)) != -1) {
+                        if (headerFilled < headerBytes.length) {
+                            int copyLen = Math.min(bytesRead, headerBytes.length - headerFilled);
+                            System.arraycopy(buffer, 0, headerBytes, headerFilled, copyLen);
+                            headerFilled += copyLen;
+                        }
+                        output.write(buffer, 0, bytesRead);
+                        downloadedBytes += bytesRead;
+
+                        long now = System.currentTimeMillis();
+                        int percent = totalBytes > 0
+                            ? (int) Math.min(100L, Math.round((downloadedBytes * 100.0) / totalBytes))
+                            : -1;
+                        if (
+                            !requestId.isEmpty() &&
+                            (now - lastProgressEmit >= 250 || (percent >= 0 && percent != lastPercent && percent >= 100))
+                        ) {
+                            JSObject progress = new JSObject();
+                            progress.put("requestId", requestId);
+                            progress.put("downloadedBytes", downloadedBytes);
+                            progress.put("totalBytes", Math.max(0L, totalBytes));
+                            progress.put("percent", percent);
+                            notifyListeners("ebookDownloadProgress", progress);
+                            lastProgressEmit = now;
+                            lastPercent = percent;
+                        }
+                    }
+                    output.flush();
+                }
+
+                if (downloadedBytes <= 0L || headerFilled < 4) {
+                    throw new IllegalStateException("Tệp tải về bị rỗng.");
+                }
+
+                boolean validMagic;
+                if ("epub".equals(expectedFormat)) {
+                    validMagic = headerBytes[0] == 0x50 &&
+                        headerBytes[1] == 0x4B &&
+                        headerBytes[2] == 0x03 &&
+                        headerBytes[3] == 0x04;
+                } else {
+                    validMagic = headerFilled >= 5 &&
+                        headerBytes[0] == 0x25 &&
+                        headerBytes[1] == 0x50 &&
+                        headerBytes[2] == 0x44 &&
+                        headerBytes[3] == 0x46 &&
+                        headerBytes[4] == 0x2D;
+                }
+                if (!validMagic) {
+                    String snippet = new String(headerBytes, 0, headerFilled, StandardCharsets.UTF_8);
+                    throw new IllegalStateException(
+                        describeInvalidPayload(snippet, "invalid-magic-" + expectedFormat)
+                    );
+                }
+
+                String savedFileName;
+                long savedModifiedAt = System.currentTimeMillis();
+                String mimeType = "epub".equals(expectedFormat)
+                    ? "application/epub+zip"
+                    : "application/pdf";
+
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    if (root == null || !root.isDirectory()) {
+                        throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+                    }
+                    savedFileName = resolveUniqueFileName(root, safeFileName, expectedFormat);
+                    DocumentFile targetFile = root.createFile(mimeType, savedFileName);
+                    if (targetFile == null) {
+                        throw new IllegalStateException("Không thể tạo tệp trong thư mục ebook.");
+                    }
+                    try (
+                        FileInputStream in = new FileInputStream(tempFile);
+                        OutputStream out = getContext().getContentResolver().openOutputStream(targetFile.getUri(), "w")
+                    ) {
+                        if (out == null) {
+                            throw new IllegalStateException("Không thể ghi tệp vào thư mục ebook.");
+                        }
+                        byte[] copyBuffer = new byte[32768];
+                        int read;
+                        while ((read = in.read(copyBuffer)) != -1) {
+                            out.write(copyBuffer, 0, read);
+                        }
+                        out.flush();
+                    } catch (Exception writeError) {
+                        targetFile.delete();
+                        throw writeError;
+                    }
+                    long docModified = targetFile.lastModified();
+                    if (docModified > 0L) savedModifiedAt = docModified;
+                    String actualName = targetFile.getName();
+                    if (actualName != null && !actualName.trim().isEmpty()) {
+                        savedFileName = actualName;
+                    }
+                }
+
+                if (!requestId.isEmpty()) {
+                    JSObject doneProgress = new JSObject();
+                    doneProgress.put("requestId", requestId);
+                    doneProgress.put("downloadedBytes", downloadedBytes);
+                    doneProgress.put("totalBytes", downloadedBytes);
+                    doneProgress.put("percent", 100);
+                    notifyListeners("ebookDownloadProgress", doneProgress);
+                }
+
+                JSObject response = new JSObject();
+                response.put("saved", true);
+                response.put("relativePath", savedFileName);
+                response.put("fileName", savedFileName);
+                response.put("sizeBytes", downloadedBytes);
+                response.put("modifiedAt", savedModifiedAt);
+                call.resolve(response);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                String message = (reason != null && !reason.trim().isEmpty())
+                    ? reason.trim()
+                    : "Không thể tải và lưu tệp ebook.";
+                call.reject(message, error);
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
+                if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
+                    android.util.Log.w("EbookFolderPicker", "Could not remove temporary downloaded ebook file.");
+                }
+            }
+        });
+    }
+
+    private static URL validateSafeHttpsUrl(String rawUrl) throws Exception {
+        URL parsed = new URL(rawUrl);
+        if (!"https".equalsIgnoreCase(parsed.getProtocol())) {
+            throw new IllegalArgumentException("Chỉ chấp nhận liên kết tải HTTPS an toàn.");
+        }
+        String host = parsed.getHost();
+        if (host == null || host.trim().isEmpty()) {
+            throw new IllegalArgumentException("Địa chỉ máy chủ tải không hợp lệ.");
+        }
+        String userInfo = parsed.getUserInfo();
+        if (userInfo != null && !userInfo.isEmpty()) {
+            throw new IllegalArgumentException("Liên kết tải không được chứa thông tin xác thực.");
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        if ("localhost".equals(lowerHost) || lowerHost.endsWith(".localhost") || lowerHost.endsWith(".local")) {
+            throw new SecurityException("Không cho phép tải từ địa chỉ nội bộ.");
+        }
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        if (addresses.length == 0) {
+            throw new IllegalStateException("Không phân giải được tên miền tải sách.");
+        }
+        for (InetAddress address : addresses) {
+            if (isDisallowedIpAddress(address)) {
+                throw new SecurityException("Không cho phép tải từ địa chỉ mạng nội bộ.");
+            }
+        }
+        return parsed;
+    }
+
+    private static boolean isDisallowedIpAddress(InetAddress address) {
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress() || address.isSiteLocalAddress() || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = address.getAddress();
+        if (address instanceof Inet4Address && bytes.length == 4) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 169.254.0.0/16
+            if (b0 == 0) return true;
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+            if (b0 == 169 && b1 == 254) return true;
+        } else if (address instanceof Inet6Address && bytes.length == 16) {
+            int b0 = bytes[0] & 0xFF;
+            // fc00::/7 unique local addresses
+            if ((b0 & 0xFE) == 0xFC) return true;
+        }
+        return false;
+    }
+
+    private static boolean isSameOrParentHost(String initialHost, String candidateHost) {
+        if (initialHost.equals(candidateHost)) return true;
+        return candidateHost.endsWith("." + initialHost) || initialHost.endsWith("." + candidateHost);
+    }
+
+    private static String sanitizeDownloadedFileName(String rawFileName, String expectedFormat) {
+        String ext = "." + expectedFormat;
+        String base = rawFileName == null ? "" : rawFileName.replace('\\', '/');
+        int lastSlash = base.lastIndexOf('/');
+        if (lastSlash >= 0) base = base.substring(lastSlash + 1);
+        base = base.replaceAll("(?i)\\.(epub|pdf)$", "");
+        base = base.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F]", " ");
+        base = base.replaceAll("\\s+", " ").trim();
+        base = base.replaceAll("[. ]+$", "");
+        if (base.isEmpty()) base = "ebook-download";
+        if (base.length() > 140) base = base.substring(0, 140).trim();
+        return base + ext;
+    }
+
+    private static String resolveUniqueFileName(DocumentFile root, String preferredFileName, String expectedFormat) {
+        String ext = "." + expectedFormat;
+        if (root.findFile(preferredFileName) == null) {
+            return preferredFileName;
+        }
+        String stem = preferredFileName.toLowerCase(Locale.ROOT).endsWith(ext)
+            ? preferredFileName.substring(0, preferredFileName.length() - ext.length())
+            : preferredFileName;
+        for (int index = 2; index <= 99; index++) {
+            String candidate = stem + " (" + index + ")" + ext;
+            if (root.findFile(candidate) == null) {
+                return candidate;
+            }
+        }
+        return stem + "-" + System.currentTimeMillis() + ext;
+    }
+
+    private static String readErrorSnippet(InputStream input) {
+        if (input == null) return "";
+        try (InputStream stream = input) {
+            byte[] buf = new byte[512];
+            int n = stream.read(buf);
+            if (n <= 0) return "";
+            return new String(buf, 0, n, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String describeInvalidPayload(String snippet, String contentTypeOrReason) {
+        String lower = snippet == null ? "" : snippet.toLowerCase(Locale.ROOT);
+        if (lower.contains("captcha") || lower.contains("cloudflare") || lower.contains("just a moment")) {
+            return "Mirror trả về trang kiểm tra CAPTCHA/Cloudflare. Hãy đổi mirror hoặc kiểm tra cookie.";
+        }
+        if (lower.contains("limit") || lower.contains("quota") || lower.contains("daily")) {
+            return "Đã hết lượt tải trong ngày trên tài khoản Z-Library.";
+        }
+        if (lower.contains("<html") || lower.contains("<!doctype html") || contentTypeOrReason.contains("html")) {
+            return "Máy chủ trả về trang HTML thay vì tệp sách. Có thể phiên đăng nhập đã hết hạn.";
+        }
+        if (contentTypeOrReason.contains("json")) {
+            return "Máy chủ trả về phản hồi JSON thay vì tệp sách hợp lệ.";
+        }
+        return "Tệp tải về không đúng định dạng ebook hợp lệ (" + contentTypeOrReason + ").";
+    }
+
     @Override
     protected void handleOnDestroy() {
         executor.shutdownNow();
         readerCacheExecutor.shutdownNow();
+        downloadExecutor.shutdownNow();
         metadataWritebackExecutor.shutdownNow();
         audioBookIoExecutor.shutdownNow();
         audioCompressionExecutor.shutdownNow();

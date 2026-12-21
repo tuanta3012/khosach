@@ -147,6 +147,7 @@ export interface EbookFolderPickerPlugin {
   deleteEbooks(options: { uri: string; relativePaths: string[] }): Promise<EbookDeleteResult>;
   cacheEbook(options: { uri: string; relativePath: string }): Promise<CachedEbookFile>;
   deleteCachedEbook(options: { fileName: string }): Promise<void>;
+  downloadEbookToFolder(options: DownloadEbookToFolderOptions): Promise<DownloadEbookToFolderResult>;
   cancelAudioCompression(options: { requestId: string }): Promise<void>;
   addListener(
     eventName: 'scanProgress',
@@ -156,6 +157,35 @@ export interface EbookFolderPickerPlugin {
     eventName: 'metadataReadProgress',
     listenerFunc: (progress: EbookMetadataReadProgress) => void
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'ebookDownloadProgress',
+    listenerFunc: (progress: EbookDownloadProgressEvent) => void
+  ): Promise<PluginListenerHandle>;
+}
+
+export interface DownloadEbookToFolderOptions {
+  uri: string;
+  downloadUrl: string;
+  fileName: string;
+  expectedFormat: 'epub' | 'pdf';
+  requestId?: string;
+  cookieHeader?: string;
+  headers?: Record<string, string>;
+}
+
+export interface DownloadEbookToFolderResult {
+  saved: boolean;
+  relativePath: string;
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt?: number;
+}
+
+export interface EbookDownloadProgressEvent {
+  requestId: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
 }
 
 export interface BackgroundReaderPlaybackProgress {

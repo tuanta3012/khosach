@@ -20,10 +20,18 @@ import { defaultAudioPackager } from './audioPackager';
 import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
 import { log } from '../utils/logger';
 import {
+  DEFAULT_FOREIGN_VOICE_GENDER,
   DEFAULT_TTS_VOICE_PRESET,
+  type ForeignVoiceGender,
+  getForeignVoiceForGender,
   getTtsVoicePreset,
   TTS_VOICE_PRESETS,
 } from '../config/ttsVoicePresets';
+import {
+  type BookLanguageCode,
+  LANGUAGE_NATIVE_PROMPT_NAMES,
+  type LanguageOverrideMode,
+} from '../utils/languageDetection';
 
 const SETTINGS_STORAGE_KEY = 'khosach_reader_tts_settings_v1';
 const AUDIO_DB_NAME = 'khosach-reader-audio';
@@ -70,6 +78,9 @@ export interface ReaderTtsSettings {
   character1Voice: string;
   character2Voice: string;
   style: string;
+  languageCode?: BookLanguageCode;
+  languageOverride?: LanguageOverrideMode;
+  foreignGender?: ForeignVoiceGender;
 }
 
 export interface ReaderDialogueSegment {
@@ -389,7 +400,29 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   character1Voice: DEFAULT_TTS_VOICE_PRESET.characterVoices[0],
   character2Voice: DEFAULT_TTS_VOICE_PRESET.characterVoices[1],
   style: READER_TTS_DEFAULT_STYLE,
+  languageCode: 'vi',
+  languageOverride: 'auto',
+  foreignGender: DEFAULT_FOREIGN_VOICE_GENDER,
 };
+
+export function resolveEffectiveTtsSettings(
+  settings: ReaderTtsSettings,
+  languageCode: BookLanguageCode = settings.languageCode || 'vi',
+): ReaderTtsSettings {
+  if (languageCode === 'vi') {
+    return {
+      ...settings,
+      languageCode: 'vi',
+    };
+  }
+  const foreignVoice = getForeignVoiceForGender(settings.foreignGender);
+  return {
+    ...settings,
+    languageCode,
+    mode: 'single',
+    singleVoice: foreignVoice,
+  };
+}
 
 export const COPYRIGHT_REWRITE_TEMPERATURE = 0.3;
 export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
@@ -460,10 +493,10 @@ export function splitTextIntoBalancedHalves(text: string): [string, string] | nu
   }
   let splitAt = tryPickClosest(paragraphBreaks);
 
-  // 2. Ranh giới kết thúc câu (. ! ? …) kèm khoảng trắng
+  // 2. Ranh giới kết thúc câu (. ! ? … 。 ！ ？)
   if (splitAt < 0) {
     const sentenceBreaks: number[] = [];
-    const sentenceRegex = /[.!?\u2026]["”’»\)\]]*(?=\s)/g;
+    const sentenceRegex = /(?:[.!?\u2026]["”’»\)\]]*(?=\s)|[。！？]["”’»\)\]」』》]*)/g;
     let match: RegExpExecArray | null;
     while ((match = sentenceRegex.exec(cleaned)) !== null) {
       sentenceBreaks.push(match.index + match[0].length);
@@ -612,9 +645,40 @@ export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
   '5. Định dạng đầu ra sạch cho TTS: Chỉ trả về duy nhất phần văn bản tiếng Việt đã biên tập, không tiêu đề, không dấu ngoặc vuông hay định dạng Markdown.',
 ].join('\n');
 
-export function buildCopyrightRewritePrompt(chunkText: string, originalWordCount?: number): string {
+export function getCopyrightRewriteSystemInstruction(languageCode?: BookLanguageCode): string {
+  if (!languageCode || languageCode === 'vi') {
+    return COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION;
+  }
+  const langName = LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language';
+  return [
+    `You are an audiobook narration editor for ${langName} Text-to-Speech.`,
+    `Paraphrase the input passage in natural, spoken ${langName}, changing sentence structures and ordinary phrasing while preserving 100% of the meaning and facts.`,
+    '',
+    'MANDATORY RULES:',
+    '1. Preserve all plot events, emotions, character names, places, dates, numbers, narrative point of view, and verb tense. Do not summarize or omit details.',
+    '2. Keep output length strictly within 0.90x–1.12x (max 1.15x) of the original length. Never add intros, commentary, or explanations.',
+    `3. Write strictly in ${langName}. Do NOT translate into Vietnamese or any other language.`,
+    '4. Output clean plain text ready for TTS with no titles, brackets, or Markdown.',
+  ].join('\n');
+}
+
+export function buildCopyrightRewritePrompt(
+  chunkText: string,
+  originalWordCount?: number,
+  languageCode?: BookLanguageCode,
+): string {
   const words = originalWordCount ?? countVietnameseWords(chunkText);
   const targetMaxWords = Math.max(8, Math.floor(words * 1.12));
+  if (languageCode && languageCode !== 'vi') {
+    const langName = LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language';
+    return [
+      `Paraphrase the following ${langName} passage (${words} word/character units) for natural TTS narration. Preserve 100% of facts, names, numbers, and point of view; add NO preamble; keep total units <= ${targetMaxWords} (0.90x–1.12x ratio) and keep the text strictly in ${langName}:`,
+      '',
+      '"""',
+      chunkText,
+      '"""',
+    ].join('\n');
+  }
   return [
     `Hãy diễn đạt lại đoạn văn bản tiếng Việt dưới đây (bản gốc ${words} từ) để đọc TTS tự nhiên. Giữ nguyên 100% ý, tên riêng, số liệu, ngôi kể; KHÔNG thêm lời dẫn/mở đầu; giữ tổng số từ <= ${targetMaxWords} từ (tỷ lệ 0.90x–1.12x):`,
     '',
@@ -628,7 +692,26 @@ export function buildCompressRewritePrompt(
   originalText: string,
   expandedText: string,
   originalWordCount: number,
+  languageCode?: BookLanguageCode,
 ): string {
+  if (languageCode && languageCode !== 'vi') {
+    const langName = LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language';
+    return [
+      `The paraphrased ${langName} draft below exceeded the allowed length compared to the original (${originalWordCount} units).`,
+      `Tighten it to <= ${originalWordCount} units (<= 1.00x original) in natural spoken ${langName}, keeping all names, numbers, point of view, and core details.`,
+      `Return plain ${langName} text only with no intro or outro.`,
+      '',
+      'Original text:',
+      '"""',
+      originalText,
+      '"""',
+      '',
+      'Draft to tighten:',
+      '"""',
+      expandedText,
+      '"""',
+    ].join('\n');
+  }
   return [
     `Bản viết lại dưới đây đang bị dài quá mức cho phép so với bản gốc (${originalWordCount} từ).`,
     `Hãy rút gọn câu chữ về mức <= ${originalWordCount} từ (tỷ lệ <= 1.00x bản gốc) nhưng vẫn giữ đầy đủ tên riêng, số liệu, ngôi kể và mọi chi tiết cốt lõi.`,
@@ -824,7 +907,12 @@ export interface RewriteGuardrailResult {
 }
 
 function countVietnameseWords(text: string): number {
-  const tokens = text.trim().match(/\S+/g) || [];
+  const tokens =
+    text
+      .trim()
+      .match(
+        /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[^\s\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+/g,
+      ) || [];
   if (!tokens.length) return 0;
   const wordTokens = tokens.filter((token) => /[\p{L}\p{N}]/u.test(token));
   return wordTokens.length > 0 ? wordTokens.length : tokens.length;
@@ -1249,6 +1337,12 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       character2Voice,
       stylePreset: selectedPreset.id,
       style: selectedPreset.style,
+      languageCode: 'vi',
+      languageOverride:
+        stored.languageOverride === 'vi' || stored.languageOverride === 'foreign'
+          ? stored.languageOverride
+          : 'auto',
+      foreignGender: stored.foreignGender === 'male' ? 'male' : 'female',
     };
   } catch (error) {
     log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -1271,6 +1365,11 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
       stylePrompt: settings.stylePrompt,
       region: 'north' as const,
       style: settings.style,
+      languageOverride:
+        settings.languageOverride === 'vi' || settings.languageOverride === 'foreign'
+          ? settings.languageOverride
+          : ('auto' as const),
+      foreignGender: settings.foreignGender === 'male' ? ('male' as const) : ('female' as const),
     };
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
   } catch (error) {
@@ -1401,6 +1500,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
     requestId?: string;
     chunkIndex?: number;
     priority?: GeminiRequestPriority;
+    languageCode?: BookLanguageCode;
     deps?: ReaderTtsRuntimeDeps;
   } = {},
 ): Promise<string> {
@@ -1425,9 +1525,11 @@ export async function rewriteChunkForTtsCopyrightRetry(
   const startedAt = Date.now();
   const requestId = options.requestId || createRequestId();
   const priority = options.priority || 'playback';
+  const languageCode = options.languageCode;
+  const systemInstruction = getCopyrightRewriteSystemInstruction(languageCode);
   const originalWordCount = countVietnameseWords(cleanSource);
-  const prompt = buildCopyrightRewritePrompt(cleanSource, originalWordCount);
-  const estimatedTokens = estimateTokens(prompt, COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION);
+  const prompt = buildCopyrightRewritePrompt(cleanSource, originalWordCount, languageCode);
+  const estimatedTokens = estimateTokens(prompt, systemInstruction);
   const maxOutputTokens = computeRewriteMaxOutputTokens(originalWordCount, 'single');
   let selectedKeyHash = '';
 
@@ -1460,7 +1562,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
             model,
             contents: prompt,
             config: {
-              systemInstruction: COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION,
+              systemInstruction,
               temperature: COPYRIGHT_REWRITE_TEMPERATURE,
               maxOutputTokens,
             },
@@ -1501,8 +1603,8 @@ export async function rewriteChunkForTtsCopyrightRetry(
       // Lớp 1: Chạy 1 lần compress-rewrite (mục tiêu <= 1.0x bản gốc); giữ nguyên cleanSource để đối chiếu
       let candidateForTrim = bloatedCandidate;
       try {
-        const compressPrompt = buildCompressRewritePrompt(cleanSource, bloatedCandidate, originalWordCount);
-        const compressTokens = estimateTokens(compressPrompt, COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION);
+        const compressPrompt = buildCompressRewritePrompt(cleanSource, bloatedCandidate, originalWordCount, languageCode);
+        const compressTokens = estimateTokens(compressPrompt, systemInstruction);
         const compressMaxOut = computeRewriteMaxOutputTokens(originalWordCount, 'compress');
         const { result: compressedRaw } = await coordinator.executeAcrossModels({
           keys: resolveKeys,
@@ -1519,7 +1621,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
                 model,
                 contents: compressPrompt,
                 config: {
-                  systemInstruction: COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION,
+                  systemInstruction,
                   temperature: 0.25,
                   maxOutputTokens: compressMaxOut,
                 },
@@ -2016,6 +2118,9 @@ export async function generateReaderTtsAudio(
     rewriteVersion: options.rewriteVersion,
     textHash,
     cachePurpose: options.cachePurpose,
+    ...(settings.languageCode && settings.languageCode !== 'vi'
+      ? { languageCode: settings.languageCode }
+      : {}),
   };
 
   if (options.forceRewriteOnStart) {
@@ -2055,6 +2160,7 @@ export async function generateReaderTtsAudio(
           requestId,
           chunkIndex: options.chunkIndex,
           priority,
+          languageCode: settings.languageCode,
           deps: options.deps,
         });
         rewrittenSegments = [{ speaker: 'Narrator' as const, text: rewrittenText }];
@@ -2065,6 +2171,7 @@ export async function generateReaderTtsAudio(
         requestId,
         chunkIndex: options.chunkIndex,
         priority,
+        languageCode: settings.languageCode,
         deps: options.deps,
       });
       rewrittenSegments = [{ speaker: 'Narrator' as const, text: rewrittenText }];
@@ -2145,6 +2252,7 @@ export async function generateReaderTtsAudio(
             requestId,
             chunkIndex: options.chunkIndex,
             priority,
+            languageCode: settings.languageCode,
             deps: options.deps,
           });
           segments = [{ speaker: 'Narrator' as const, text: rewrittenText }];
@@ -2428,6 +2536,9 @@ async function generateAudioForSegments(
           rewriteVersion: extra?.rewriteVersion,
           textHash: extra?.textHash || computeChunkTextHash(extra?.sourceTextForCacheKey || text),
           cachePurpose,
+          ...(settings.languageCode && settings.languageCode !== 'vi'
+            ? { languageCode: settings.languageCode }
+            : {}),
         }
       : undefined;
   const cacheSourceText = extra?.sourceTextForCacheKey || text;
@@ -2456,6 +2567,9 @@ async function generateAudioForSegments(
           styleHash: styleHashForAlias.slice(0, 12),
           model: targetModel,
           cachePurpose,
+          ...(settings.languageCode && settings.languageCode !== 'vi'
+            ? { languageCode: settings.languageCode }
+            : {}),
         })
       : undefined;
   const scopedAliasKey = buildScopedAliasKey(models[0]);
@@ -2882,6 +2996,7 @@ async function generateAudioForSegments(
             requestId,
             chunkIndex,
             priority,
+            languageCode: settings.languageCode,
             deps,
           });
           rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
@@ -2892,6 +3007,7 @@ async function generateAudioForSegments(
           requestId,
           chunkIndex,
           priority,
+          languageCode: settings.languageCode,
           deps,
         });
         rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
@@ -3032,6 +3148,10 @@ async function generateAudioForSegments(
 
 export function buildEffectiveTtsStyle(settings: ReaderTtsSettings, voiceId?: string): string {
   const targetVoiceId = voiceId || (settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice);
+  if (settings.languageCode && settings.languageCode !== 'vi') {
+    const langName = LANGUAGE_NATIVE_PROMPT_NAMES[settings.languageCode] || 'the original language';
+    return `Natural, clear, expressive audiobook narration in ${langName}. Warm, steady pacing, accurate native pronunciation, and natural pauses between sentences and paragraphs.`;
+  }
   const voice = READER_TTS_VOICES.find((item) => item.id === targetVoiceId);
   const toneDesc = voice ? `${voice.tone}, phù hợp thể loại ${voice.bestFor}` : 'truyền cảm, ấm áp';
   const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
@@ -3380,6 +3500,7 @@ export interface ReaderTtsCacheIdentityScope {
   styleHash?: string;
   model?: string;
   cachePurpose?: ReaderAudioCachePurpose;
+  languageCode?: BookLanguageCode;
 }
 
 export function formatAudioBookChunkCacheKey(
@@ -3394,7 +3515,7 @@ export function formatAudioBookChunkCacheKey(
     ? `d:${scope.narratorVoice || '-'}:${scope.character1Voice || '-'}:${scope.character2Voice || '-'}`
     : `s:${scope.singleVoice || '-'}`;
   const parent = scope.parentChunkIndex ?? scope.chunkIndex ?? 0;
-  return [
+  const baseParts = [
     'audiobook-chunk:v3',
     scope.bookId,
     scope.unitId || '-',
@@ -3408,7 +3529,11 @@ export function formatAudioBookChunkCacheKey(
     scope.styleHash || '-',
     scope.model || '-',
     scope.cachePurpose || 'online',
-  ].join(':');
+  ];
+  if (scope.languageCode && scope.languageCode !== 'vi') {
+    baseParts.push(scope.languageCode);
+  }
+  return baseParts.join(':');
 }
 
 export async function computeTtsStylePromptHash(
@@ -3427,6 +3552,7 @@ export async function createReaderTtsAudioCacheKey(
 ): Promise<string> {
   const stylePromptHash = await computeTtsStylePromptHash(settings);
   const stableChunkIndex = scope?.parentChunkIndex ?? scope?.chunkIndex;
+  const languageCode = scope?.languageCode || settings.languageCode;
   const source = JSON.stringify({
     cacheVersion: 5,
     cachePurpose,
@@ -3443,6 +3569,7 @@ export async function createReaderTtsAudioCacheKey(
     ...(scope?.subIndex !== undefined ? { subIndex: scope.subIndex } : {}),
     ...(scope?.rewriteVersion !== undefined ? { rewriteVersion: scope.rewriteVersion } : {}),
     ...(scope?.textHash ? { textHash: scope.textHash } : {}),
+    ...(languageCode && languageCode !== 'vi' ? { languageCode } : {}),
     presetId: settings.presetId || DEFAULT_TTS_VOICE_PRESET.id,
     voiceName: settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice,
     voiceNames: {

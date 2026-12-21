@@ -1,7 +1,7 @@
 import { BookRecord } from '../types';
 import { extractBookMetadata, normalizeForComparison, stringSimilarity } from './fuzzyMatcher';
 
-const EBOOK_EXTENSIONS = new Set(['epub']);
+const EBOOK_EXTENSIONS = new Set(['epub', 'pdf']);
 const SOURCE_TAG_PATTERN = /[\[(][^)\]]*(?:z[\s._-]*library|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)[^)\]]*[\])]/gi;
 const BARE_SOURCE_TAG_PATTERN = /[_\s-](?:z[\s._-]*library(?:\.sk)?|1lib(?:\.sk)?|z[\s._-]*lib(?:\.sk)?)\b/gi;
 
