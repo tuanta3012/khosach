@@ -10,6 +10,7 @@ import {
 import {
   cleanPdfPagesWithMap,
   hasSpeakableCharacters,
+  isPdfMetadataOrCopyrightPage,
   isPdfTocPage,
   selectPdfBodyPages,
 } from './textSanitizer';
@@ -17,13 +18,30 @@ import {
   defaultAudioBookStorage,
   type AudioBookStorageBackend,
 } from './audioBookStorage';
-import { renderPdfPageForVision } from './pdfDigitalService';
+import {
+  renderPdfPageBandsForVision,
+  renderPdfPageForVision,
+  type PdfVisionImageBand,
+} from './pdfDigitalService';
 import {
   getEffectiveGeminiKeys,
   ocrScannedPdfPageWithCoordinator,
 } from './geminiService';
+import type { GeminiRequestPriority } from './readerTtsCoordinator';
+import {
+  isRecitationBlockedError,
+  mergeOverlappingOcrBands,
+  runPdfOcrWithRecitationFallback,
+  type PdfOcrFallbackResult,
+} from './pdfOcrHelpers';
 import { log } from '../utils/logger';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
+
+export {
+  isRecitationBlockedError,
+  mergeOverlappingOcrBands,
+  type PdfOcrFallbackResult,
+};
 
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
   try {
@@ -290,6 +308,57 @@ export async function writePdfOcrCache(
   }
 }
 
+export async function ocrScannedPdfPageWithFallback(params: {
+  pdfDoc: pdfjsLib.PDFDocumentProxy;
+  pageNumber: number;
+  totalPages: number;
+  abortSignal?: AbortSignal;
+  priority?: GeminiRequestPriority;
+  onStatus?: (message: string) => void;
+  renderedFull?: { base64: string; mimeType: 'image/jpeg' | 'image/png' };
+  renderFullFn?: (
+    pdfDoc: pdfjsLib.PDFDocumentProxy,
+    pageNumber: number,
+  ) => Promise<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>;
+  renderBandsFn?: (
+    pdfDoc: pdfjsLib.PDFDocumentProxy,
+    pageNumber: number,
+    bands: PdfVisionImageBand[],
+  ) => Promise<Array<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>>;
+  ocrPageFn?: typeof ocrScannedPdfPageWithCoordinator;
+}): Promise<PdfOcrFallbackResult> {
+  const renderFull = params.renderFullFn || renderPdfPageForVision;
+  const renderBands = params.renderBandsFn || renderPdfPageBandsForVision;
+  const ocrPage = params.ocrPageFn || ocrScannedPdfPageWithCoordinator;
+
+  return runPdfOcrWithRecitationFallback({
+    pageNumber: params.pageNumber,
+    totalPages: params.totalPages,
+    abortSignal: params.abortSignal,
+    priority: params.priority,
+    onStatus: params.onStatus,
+    renderedFull: params.renderedFull,
+    renderFullFn: () => renderFull(params.pdfDoc, params.pageNumber),
+    renderBandsFn: (bands) => renderBands(params.pdfDoc, params.pageNumber, bands),
+    ocrPageFn: (callParams) => ocrPage(callParams),
+    onRecovered: ({ usedFallback, hadBlockedSubBand, outputChars }) => {
+      log.tts('pdf.ocr.recitation.recovered', {
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+        usedFallback,
+        hadBlockedSubBand,
+        outputChars,
+      });
+    },
+    onSkipped: () => {
+      log.warn('[AudioBook PDF] Trang bị chặn trích dẫn (RECITATION) sau khi tách vùng & diễn đạt lại, tạm bỏ qua:', {
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+      });
+    },
+  });
+}
+
 export function buildPdfChapterStructureFromSanitizedText(
   sanitizedText: string,
   pageMap: Array<number | null>,
@@ -462,6 +531,11 @@ export async function extractPdfPagesForAudioBook(
       pdfDoc: pdfjsLib.PDFDocumentProxy,
       pageNumber: number,
     ) => Promise<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>;
+    renderBandsForOcr?: (
+      pdfDoc: pdfjsLib.PDFDocumentProxy,
+      pageNumber: number,
+      bands: PdfVisionImageBand[],
+    ) => Promise<Array<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>>;
     ocrPageFn?: typeof ocrScannedPdfPageWithCoordinator;
   } = {},
 ): Promise<ExtractedPdfAudioBookContent> {
@@ -470,6 +544,7 @@ export async function extractPdfPagesForAudioBook(
   }
   const storage = params.storage || defaultAudioBookStorage;
   const renderPage = params.renderPageForOcr || renderPdfPageForVision;
+  const renderBands = params.renderBandsForOcr || renderPdfPageBandsForVision;
   const ocrPage = params.ocrPageFn || ocrScannedPdfPageWithCoordinator;
 
   const clonedData = new Uint8Array(pdfBuffer.slice(0));
@@ -569,24 +644,41 @@ export async function extractPdfPagesForAudioBook(
           throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
         }
 
-        const ocrResult = await ocrPage({
-          imageBase64: rendered.base64,
-          imageMimeType: rendered.mimeType,
+        const ocrResult = await ocrScannedPdfPageWithFallback({
+          pdfDoc,
           pageNumber,
           totalPages,
+          renderedFull: rendered,
           abortSignal: params.signal,
+          priority: 'background',
+          onStatus: (message) => {
+            params.onProgress?.({
+              stage: 'ocr',
+              currentPage: pageNumber,
+              totalPages,
+              ocrPagesCompleted: idx,
+              ocrPagesTotal: pagesNeedingOcr.length,
+              message,
+            });
+          },
+          renderFullFn: renderPage,
+          renderBandsFn: renderBands,
+          ocrPageFn: ocrPage,
         });
 
         const extractedText = ocrResult.text || '';
         rawPageTexts[pageNumber - 1] = extractedText;
-        ocrCache.pages[String(pageNumber)] = {
-          text: extractedText,
-          updatedAt: Date.now(),
-        };
-        ocrCache.updatedAt = Date.now();
         ocrPagesDone += 1;
-
-        await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
+        if (ocrResult.blockedReason !== 'RECITATION') {
+          ocrCache.pages[String(pageNumber)] = {
+            text: extractedText,
+            updatedAt: Date.now(),
+          };
+          ocrCache.updatedAt = Date.now();
+          await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
+        } else {
+          skippedPages.push(pageNumber);
+        }
       }
     }
 
@@ -658,6 +750,344 @@ export async function extractPdfPagesForAudioBook(
     };
   } finally {
     await loadingTask.destroy().catch(() => undefined);
+  }
+}
+
+export interface RollingPdfAudioBookBatch {
+  batchIndex: number;
+  title?: string;
+  startPage: number;
+  endPage: number;
+  nextPage: number;
+  totalPages: number;
+  isLastBatch: boolean;
+  detectedLanguageSample: string;
+  chapterMetadata: AudioBookEpubChapterMetadata[];
+  chapterChunks: ChapterReaderTextChunk[];
+  ocrPagesNewlyProcessed: number;
+  ocrPagesCached: number;
+  skippedPages: number[];
+  blockedPages: number[];
+}
+
+export interface RollingPdfAudioBookSummary {
+  title?: string;
+  totalPages: number;
+  emittedChunksCount: number;
+  ocrPagesNewlyProcessed: number;
+  ocrPagesCached: number;
+  skippedPages: number[];
+  blockedPages: number[];
+}
+
+export async function extractPdfPagesRollingForAudioBook(
+  pdfBuffer: ArrayBuffer,
+  params: {
+    folderUri?: string;
+    bookDir?: string;
+    bookId?: string;
+    storage?: AudioBookStorageBackend;
+    signal?: AbortSignal;
+    startFromPage?: number;
+    initialBatchPages?: number;
+    batchPages?: number;
+    alreadyStartedBody?: boolean;
+    onProgress?: (progress: PdfAudioBookExtractProgress) => void;
+    onBatchReady: (batch: RollingPdfAudioBookBatch) => Promise<void> | void;
+    waitIfBackpressured?: () => Promise<void>;
+    renderPageForOcr?: (
+      pdfDoc: pdfjsLib.PDFDocumentProxy,
+      pageNumber: number,
+    ) => Promise<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>;
+    renderBandsForOcr?: (
+      pdfDoc: pdfjsLib.PDFDocumentProxy,
+      pageNumber: number,
+      bands: PdfVisionImageBand[],
+    ) => Promise<Array<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }>>;
+    ocrPageFn?: typeof ocrScannedPdfPageWithCoordinator;
+    openDocumentFn?: (data: Uint8Array) => Promise<{
+      numPages: number;
+      getPage: (pageNumber: number) => Promise<PdfPageTextSourceLike>;
+      getMetadata?: () => Promise<{ info?: Record<string, unknown> }>;
+      getOutline?: () => Promise<unknown[] | null>;
+      destroy?: () => Promise<void>;
+    }>;
+  },
+): Promise<RollingPdfAudioBookSummary> {
+  if (params.signal?.aborted) {
+    throw new DOMException('Đã hủy chuẩn bị AudioBook PDF.', 'AbortError');
+  }
+  const storage = params.storage || defaultAudioBookStorage;
+  const renderPage = params.renderPageForOcr || renderPdfPageForVision;
+  const renderBands = params.renderBandsForOcr || renderPdfPageBandsForVision;
+  const ocrPage = params.ocrPageFn || ocrScannedPdfPageWithCoordinator;
+  const initialBatchSize = Math.max(1, Math.min(12, Math.floor(params.initialBatchPages ?? 4)));
+  const regularBatchSize = Math.max(2, Math.min(16, Math.floor(params.batchPages ?? 6)));
+
+  const clonedData = new Uint8Array(pdfBuffer.slice(0));
+  let destroyDoc: () => Promise<void> = async () => undefined;
+  let pdfDoc: pdfjsLib.PDFDocumentProxy;
+
+  if (params.openDocumentFn) {
+    const customDoc = await params.openDocumentFn(clonedData);
+    pdfDoc = customDoc as unknown as pdfjsLib.PDFDocumentProxy;
+    destroyDoc = async () => {
+      await customDoc.destroy?.().catch(() => undefined);
+    };
+  } else {
+    const loadingTask = pdfjsLib.getDocument({
+      data: clonedData,
+      ...getPdfjsDocumentAssetOptions(),
+    });
+    pdfDoc = await loadingTask.promise;
+    destroyDoc = async () => {
+      await loadingTask.destroy().catch(() => undefined);
+    };
+  }
+
+  try {
+    const totalPages = pdfDoc.numPages;
+    if (!totalPages || totalPages <= 0) {
+      throw new Error('Tệp PDF không có trang nào.');
+    }
+
+    let metadataTitle = '';
+    try {
+      const meta = await pdfDoc.getMetadata();
+      const rawTitle = (meta?.info as Record<string, unknown> | undefined)?.Title;
+      if (typeof rawTitle === 'string' && rawTitle.trim()) {
+        metadataTitle = rawTitle.trim();
+      }
+    } catch {
+      // Ignore metadata error
+    }
+
+    const outlineTitles = await buildPdfChapterTitleLookup(pdfDoc);
+    const ocrCache = await readPdfOcrCache(storage, params.folderUri, params.bookDir, totalPages);
+
+    let cursorPage = Math.max(1, Math.floor(params.startFromPage ?? 1));
+    let batchIndex = 0;
+    let bodyStarted = Boolean(params.alreadyStartedBody || cursorPage > 1);
+    let totalEmittedChunks = 0;
+    let totalOcrNew = 0;
+    let totalOcrCached = 0;
+    const allSkippedPages: number[] = [];
+    const allBlockedPages: number[] = [];
+    const lookbehindContext: Array<{ pageNumber: number; text: string }> = [];
+
+    while (cursorPage <= totalPages) {
+      if (params.signal?.aborted) {
+        throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+      }
+      if (batchIndex > 0 && params.waitIfBackpressured) {
+        await params.waitIfBackpressured();
+        if (params.signal?.aborted) {
+          throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+        }
+      }
+
+      const targetBatchPages = batchIndex === 0 ? initialBatchSize : regularBatchSize;
+      const batchStartPage = cursorPage;
+      const batchPages: Array<{ pageNumber: number; text: string }> = [];
+      const batchSkipped: number[] = [];
+      const batchBlocked: number[] = [];
+      let batchOcrNew = 0;
+      let batchOcrCached = 0;
+      let usableBodyCount = 0;
+
+      while (cursorPage <= totalPages) {
+        if (params.signal?.aborted) {
+          throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+        }
+        const pageNumber = cursorPage;
+        cursorPage += 1;
+
+        const page = await pdfDoc.getPage(pageNumber);
+        const rawDigital = await extractRawTextFromPdfPage(page);
+        const inspection = await detectPdfPageNeedsOcr(page, rawDigital);
+
+        let pageText = '';
+        if (!inspection.hasRenderableContent) {
+          batchSkipped.push(pageNumber);
+        } else if (inspection.needsOcr) {
+          const cachedEntry = ocrCache.pages[String(pageNumber)];
+          if (cachedEntry && typeof cachedEntry.text === 'string') {
+            pageText = cachedEntry.text;
+            batchOcrCached += 1;
+            totalOcrCached += 1;
+          } else {
+            if (params.ocrPageFn === undefined && getEffectiveGeminiKeys().length === 0) {
+              throw new Error(
+                'PDF dạng scan cần Gemini API Key trong Cài đặt để OCR bằng Gemini 3.5 Flash Lite.',
+              );
+            }
+            params.onProgress?.({
+              stage: 'ocr',
+              currentPage: pageNumber,
+              totalPages,
+              ocrPagesCompleted: totalOcrNew + totalOcrCached,
+              ocrPagesTotal: totalPages,
+              message: `Đang OCR cuốn chiếu trang ${pageNumber}/${totalPages} bằng Gemini 3.5 Flash Lite…`,
+            });
+            const ocrResult = await ocrScannedPdfPageWithFallback({
+              pdfDoc,
+              pageNumber,
+              totalPages,
+              abortSignal: params.signal,
+              priority: 'background',
+              onStatus: (message) => {
+                params.onProgress?.({
+                  stage: 'ocr',
+                  currentPage: pageNumber,
+                  totalPages,
+                  ocrPagesCompleted: totalOcrNew + totalOcrCached,
+                  ocrPagesTotal: totalPages,
+                  message,
+                });
+              },
+              renderFullFn: renderPage,
+              renderBandsFn: renderBands,
+              ocrPageFn: ocrPage,
+            });
+            pageText = ocrResult.text || '';
+            batchOcrNew += 1;
+            totalOcrNew += 1;
+            if (ocrResult.blockedReason === 'RECITATION') {
+              batchBlocked.push(pageNumber);
+              allBlockedPages.push(pageNumber);
+              batchSkipped.push(pageNumber);
+            } else {
+              ocrCache.pages[String(pageNumber)] = {
+                text: pageText,
+                updatedAt: Date.now(),
+              };
+              ocrCache.updatedAt = Date.now();
+              await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
+            }
+          }
+        } else {
+          pageText = rawDigital;
+        }
+
+        if (!pageText.trim() || !hasSpeakableCharacters(pageText)) {
+          if (!batchSkipped.includes(pageNumber)) batchSkipped.push(pageNumber);
+          continue;
+        }
+        if (isPdfTocPage(pageText)) {
+          batchSkipped.push(pageNumber);
+          continue;
+        }
+        if (!bodyStarted && isPdfMetadataOrCopyrightPage(pageText)) {
+          batchSkipped.push(pageNumber);
+          continue;
+        }
+
+        batchPages.push({ pageNumber, text: pageText });
+        usableBodyCount += 1;
+
+        const reachedTarget = usableBodyCount >= targetBatchPages;
+        // Wait until we have at least 1 real body page before emitting the very first batch
+        if (reachedTarget) {
+          break;
+        }
+        // If we haven't started body yet and we're deep into front-matter, stop after scanning 18 pages without emitting
+        if (!bodyStarted && batchPages.length === 0 && pageNumber - batchStartPage >= 18) {
+          break;
+        }
+      }
+
+      const isLastBatch = cursorPage > totalPages;
+      let emitPages = batchPages;
+      if (!bodyStarted && batchPages.length > 0) {
+        const selection = selectPdfBodyPages(batchPages);
+        for (const p of selection.skippedPageNumbers) {
+          if (!batchSkipped.includes(p)) batchSkipped.push(p);
+        }
+        emitPages = selection.bodyPages.length > 0 ? selection.bodyPages : batchPages;
+        if (emitPages.length > 0) {
+          bodyStarted = true;
+        }
+      }
+
+      for (const p of batchSkipped) {
+        if (!allSkippedPages.includes(p)) allSkippedPages.push(p);
+      }
+
+      let chapterMetadata: AudioBookEpubChapterMetadata[] = [];
+      let chapterChunks: ChapterReaderTextChunk[] = [];
+      let detectedLanguageSample = '';
+
+      if (emitPages.length > 0) {
+        params.onProgress?.({
+          stage: 'cleaning',
+          currentPage: Math.min(totalPages, cursorPage - 1),
+          totalPages,
+          ocrPagesCompleted: totalOcrNew + totalOcrCached,
+          ocrPagesTotal: totalPages,
+          message: `Đang làm sạch trang ${emitPages[0].pageNumber}–${emitPages[emitPages.length - 1].pageNumber}/${totalPages}…`,
+        });
+        const combinedForContext = [...lookbehindContext, ...emitPages];
+        const sanitized = cleanPdfPagesWithMap(combinedForContext, {
+          stripChapterHeaders: true,
+          emitPageRange: {
+            startIndex: lookbehindContext.length,
+            endIndex: combinedForContext.length - 1,
+          },
+        });
+        const built = buildPdfChapterStructureFromSanitizedText(
+          sanitized.text,
+          sanitized.pageMap,
+          outlineTitles,
+        );
+        chapterMetadata = built.chapterMetadata;
+        chapterChunks = built.chapterChunks;
+        detectedLanguageSample = sanitized.text.slice(0, 6000);
+
+        for (const item of emitPages) {
+          lookbehindContext.push(item);
+        }
+        while (lookbehindContext.length > 2) {
+          lookbehindContext.shift();
+        }
+      }
+
+      if (chapterChunks.length > 0 || isLastBatch) {
+        totalEmittedChunks += chapterChunks.length;
+        await params.onBatchReady({
+          batchIndex,
+          ...(metadataTitle ? { title: metadataTitle } : {}),
+          startPage: batchStartPage,
+          endPage: Math.min(totalPages, cursorPage - 1),
+          nextPage: cursorPage,
+          totalPages,
+          isLastBatch,
+          detectedLanguageSample,
+          chapterMetadata,
+          chapterChunks,
+          ocrPagesNewlyProcessed: batchOcrNew,
+          ocrPagesCached: batchOcrCached,
+          skippedPages: batchSkipped,
+          blockedPages: batchBlocked,
+        });
+        batchIndex += 1;
+      }
+    }
+
+    if (totalEmittedChunks === 0 && !params.alreadyStartedBody) {
+      throw new Error('Không trích xuất được nội dung văn bản đọc nào từ tệp PDF này.');
+    }
+
+    return {
+      ...(metadataTitle ? { title: metadataTitle } : {}),
+      totalPages,
+      emittedChunksCount: totalEmittedChunks,
+      ocrPagesNewlyProcessed: totalOcrNew,
+      ocrPagesCached: totalOcrCached,
+      skippedPages: allSkippedPages,
+      blockedPages: allBlockedPages,
+    };
+  } finally {
+    await destroyDoc().catch(() => undefined);
   }
 }
 

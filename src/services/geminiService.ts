@@ -2428,6 +2428,13 @@ const PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION = [
   'If the page contains only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
 ].join(' ');
 
+const PDF_AUDIOBOOK_OCR_PARAPHRASE_SYSTEM_INSTRUCTION = [
+  'You assist personal audiobook listening from a scanned book excerpt.',
+  'Read the body prose in the image and rewrite it naturally in the same language (e.g. Vietnamese stays Vietnamese), preserving all facts, ideas, tone, and paragraph flow without copying sentences verbatim.',
+  'Do NOT add commentary, intros, or explanations. Omit running headers, footers, page numbers, and watermarks.',
+  'If the image has only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
+].join(' ');
+
 export async function ocrScannedPdfPageWithCoordinator(params: {
   imageBase64: string;
   imageMimeType?: 'image/jpeg' | 'image/png';
@@ -2435,6 +2442,8 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
   totalPages: number;
   abortSignal?: AbortSignal;
   priority?: GeminiRequestPriority;
+  paraphraseMode?: boolean;
+  bandHint?: string;
 }): Promise<{ text: string; usedModel: string; usedKey: string }> {
   if (params.abortSignal?.aborted) {
     throw new DOMException('Đã hủy OCR PDF.', 'AbortError');
@@ -2456,7 +2465,13 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     return { text: '', usedModel: DIALOGUE_MODEL, usedKey: '' };
   }
 
-  const promptText = `Extract clean body prose from scanned PDF page ${params.pageNumber}/${params.totalPages} in its original language for audiobook narration:`;
+  const bandSuffix = params.bandHint ? ` (${params.bandHint})` : '';
+  const systemInstruction = params.paraphraseMode
+    ? PDF_AUDIOBOOK_OCR_PARAPHRASE_SYSTEM_INSTRUCTION
+    : PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION;
+  const promptText = params.paraphraseMode
+    ? `Naturally paraphrase the readable body prose from scanned PDF page ${params.pageNumber}/${params.totalPages}${bandSuffix} in its original language for personal audiobook listening, preserving full meaning and paragraph structure:`
+    : `Extract clean body prose from scanned PDF page ${params.pageNumber}/${params.totalPages}${bandSuffix} in its original language for audiobook narration:`;
   const contents = [
     {
       role: 'user',
@@ -2472,15 +2487,15 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     },
   ];
   const config = {
-    systemInstruction: PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION,
-    temperature: 0.1,
+    systemInstruction,
+    temperature: params.paraphraseMode ? 0.35 : 0.1,
     maxOutputTokens: 4096,
   };
 
   const { result, key, model } = await geminiApiCoordinator.executeAcrossModels({
     keys: getEffectiveGeminiKeys,
     models: [DIALOGUE_MODEL],
-    estimatedTokens: Math.ceil((PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION.length + promptText.length) / 2) + 2_800,
+    estimatedTokens: Math.ceil((systemInstruction.length + promptText.length) / 2) + 2_800,
     signal: params.abortSignal,
     priority: params.priority ?? 'background',
     execute: (activeKey, activeModel) =>

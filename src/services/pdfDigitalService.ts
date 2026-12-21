@@ -378,6 +378,76 @@ export async function renderPdfPageForVision(
   }
 }
 
+export interface PdfVisionImageBand {
+  startRatio: number;
+  endRatio: number;
+}
+
+export async function renderPdfPageBandsForVision(
+  pdfDoc: pdfjsLib.PDFDocumentProxy,
+  pageNumber: number,
+  bands: PdfVisionImageBand[],
+): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }>> {
+  if (!bands.length) return [];
+  const page = await pdfDoc.getPage(pageNumber);
+  const baseVp = page.getViewport({ scale: 1 });
+  const targetScale = Math.min(1.75, Math.max(1.0, 1080 / Math.max(1, baseVp.width)));
+  const viewport = page.getViewport({ scale: targetScale });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Không khởi tạo được canvas render trang PDF.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport,
+      annotationMode: 0,
+      intent: 'print',
+    }).promise;
+
+    const results: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
+    for (const band of bands) {
+      const clampedStart = Math.max(0, Math.min(0.98, band.startRatio));
+      const clampedEnd = Math.max(clampedStart + 0.02, Math.min(1, band.endRatio));
+      const sy = Math.floor(canvas.height * clampedStart);
+      const ey = Math.min(canvas.height, Math.ceil(canvas.height * clampedEnd));
+      const sh = Math.max(1, ey - sy);
+
+      const bandCanvas = document.createElement('canvas');
+      bandCanvas.width = canvas.width;
+      bandCanvas.height = sh;
+      try {
+        const bctx = bandCanvas.getContext('2d');
+        if (!bctx) throw new Error('Không khởi tạo được canvas cắt vùng OCR PDF.');
+        bctx.fillStyle = '#ffffff';
+        bctx.fillRect(0, 0, bandCanvas.width, bandCanvas.height);
+        bctx.drawImage(canvas, 0, sy, canvas.width, sh, 0, 0, bandCanvas.width, sh);
+        const dataUrl = bandCanvas.toDataURL('image/jpeg', 0.82);
+        const commaIdx = dataUrl.indexOf(',');
+        results.push({
+          base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl,
+          mimeType: 'image/jpeg',
+        });
+      } finally {
+        bandCanvas.width = 0;
+        bandCanvas.height = 0;
+      }
+    }
+    return results;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
 function stripTagsToPlainText(html: string): string {
   if (!html) return '';
   if (typeof DOMParser !== 'undefined') {

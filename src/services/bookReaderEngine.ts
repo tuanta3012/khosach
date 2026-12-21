@@ -26,16 +26,13 @@ import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import {
   detectPdfPageNeedsOcr,
   extractRawTextFromPdfPage,
+  ocrScannedPdfPageWithFallback,
   readPdfOcrCache,
   writePdfOcrCache,
   type PdfOcrCacheRecord,
 } from './audioBookPdfExtractor';
 import { defaultAudioBookStorage } from './audioBookStorage';
-import { renderPdfPageForVision } from './pdfDigitalService';
-import {
-  getEffectiveGeminiKeys,
-  ocrScannedPdfPageWithCoordinator,
-} from './geminiService';
+import { getEffectiveGeminiKeys } from './geminiService';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   pdfWorkerUrl,
@@ -3245,16 +3242,25 @@ class PdfReaderEngine implements BookReaderEngine {
     await this.loadOcrCache();
 
     const scanCount = Math.min(document.numPages, 25);
+    const probeCount = Math.min(scanCount, 3);
     const pages: Array<{ pageNumber: number; text: string }> = [];
-    for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+    for (let pageNumber = 1; pageNumber <= probeCount; pageNumber += 1) {
       pages.push({
         pageNumber,
         text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
       });
     }
-    // Nếu toàn bộ 25 trang đầu đều chưa có text số (PDF scan chưa OCR), chưa chốt cache để tránh bỏ sót
-    const hasAnyDigitalText = pages.some((p) => p.text.trim().length > 0);
-    if (!hasAnyDigitalText) return new Set();
+    // Với PDF scan chưa OCR, dừng ngay sau 3 trang đầu trống để tránh quét tuần tự 25 trang gây khựng 20-25 giây
+    if (!pages.some((p) => p.text.trim().length > 0)) {
+      return new Set();
+    }
+
+    for (let pageNumber = probeCount + 1; pageNumber <= scanCount; pageNumber += 1) {
+      pages.push({
+        pageNumber,
+        text: await this.extractPdfPageRawText(pageNumber, { allowOcr: false }),
+      });
+    }
 
     const { skippedPageNumbers } = selectPdfBodyPages(pages);
     const skipped = new Set(skippedPageNumbers);
@@ -3490,20 +3496,21 @@ class PdfReaderEngine implements BookReaderEngine {
       throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
     }
 
-    const rendered = await renderPdfPageForVision(document, pageNumber);
-    if (options?.signal?.aborted) {
-      throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
-    }
-
-    const ocrResult = await ocrScannedPdfPageWithCoordinator({
-      imageBase64: rendered.base64,
-      imageMimeType: rendered.mimeType,
+    const ocrResult = await ocrScannedPdfPageWithFallback({
+      pdfDoc: document,
       pageNumber,
       totalPages: document.numPages,
       abortSignal: options?.signal,
       priority: options?.ocrPriority ?? 'playback',
+      onStatus: notifyStatus,
     });
     const extractedText = (ocrResult.text || '').trim();
+    if (ocrResult.blockedReason === 'RECITATION') {
+      // Không ghi chuỗi rỗng do bị chặn vào cache ổ đĩa để có thể thử lại sau
+      this.rawPageTextCache.set(pageNumber, '');
+      notifyStatus?.(`Trang ${pageNumber}/${document.numPages} bị Google AI hạn chế trích dẫn, đang chuyển trang tiếp theo…`);
+      return { text: '', usedLiveOcr: true };
+    }
     this.rawPageTextCache.set(pageNumber, extractedText);
     ocrCache.pages[String(pageNumber)] = {
       text: extractedText,
@@ -3656,7 +3663,7 @@ class PdfReaderEngine implements BookReaderEngine {
     if (!sanitized.text.trim()) {
       const nextAnchor = direction > 0 ? unitEndPage + 1 : unitStartPage - 1;
       if (nextAnchor >= 1 && nextAnchor <= document.numPages && ocrProbeCount < maxOcrProbePages) {
-        return this.buildPdfTextUnit(nextAnchor, direction, options);
+        return this.buildPdfTextUnit(nextAnchor, direction, options, ocrPriority);
       }
       return null;
     }
