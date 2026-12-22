@@ -20,7 +20,6 @@ import {
   FolderOpen,
   Headphones,
   CheckCircle2,
-  Compass,
 } from "lucide-react";
 import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
@@ -1049,14 +1048,15 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
                 {orderedPrimaryTabs.map((tab) => {
                   if (tab === 'paper') {
+                    const isSel = selectedCategory === 'ALL';
                     return (
                       <button
                         key="tab-paper"
                         onClick={() => handleCategorySelect('ALL')}
-                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold shrink-0 transition cursor-pointer ${
-                          selectedCategory === 'ALL'
-                            ? 'bg-[#10B981] text-white shadow-xs'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                          isSel
+                            ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
                         }`}
                       >
                         Kho sách ({books.length})
@@ -1064,34 +1064,37 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     );
                   }
                   if (!isEbookTabVisible) return null;
+                  const isSelEbook = selectedCategory === 'Ebook';
                   return (
                     <button
                       key="tab-ebook"
                       onClick={() => handleCategorySelect('Ebook')}
-                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium shrink-0 transition cursor-pointer ${
-                        selectedCategory === 'Ebook'
+                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                        isSelEbook
                           ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                          : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
                       }`}
                     >
                       Ebook ({ebookCount})
                     </button>
                   );
                 })}
-                {!IS_BUILD_AAB && (
-                  <button
-                    key="tab-recommended"
-                    onClick={() => handleCategorySelect('RECOMMENDED')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
-                      selectedCategory === 'RECOMMENDED'
-                        ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    <Compass className="w-3.5 h-3.5" />
-                    <span>Đề xuất</span>
-                  </button>
-                )}
+                {!IS_BUILD_AAB && (() => {
+                  const isSelRec = selectedCategory === 'RECOMMENDED';
+                  return (
+                    <button
+                      key="tab-recommended"
+                      onClick={() => handleCategorySelect('RECOMMENDED')}
+                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                        isSelRec
+                          ? 'bg-[#10B981] text-white font-bold shadow-xs'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
+                      }`}
+                    >
+                      <span>Đề xuất</span>
+                    </button>
+                  );
+                })()}
                 {filterCategories.map((cat) => {
                   const count = categoryCounts[cat] || 0;
                   if (count === 0) return null;
@@ -1100,10 +1103,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       key={cat}
                       onClick={() => handleCategorySelect(cat)}
-                      className={`px-3 py-1 rounded-full text-xs font-medium shrink-0 transition ${
+                      className={`px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
                         isSel
                           ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
                       }`}
                     >
                       {cat} ({count})

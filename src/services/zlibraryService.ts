@@ -1290,11 +1290,11 @@ export async function fetchMixedZLibraryRecommendations(
     }
   }
 
-  // Fetch in parallel across the 4 criteria: classic_vn, popular, newest, trending
-  const criteriaList: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'newest', 'trending'];
+  // Fetch in parallel across the requested criteria: popular, newest, trending
+  const criteriaList: ZLibraryRecommendationCriteria[] = ['popular', 'newest', 'trending'];
   const settled = await Promise.allSettled(
     criteriaList.map((crit) =>
-      fetchZLibraryRecommendations(config, crit, { page, limit: 20, languageMode: 'all', forceRefresh: options.forceRefresh })
+      fetchZLibraryRecommendations(config, crit, { page, limit: 25, languageMode: 'all', forceRefresh: options.forceRefresh })
     )
   );
 
