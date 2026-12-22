@@ -62,24 +62,20 @@ interface RecommendationCardProps {
   index?: number;
   item: ZLibraryBookItem;
   downloadState?: ItemDownloadState;
-  matchedLocalEbook?: EbookRecord;
   onSelect: (item: ZLibraryBookItem) => void;
   onDownload: (item: ZLibraryBookItem) => void;
-  onOpenEbookReader?: (ebook: EbookRecord) => void;
 }
 
 const RecommendationListCard = memo<RecommendationCardProps>(({
   index = 1,
   item,
   downloadState,
-  matchedLocalEbook,
   onSelect,
   onDownload,
-  onOpenEbookReader,
 }) => {
   const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
   const isItemDownloading = downloadState?.status === 'downloading';
-  const hasPaper = item.matchedLocalKind === 'paper';
+  const hasPaper = Boolean(item.matchedPaperBookId) || item.matchedLocalKind === 'paper';
   const isPdf = item.format.toLowerCase() === 'pdf';
   const formatBadgeClass = isPdf
     ? 'bg-rose-50 text-rose-700 border-rose-200'
@@ -93,7 +89,7 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
       className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_68px]"
     >
       <div className="min-w-0 flex-1">
-        {/* Top Row: Index + Title + Compact Icon Action */}
+        {/* Top Row: Index + Title + Status Icons + Compact Action */}
         <div className="flex items-start justify-between gap-1.5">
           <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
             <span className="text-slate-400 font-mono font-bold mr-1">{index}.</span>
@@ -120,19 +116,6 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
               <div className="p-1">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
               </div>
-            ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenEbookReader(matchedLocalEbook);
-                }}
-                className="p-1 rounded-md text-emerald-600 hover:bg-emerald-50 transition cursor-pointer"
-                title="Đọc sách"
-                aria-label="Đọc sách"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-              </button>
             ) : !isItemDownloaded ? (
               <button
                 type="button"
@@ -186,7 +169,7 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
 }) => {
   const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
   const isItemDownloading = downloadState?.status === 'downloading';
-  const hasPaper = item.matchedLocalKind === 'paper';
+  const hasPaper = Boolean(item.matchedPaperBookId) || item.matchedLocalKind === 'paper';
   const isPdf = item.format.toLowerCase() === 'pdf';
 
   return (
@@ -204,8 +187,10 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
           size="grid"
         />
         <span
-          className={`absolute left-1 top-1 z-20 rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none text-white shadow-sm ${
-            isPdf ? 'bg-rose-600/95' : 'bg-sky-600/95'
+          className={`absolute left-1 top-1 z-20 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shadow-2xs ${
+            isPdf
+              ? 'bg-rose-50/95 text-rose-700 border-rose-200/90'
+              : 'bg-sky-50/95 text-[#0284C7] border-sky-200/90'
           }`}
         >
           {item.format}
@@ -241,7 +226,6 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   localEbooks,
   localBooks,
   onOpenSettings,
-  onOpenEbookReader,
   onRegisterDownloadedEbook,
   searchFilterQuery = '',
   viewMode = 'grid',
@@ -481,11 +465,6 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
     return results;
   }, [rawItems, libraryIndex, dismissedIds, searchFilterQuery, downloadStates]);
-
-  const localEbookById = useMemo(
-    () => new Map(localEbooks.map((e) => [e.id, e])),
-    [localEbooks],
-  );
 
   const handleScrollToTop = useCallback(() => {
     const scrollEl = sectionRef.current?.closest('#book-list-scroll-area');
@@ -744,21 +723,14 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           <div className="space-y-1">
             {visibleItems.map((item, idx) => {
               const dlState = downloadStates[item.externalSourceId];
-              const matchedLocalEbook =
-                (dlState?.savedEbookId && localEbookById.get(dlState.savedEbookId)) ||
-                (item.matchedLocalKind === 'ebook' && item.matchedLocalBookId
-                  ? localEbookById.get(item.matchedLocalBookId)
-                  : undefined);
               return (
                 <RecommendationListCard
                   key={item.externalSourceId}
                   index={idx + 1}
                   item={item}
                   downloadState={dlState}
-                  matchedLocalEbook={matchedLocalEbook}
                   onSelect={handleSelectBook}
                   onDownload={(target) => void handleDownload(target)}
-                  onOpenEbookReader={onOpenEbookReader}
                 />
               );
             })}
@@ -767,20 +739,13 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
             {visibleItems.map((item) => {
               const dlState = downloadStates[item.externalSourceId];
-              const matchedLocalEbook =
-                (dlState?.savedEbookId && localEbookById.get(dlState.savedEbookId)) ||
-                (item.matchedLocalKind === 'ebook' && item.matchedLocalBookId
-                  ? localEbookById.get(item.matchedLocalBookId)
-                  : undefined);
               return (
                 <RecommendationGridCard
                   key={item.externalSourceId}
                   item={item}
                   downloadState={dlState}
-                  matchedLocalEbook={matchedLocalEbook}
                   onSelect={handleSelectBook}
                   onDownload={(target) => void handleDownload(target)}
-                  onOpenEbookReader={onOpenEbookReader}
                 />
               );
             })}
@@ -843,7 +808,6 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         localEbooks={localEbooks}
         localBooks={localBooks}
         onOpenSettings={onOpenSettings}
-        onOpenEbookReader={onOpenEbookReader}
         onDownload={handleDownload}
         onCancelDownload={handleCancelDownload}
         onDismiss={handleDismissBook}

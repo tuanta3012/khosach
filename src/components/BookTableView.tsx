@@ -1244,8 +1244,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         />
                         {isEbookRecord(book) && !(isEbookView && isEbookCompleted(book)) && (
                           <span
-                            className={`absolute left-1 top-1 z-20 rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none text-white shadow-sm ${
-                              book.format === 'pdf' ? 'bg-rose-600/95' : 'bg-sky-600/95'
+                            className={`absolute left-1 top-1 z-20 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shadow-2xs ${
+                              book.format === 'pdf'
+                                ? 'bg-rose-50/95 text-rose-700 border-rose-200/90'
+                                : 'bg-sky-50/95 text-[#0284C7] border-sky-200/90'
                             }`}
                           >
                             {book.format}

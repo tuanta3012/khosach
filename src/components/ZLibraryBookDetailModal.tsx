@@ -365,7 +365,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
           )}
 
           {/* Main Action Button */}
-          {isDownloaded && matchedLocalEbook ? (
+          {isDownloaded && matchedLocalEbook && onOpenEbookReader ? (
             <button
               onClick={handleReadNow}
               className="w-full min-h-[46px] py-3 px-4 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition active:scale-[0.99] cursor-pointer"

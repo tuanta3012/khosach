@@ -114,6 +114,7 @@ export interface ZLibraryBookItem {
   alreadyInLibrary?: boolean;
   matchedLocalBookId?: string;
   matchedLocalKind?: 'ebook' | 'paper';
+  matchedPaperBookId?: string;
 }
 
 export interface ZLibrarySearchResult {
@@ -1144,6 +1145,29 @@ function collectCandidateIndices(
     .map(([idx]) => idx);
 }
 
+function findMatchedPaperBook(
+  item: ZLibraryBookItem,
+  index: ZLibraryLibraryIndex,
+  taKey: string,
+): BookRecord | undefined {
+  let matchedPaper = taKey ? index.paperByTitleAuthor.get(taKey) : undefined;
+  if (!matchedPaper) {
+    const paperCandidates = collectCandidateIndices(index.paperCandidateIndex, item.title, item.author);
+    for (let i = 0; i < paperCandidates.length; i += 1) {
+      const book = index.localBooks[paperCandidates[i]];
+      const dup = isTrueDuplicate(
+        { title: item.title, author: item.author },
+        { title: book.title, author: book.author },
+      );
+      if (dup.isDuplicate && dup.score >= 90) {
+        matchedPaper = book;
+        break;
+      }
+    }
+  }
+  return matchedPaper;
+}
+
 export function matchZLibraryItemAgainstIndex(
   item: ZLibraryBookItem,
   index: ZLibraryLibraryIndex,
@@ -1151,6 +1175,8 @@ export function matchZLibraryItemAgainstIndex(
   const extKey = item.externalSourceId.trim().toLowerCase();
   const matchedById = index.ebookByExternalId.get(extKey);
   const taKey = buildTitleAuthorKey(item.title, item.author);
+  const matchedPaper = findMatchedPaperBook(item, index, taKey);
+  const matchedPaperField = matchedPaper ? { matchedPaperBookId: matchedPaper.id } : {};
   const matchedEbookExact = matchedById || (taKey ? index.ebookByTitleAuthor.get(taKey) : undefined);
 
   if (matchedEbookExact) {
@@ -1159,6 +1185,7 @@ export function matchZLibraryItemAgainstIndex(
       alreadyInLibrary: true,
       matchedLocalBookId: matchedEbookExact.id,
       matchedLocalKind: 'ebook',
+      ...matchedPaperField,
     };
   }
 
@@ -1176,6 +1203,7 @@ export function matchZLibraryItemAgainstIndex(
         alreadyInLibrary: true,
         matchedLocalBookId: ebook.id,
         matchedLocalKind: 'ebook',
+        ...matchedPaperField,
       };
     }
   }
@@ -1192,31 +1220,17 @@ export function matchZLibraryItemAgainstIndex(
       alreadyInLibrary: true,
       matchedLocalBookId: weakMatch.id,
       matchedLocalKind: 'ebook',
+      ...matchedPaperField,
     };
   }
 
-  // Match against local paper books so users can keep seeing them and download an ebook edition
-  let matchedPaper = taKey ? index.paperByTitleAuthor.get(taKey) : undefined;
-  if (!matchedPaper) {
-    const paperCandidates = collectCandidateIndices(index.paperCandidateIndex, item.title, item.author);
-    for (let i = 0; i < paperCandidates.length; i += 1) {
-      const book = index.localBooks[paperCandidates[i]];
-      const dup = isTrueDuplicate(
-        { title: item.title, author: item.author },
-        { title: book.title, author: book.author },
-      );
-      if (dup.isDuplicate && dup.score >= 90) {
-        matchedPaper = book;
-        break;
-      }
-    }
-  }
   if (matchedPaper) {
     return {
       ...item,
       alreadyInLibrary: false,
       matchedLocalBookId: matchedPaper.id,
       matchedLocalKind: 'paper',
+      matchedPaperBookId: matchedPaper.id,
     };
   }
 
