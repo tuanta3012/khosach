@@ -2,8 +2,10 @@ import { memo, useState, useEffect, useRef, useMemo, useCallback, type FC } from
 import {
   Download,
   BookOpen,
+  FileText,
+  User,
+  Building,
   Loader2,
-  CheckCircle2,
   AlertCircle,
   Settings,
   Compass,
@@ -57,6 +59,7 @@ export interface ZLibraryRecommendationsSectionProps {
 }
 
 interface RecommendationCardProps {
+  index?: number;
   item: ZLibraryBookItem;
   downloadState?: ItemDownloadState;
   matchedLocalEbook?: EbookRecord;
@@ -66,6 +69,7 @@ interface RecommendationCardProps {
 }
 
 const RecommendationListCard = memo<RecommendationCardProps>(({
+  index = 1,
   item,
   downloadState,
   matchedLocalEbook,
@@ -75,82 +79,100 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
 }) => {
   const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
   const isItemDownloading = downloadState?.status === 'downloading';
+  const hasPaper = item.matchedLocalKind === 'paper';
+  const isPdf = item.format.toLowerCase() === 'pdf';
+  const formatBadgeClass = isPdf
+    ? 'bg-rose-50 text-rose-700 border-rose-200'
+    : 'bg-sky-50 text-[#0284C7] border-[#bfdbfe]';
+  const metaLabel = item.publisher
+    || [item.fileSizeLabel, item.year].filter(Boolean).join(' · ');
 
   return (
     <div
       onClick={() => onSelect(item)}
-      className="group relative flex items-center gap-3.5 p-3 rounded-2xl bg-white border border-slate-200/80 active:bg-slate-50 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px]"
+      className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_68px]"
     >
-      {/* Thumbnail Cover */}
-      <div className="relative w-14 sm:w-16 aspect-[3/4] shrink-0 rounded-lg overflow-hidden bg-slate-100">
-        <BookCover
-          coverUrl={item.coverUrl}
-          title={item.title}
-          author={item.author}
-          className="w-full h-full object-cover"
-          size="sm"
-        />
-        <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-slate-900/75 text-[9px] font-bold text-white uppercase tracking-wider">
-          {item.format}
-        </span>
-      </div>
+      <div className="min-w-0 flex-1">
+        {/* Top Row: Index + Title + Compact Icon Action */}
+        <div className="flex items-start justify-between gap-1.5">
+          <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
+            <span className="text-slate-400 font-mono font-bold mr-1">{index}.</span>
+            {item.title}
+            {isItemDownloaded && (
+              <FileText
+                className="inline-block h-3.5 w-3.5 ml-1 text-violet-700 align-[-2px]"
+                aria-label="Có phiên bản ebook"
+              />
+            )}
+            {hasPaper && (
+              <BookOpen
+                className="inline-block h-3.5 w-3.5 ml-1 text-amber-700 align-[-2px]"
+                aria-label="Có bản sách giấy"
+              />
+            )}
+          </h2>
 
-      {/* Details */}
-      <div className="flex-1 min-w-0 space-y-0.5">
-        <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-snug line-clamp-1">
-          {item.title}
-        </h4>
-        <p className="text-xs text-slate-500 truncate font-medium">
-          {item.author}
-        </p>
-        {item.recommendationReason && (
-          <p className="text-[11px] text-emerald-700 font-medium truncate">
-            {item.recommendationReason}
-          </p>
-        )}
-        <div className="flex items-center gap-2 text-[11px] text-slate-400">
-          {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
-          {item.fileSizeLabel && item.year && <span aria-hidden="true">·</span>}
-          {item.year && <span>{item.year}</span>}
+          <div
+            className="flex items-center gap-0.5 shrink-0 pt-0.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {isItemDownloading ? (
+              <div className="p-1">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+              </div>
+            ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenEbookReader(matchedLocalEbook);
+                }}
+                className="p-1 rounded-md text-emerald-600 hover:bg-emerald-50 transition cursor-pointer"
+                title="Đọc sách"
+                aria-label="Đọc sách"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+              </button>
+            ) : !isItemDownloaded ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDownload(item);
+                }}
+                className="p-1 rounded-md text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 transition cursor-pointer"
+                title="Tải về kho Ebook"
+                aria-label="Tải về kho Ebook"
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
 
-      {/* Action Button */}
-      <div className="shrink-0 flex items-center gap-2 pr-1">
-        {isItemDownloading ? (
-          <div className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center">
-            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+        {/* Bottom Row: Author/Publisher or File Info + Format Badge */}
+        <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-slate-100/80 text-[10px] text-slate-600">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0 flex-1">
+            {item.author && (
+              <span className="flex items-center gap-1 font-medium">
+                <User className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="truncate max-w-[130px] sm:max-w-[220px]">{item.author}</span>
+              </span>
+            )}
+            {metaLabel && (
+              <span className="flex items-center gap-1 text-slate-500">
+                {item.publisher && <Building className="w-3 h-3 text-slate-400 shrink-0" />}
+                <span className="truncate max-w-[110px] sm:max-w-[180px]">{metaLabel}</span>
+              </span>
+            )}
           </div>
-        ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenEbookReader(matchedLocalEbook);
-            }}
-            className="px-3 py-2 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Đọc sách</span>
-          </button>
-        ) : isItemDownloaded ? (
-          <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-            <span className="hidden sm:inline">Đã có</span>
+
+          <div className="shrink-0 ml-auto">
+            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border uppercase ${formatBadgeClass}`}>
+              {item.format}
+            </span>
           </div>
-        ) : (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onDownload(item);
-            }}
-            className="px-3 py-2 rounded-xl bg-[#10B981] active:bg-[#059669] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Tải về</span>
-          </button>
-        )}
+        </div>
       </div>
     </div>
   );
@@ -160,111 +182,55 @@ RecommendationListCard.displayName = 'RecommendationListCard';
 const RecommendationGridCard = memo<RecommendationCardProps>(({
   item,
   downloadState,
-  matchedLocalEbook,
   onSelect,
-  onDownload,
-  onOpenEbookReader,
 }) => {
   const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
   const isItemDownloading = downloadState?.status === 'downloading';
+  const hasPaper = item.matchedLocalKind === 'paper';
+  const isPdf = item.format.toLowerCase() === 'pdf';
 
   return (
     <div
       onClick={() => onSelect(item)}
-      className="group relative flex flex-col rounded-xl overflow-hidden bg-white border border-slate-200/80 active:scale-[0.98] cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_260px]"
+      className="group bg-white border border-slate-200/90 hover:border-emerald-300 rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative [content-visibility:auto] [contain-intrinsic-size:auto_220px]"
     >
-      {/* 3:4 Book Cover Container */}
-      <div className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden">
+      <div className="relative">
         <BookCover
           coverUrl={item.coverUrl}
           title={item.title}
           author={item.author}
-          className="w-full h-full object-cover"
+          hasPaper={hasPaper}
+          hasEbook={isItemDownloaded}
           size="grid"
         />
-
-        {/* Format Badge (Top Left) — solid translucent bg avoids expensive Android GPU blur */}
-        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-slate-900/75 text-[10px] font-bold text-white uppercase tracking-wider">
+        <span
+          className={`absolute left-1 top-1 z-20 rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none text-white shadow-sm ${
+            isPdf ? 'bg-rose-600/95' : 'bg-sky-600/95'
+          }`}
+        >
           {item.format}
         </span>
-
-        {/* Status Overlay Badge (Top Right) */}
-        {isItemDownloaded && (
-          <span
-            className="absolute top-1.5 right-1.5 p-1 rounded-full bg-emerald-600 text-white"
-            title="Đã có trong kho Ebook"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-          </span>
+        {isItemDownloading && (
+          <div className="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-white/95 border border-slate-200 shadow-xs flex items-center justify-center">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+          </div>
         )}
-
-        {/* Quick Download / Action Button on Cover Bottom Right */}
-        <div className="absolute bottom-1.5 right-1.5">
-          {isItemDownloading ? (
-            <div className="w-8 h-8 rounded-full bg-slate-900/80 text-white flex items-center justify-center">
-              <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-            </div>
-          ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenEbookReader(matchedLocalEbook);
-              }}
-              className="w-8 h-8 rounded-full bg-emerald-600 active:bg-emerald-700 text-white flex items-center justify-center cursor-pointer"
-              title="Đọc sách ngay"
-              aria-label="Đọc sách ngay"
-            >
-              <BookOpen className="w-4 h-4" />
-            </button>
-          ) : !isItemDownloaded ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDownload(item);
-              }}
-              className="w-8 h-8 rounded-full bg-slate-900/75 active:bg-[#059669] text-white flex items-center justify-center cursor-pointer"
-              title="Tải về kho Ebook"
-              aria-label="Tải về kho Ebook"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-          ) : null}
-        </div>
       </div>
-
-      {/* Book Card Content */}
-      <div className="p-2.5 flex-1 flex flex-col justify-between gap-1">
-        <div>
-          <h4
-            className="text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug"
-            title={item.title}
-          >
-            {item.title}
-          </h4>
+      <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
+        <h2
+          className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2 break-words"
+          title={item.title}
+        >
+          {item.title}
+        </h2>
+        {item.author && (
           <p
-            className="text-[11px] sm:text-xs text-slate-500 truncate mt-0.5"
+            className="text-[10px] text-slate-500 font-medium truncate"
             title={item.author}
           >
             {item.author}
           </p>
-        </div>
-
-        <div className="space-y-0.5">
-          {item.recommendationReason && (
-            <p className="text-[10px] sm:text-[11px] font-medium text-emerald-700 truncate">
-              {item.recommendationReason}
-            </p>
-          )}
-          <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-slate-400 truncate">
-            {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
-            {item.fileSizeLabel && item.year && (
-              <span aria-hidden="true">·</span>
-            )}
-            {item.year && <span>{item.year}</span>}
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );
@@ -676,7 +642,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   return (
     <div
       ref={sectionRef}
-      className="w-full space-y-3 pb-10 bg-white text-slate-900 rounded-2xl min-h-full"
+      className="w-full space-y-2.5 pb-4 min-h-full"
     >
       {/* Fallback Language Notice */}
       {isConfigured && recommendationMeta?.fallbackUsed && (
@@ -733,18 +699,32 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       {/* Loading Skeleton */}
       {isConfigured && isLoading && rawItems.length === 0 && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 pt-1">
-          {Array.from({ length: 12 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="rounded-xl overflow-hidden bg-white border border-slate-100 p-2.5 space-y-2 animate-pulse"
-            >
-              <div className="aspect-[3/4] w-full bg-slate-200 rounded-lg" />
-              <div className="h-3.5 bg-slate-200 rounded-sm w-4/5" />
-              <div className="h-2.5 bg-slate-100 rounded-sm w-3/5" />
-            </div>
-          ))}
-        </div>
+        viewMode === 'list' ? (
+          <div className="space-y-1">
+            {Array.from({ length: 10 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-white border border-slate-200/90 rounded-xl px-2.5 py-2 space-y-1.5 animate-pulse"
+              >
+                <div className="h-3.5 bg-slate-200 rounded-sm w-3/4" />
+                <div className="h-2.5 bg-slate-100 rounded-sm w-1/2" />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
+            {Array.from({ length: 12 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-white border border-slate-200/90 rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
+              >
+                <div className="aspect-[3/4] w-full bg-slate-200 rounded-xl" />
+                <div className="h-3 bg-slate-200 rounded-sm w-4/5" />
+                <div className="h-2.5 bg-slate-100 rounded-sm w-3/5" />
+              </div>
+            ))}
+          </div>
+        )
       )}
 
       {/* Empty State */}
@@ -758,11 +738,11 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         </div>
       )}
 
-      {/* Recommended Books Grid or List */}
+      {/* Recommended Books Grid or List (aligned with BookTableView Ebook tab) */}
       {isConfigured && visibleItems.length > 0 && (
         viewMode === 'list' ? (
-          <div className="space-y-2 pt-1">
-            {visibleItems.map((item) => {
+          <div className="space-y-1">
+            {visibleItems.map((item, idx) => {
               const dlState = downloadStates[item.externalSourceId];
               const matchedLocalEbook =
                 (dlState?.savedEbookId && localEbookById.get(dlState.savedEbookId)) ||
@@ -772,6 +752,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
               return (
                 <RecommendationListCard
                   key={item.externalSourceId}
+                  index={idx + 1}
                   item={item}
                   downloadState={dlState}
                   matchedLocalEbook={matchedLocalEbook}
@@ -783,7 +764,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
             })}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 pt-1">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
             {visibleItems.map((item) => {
               const dlState = downloadStates[item.externalSourceId];
               const matchedLocalEbook =

@@ -1230,17 +1230,28 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           />
                         </div>
                       )}
-                      <BookCover
-                        coverUrl={book.cover_url}
-                        title={book.title}
-                        author={book.author}
-                        category={book.category}
-                        hasPaper={indicators.hasPaper}
-                        hasEbook={indicators.hasEbook}
-                        hasAudioBook={indicators.hasAudioBook}
-                        isCompleted={isEbookView && isEbookCompleted(book)}
-                        size="grid"
-                      />
+                      <div className="relative">
+                        <BookCover
+                          coverUrl={book.cover_url}
+                          title={book.title}
+                          author={book.author}
+                          category={book.category}
+                          hasPaper={indicators.hasPaper}
+                          hasEbook={indicators.hasEbook}
+                          hasAudioBook={indicators.hasAudioBook}
+                          isCompleted={isEbookView && isEbookCompleted(book)}
+                          size="grid"
+                        />
+                        {isEbookRecord(book) && !(isEbookView && isEbookCompleted(book)) && (
+                          <span
+                            className={`absolute left-1 top-1 z-20 rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none text-white shadow-sm ${
+                              book.format === 'pdf' ? 'bg-rose-600/95' : 'bg-sky-600/95'
+                            }`}
+                          >
+                            {book.format}
+                          </span>
+                        )}
+                      </div>
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
                         <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2 break-words">
                           {book.title}
