@@ -932,9 +932,76 @@ export function buildZLibrarySearchFormBody(
   return encodeFormBody(entries);
 }
 
+function normalizeEditionText(raw?: string): string {
+  if (!raw) return '';
+  const stripped = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .normalize('NFC');
+  return normalizeForComparison(stripped);
+}
+
+function extractPrimaryAuthorNormalized(author?: string): string {
+  if (!author) return '';
+  const firstPart = author.split(/[,;&/|•]|(?:\s[-–—]\s)/)[0] || '';
+  const cleaned = firstPart
+    .replace(/\b(?:dịch giả|dich gia|người dịch|nguoi dich|biên dịch|bien dich|translator|translated by|ed\.?|editor)\b.*$/i, '')
+    .trim();
+  return normalizeEditionText(cleaned || author);
+}
+
+function stripTrailingEditionTags(title?: string): string {
+  if (!title) return '';
+  return title
+    .replace(/\s*[-–—:]\s*(?:tiểu thuyết|tieu thuyet|truyện dài|truyen dai|truyện ngắn|truyen ngan|tản văn|tan van|hồi ký|hoi ky|bút ký|but ky|tự truyện|tu truyen|tiểu luận|tieu luan)\s*$/i, '')
+    .replace(/\s*\(\s*(?:tái bản|tai ban|bản dịch|ban dich|in lần|in lan|bìa mềm|bia mem|bìa cứng|bia cung|ebook|prc|epub|pdf|scan|full|mới|moi)[^)]*\)\s*$/i, '')
+    .trim();
+}
+
+export function buildZLibraryEditionKeys(item: {
+  title?: string;
+  author?: string;
+  format?: string;
+  fileSizeBytes?: number;
+  year?: string;
+}): string[] {
+  const normTitle = normalizeEditionText(item.title);
+  if (!normTitle) return [];
+
+  const keys = new Set<string>();
+  const normAuthor = normalizeEditionText(item.author);
+  const primaryAuthor = extractPrimaryAuthorNormalized(item.author);
+  const hasKnownFullAuthor = Boolean(normAuthor && !isUnknownAuthor(normAuthor));
+  const hasKnownPrimaryAuthor = Boolean(primaryAuthor && !isUnknownAuthor(primaryAuthor));
+
+  if (hasKnownFullAuthor) {
+    keys.add(`ta:${normTitle}||${normAuthor}`);
+  } else {
+    keys.add(`t0:${normTitle}`);
+  }
+
+  if (hasKnownPrimaryAuthor && primaryAuthor !== normAuthor) {
+    keys.add(`ta:${normTitle}||${primaryAuthor}`);
+  }
+
+  const strippedTitle = normalizeEditionText(stripTrailingEditionTags(item.title));
+  if (strippedTitle && strippedTitle !== normTitle && hasKnownPrimaryAuthor) {
+    keys.add(`ta:${strippedTitle}||${primaryAuthor}`);
+  }
+
+  const sizeBytes = Number(item.fileSizeBytes || 0);
+  if (Number.isFinite(sizeBytes) && sizeBytes > 0 && normTitle.length >= 6) {
+    const fmt = (item.format || '').trim().toLowerCase();
+    keys.add(`sf:${normTitle}||${fmt}||${Math.round(sizeBytes)}`);
+  }
+
+  return Array.from(keys);
+}
+
 function buildTitleAuthorKey(title: string, author: string): string {
-  const normTitle = normalizeForComparison(title || '');
-  const normAuthor = normalizeForComparison(author || '');
+  const normTitle = normalizeEditionText(title || '');
+  const normAuthor = normalizeEditionText(author || '');
   if (!normTitle) return '';
   return `${normTitle}||${normAuthor}`;
 }
@@ -2872,6 +2939,7 @@ async function fetchPersonalizedZLibraryRecommendations(params: {
   limit: number;
   activeSeed: string;
   excludedIds: ReadonlySet<string>;
+  excludedEditionKeys?: ReadonlySet<string>;
   libraryIndex: ZLibraryLibraryIndex;
   profile: ZLibraryTasteProfile;
   startedAt: number;
@@ -2886,6 +2954,7 @@ async function fetchPersonalizedZLibraryRecommendations(params: {
     limit,
     activeSeed,
     excludedIds,
+    excludedEditionKeys,
     libraryIndex,
     profile,
     startedAt,
@@ -3136,15 +3205,47 @@ async function fetchPersonalizedZLibraryRecommendations(params: {
     uniqueAvailable.push(matched);
   }
 
-  // Also avoid repeating exact same (normalized title + author) edition across mirrors
-  const seenTitleAuthors = new Set<string>();
-  const dedupedEditions = uniqueAvailable.filter((item) => {
-    const taKey = buildTitleAuthorKey(item.title, item.author);
-    if (!taKey) return true;
-    if (seenTitleAuthors.has(taKey)) return false;
-    seenTitleAuthors.add(taKey);
-    return true;
-  });
+  // Dedupe identical/duplicate editions across mirrors, pages, casing, NFD/NFC, and translator suffixes
+  const scoreMetadataRichness = (item: ZLibraryBookItem): number => (
+    (item.coverUrl ? 4 : 0) +
+    (item.description ? 3 : 0) +
+    (item.recommendationReason ? 2 : 0) +
+    (item.publisher ? 1 : 0) +
+    (item.year ? 1 : 0) +
+    (item.format === 'epub' ? 1 : 0)
+  );
+  const priorEditionKeys = new Set<string>(excludedEditionKeys ?? []);
+  const selectedEditionIndexByKey = new Map<string, number>();
+  const dedupedEditions: ZLibraryBookItem[] = [];
+  for (const item of uniqueAvailable) {
+    const editionKeys = buildZLibraryEditionKeys(item);
+    if (editionKeys.some((key) => priorEditionKeys.has(key))) {
+      continue;
+    }
+    let existingIdx = -1;
+    for (const key of editionKeys) {
+      const idx = selectedEditionIndexByKey.get(key);
+      if (idx !== undefined) {
+        existingIdx = idx;
+        break;
+      }
+    }
+    if (existingIdx >= 0) {
+      const existingItem = dedupedEditions[existingIdx];
+      if (scoreMetadataRichness(item) > scoreMetadataRichness(existingItem)) {
+        dedupedEditions[existingIdx] = item;
+        for (const key of editionKeys) {
+          selectedEditionIndexByKey.set(key, existingIdx);
+        }
+      }
+      continue;
+    }
+    const nextIdx = dedupedEditions.length;
+    dedupedEditions.push(item);
+    for (const key of editionKeys) {
+      selectedEditionIndexByKey.set(key, nextIdx);
+    }
+  }
 
   const ranked = diversifyAndRankRecommendations(dedupedEditions, profile, {
     limit,
@@ -3200,6 +3301,7 @@ export async function fetchMixedZLibraryRecommendations(
     limit?: number;
     forceRefresh?: boolean;
     excludeIds?: readonly string[];
+    excludeEditionKeys?: readonly string[];
     localEbooks?: readonly EbookRecord[];
     localBooks?: readonly BookRecord[];
     mode?: ZLibraryRecommendationMode;
@@ -3217,6 +3319,7 @@ export async function fetchMixedZLibraryRecommendations(
   const activeSeed = options.rotationSeed || recommendationSeed;
   const bucketLimit = Math.min(40, Math.max(12, Math.ceil(limit / RECOMMENDATION_TOPICS.length) * 2));
   const excludedIds = new Set((options.excludeIds || []).map((id) => id.trim().toLowerCase()).filter(Boolean));
+  const excludedEditionKeys = new Set((options.excludeEditionKeys || []).filter(Boolean));
   const localEbooks = options.localEbooks || [];
   const localBooks = options.localBooks || [];
   const localSignatures = [
@@ -3225,7 +3328,10 @@ export async function fetchMixedZLibraryRecommendations(
     ...localBooks.map((book) =>
       `book:${book.id}:${buildTitleAuthorKey(book.title, book.author)}`),
   ];
-  const cacheKey = `${origin}|recommendations|${RECOMMENDATION_CACHE_VERSION}|${mode}|${activeSeed}|${page}|${limit}|${fingerprintStrings(Array.from(excludedIds))}|${fingerprintStrings(localSignatures)}`;
+  const editionExclusionFingerprint = excludedEditionKeys.size > 0
+    ? `|${fingerprintStrings(Array.from(excludedEditionKeys))}`
+    : '';
+  const cacheKey = `${origin}|recommendations|${RECOMMENDATION_CACHE_VERSION}|${mode}|${activeSeed}|${page}|${limit}|${fingerprintStrings(Array.from(excludedIds))}${editionExclusionFingerprint}|${fingerprintStrings(localSignatures)}`;
   if (!options.forceRefresh) {
     const cached = mixedRecommendationsCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < RECOMMENDATIONS_CACHE_TTL_MS) return cached.result;
@@ -3262,6 +3368,7 @@ export async function fetchMixedZLibraryRecommendations(
           limit,
           activeSeed,
           excludedIds,
+          excludedEditionKeys,
           libraryIndex,
           profile,
           startedAt,
@@ -3353,6 +3460,7 @@ export async function fetchMixedZLibraryRecommendations(
     const viBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
     const otherBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
     const globalSeen = new Set([...excludedIds, ...dismissedIds]);
+    const globalSeenEditionKeys = new Set<string>(excludedEditionKeys);
     for (const pool of ['vi', 'other'] as const) {
       const target = pool === 'vi' ? viBuckets : otherBuckets;
       for (const topic of RECOMMENDATION_TOPICS) {
@@ -3370,8 +3478,10 @@ export async function fetchMixedZLibraryRecommendations(
         );
         const unique = shuffled.filter((item) => {
           const key = item.externalSourceId.trim().toLowerCase();
-          if (!globalSeen.has(key)) {
+          const editionKeys = buildZLibraryEditionKeys(item);
+          if (!globalSeen.has(key) && !editionKeys.some((ek) => globalSeenEditionKeys.has(ek))) {
             globalSeen.add(key);
+            for (const ek of editionKeys) globalSeenEditionKeys.add(ek);
             return true;
           }
           incrementDropReason(bucket, 'dedup');

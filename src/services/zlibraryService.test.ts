@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { BookRecord, EbookRecord } from '../types';
 import {
   buildExternalSourceId,
+  buildZLibraryEditionKeys,
   buildZLibrarySearchFormBody,
   dedupeZLibraryResults,
   filterZLibraryResultsNotInEbookLibrary,
@@ -1465,6 +1466,62 @@ test('personalized recommendations strictly exclude local ebooks while keeping l
     clearZLibraryHistoryCache();
     localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
   }
+});
+
+test('buildZLibraryEditionKeys deduplicates NFD/NFC, translator suffixes, genre tags, and identical files while keeping distinct volumes', () => {
+  const keysA = new Set(buildZLibraryEditionKeys({
+    title: 'Người Bí Ẩn Khoác Áo Hồng Y'.normalize('NFD'),
+    author: 'Alexandre Dumas',
+    format: 'epub',
+    fileSizeBytes: 943104,
+  }));
+  const keysB = buildZLibraryEditionKeys({
+    title: 'Người bí ẩn khoác áo hồng y'.normalize('NFC'),
+    author: 'Alexandre Dumas, Nguyễn Đăng Thuần',
+    format: 'epub',
+    fileSizeBytes: 943104,
+  });
+  assert.equal(keysB.some((k) => keysA.has(k)), true);
+
+  const genreA = new Set(buildZLibraryEditionKeys({
+    title: 'Nam tước trên cây – Tiểu thuyết',
+    author: 'Italo Calvino',
+    format: 'epub',
+  }));
+  const genreB = buildZLibraryEditionKeys({
+    title: 'Nam tước trên cây',
+    author: 'Italo Calvino',
+    format: 'epub',
+  });
+  assert.equal(genreB.some((k) => genreA.has(k)), true);
+
+  const sameFileA = new Set(buildZLibraryEditionKeys({
+    title: 'Người Bí Ẩn Khoác Áo Hồng Y',
+    author: 'Alexandre Dumas',
+    format: 'epub',
+    fileSizeBytes: 943104,
+  }));
+  const sameFileB = buildZLibraryEditionKeys({
+    title: 'Người bí ẩn khoác áo hồng y',
+    author: 'Dumas Alexandre',
+    format: 'epub',
+    fileSizeBytes: 943104,
+  });
+  assert.equal(sameFileB.some((k) => sameFileA.has(k)), true);
+
+  const vol1 = new Set(buildZLibraryEditionKeys({
+    title: 'Tiệm sách cũ Biblia – Tập 1',
+    author: 'Mikami En',
+    format: 'epub',
+    fileSizeBytes: 500000,
+  }));
+  const vol2 = buildZLibraryEditionKeys({
+    title: 'Tiệm sách cũ Biblia – Tập 2',
+    author: 'Mikami En',
+    format: 'epub',
+    fileSizeBytes: 520000,
+  });
+  assert.equal(vol2.some((k) => vol1.has(k)), false);
 });
 
 

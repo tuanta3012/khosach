@@ -9,10 +9,10 @@ import {
   Compass,
   ArrowUp,
   ChevronDown,
-  Sparkles,
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  buildZLibraryEditionKeys,
   cancelZLibraryDownload,
   createZLibraryLibraryIndex,
   dismissZLibraryBook,
@@ -357,6 +357,9 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         excludeIds: targetPage > 1
           ? rawItemsRef.current.map((item) => item.externalSourceId)
           : [],
+        excludeEditionKeys: targetPage > 1
+          ? rawItemsRef.current.flatMap((item) => buildZLibraryEditionKeys(item))
+          : [],
         localEbooks: localEbooksRef.current,
         localBooks: localBooksRef.current,
       });
@@ -365,17 +368,31 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       let newItemsCount = 0;
       if (targetPage === 1) {
-        rawItemsRef.current = result.items;
-        setRawItems(result.items);
-        newItemsCount = result.items.length;
+        const seenIds = new Set<string>();
+        const seenEditionKeys = new Set<string>();
+        const uniqueInitial: ZLibraryBookItem[] = [];
+        for (const item of result.items) {
+          const idKey = item.externalSourceId.trim().toLowerCase();
+          const editionKeys = buildZLibraryEditionKeys(item);
+          if (seenIds.has(idKey) || editionKeys.some((ek) => seenEditionKeys.has(ek))) continue;
+          seenIds.add(idKey);
+          for (const ek of editionKeys) seenEditionKeys.add(ek);
+          uniqueInitial.push(item);
+        }
+        rawItemsRef.current = uniqueInitial;
+        setRawItems(uniqueInitial);
+        newItemsCount = uniqueInitial.length;
       } else {
         const previousLength = rawItemsRef.current.length;
         const seen = new Set(rawItemsRef.current.map((item) => item.externalSourceId.trim().toLowerCase()));
+        const seenEditionKeys = new Set(rawItemsRef.current.flatMap((item) => buildZLibraryEditionKeys(item)));
         const appended = [...rawItemsRef.current];
         for (const item of result.items) {
           const key = item.externalSourceId.trim().toLowerCase();
-          if (!seen.has(key)) {
+          const editionKeys = buildZLibraryEditionKeys(item);
+          if (!seen.has(key) && !editionKeys.some((ek) => seenEditionKeys.has(ek))) {
             seen.add(key);
+            for (const ek of editionKeys) seenEditionKeys.add(ek);
             appended.push(item);
           }
         }
@@ -461,6 +478,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     }
     const cache = dedupeCacheRef.current.results;
     const seen = new Set<string>();
+    const seenEditionKeys = new Set<string>();
     const normalizedFilter = normalizeForComparison(searchFilterQuery || '');
     const results: ZLibraryBookItem[] = [];
 
@@ -468,7 +486,8 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       const item = rawItems[i];
       const extKey = item.externalSourceId.trim().toLowerCase();
       if (seen.has(extKey) || dismissedIds.has(extKey)) continue;
-      seen.add(extKey);
+      const editionKeys = buildZLibraryEditionKeys(item);
+      if (editionKeys.some((ek) => seenEditionKeys.has(ek))) continue;
 
       let matched = cache.get(extKey);
       if (!matched) {
@@ -489,6 +508,8 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         if (!hay.includes(normalizedFilter)) continue;
       }
 
+      seen.add(extKey);
+      for (const ek of editionKeys) seenEditionKeys.add(ek);
       results.push(matched);
     }
 
@@ -651,40 +672,18 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
 
   const isConfigured = isZLibraryConfigured(config);
-  const tasteSummaryText = useMemo(() => {
-    if (!recommendationMeta?.usedPersonalization) return null;
-    const parts: string[] = [];
-    if (recommendationMeta.historyCount && recommendationMeta.historyCount > 0) {
-      parts.push(`${recommendationMeta.historyCount} sách đã tải`);
-    }
-    if (recommendationMeta.tasteSummary && recommendationMeta.tasteSummary.length > 0) {
-      parts.push(...recommendationMeta.tasteSummary);
-    }
-    return parts.length > 0 ? parts.join(' · ') : null;
-  }, [recommendationMeta]);
 
   return (
     <div
       ref={sectionRef}
       className="w-full space-y-3 pb-10 bg-white text-slate-900 rounded-2xl min-h-full"
     >
-      {/* Compact Unified Header Bar */}
-      {isConfigured && (tasteSummaryText || recommendationMeta?.fallbackUsed) && (
-        <div className="space-y-1.5 pt-0.5">
-          {tasteSummaryText && (
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 px-1 min-w-0">
-              <Sparkles className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span className="truncate">
-                Trộn ngẫu nhiên theo gu: {tasteSummaryText}
-              </span>
-            </div>
-          )}
-
-          {recommendationMeta?.fallbackUsed && (
-            <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
-              Ít sách tiếng Việt phù hợp trên mirror hiện tại, đã bổ sung thêm đầu sách quốc tế.
-            </div>
-          )}
+      {/* Fallback Language Notice */}
+      {isConfigured && recommendationMeta?.fallbackUsed && (
+        <div className="pt-0.5">
+          <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
+            Ít sách tiếng Việt phù hợp trên mirror hiện tại, đã bổ sung thêm đầu sách quốc tế.
+          </div>
         </div>
       )}
 

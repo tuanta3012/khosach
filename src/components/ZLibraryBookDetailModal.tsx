@@ -156,26 +156,26 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4 overflow-hidden animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 backdrop-blur-xs p-0 sm:p-4 overflow-hidden animate-in fade-in duration-200"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-xl max-h-[92vh] sm:max-h-[88vh] bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden text-slate-800 dark:text-slate-100 transition-all border border-slate-200/80 dark:border-slate-800"
+        className="w-full sm:max-w-xl max-h-[92vh] sm:max-h-[88vh] bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden text-slate-800 transition-all border border-slate-200/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Drag Pill / Mobile Handle */}
         <div className="w-full flex justify-center pt-2 sm:hidden">
-          <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full" />
+          <div className="w-10 h-1 bg-slate-300 rounded-full" />
         </div>
 
         {/* Header Bar */}
-        <div className="flex items-center justify-between px-5 pt-3 pb-2 border-b border-slate-100 dark:border-slate-800/80 shrink-0">
-          <span className="text-xs font-semibold tracking-wide uppercase text-slate-400 dark:text-slate-500">
+        <div className="flex items-center justify-between px-5 pt-3 pb-2 border-b border-slate-100 shrink-0">
+          <span className="text-xs font-semibold tracking-wide uppercase text-slate-500">
             Chi tiết sách đề xuất
           </span>
           <button
             onClick={onClose}
-            className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition"
+            className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 transition cursor-pointer"
             aria-label="Đóng"
           >
             <X className="w-5 h-5" />
@@ -183,11 +183,11 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
         </div>
 
         {/* Scrollable Content Body */}
-        <div className="flex-1 overflow-y-auto overscroll-contain p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto overscroll-contain p-5 space-y-5 bg-white">
           {/* Main Book Card Hero */}
           <div className="flex gap-4 sm:gap-5 items-start">
             {/* Book Cover */}
-            <div className="w-24 sm:w-28 aspect-[3/4] shrink-0 rounded-xl overflow-hidden shadow-md border border-slate-200/60 dark:border-slate-700/60 relative bg-slate-100 dark:bg-slate-800">
+            <div className="w-24 sm:w-28 aspect-[3/4] shrink-0 rounded-xl overflow-hidden shadow-md border border-slate-200/70 relative bg-slate-100">
               <BookCover
                 coverUrl={displayCover}
                 title={item.title}
@@ -199,33 +199,33 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
 
             {/* Book Primary Info */}
             <div className="flex-1 min-w-0 space-y-1.5">
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug line-clamp-3">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 leading-snug line-clamp-3">
                 {item.title}
               </h2>
-              <p className="text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300 line-clamp-1">
+              <p className="text-xs sm:text-sm font-medium text-slate-600 line-clamp-1">
                 {item.author}
               </p>
 
               {/* Zero-Pill Metadata Line */}
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-1">
-                <span className="font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 pt-1">
+                <span className="font-semibold uppercase tracking-wider text-emerald-700">
                   {item.format.toUpperCase()}
                 </span>
                 {item.fileSizeLabel && (
                   <>
-                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
                     <span>{item.fileSizeLabel}</span>
                   </>
                 )}
                 {displayYear && (
                   <>
-                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
                     <span>{displayYear}</span>
                   </>
                 )}
                 {displayLanguage && (
                   <>
-                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
                     <span>{displayLanguage}</span>
                   </>
                 )}
@@ -233,20 +233,20 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
 
               {/* Status Notice */}
               {item.recommendationReason && !isDownloaded && (
-                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 pt-1">
-                  <Sparkles className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 pt-1">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
                   <span>{item.recommendationReason}</span>
                 </div>
               )}
               {isDownloaded && (
-                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 pt-1">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
+                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 pt-1">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
                   <span>Đã có trong kho Ebook của bạn</span>
                 </div>
               )}
               {!isDownloaded && matchedPaperBook && (
-                <div className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400 pt-1">
-                  <BookOpen className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="flex items-center gap-1.5 text-xs text-amber-700 pt-1">
+                  <BookOpen className="w-4 h-4 shrink-0 text-amber-600" />
                   <span>Bạn đang có bản sách giấy trong kho</span>
                 </div>
               )}
@@ -255,28 +255,28 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
 
           {/* Quick Details Attributes */}
           {(displayPublisher || displayYear || displayLanguage) && (
-            <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 dark:bg-slate-800/40 p-3 rounded-xl border border-slate-100 dark:border-slate-800/80">
+            <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200/70">
               {displayPublisher && (
-                <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300 truncate">
+                <div className="flex items-center gap-2 text-slate-600 truncate">
                   <Building className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span className="truncate">NXB: <strong className="font-medium text-slate-800 dark:text-slate-200">{displayPublisher}</strong></span>
+                  <span className="truncate">NXB: <strong className="font-medium text-slate-800">{displayPublisher}</strong></span>
                 </div>
               )}
               {displayYear && (
-                <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                <div className="flex items-center gap-2 text-slate-600">
                   <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>Năm: <strong className="font-medium text-slate-800 dark:text-slate-200">{displayYear}</strong></span>
+                  <span>Năm: <strong className="font-medium text-slate-800">{displayYear}</strong></span>
                 </div>
               )}
               {displayLanguage && (
-                <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                <div className="flex items-center gap-2 text-slate-600">
                   <Languages className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>Ngôn ngữ: <strong className="font-medium text-slate-800 dark:text-slate-200">{displayLanguage}</strong></span>
+                  <span>Ngôn ngữ: <strong className="font-medium text-slate-800">{displayLanguage}</strong></span>
                 </div>
               )}
-              <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+              <div className="flex items-center gap-2 text-slate-600">
                 <HardDrive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Định dạng: <strong className="font-medium text-slate-800 dark:text-slate-200">{item.format.toUpperCase()}</strong></span>
+                <span>Định dạng: <strong className="font-medium text-slate-800">{item.format.toUpperCase()}</strong></span>
               </div>
             </div>
           )}
@@ -284,7 +284,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
           {/* Synopsis Section */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                 Giới thiệu tác phẩm
               </h3>
               {isLoadingDetail && (
@@ -296,11 +296,11 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             </div>
 
             {displayDescription ? (
-              <div className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed max-h-48 overflow-y-auto pr-1 whitespace-pre-line select-text">
+              <div className="text-xs sm:text-sm text-slate-700 leading-relaxed max-h-48 overflow-y-auto pr-1 whitespace-pre-line select-text">
                 {displayDescription}
               </div>
             ) : (
-              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-2">
+              <p className="text-xs text-slate-400 italic py-2">
                 {isLoadingDetail
                   ? 'Đang tải tóm tắt từ Z-Library...'
                   : 'Chưa có bản tóm tắt nội dung cho tác phẩm này trên hệ thống.'}
@@ -310,7 +310,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
 
           {/* Download Error Message */}
           {downloadState?.status === 'error' && (
-            <div className="flex items-start gap-2 p-3 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 rounded-xl text-xs border border-red-200 dark:border-red-900/40">
+            <div className="flex items-start gap-2 p-3 bg-red-50 text-red-700 rounded-xl text-xs border border-red-200">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
               <div className="flex-1 min-w-0 space-y-1">
                 <div>
@@ -323,7 +323,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
                       onClose();
                       onOpenSettings();
                     }}
-                    className="text-xs font-bold text-red-700 dark:text-red-300 underline cursor-pointer"
+                    className="text-xs font-bold text-red-700 underline cursor-pointer"
                   >
                     Kiểm tra Cài đặt Z-Library
                   </button>
@@ -334,20 +334,20 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
         </div>
 
         {/* Pinned Action Footer */}
-        <div className="p-4 sm:p-5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 shrink-0 space-y-2">
+        <div className="p-4 sm:p-5 border-t border-slate-100 bg-slate-50/80 shrink-0 space-y-2">
           {/* Progress Bar when Downloading */}
           {isDownloading && (
             <div className="space-y-1.5 pb-1">
-              <div className="flex justify-between text-xs font-medium text-slate-600 dark:text-slate-300">
+              <div className="flex justify-between text-xs font-medium text-slate-600">
                 <span className="flex items-center gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
                   {isSavingFile ? 'Đang lưu vào thư mục Ebook...' : 'Đang tải sách...'}
                 </span>
                 <span className="tabular-nums font-semibold">
                   {downloadPercent !== undefined ? `${downloadPercent}%` : '...'}
                 </span>
               </div>
-              <div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+              <div className="h-2 w-full bg-slate-200 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#10B981] transition-all duration-300 rounded-full"
                   style={{ width: `${downloadPercent ?? 10}%` }}
@@ -358,8 +358,8 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
 
           {/* Large PDF Notice */}
           {!isDownloaded && !isDownloading && isLargePdf && (
-            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
               <span>Tệp PDF lớn ({item.fileSizeLabel}). Nên tải qua Wi-Fi và giữ kết nối ổn định.</span>
             </div>
           )}
@@ -374,7 +374,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               Đọc sách ngay
             </button>
           ) : isDownloaded ? (
-            <div className="flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold text-xs border border-emerald-200 dark:border-emerald-800">
+            <div className="flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-50 text-emerald-700 font-semibold text-xs border border-emerald-200">
               <CheckCircle2 className="w-4 h-4" />
               Sách đã có trong kho Ebook
             </div>
@@ -383,7 +383,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               <button
                 type="button"
                 disabled
-                className="flex-1 min-h-[46px] py-3 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-200 cursor-not-allowed"
+                className="flex-1 min-h-[46px] py-3 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 bg-slate-200 text-slate-600 cursor-not-allowed"
               >
                 <Loader2 className="w-4 h-4 animate-spin" />
                 {isSavingFile ? 'Đang lưu tệp...' : 'Đang tải xuống...'}
@@ -391,7 +391,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               <button
                 type="button"
                 onClick={() => onCancelDownload(item)}
-                className="min-h-[46px] shrink-0 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-sm cursor-pointer dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                className="min-h-[46px] shrink-0 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-sm cursor-pointer"
               >
                 Hủy
               </button>
@@ -402,7 +402,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               onClick={handleDownloadClick}
               className={`w-full min-h-[46px] py-3 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition active:scale-[0.99] cursor-pointer ${
                 isDownloading
-                  ? 'bg-slate-300 dark:bg-slate-700 text-slate-500 cursor-not-allowed'
+                  ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
                   : 'bg-[#10B981] hover:bg-[#059669] text-white'
               }`}
             >
@@ -426,7 +426,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
                 onDismiss(item);
                 onClose();
               }}
-              className="w-full py-2 px-3 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-700 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5 transition cursor-pointer"
+              className="w-full py-2 px-3 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center gap-1.5 transition cursor-pointer"
             >
               <EyeOff className="w-3.5 h-3.5" />
               Ít quan tâm · Ẩn khỏi đề xuất
