@@ -18,10 +18,12 @@ import {
   normalizeZLibrarySearchResponse,
   parseCookiePair,
   rankZLibraryResults,
+  searchZLibraryBooks,
   sanitizeDownloadFileName,
   toSharedZLibraryConfig,
   validateDownloadUrl,
   clearZLibraryRecommendationsCache,
+  fetchMixedZLibraryRecommendations,
   getZLibraryRecommendationDropReason,
   mixZLibraryRecommendationPools,
   ZLIBRARY_RECOMMENDATION_CRITERIA_LIST,
@@ -54,6 +56,8 @@ test('isZLibraryConfigured requires the service to be enabled and credentials to
 
 test('EAPI retries a temporary mirror failure once against a validated advertised mirror', async () => {
   const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://eapi-retry-primary.example';
+  const alternateOrigin = 'https://eapi-retry-alternate.example';
   const urls: string[] = [];
   globalThis.fetch = async (input) => {
     const url = String(input);
@@ -62,7 +66,7 @@ test('EAPI retries a temporary mirror failure once against a validated advertise
     return new Response(
       JSON.stringify({
         domains: [
-          'https://mirror-alt.example',
+          alternateOrigin,
           'http://insecure.example',
           'https://localhost',
         ],
@@ -72,12 +76,236 @@ test('EAPI retries a temporary mirror failure once against a validated advertise
   };
 
   try {
-    const domains = await fetchZLibraryDomains('https://z-lib.sk');
-    assert.deepEqual(domains, ['https://z-lib.sk', 'https://mirror-alt.example']);
-    assert.equal(urls.length, 3);
-    assert.equal(urls[0], 'https://z-lib.sk/eapi/info/domains');
-    assert.equal(urls[1], 'https://z-lib.sk/eapi/info/domains');
+    const domains = await fetchZLibraryDomains(primaryOrigin);
+    assert.deepEqual(domains, [primaryOrigin, alternateOrigin]);
+    assert.equal(urls.length, 4);
+    assert.equal(urls[0], `${primaryOrigin}/eapi/info/domains`);
+    assert.equal(urls[1], `${primaryOrigin}/eapi/info/domains`);
+    assert.equal(urls[2], `${alternateOrigin}/eapi/info/domains`);
+    assert.equal(urls[3], `${alternateOrigin}/eapi/info/domains`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('EAPI persists only validated mirror origins for reuse', async () => {
+  const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://mirror-persistence-primary.example';
+  const alternateOrigin = 'https://mirror-persistence-alternate.example';
+  const storageKey = `khosach_zlib_mirror_pool_v1:${encodeURIComponent(primaryOrigin)}`;
+  localStorage.removeItem(storageKey);
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    domains: [
+      alternateOrigin,
+      'http://insecure.example',
+      'https://localhost',
+    ],
+  }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+  try {
+    await fetchZLibraryDomains(primaryOrigin);
+    const persisted = JSON.parse(localStorage.getItem(storageKey) || 'null') as {
+      version: number;
+      mirrors: Array<{ origin: string; lastSeenAt: number }>;
+    };
+    assert.equal(persisted.version, 1);
+    assert.deepEqual(
+      persisted.mirrors.map((mirror) => mirror.origin),
+      [primaryOrigin, alternateOrigin],
+    );
+    assert.ok(persisted.mirrors.every((mirror) => Number.isFinite(mirror.lastSeenAt)));
+  } finally {
+    globalThis.fetch = originalFetch;
+    localStorage.removeItem(storageKey);
+  }
+});
+
+test('EAPI uses the persisted last-known-good mirror pool after a cold start', async () => {
+  const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://cold-start-primary.example';
+  const alternateOrigin = 'https://cold-start-alternate.example';
+  const storageKey = `khosach_zlib_mirror_pool_v1:${encodeURIComponent(primaryOrigin)}`;
+  const now = Date.now();
+  const searchOrigins: string[] = [];
+  localStorage.setItem(storageKey, JSON.stringify({
+    version: 1,
+    mirrors: [
+      { origin: primaryOrigin, lastSeenAt: now },
+      { origin: alternateOrigin, lastSeenAt: now },
+    ],
+  }));
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url === `${primaryOrigin}/eapi/info/domains`) {
+      return new Response('', { status: 503 });
+    }
+    if (url.endsWith('/eapi/info/domains')) {
+      return new Response(JSON.stringify({ domains: [alternateOrigin] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    const requestOrigin = new URL(url).origin;
+    searchOrigins.push(requestOrigin);
+    if (requestOrigin === primaryOrigin) return new Response('', { status: 503 });
+    return new Response(JSON.stringify({
+      success: 1,
+      pagination: { current: 1, total_items: 0 },
+      books: [],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const freshModuleUrl = new URL('./zlibraryService.ts', import.meta.url);
+    freshModuleUrl.searchParams.set('coldStartTest', String(now));
+    const freshService = await import(freshModuleUrl.href);
+    await freshService.searchZLibraryBooks({
+      enabled: true,
+      mirrorUrl: primaryOrigin,
+      remixUserId: '12345',
+      remixUserKey: 'test-session-key',
+      email: '',
+    }, 'cold start');
+    assert.equal(searchOrigins[0], primaryOrigin);
+    assert.ok(searchOrigins.includes(alternateOrigin));
+  } finally {
+    globalThis.fetch = originalFetch;
+    localStorage.removeItem(storageKey);
+  }
+});
+
+test('EAPI follows a validated related-host 307 redirect on its single retry', async () => {
+  const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://redirect-primary.example';
+  const alternateOrigin = 'https://www.redirect-primary.example';
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (urls.length === 1) {
+      return new Response('', {
+        status: 307,
+        headers: { Location: `${alternateOrigin}/eapi/info/domains` },
+      });
+    }
+    return new Response(JSON.stringify({ domains: [alternateOrigin] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const domains = await fetchZLibraryDomains(primaryOrigin);
+    assert.deepEqual(domains, [primaryOrigin, alternateOrigin]);
+    assert.equal(urls.length, 2);
+    assert.equal(urls[1], `${alternateOrigin}/eapi/info/domains`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('EAPI rejects an unrelated 307 target and retries only a discovered mirror', async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (urls.length === 1) {
+      return new Response('', {
+        status: 307,
+        headers: { Location: 'https://attacker.example/eapi/info/domains' },
+      });
+    }
+    return new Response(JSON.stringify({ domains: ['https://mirror-alt.example'] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const domains = await fetchZLibraryDomains('https://unrelated-redirect-test.example');
+    assert.deepEqual(domains, ['https://unrelated-redirect-test.example', 'https://mirror-alt.example']);
+    assert.equal(urls.length, 4);
+    assert.equal(urls[1], 'https://unrelated-redirect-test.example/eapi/info/domains');
     assert.equal(urls[2], 'https://mirror-alt.example/eapi/info/domains');
+    assert.equal(urls[3], 'https://mirror-alt.example/eapi/info/domains');
+    assert.equal(urls.some((url) => url.includes('attacker.example')), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('EAPI avoids a failed mirror while its alternate remains healthy', async () => {
+  const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://mirror-health-primary.example';
+  const alternateOrigin = 'https://mirror-health-alternate.example';
+  const searchOrigins: string[] = [];
+  let primaryFailures = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url === `${primaryOrigin}/eapi/info/domains`) {
+      return new Response(JSON.stringify({ domains: [alternateOrigin] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === `${alternateOrigin}/eapi/info/domains`) {
+      return new Response(JSON.stringify({ domains: [alternateOrigin] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/eapi/book/search')) {
+      const origin = new URL(url).origin;
+      searchOrigins.push(origin);
+      if (origin === primaryOrigin) {
+        primaryFailures += 1;
+        return new Response('', { status: 503 });
+      }
+      return new Response(JSON.stringify({
+        success: 1,
+        pagination: { current: 1, total_items: 0 },
+        books: [],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected EAPI request: ${new URL(url).pathname}`);
+  };
+
+  try {
+    const config = {
+      enabled: true,
+      mirrorUrl: primaryOrigin,
+      remixUserId: '12345',
+      remixUserKey: 'test-session-key',
+      email: '',
+      preferVietnamese: false,
+    };
+    await searchZLibraryBooks(config, 'test query');
+    await searchZLibraryBooks(config, 'test query');
+    await searchZLibraryBooks(config, 'test query');
+
+    assert.equal(primaryFailures, 1);
+    assert.deepEqual(searchOrigins, [
+      primaryOrigin,
+      alternateOrigin,
+      alternateOrigin,
+      alternateOrigin,
+    ]);
+    const persisted = JSON.parse(
+      localStorage.getItem(
+        `khosach_zlib_mirror_pool_v1:${encodeURIComponent(primaryOrigin)}`,
+      ) || 'null',
+    ) as { mirrors: Array<{ origin: string }> };
+    assert.ok(persisted.mirrors.some((mirror) => mirror.origin === alternateOrigin));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -623,6 +851,47 @@ test('recommendation mixer uses other-language books only for a Vietnamese short
   assert.equal(result.otherCount, 10);
   assert.equal(result.items.length, 30);
   assert.equal(result.fallbackUsed, true);
+});
+
+test('recommendation fetch bounds concurrent EAPI searches', async () => {
+  const originalFetch = globalThis.fetch;
+  let activeRequests = 0;
+  let maximumConcurrentRequests = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/eapi/info/domains')) {
+      return new Response(JSON.stringify({ domains: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    activeRequests += 1;
+    maximumConcurrentRequests = Math.max(maximumConcurrentRequests, activeRequests);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    activeRequests -= 1;
+    return new Response(JSON.stringify({
+      success: 1,
+      pagination: { current: 1, total_items: 0 },
+      books: [],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    await fetchMixedZLibraryRecommendations({
+      enabled: true,
+      mirrorUrl: 'https://recommendation-concurrency.example',
+      remixUserId: '12345',
+      remixUserKey: 'test-session-key',
+      email: '',
+    }, { page: 31, limit: 30, forceRefresh: true });
+    assert.equal(maximumConcurrentRequests, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryRecommendationsCache();
+  }
 });
 
 test('buildZLibrarySearchFormBody encodes custom order and year filters', () => {

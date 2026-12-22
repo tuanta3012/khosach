@@ -1070,12 +1070,30 @@ export function formatZLibraryError(error: unknown): string {
 }
 
 function isRetryableHttpStatus(status: number): boolean {
-  return status === 307 || (status >= 500 && status <= 599);
+  return (status >= 300 && status <= 399) || (status >= 500 && status <= 599);
 }
 
 function isRetryableZLibraryError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error || '');
   return /network|failed to fetch|connection|connect|kết nối|timeout|timed out|thời gian chờ|temporar|tạm thời|đang bận|gián đoạn|chuyển hướng|econn|socket|\b(?:307|5\d\d)\b|bad gateway|service unavailable|gateway timeout/i.test(message);
+}
+
+function getZLibraryErrorLogMetadata(error: unknown): {
+  errorType: string;
+  httpStatus?: number;
+  retryable: boolean;
+} {
+  const message = error instanceof Error ? error.message : String(error || '');
+  const statusFromMessage = message.match(/\b(?:HTTP\s*)?(307|5\d\d)\b/i)?.[1];
+  const statusFromObject = isRecord(error) && typeof error.status === 'number'
+    ? error.status
+    : undefined;
+  const httpStatus = statusFromObject ?? (statusFromMessage ? Number(statusFromMessage) : undefined);
+  return {
+    errorType: error instanceof Error ? error.name : typeof error,
+    ...(httpStatus ? { httpStatus } : {}),
+    retryable: isRetryableZLibraryError(error),
+  };
 }
 
 function hasTemporaryEapiError(rawData: unknown): boolean {
@@ -1089,8 +1107,48 @@ function hasTemporaryEapiError(rawData: unknown): boolean {
   }
 }
 
-const EAPI_DOMAIN_CACHE_TTL_MS = 60 * 1000;
-const eapiDomainCache = new Map<string, { expiresAt: number; promise: Promise<string[]> }>();
+const EAPI_DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
+const EAPI_DOMAIN_FAILURE_CACHE_TTL_MS = 20 * 1000;
+const EAPI_MIRROR_STORAGE_KEY = 'khosach_zlib_mirror_pool_v1';
+const EAPI_MIRROR_STORAGE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_EAPI_MIRROR_ORIGINS = 12;
+const MIRROR_FAILURE_COOLDOWN_MS = 60 * 1000;
+const MIRROR_TRANSIENT_COOLDOWN_MS = 15 * 1000;
+const MIRROR_HEALTH_FRESH_MS = 2 * 60 * 1000;
+const MIRROR_HEALTH_PROBE_TIMEOUT_MS = 2500;
+const MAX_MIRROR_HEALTH_PROBES = 4;
+
+interface EapiMirrorDiscovery {
+  origins: string[];
+  succeeded: boolean;
+}
+
+interface EapiDomainCacheEntry {
+  expiresAt: number;
+  promise: Promise<EapiMirrorDiscovery>;
+  resolved?: EapiMirrorDiscovery;
+}
+
+interface PersistedEapiMirror {
+  origin: string;
+  lastSeenAt: number;
+}
+
+interface EapiMirrorHealth {
+  consecutiveFailures: number;
+  cooldownUntil: number;
+  lastSuccessAt: number;
+  averageLatencyMs: number;
+}
+
+const eapiDomainCache = new Map<string, EapiDomainCacheEntry>();
+const persistedEapiMirrorPools = new Map<string, PersistedEapiMirror[]>();
+const eapiMirrorHealth = new Map<string, EapiMirrorHealth>();
+const eapiMirrorSelectionCursor = new Map<string, number>();
+const mirrorProbeInFlight = new Map<string, Promise<boolean>>();
+const mirrorPoolProbeInFlight = new Map<string, Promise<void>>();
+let eapiRequestSequence = 0;
+let mirrorRefreshSequence = 0;
 
 function getValidatedEapiDomains(payload: Record<string, unknown>, origin: string): string[] {
   const domains = new Set<string>([origin]);
@@ -1108,43 +1166,599 @@ function getValidatedEapiDomains(payload: Record<string, unknown>, origin: strin
       // Ignore untrusted or invalid fallback domains.
     }
   }
-  return Array.from(domains);
+  return Array.from(domains).slice(0, MAX_EAPI_MIRROR_ORIGINS);
 }
 
-async function discoverEapiRetryUrl(url: string): Promise<string> {
-  const original = new URL(url);
-  const origin = normalizeAndValidateHttpsUrl(original.origin);
-  let cached = eapiDomainCache.get(origin);
-  if (!cached || cached.expiresAt <= Date.now()) {
-    const promise = (async () => {
-      try {
-        const response = await CapacitorHttp.request({
-          url: `${origin}/eapi/info/domains`,
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          connectTimeout: 5000,
-          readTimeout: 5000,
-          responseType: 'text',
-        });
-        if (response.status < 200 || response.status >= 300) return [origin];
-        return getValidatedEapiDomains(parseJsonResponse(response.data), origin);
-      } catch (error) {
-        log.info('[ZLibrary] Không lấy được danh sách mirror dự phòng; sẽ thử lại mirror hiện tại.', error);
-        return [origin];
-      }
-    })();
-    cached = { expiresAt: Date.now() + EAPI_DOMAIN_CACHE_TTL_MS, promise };
-    eapiDomainCache.set(origin, cached);
+function getEapiMirrorStorageKey(origin: string): string {
+  return `${EAPI_MIRROR_STORAGE_KEY}:${encodeURIComponent(origin)}`;
+}
+
+function isRecentPersistedMirror(lastSeenAt: number, now: number): boolean {
+  return Number.isFinite(lastSeenAt) &&
+    lastSeenAt <= now + 5 * 60 * 1000 &&
+    now - lastSeenAt <= EAPI_MIRROR_STORAGE_MAX_AGE_MS;
+}
+
+function getPersistedEapiMirrorEntries(origin: string): PersistedEapiMirror[] {
+  const now = Date.now();
+  const cachedEntries = persistedEapiMirrorPools.get(origin);
+  if (cachedEntries) {
+    const recentEntries = cachedEntries.filter((entry) =>
+      isRecentPersistedMirror(entry.lastSeenAt, now));
+    if (recentEntries.length !== cachedEntries.length) {
+      persistedEapiMirrorPools.set(origin, recentEntries);
+    }
+    return recentEntries;
   }
 
-  const domains = await cached.promise;
-  const alternateOrigin = domains.find((domain) => domain !== origin);
-  if (!alternateOrigin) return url;
-  original.protocol = 'https:';
-  original.host = new URL(alternateOrigin).host;
-  original.username = '';
-  original.password = '';
-  return original.toString();
+  let entries: PersistedEapiMirror[] = [];
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const stored = localStorage.getItem(getEapiMirrorStorageKey(origin));
+      if (stored) {
+        const parsed: unknown = JSON.parse(stored);
+        if (
+          isRecord(parsed) &&
+          parsed.version === 1 &&
+          Array.isArray(parsed.mirrors)
+        ) {
+          entries = parsed.mirrors.slice(0, MAX_EAPI_MIRROR_ORIGINS * 2).flatMap((mirror) => {
+            if (
+              !isRecord(mirror) ||
+              typeof mirror.origin !== 'string' ||
+              typeof mirror.lastSeenAt !== 'number' ||
+              !isRecentPersistedMirror(mirror.lastSeenAt, now)
+            ) {
+              return [];
+            }
+            try {
+              return [{
+                origin: normalizeAndValidateHttpsUrl(mirror.origin),
+                lastSeenAt: mirror.lastSeenAt,
+              }];
+            } catch {
+              return [];
+            }
+          });
+        } else {
+          log.warn('[ZLibrary] event=mirror_cache_invalid', { mirror: origin });
+        }
+      }
+    }
+  } catch (error) {
+    log.warn('[ZLibrary] event=mirror_cache_read_failed', {
+      mirror: origin,
+      error,
+    });
+  }
+
+  const uniqueEntries = Array.from(
+    new Map(entries.map((entry) => [entry.origin, entry])).values(),
+  ).slice(0, MAX_EAPI_MIRROR_ORIGINS);
+  persistedEapiMirrorPools.set(origin, uniqueEntries);
+  return uniqueEntries;
+}
+
+function getPersistedEapiMirrorOrigins(origin: string): string[] {
+  const entries = getPersistedEapiMirrorEntries(origin);
+  return Array.from(new Set([
+    origin,
+    ...entries
+      .sort((left, right) => right.lastSeenAt - left.lastSeenAt)
+      .map((entry) => entry.origin),
+  ])).slice(0, MAX_EAPI_MIRROR_ORIGINS);
+}
+
+function persistEapiMirrorOrigins(origin: string, origins: readonly string[]): string[] {
+  const now = Date.now();
+  const entries = new Map(
+    getPersistedEapiMirrorEntries(origin).map((entry) => [entry.origin, entry]),
+  );
+  for (const rawOrigin of [origin, ...origins]) {
+    try {
+      const normalized = normalizeAndValidateHttpsUrl(rawOrigin);
+      entries.set(normalized, { origin: normalized, lastSeenAt: now });
+    } catch {
+      continue;
+    }
+  }
+
+  const persisted = Array.from(entries.values())
+    .filter((entry) => isRecentPersistedMirror(entry.lastSeenAt, now))
+    .sort((left, right) => {
+      if (left.origin === origin) return -1;
+      if (right.origin === origin) return 1;
+      return right.lastSeenAt - left.lastSeenAt;
+    })
+    .slice(0, MAX_EAPI_MIRROR_ORIGINS);
+  persistedEapiMirrorPools.set(origin, persisted);
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(getEapiMirrorStorageKey(origin), JSON.stringify({
+        version: 1,
+        mirrors: persisted,
+      }));
+    }
+  } catch (error) {
+    log.warn('[ZLibrary] event=mirror_cache_write_failed', {
+      mirror: origin,
+      error,
+    });
+  }
+  return Array.from(new Set([origin, ...persisted.map((entry) => entry.origin)]))
+    .slice(0, MAX_EAPI_MIRROR_ORIGINS);
+}
+
+function getResponseHeader(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
+  return entry?.[1];
+}
+
+function getMirrorHealth(origin: string): EapiMirrorHealth {
+  let health = eapiMirrorHealth.get(origin);
+  if (!health) {
+    health = {
+      consecutiveFailures: 0,
+      cooldownUntil: 0,
+      lastSuccessAt: 0,
+      averageLatencyMs: 0,
+    };
+    eapiMirrorHealth.set(origin, health);
+  }
+  return health;
+}
+
+function recordMirrorSuccess(origin: string, durationMs: number, requestId: string): void {
+  const health = getMirrorHealth(origin);
+  const wasDegraded = health.consecutiveFailures > 0 || health.cooldownUntil > 0;
+  health.averageLatencyMs = health.averageLatencyMs > 0
+    ? health.averageLatencyMs * 0.7 + durationMs * 0.3
+    : durationMs;
+  health.consecutiveFailures = 0;
+  health.cooldownUntil = 0;
+  health.lastSuccessAt = Date.now();
+  if (wasDegraded) {
+    log.info('[ZLibrary] event=mirror_recovered', {
+      requestId,
+      mirror: origin,
+      durationMs,
+    });
+  }
+}
+
+function recordMirrorFailure(
+  origin: string,
+  status: number | undefined,
+  durationMs: number,
+  requestId: string,
+  temporaryEapiError = false,
+): void {
+  const health = getMirrorHealth(origin);
+  health.consecutiveFailures += 1;
+  const failureThreshold =
+    status === undefined || (status >= 300 && status <= 399) || temporaryEapiError ? 1 : 2;
+  const shouldOpenCircuit = health.consecutiveFailures >= failureThreshold;
+  const circuitWasOpen =
+    health.cooldownUntil >= Date.now() + MIRROR_FAILURE_COOLDOWN_MS - 1000;
+  const cooldownMs = shouldOpenCircuit
+    ? MIRROR_FAILURE_COOLDOWN_MS
+    : status !== undefined && status >= 500
+      ? MIRROR_TRANSIENT_COOLDOWN_MS
+      : 0;
+  if (cooldownMs > 0) health.cooldownUntil = Date.now() + cooldownMs;
+  log.warn('[ZLibrary] event=mirror_request_failed', {
+    requestId,
+    mirror: origin,
+    status: status ?? null,
+    consecutiveFailures: health.consecutiveFailures,
+    cooldownMs,
+    durationMs,
+  });
+  if (shouldOpenCircuit && !circuitWasOpen) {
+    log.warn('[ZLibrary] event=mirror_circuit_open', {
+      requestId,
+      mirror: origin,
+      status: status ?? null,
+      cooldownMs: MIRROR_FAILURE_COOLDOWN_MS,
+    });
+  }
+}
+
+function chooseMirrorOrigin(
+  poolKey: string,
+  origins: readonly string[],
+  excludedOrigins: ReadonlySet<string> = new Set(),
+): string | null {
+  const uniqueCandidates = Array.from(new Set(origins))
+    .filter((origin) => !excludedOrigins.has(origin));
+  if (uniqueCandidates.length === 0) return null;
+
+  const now = Date.now();
+  const available = uniqueCandidates.filter((origin) => getMirrorHealth(origin).cooldownUntil <= now);
+  const candidates = available.length > 0
+    ? available
+    : uniqueCandidates.sort((left, right) =>
+      getMirrorHealth(left).cooldownUntil - getMirrorHealth(right).cooldownUntil);
+  const isKnownHealthy = (origin: string) => {
+    const health = getMirrorHealth(origin);
+    return health.lastSuccessAt > 0 && health.cooldownUntil <= now;
+  };
+
+  if (candidates.includes(poolKey) && available.length > 0) {
+    const primaryHealth = getMirrorHealth(poolKey);
+    const healthyAlternates = candidates.filter((origin) => {
+      return origin !== poolKey && isKnownHealthy(origin);
+    });
+    if (primaryHealth.lastSuccessAt > 0 && healthyAlternates.length > 0) {
+      const fastestAlternate = healthyAlternates.reduce((fastest, origin) =>
+        getMirrorHealth(origin).averageLatencyMs < getMirrorHealth(fastest).averageLatencyMs
+          ? origin
+          : fastest);
+      if (
+        getMirrorHealth(fastestAlternate).averageLatencyMs <
+        primaryHealth.averageLatencyMs * 0.75
+      ) {
+        return fastestAlternate;
+      }
+    }
+    return poolKey;
+  }
+
+  const knownHealthy = candidates.filter(isKnownHealthy);
+  if (knownHealthy.length > 0) {
+    const bestLatency = Math.min(...knownHealthy.map((origin) =>
+      getMirrorHealth(origin).averageLatencyMs));
+    const fastest = knownHealthy.filter((origin) =>
+      getMirrorHealth(origin).averageLatencyMs <= bestLatency * 1.15);
+    const cursor = eapiMirrorSelectionCursor.get(poolKey) || 0;
+    eapiMirrorSelectionCursor.set(poolKey, cursor + 1);
+    return fastest[cursor % fastest.length];
+  }
+
+  const cursor = eapiMirrorSelectionCursor.get(poolKey) || 0;
+  eapiMirrorSelectionCursor.set(poolKey, cursor + 1);
+  return candidates[cursor % candidates.length];
+}
+
+function isMirrorHealthFresh(origin: string, now = Date.now()): boolean {
+  const health = getMirrorHealth(origin);
+  return health.lastSuccessAt > 0 &&
+    health.cooldownUntil <= now &&
+    now - health.lastSuccessAt < MIRROR_HEALTH_FRESH_MS;
+}
+
+async function probeMirror(
+  origin: string,
+  poolOrigin: string,
+  requestId: string,
+): Promise<boolean> {
+  const existing = mirrorProbeInFlight.get(origin);
+  if (existing) return existing;
+
+  const probe = (async () => {
+    const endpoint = `${origin}/eapi/info/domains`;
+    const startedAt = Date.now();
+    try {
+      const response = await CapacitorHttp.request({
+        url: endpoint,
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        connectTimeout: MIRROR_HEALTH_PROBE_TIMEOUT_MS,
+        readTimeout: MIRROR_HEALTH_PROBE_TIMEOUT_MS,
+        responseType: 'text',
+      });
+      const durationMs = Date.now() - startedAt;
+      if (isRetryableHttpStatus(response.status)) {
+        recordMirrorFailure(origin, response.status, durationMs, requestId);
+        log.warn('[ZLibrary] event=mirror_probe_failed', {
+          requestId,
+          mirror: origin,
+          status: response.status,
+          durationMs,
+        });
+        return false;
+      }
+      recordMirrorSuccess(origin, durationMs, requestId);
+      try {
+        const domains = getValidatedEapiDomains(parseJsonResponse(response.data), origin);
+        cacheEapiMirrorOrigins(poolOrigin, domains);
+        log.info('[ZLibrary] event=mirror_domains_refreshed', {
+          requestId,
+          sourceMirror: origin,
+          mirrorCount: domains.length,
+        });
+      } catch (error) {
+        log.warn('[ZLibrary] event=mirror_domain_refresh_parse_failed', {
+          requestId,
+          sourceMirror: origin,
+          error,
+        });
+      }
+      log.info('[ZLibrary] event=mirror_probe_succeeded', {
+        requestId,
+        mirror: origin,
+        status: response.status,
+        durationMs,
+      });
+      return true;
+    } catch (error) {
+      const durationMs = Date.now() - startedAt;
+      recordMirrorFailure(origin, undefined, durationMs, requestId);
+      log.warn('[ZLibrary] event=mirror_probe_failed', {
+        requestId,
+        mirror: origin,
+        durationMs,
+        error,
+      });
+      return false;
+    }
+  })();
+  mirrorProbeInFlight.set(origin, probe);
+  try {
+    return await probe;
+  } finally {
+    mirrorProbeInFlight.delete(origin);
+  }
+}
+
+async function probeMirrorPool(
+  origins: readonly string[],
+  excludedOrigins: ReadonlySet<string>,
+  requestId: string,
+  poolOrigin: string,
+  forceRefresh = false,
+): Promise<void> {
+  const uniqueOrigins = Array.from(new Set(origins)).sort();
+  const unverified = uniqueOrigins.filter(
+    (origin) =>
+      !excludedOrigins.has(origin) &&
+      (forceRefresh || !isMirrorHealthFresh(origin)),
+  );
+  const toProbe = unverified.slice(0, MAX_MIRROR_HEALTH_PROBES);
+  if (toProbe.length === 0) return;
+
+  const probeKey = `${poolOrigin}|${toProbe.join(',')}`;
+  const existingProbe = mirrorPoolProbeInFlight.get(probeKey);
+  if (existingProbe) {
+    await existingProbe;
+    return;
+  }
+
+  const probe = (async () => {
+    const startedAt = Date.now();
+    const results = await settleWithConcurrency(
+      toProbe.map((origin) => () => probeMirror(origin, poolOrigin, requestId)),
+      MAX_MIRROR_HEALTH_PROBES,
+    );
+    log.info('[ZLibrary] event=mirror_pool_probe_complete', {
+      requestId,
+      candidateCount: origins.length,
+      probedCount: toProbe.length,
+      healthyCount: results.filter((result) =>
+        result.status === 'fulfilled' && result.value).length,
+      durationMs: Date.now() - startedAt,
+    });
+  })();
+  mirrorPoolProbeInFlight.set(probeKey, probe);
+  try {
+    await probe;
+  } finally {
+    if (mirrorPoolProbeInFlight.get(probeKey) === probe) {
+      mirrorPoolProbeInFlight.delete(probeKey);
+    }
+  }
+}
+
+function getCachedEapiMirrorOrigins(origin: string): string[] {
+  const entry = eapiDomainCache.get(origin);
+  return Array.from(new Set([
+    origin,
+    ...(entry?.resolved?.origins ?? []),
+    ...getPersistedEapiMirrorOrigins(origin),
+  ])).slice(0, MAX_EAPI_MIRROR_ORIGINS);
+}
+
+function cacheEapiMirrorOrigins(origin: string, origins: string[]): string[] {
+  const result: EapiMirrorDiscovery = {
+    origins: persistEapiMirrorOrigins(origin, origins),
+    succeeded: true,
+  };
+  eapiDomainCache.set(origin, {
+    expiresAt: Date.now() + EAPI_DOMAIN_CACHE_TTL_MS,
+    promise: Promise.resolve(result),
+    resolved: result,
+  });
+  return result.origins;
+}
+
+function resolveSafeEapiRedirect(
+  response: { status: number; headers?: Record<string, string> },
+  requestUrl: string,
+  trustedOrigins: ReadonlySet<string> = new Set(),
+  logRejection = true,
+): string | null {
+  if (response.status < 300 || response.status > 399) return null;
+  const location = getResponseHeader(response.headers, 'location');
+  if (!location?.trim()) return null;
+
+  try {
+    const source = new URL(requestUrl);
+    const target = new URL(location.trim(), source);
+    const targetOrigin = normalizeAndValidateHttpsUrl(target.origin);
+    const sourceHost = source.hostname.toLowerCase();
+    const targetHost = new URL(targetOrigin).hostname.toLowerCase();
+    if (target.port && target.port !== '443') {
+      if (logRejection) {
+        log.warn('[ZLibrary] event=eapi_redirect_rejected', {
+          sourceOrigin: source.origin,
+          targetOrigin,
+          reason: 'non_standard_port',
+        });
+      }
+      return null;
+    }
+    const sameOrRelatedHost =
+      sourceHost === targetHost ||
+      sourceHost.endsWith(`.${targetHost}`) ||
+      targetHost.endsWith(`.${sourceHost}`);
+    if (!sameOrRelatedHost && !trustedOrigins.has(targetOrigin)) {
+      if (logRejection) {
+        log.warn('[ZLibrary] event=eapi_redirect_rejected', {
+          sourceOrigin: source.origin,
+          targetOrigin,
+          reason: 'unrelated_host',
+        });
+      }
+      return null;
+    }
+    target.protocol = 'https:';
+    target.host = new URL(targetOrigin).host;
+    target.username = '';
+    target.password = '';
+    return target.toString();
+  } catch (error) {
+    if (logRejection) {
+      log.warn('[ZLibrary] event=eapi_redirect_rejected', {
+        sourceOrigin: new URL(requestUrl).origin,
+        reason: 'invalid_target',
+        error,
+      });
+    }
+    return null;
+  }
+}
+
+async function discoverEapiMirrorOrigins(
+  origin: string,
+): Promise<EapiMirrorDiscovery> {
+  const cached = eapiDomainCache.get(origin);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise;
+  }
+
+  let entry: EapiDomainCacheEntry;
+  const promise = (async (): Promise<EapiMirrorDiscovery> => {
+    const endpoint = `${origin}/eapi/info/domains`;
+    const lastKnownOrigins = getPersistedEapiMirrorOrigins(origin);
+    const refreshRequestId = `mirror-refresh-${++mirrorRefreshSequence}`;
+    const startedAt = Date.now();
+    try {
+      const response = await CapacitorHttp.request({
+        url: endpoint,
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        connectTimeout: 5000,
+        readTimeout: 5000,
+        responseType: 'text',
+      });
+      const redirectUrl = resolveSafeEapiRedirect(response, endpoint);
+      if (redirectUrl) {
+        const redirectedOrigin = new URL(redirectUrl).origin;
+        log.info('[ZLibrary] event=mirror_domain_redirect', {
+          sourceMirror: origin,
+          targetMirror: redirectedOrigin,
+          status: response.status,
+          durationMs: Date.now() - startedAt,
+        });
+        const redirectedOrigins = persistEapiMirrorOrigins(origin, [redirectedOrigin]);
+        void probeMirrorPool(
+          redirectedOrigins,
+          new Set([origin]),
+          refreshRequestId,
+          origin,
+          true,
+        );
+        return {
+          origins: redirectedOrigins,
+          succeeded: false,
+        };
+      }
+      if (response.status < 200 || response.status >= 300) {
+        recordMirrorFailure(
+          origin,
+          response.status,
+          Date.now() - startedAt,
+          refreshRequestId,
+        );
+        log.warn('[ZLibrary] event=mirror_domain_discovery_failed', {
+          mirror: origin,
+          status: response.status,
+          durationMs: Date.now() - startedAt,
+        });
+        void probeMirrorPool(
+          lastKnownOrigins,
+          new Set([origin]),
+          refreshRequestId,
+          origin,
+          true,
+        );
+        return { origins: lastKnownOrigins, succeeded: false };
+      }
+      const domains = getValidatedEapiDomains(parseJsonResponse(response.data), origin);
+      const mergedDomains = cacheEapiMirrorOrigins(origin, domains);
+      log.info('[ZLibrary] event=mirror_pool_updated', {
+        configuredMirror: origin,
+        mirrorCount: mergedDomains.length,
+        durationMs: Date.now() - startedAt,
+      });
+      void probeMirrorPool(
+        mergedDomains,
+        new Set([origin]),
+        refreshRequestId,
+        origin,
+      );
+      return { origins: mergedDomains, succeeded: true };
+    } catch (error) {
+      recordMirrorFailure(
+        origin,
+        undefined,
+        Date.now() - startedAt,
+        refreshRequestId,
+      );
+      log.warn('[ZLibrary] event=mirror_domain_discovery_failed', {
+        mirror: origin,
+        durationMs: Date.now() - startedAt,
+        error,
+      });
+      void probeMirrorPool(
+        lastKnownOrigins,
+        new Set([origin]),
+        refreshRequestId,
+        origin,
+        true,
+      );
+      return { origins: lastKnownOrigins, succeeded: false };
+    }
+  })();
+  entry = {
+    expiresAt: Date.now() + EAPI_DOMAIN_FAILURE_CACHE_TTL_MS,
+    promise: promise.then((result) => {
+      if (eapiDomainCache.get(origin) === entry) {
+        entry.resolved = result;
+        entry.expiresAt = Date.now() + (
+          result.succeeded ? EAPI_DOMAIN_CACHE_TTL_MS : EAPI_DOMAIN_FAILURE_CACHE_TTL_MS
+        );
+      }
+      return result;
+    }),
+  };
+  eapiDomainCache.set(origin, entry);
+  return entry.promise;
+}
+
+function buildMirrorUrl(url: string, mirrorOrigin: string): string {
+  const requestUrl = new URL(url);
+  const mirror = new URL(mirrorOrigin);
+  requestUrl.protocol = mirror.protocol;
+  requestUrl.host = mirror.host;
+  requestUrl.username = '';
+  requestUrl.password = '';
+  return requestUrl.toString();
 }
 
 async function eapiRequest(options: {
@@ -1155,12 +1769,36 @@ async function eapiRequest(options: {
   connectTimeout?: number;
   readTimeout?: number;
   onRetry?: () => void;
+  useMirrorPool?: boolean;
 }) {
-  let retryUrl = options.url;
+  const poolOrigin = normalizeAndValidateHttpsUrl(new URL(options.url).origin);
+  const requestId = `eapi-${++eapiRequestSequence}`;
+  if (options.useMirrorPool !== false) {
+    const cachedDiscovery = eapiDomainCache.get(poolOrigin);
+    if (!cachedDiscovery || cachedDiscovery.expiresAt <= Date.now()) {
+      void discoverEapiMirrorOrigins(poolOrigin);
+    }
+  }
+  const candidateOrigins = options.useMirrorPool === false
+    ? [poolOrigin]
+    : getCachedEapiMirrorOrigins(poolOrigin);
+  const initialOrigin = chooseMirrorOrigin(poolOrigin, candidateOrigins) || poolOrigin;
+  let retryUrl = buildMirrorUrl(options.url, initialOrigin);
+  if (initialOrigin !== poolOrigin) {
+    log.info('[ZLibrary] event=mirror_auto_selected', {
+      requestId,
+      configuredMirror: poolOrigin,
+      selectedMirror: initialOrigin,
+      candidateCount: candidateOrigins.length,
+    });
+  }
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const requestUrl = retryUrl;
+    const requestOrigin = new URL(requestUrl).origin;
+    const attemptStartedAt = Date.now();
     try {
       const response = await CapacitorHttp.request({
-        url: attempt === 0 ? options.url : retryUrl,
+        url: requestUrl,
         method: options.method,
         headers: options.headers,
         ...(options.data !== undefined ? { data: options.data } : {}),
@@ -1168,33 +1806,140 @@ async function eapiRequest(options: {
         readTimeout: options.readTimeout ?? 25000,
         responseType: 'text',
       });
+      const temporaryEapiError = hasTemporaryEapiError(response.data);
       if (
         attempt === 0 &&
-        (isRetryableHttpStatus(response.status) || hasTemporaryEapiError(response.data))
+        (isRetryableHttpStatus(response.status) || temporaryEapiError)
       ) {
+        recordMirrorFailure(
+          requestOrigin,
+          response.status,
+          Date.now() - attemptStartedAt,
+          requestId,
+          temporaryEapiError,
+        );
         options.onRetry?.();
-        retryUrl = await discoverEapiRetryUrl(options.url);
+        let candidatePool = candidateOrigins;
+        let redirectUrl = resolveSafeEapiRedirect(
+          response,
+          requestUrl,
+          new Set(candidatePool),
+          false,
+        );
+        if (!redirectUrl) {
+          const discovered = await discoverEapiMirrorOrigins(poolOrigin);
+          candidatePool = discovered.origins;
+          redirectUrl = resolveSafeEapiRedirect(
+            response,
+            requestUrl,
+            new Set(candidatePool),
+          );
+        }
+        const redirectOrigin = redirectUrl ? new URL(redirectUrl).origin : null;
+        const canUseRedirect = Boolean(
+          redirectUrl &&
+          (redirectOrigin === requestOrigin || (
+            redirectOrigin &&
+            getMirrorHealth(redirectOrigin).cooldownUntil <= Date.now()
+          )),
+        );
+        if (!canUseRedirect) {
+          await probeMirrorPool(
+            candidatePool,
+            new Set([requestOrigin]),
+            requestId,
+            poolOrigin,
+          );
+        }
+        const retryOrigin = canUseRedirect && redirectOrigin
+          ? redirectOrigin
+          : chooseMirrorOrigin(poolOrigin, candidatePool, new Set([requestOrigin])) ||
+            chooseMirrorOrigin(poolOrigin, candidatePool) ||
+            requestOrigin;
+        retryUrl = canUseRedirect && redirectUrl
+          ? redirectUrl
+          : buildMirrorUrl(options.url, retryOrigin);
         log.info('[ZLibrary] EAPI gặp lỗi tạm thời; đang thử lại một lần.', {
+          event: 'eapi_retry',
+          requestId,
           retryCount: 1,
           status: response.status,
-          mirror: retryUrl,
+          endpoint: new URL(requestUrl).pathname,
+          sourceMirror: requestOrigin,
+          retryMirror: new URL(retryUrl).origin,
+          durationMs: Date.now() - attemptStartedAt,
         });
         await new Promise((resolve) => setTimeout(resolve, 500));
         continue;
       }
+      if (
+        response.status < 200 ||
+        response.status >= 300 ||
+        temporaryEapiError
+      ) {
+        if (isRetryableHttpStatus(response.status) || temporaryEapiError) {
+          recordMirrorFailure(
+            requestOrigin,
+            response.status,
+            Date.now() - attemptStartedAt,
+            requestId,
+            temporaryEapiError,
+          );
+        } else {
+          recordMirrorSuccess(requestOrigin, Date.now() - attemptStartedAt, requestId);
+        }
+        log.warn('[ZLibrary] event=eapi_response_failed', {
+          requestId,
+          attempt: attempt + 1,
+          status: response.status,
+          endpoint: new URL(requestUrl).pathname,
+          mirror: requestOrigin,
+          durationMs: Date.now() - attemptStartedAt,
+        });
+      } else {
+        recordMirrorSuccess(requestOrigin, Date.now() - attemptStartedAt, requestId);
+      }
       return response;
     } catch (error) {
       if (attempt === 0 && isRetryableZLibraryError(error)) {
+        recordMirrorFailure(requestOrigin, undefined, Date.now() - attemptStartedAt, requestId);
         options.onRetry?.();
-        retryUrl = await discoverEapiRetryUrl(options.url);
+        const discovered = await discoverEapiMirrorOrigins(poolOrigin);
+        await probeMirrorPool(
+          discovered.origins,
+          new Set([requestOrigin]),
+          requestId,
+          poolOrigin,
+        );
+        const retryOrigin =
+          chooseMirrorOrigin(poolOrigin, discovered.origins, new Set([requestOrigin])) ||
+          chooseMirrorOrigin(poolOrigin, discovered.origins) ||
+          requestOrigin;
+        retryUrl = buildMirrorUrl(options.url, retryOrigin);
         log.info('[ZLibrary] Lỗi kết nối EAPI; đang thử lại một lần.', {
+          event: 'eapi_retry',
+          requestId,
           retryCount: 1,
-          mirror: retryUrl,
+          endpoint: new URL(requestUrl).pathname,
+          sourceMirror: requestOrigin,
+          retryMirror: new URL(retryUrl).origin,
+          durationMs: Date.now() - attemptStartedAt,
           error,
         });
         await new Promise((resolve) => setTimeout(resolve, 500));
         continue;
       }
+      if (isRetryableZLibraryError(error)) {
+        recordMirrorFailure(requestOrigin, undefined, Date.now() - attemptStartedAt, requestId);
+      }
+      log.error('[ZLibrary] event=eapi_request_failed', {
+        requestId,
+        attempt: attempt + 1,
+        endpoint: new URL(requestUrl).pathname,
+        mirror: requestOrigin,
+        durationMs: Date.now() - attemptStartedAt,
+        error,
+      });
       throw error;
     }
   }
@@ -1230,10 +1975,13 @@ export async function fetchZLibraryDomains(mirrorUrl: string): Promise<string[]>
     headers: buildEapiHeaders(),
     connectTimeout: 12000,
     readTimeout: 15000,
+    useMirrorPool: false,
   });
   checkHttpStatus(response.status, 'Kiểm tra mirror');
   const payload = parseJsonResponse(response.data);
-  return getValidatedEapiDomains(payload, origin);
+  const domains = getValidatedEapiDomains(payload, origin);
+  cacheEapiMirrorOrigins(origin, domains);
+  return domains;
 }
 
 export async function loginZLibrary(
@@ -1530,6 +2278,27 @@ function createRecommendationBucket(
   };
 }
 
+async function settleWithConcurrency<T>(
+  tasks: Array<() => Promise<T>>,
+  concurrency: number,
+): Promise<PromiseSettledResult<T>[]> {
+  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(tasks.length, Math.max(1, concurrency));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < tasks.length) {
+      const taskIndex = nextIndex;
+      nextIndex += 1;
+      try {
+        results[taskIndex] = { status: 'fulfilled', value: await tasks[taskIndex]() };
+      } catch (reason) {
+        results[taskIndex] = { status: 'rejected', reason };
+      }
+    }
+  }));
+  return results;
+}
+
 async function fetchRecommendationBucketQuery(
   config: ZLibraryConfig,
   origin: string,
@@ -1738,6 +2507,7 @@ export async function fetchMixedZLibraryRecommendations(
   }
 
   const request = (async (): Promise<ZLibraryMixedRecommendationsResult> => {
+    const startedAt = Date.now();
     let retryCount = 0;
     const onRetry = () => {
       retryCount += 1;
@@ -1749,23 +2519,22 @@ export async function fetchMixedZLibraryRecommendations(
       }
     }
 
-    const initialResults = await Promise.allSettled(
-      RECOMMENDATION_TOPICS.flatMap((topic) =>
-        (['vi', 'other'] as const).map((pool) => {
-          const bucket = buckets.get(`${topic.criteria}:${pool}`)!;
-          return fetchRecommendationBucketQuery(
-            config,
-            origin,
-            bucket,
-            topic,
-            topic.queries[pool][0],
-            page,
-            bucketLimit,
-            onRetry,
-          );
-        }),
-      ),
+    const initialTasks = RECOMMENDATION_TOPICS.flatMap((topic) =>
+      (['vi', 'other'] as const).map((pool) => () => {
+        const bucket = buckets.get(`${topic.criteria}:${pool}`)!;
+        return fetchRecommendationBucketQuery(
+          config,
+          origin,
+          bucket,
+          topic,
+          topic.queries[pool][0],
+          page,
+          bucketLimit,
+          onRetry,
+        );
+      }),
     );
+    const initialResults = await settleWithConcurrency(initialTasks, 4);
     const firstFailure = initialResults.find((result) => result.status === 'rejected');
     const fulfilledCount = initialResults.filter((result) => result.status === 'fulfilled').length;
     for (let index = 0; index < initialResults.length; index += 1) {
@@ -1791,11 +2560,12 @@ export async function fetchMixedZLibraryRecommendations(
 
     const viTarget = Math.round(limit * RECOMMENDATION_VI_RATIO);
     const perTopicViTarget = Math.ceil(viTarget / RECOMMENDATION_TOPICS.length);
-    const fallbackResults = await Promise.allSettled(
-      RECOMMENDATION_TOPICS.map((topic) => {
-        const bucket = buckets.get(`${topic.criteria}:vi`)!;
-        if (bucket.items.length >= perTopicViTarget) return Promise.resolve();
-        return fetchRecommendationBucketQuery(
+    const fallbackTasks = RECOMMENDATION_TOPICS.flatMap((topic) => {
+      const bucket = buckets.get(`${topic.criteria}:vi`)!;
+      if (bucket.items.length >= perTopicViTarget) return [];
+      return [{
+        topic,
+        run: () => fetchRecommendationBucketQuery(
           config,
           origin,
           bucket,
@@ -1804,13 +2574,17 @@ export async function fetchMixedZLibraryRecommendations(
           page,
           bucketLimit,
           onRetry,
-        );
-      }),
+        ),
+      }];
+    });
+    const fallbackResults = await settleWithConcurrency(
+      fallbackTasks.map((task) => task.run),
+      2,
     );
     fallbackResults.forEach((result, index) => {
       if (result.status === 'rejected') {
         log.warn('[ZLibraryRecommendations] Truy vấn dự phòng tiếng Việt thất bại sau retry.', {
-          bucket: `${RECOMMENDATION_TOPICS[index].criteria}:vi`,
+          bucket: `${fallbackTasks[index].topic.criteria}:vi`,
           error: result.reason,
         });
       }
@@ -1855,19 +2629,23 @@ export async function fetchMixedZLibraryRecommendations(
     const mixed = mixedResult.items;
     const fallbackUsed = mixedResult.fallbackUsed;
 
-    for (const topic of RECOMMENDATION_TOPICS) {
-      for (const pool of ['vi', 'other'] as const) {
+    const bucketStatistics = RECOMMENDATION_TOPICS.flatMap((topic) =>
+      (['vi', 'other'] as const).map((pool) => {
         const bucket = buckets.get(`${topic.criteria}:${pool}`)!;
-        log.info('[ZLibraryRecommendations] Bucket statistics', {
+        return {
           bucket: `${topic.criteria}:${pool}`,
           fetched: bucket.fetched,
           filtered: bucket.filtered,
           dropped: bucket.dropped,
-          sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
-          page,
-        });
-      }
-    }
+        };
+      }),
+    );
+    log.info('[ZLibraryRecommendations] Bucket statistics', {
+      event: 'recommendation_bucket_summary',
+      sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
+      page,
+      buckets: bucketStatistics,
+    });
 
     const { viCount, otherCount } = mixedResult;
     const result: ZLibraryMixedRecommendationsResult = {
@@ -1884,6 +2662,7 @@ export async function fetchMixedZLibraryRecommendations(
       retryCount,
     };
     log.info('[ZLibraryRecommendations] Rendered page metrics', {
+      event: 'recommendation_page_complete',
       viCount,
       otherCount,
       viRatio: result.viRatio,
@@ -1891,6 +2670,8 @@ export async function fetchMixedZLibraryRecommendations(
       page,
       retryCount,
       fallbackUsed,
+      hasMore: result.hasMore,
+      durationMs: Date.now() - startedAt,
     });
     return result;
   })();
@@ -2065,19 +2846,22 @@ export async function downloadZLibraryBookToFolder(options: {
     throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
   }
 
-  let downloadUrl = await resolveZLibraryDownloadUrl(config, item);
   const fileName = sanitizeDownloadFileName(item.title, item.author, item.format);
   const requestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-  log.info('[ZLibrary] Bắt đầu tải stream native', {
-    externalSourceId: item.externalSourceId,
-    format: item.format,
-    fileName,
-  });
-
+  const startedAt = Date.now();
+  let retryCount = 0;
   let progressListener: PluginListenerHandle | null = null;
   let disposed = false;
   try {
+    let downloadUrl = await resolveZLibraryDownloadUrl(config, item);
+    log.info('[ZLibrary] event=download_start', {
+      requestId,
+      externalSourceId: item.externalSourceId,
+      format: item.format,
+      fileName,
+      mirror: new URL(downloadUrl).origin,
+    });
+
     if (onProgress) {
       progressListener = await EbookFolderPicker.addListener('ebookDownloadProgress', (event) => {
         if (disposed || event.requestId !== requestId) return;
@@ -2107,28 +2891,55 @@ export async function downloadZLibraryBookToFolder(options: {
         break;
       } catch (error) {
         if (attempt !== 0 || !isRetryableZLibraryError(error)) throw error;
-        log.info('[ZLibrary] Lỗi tải file tạm thời; đang thử lại một lần.', { retryCount: 1, error });
+        retryCount = 1;
+        log.info('[ZLibrary] Lỗi tải file tạm thời; đang thử lại một lần.', {
+          event: 'download_retry',
+          requestId,
+          retryCount,
+          mirror: new URL(downloadUrl).origin,
+          ...getZLibraryErrorLogMetadata(error),
+        });
         try {
           const refreshedUrl = await resolveZLibraryDownloadUrl(config, item);
           if (refreshedUrl !== downloadUrl) {
             downloadUrl = refreshedUrl;
             log.info('[ZLibrary] Đã làm mới liên kết tải trước lần retry cuối.', {
+              event: 'download_url_refreshed',
+              requestId,
               externalSourceId: item.externalSourceId,
+              mirror: new URL(downloadUrl).origin,
             });
           }
         } catch (refreshError) {
-          log.warn('[ZLibrary] Không làm mới được liên kết tải; sẽ retry URL hiện tại.', refreshError);
+          log.warn('[ZLibrary] Không làm mới được liên kết tải; sẽ retry URL hiện tại.', {
+            event: 'download_url_refresh_failed',
+            requestId,
+            ...getZLibraryErrorLogMetadata(refreshError),
+          });
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
     if (!result) throw new Error('Không thể tải tệp Z-Library sau một lần thử lại.');
-    log.info('[ZLibrary] Đã tải và lưu sách thành công', {
+    log.info('[ZLibrary] event=download_complete', {
+      requestId,
       externalSourceId: item.externalSourceId,
       fileName: result.fileName,
       sizeBytes: result.sizeBytes,
+      retryCount,
+      durationMs: Date.now() - startedAt,
     });
     return result;
+  } catch (error) {
+    log.error('[ZLibrary] event=download_failed', {
+      requestId,
+      externalSourceId: item.externalSourceId,
+      format: item.format,
+      retryCount,
+      durationMs: Date.now() - startedAt,
+      ...getZLibraryErrorLogMetadata(error),
+    });
+    throw error;
   } finally {
     disposed = true;
     if (progressListener) {

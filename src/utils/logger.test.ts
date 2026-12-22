@@ -71,3 +71,21 @@ test('splits ActiveChatModel and ActiveTtsModel in diagnostic log header', () =>
   clearStoredLogs();
 });
 
+test('redacts Z-Library session credentials from diagnostic logs', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+
+  log.info('[ZLibrary] request headers', {
+    remixUserId: 'private-user-id',
+    remixUserKey: 'private-user-key',
+    Cookie: 'remix_userid=private-cookie-id; remix_userkey=private-cookie-key',
+  });
+  log.info('[ZLibrary] raw response', 'remix_userkey=private-inline-key');
+
+  const logs = getStoredLogsText();
+  assert.doesNotMatch(logs, /private-user-id|private-user-key|private-cookie-id|private-cookie-key|private-inline-key/);
+  assert.match(logs, /\[REDACTED\]/);
+
+  clearStoredLogs();
+});
+

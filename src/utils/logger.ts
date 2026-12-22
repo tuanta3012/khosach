@@ -133,6 +133,8 @@ function sanitizeLogText(value: string): string {
   return value
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_API_KEY]')
     .replace(/((?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token)\s*[:=]\s*)[^\s,;"']+/gi, '$1[REDACTED]')
+    .replace(/((?:remix[-_]?user(?:id|key))\s*[:=]\s*)[^;\s,;"']+/gi, '$1[REDACTED]')
+    .replace(/((?:cookie|set-cookie)\s*[:=]\s*)[^;\r\n]+/gi, '$1[REDACTED]')
     .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
@@ -154,7 +156,7 @@ function sanitizeLogValue(value: unknown, seen = new WeakSet<object>(), depth = 
   }
   const sanitized: Record<string, unknown> = {};
   Object.entries(value).forEach(([key, item]) => {
-    if (/api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password/i.test(key)) {
+    if (/api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|cookie|remix[-_]?user(?:id|key)/i.test(key)) {
       sanitized[key] = '[REDACTED]';
     } else {
       sanitized[key] = sanitizeLogValue(item, seen, depth + 1);
@@ -176,6 +178,10 @@ function formatArg(arg: unknown): string {
     }
   }
   return String(sanitized);
+}
+
+function sanitizeConsoleArgs(args: unknown[]): unknown[] {
+  return args.map((arg) => sanitizeLogValue(arg));
 }
 
 function appendLog(level: string, message: string, ...args: unknown[]) {
@@ -226,49 +232,49 @@ export const log = {
   debug: (message: string, ...args: unknown[]) => {
     if (!isVerboseDebugEnabled()) return;
     appendLog('DEBUG', message, ...args);
-    originalConsole.info(message, ...args);
+    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
   },
   info: (message: string, ...args: unknown[]) => {
     appendLog('INFO', message, ...args);
-    originalConsole.info(message, ...args);
+    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
   },
   warn: (message: string, ...args: unknown[]) => {
     appendLog('WARN', message, ...args);
-    originalConsole.warn(message, ...args);
+    originalConsole.warn(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
   },
   error: (message: string, ...args: unknown[]) => {
     appendLog('ERROR', message, ...args);
-    originalConsole.error(message, ...args);
+    originalConsole.error(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
   },
   tts: (event: string, details: Record<string, unknown> = {}) => {
     const message = `[ReaderTTS] ${event}`;
     appendLog('INFO', message, details);
-    originalConsole.info(message, details);
+    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs([details]));
   },
   ttsDebug: (event: string, details: Record<string, unknown> = {}) => {
     if (!isVerboseDebugEnabled()) return;
     const message = `[ReaderTTS] ${event}`;
     appendLog('DEBUG', message, details);
-    originalConsole.info(message, details);
+    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs([details]));
   },
 };
 
 // Intercept global console so any background service logs are stored
 console.log = (message?: any, ...optionalParams: any[]) => {
   appendLog('LOG', String(message ?? ''), ...optionalParams);
-  originalConsole.log(message, ...optionalParams);
+  originalConsole.log(...sanitizeConsoleArgs([message, ...optionalParams]));
 };
 console.info = (message?: any, ...optionalParams: any[]) => {
   appendLog('INFO', String(message ?? ''), ...optionalParams);
-  originalConsole.info(message, ...optionalParams);
+  originalConsole.info(...sanitizeConsoleArgs([message, ...optionalParams]));
 };
 console.warn = (message?: any, ...optionalParams: any[]) => {
   appendLog('WARN', String(message ?? ''), ...optionalParams);
-  originalConsole.warn(message, ...optionalParams);
+  originalConsole.warn(...sanitizeConsoleArgs([message, ...optionalParams]));
 };
 console.error = (message?: any, ...optionalParams: any[]) => {
   appendLog('ERROR', String(message ?? ''), ...optionalParams);
-  originalConsole.error(message, ...optionalParams);
+  originalConsole.error(...sanitizeConsoleArgs([message, ...optionalParams]));
 };
 
 if (typeof window !== 'undefined') {
