@@ -59,7 +59,7 @@ export type PdfWorkerResponse =
 
 function normalizeCanvasDimension(val: number): number {
   if (!Number.isFinite(val) || val <= 0) return 1;
-  return Math.min(4096, Math.max(1, Math.ceil(val)));
+  return Math.min(3072, Math.max(1, Math.ceil(val)));
 }
 
 class WorkerCanvasFactory {
@@ -261,8 +261,9 @@ workerScope.onmessage = async (event: MessageEvent<PdfWorkerRequest>) => {
           throw new Error('Đã hủy trích xuất ảnh.');
         }
         const p = payload.pages[i];
+        let pageProxy: pdfjsLib.PDFPageProxy | null = null;
         try {
-          const pageProxy = await pdfDoc.getPage(p.pageNumber);
+          pageProxy = await pdfDoc.getPage(p.pageNumber);
           const baseVp = pageProxy.getViewport({ scale: 1 });
           const cropped = await cropFiguresFromPage(
             pageProxy,
@@ -278,6 +279,8 @@ workerScope.onmessage = async (event: MessageEvent<PdfWorkerRequest>) => {
           failedPages += 1;
           lastPageError = err instanceof Error ? err.message : String(err || '');
           console.warn(`[PdfWorker] Bỏ qua trích xuất ảnh trang ${p.pageNumber}:`, err);
+        } finally {
+          pageProxy?.cleanup?.();
         }
 
         workerScope.postMessage({

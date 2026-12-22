@@ -12,6 +12,7 @@ import {
   AudioPackager,
   defaultAudioPackager,
   getAudioBookCompressionPreset,
+  getSlowCompressionThresholdMs,
   type AudioBookAudioFormat,
   type AudioBookCompressionMode,
 } from './audioPackager';
@@ -2603,8 +2604,49 @@ export async function runAudioBookDownload(
     let dirtyCompletionsSinceSave = 0;
     let lastCheckpointCompletedAt = Date.now();
     const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 12_000;
-    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 45_000;
+    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 90_000;
     const MANIFEST_CHECKPOINT_BATCH_COUNT = 4;
+    const MAX_IN_FLIGHT_POST_PROCESS = 2;
+    let postProcessInFlight = 0;
+    const postProcessWaiters: Array<() => void> = [];
+    const postProcessTasks = new Set<Promise<void>>();
+
+    const wakePostProcessWaiters = (): void => {
+      while (postProcessWaiters.length > 0 && postProcessInFlight < MAX_IN_FLIGHT_POST_PROCESS) {
+        const next = postProcessWaiters.shift();
+        next?.();
+      }
+    };
+
+    const waitForPostProcessSlot = async (): Promise<void> => {
+      while (
+        postProcessInFlight >= MAX_IN_FLIGHT_POST_PROCESS &&
+        !params.signal.aborted &&
+        !workersController.signal.aborted
+      ) {
+        await new Promise<void>((resolve) => {
+          const onAbort = () => {
+            const idx = postProcessWaiters.indexOf(onReady);
+            if (idx >= 0) postProcessWaiters.splice(idx, 1);
+            resolve();
+          };
+          const onReady = () => {
+            params.signal.removeEventListener('abort', onAbort);
+            workersController.signal.removeEventListener('abort', onAbort);
+            resolve();
+          };
+          params.signal.addEventListener('abort', onAbort, { once: true });
+          workersController.signal.addEventListener('abort', onAbort, { once: true });
+          postProcessWaiters.push(onReady);
+        });
+      }
+    };
+
+    const drainPostProcessTasks = async (): Promise<void> => {
+      while (postProcessTasks.size > 0) {
+        await Promise.allSettled(Array.from(postProcessTasks));
+      }
+    };
 
     const persistManifestCacheOnly = (): void => {
       if (typeof localStorage === 'undefined' || !manifest) return;
@@ -2783,7 +2825,7 @@ export async function runAudioBookDownload(
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}${chapterInfo}`,
+          `Đang tải ${Math.min(activeEntries.size, workerCount)}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}${chapterInfo}`,
           currentActiveModel,
         );
 
@@ -2792,6 +2834,7 @@ export async function runAudioBookDownload(
         let compressionMs = 0;
         let storageWriteMs = 0;
         let cacheHit = false;
+        let handedOffToPostProcess = false;
         try {
           const liveIdx = findEntryArrayIndex(entry);
           if (liveIdx < 0) continue;
@@ -2916,137 +2959,183 @@ export async function runAudioBookDownload(
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          const packageStart = Date.now();
-          const packaged = await packager.packageBlob(synthResult.blob, {
-            targetCodec: compressionPreset.codec,
-            targetBitrateKbps: compressionPreset.opusBitrateKbps,
-            fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
-            signal: workersController.signal,
-          });
-          const packageDurationMs = Date.now() - packageStart;
-          compressionMs = packageDurationMs;
-          if (packageDurationMs > 2_000) {
-            const liveSlowIdx = findEntryArrayIndex(entry);
-            log.warn('[AudioBook] Nén audio chunk kéo dài vượt 2 giây:', {
-              bookId: manifest!.bookId,
-              entryId: stableEntryId,
-              chunkIndex: liveSlowIdx >= 0 ? entry.index : entryArrayIndex,
-              chunkId: stableEntryId,
-              attempt: (entry.rewriteVersion ?? 0) + 1,
-              packageDurationMs,
-              codec: packaged.audioFormat.codec,
-              audioBytes: synthResult.blob.size,
-            });
-            log.tts('audiobook.compress.slow', {
-              bookId: manifest!.bookId,
-              entryId: stableEntryId,
-              chunkId: stableEntryId,
-              attempt: (entry.rewriteVersion ?? 0) + 1,
-              chunkIndex: liveSlowIdx >= 0 ? entry.index : entryArrayIndex,
-              elapsedMs: packageDurationMs,
-              audioBytes: synthResult.blob.size,
-            });
-          }
+          // Chờ slot nén/ghi (tối đa 2 blob WAV cùng lúc trong RAM) rồi giao hậu xử lý chạy song song
+          // để worker lập tức gọi TTS đoạn tiếp theo thay vì chờ nén + ghi đĩa (~18-25s/đoạn).
+          await waitForPostProcessSlot();
           if (params.signal.aborted || workersController.signal.aborted) {
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          const currentIdxNow = findEntryArrayIndex(entry);
-          const stableFileBaseIndex = currentIdxNow >= 0 ? entry.index : entryArrayIndex;
-          const fileName = formatAudioBookChunkFileName(
-            stableFileBaseIndex,
-            packaged.extension,
-            entry.splitDepth,
-            entry.subIndex,
-          );
-          const storageWriteStartedAt = Date.now();
-          await storage.writeBinaryFile(
-            params.folderUri,
-            manifest!.bookDir,
-            fileName,
-            packaged.base64,
-            packaged.mimeType,
-          );
-          storageWriteMs = Date.now() - storageWriteStartedAt;
-          if (storageWriteMs > 1_000) {
-            log.warn('[AudioBook] Ghi file audio chunk chậm:', {
-              bookId: manifest!.bookId,
-              chunkId: stableEntryId,
-              chunkIndex: entry.index,
-              elapsedMs: storageWriteMs,
-              audioBytes: packaged.sizeBytes,
-              fileName,
-            });
-          }
+          const capturedSynthResult = synthResult;
+          const capturedCacheHit = cacheHit;
+          const capturedCacheLookupMs = cacheLookupMs;
+          const capturedTtsMs = ttsMs;
+          const capturedPrimaryCacheKey = primaryCacheKey;
+          const capturedCacheScope = cacheScope;
+          const capturedStableEntryId = stableEntryId;
+          const capturedResolvedSplitDepth = resolvedSplitDepth;
+          const capturedEntryArrayIndex = entryArrayIndex;
+          const capturedChapterInfo = chapterInfo;
+          const capturedChunkStartedAt = chunkStartedAt;
 
-          manifestMutationRevision += 1;
-          hasUnsavedManifestChanges = true;
-          entry.status = 'done';
-          entry.filePath = fileName;
-          entry.durationMs = packaged.durationMs;
-          entry.modelUsed = synthResult.model;
-          entry.primaryCacheKey = primaryCacheKey;
-          entry.textHash = cacheScope.textHash;
-          delete entry.lastError;
-          if (synthResult.isCopyrightRewrite || resolvedSplitDepth > 0) {
-            entry.isCopyrightRewrite = true;
-            entry.rewriteSourceCharStart = entry.sourceStartOffset ?? entry.charStart;
-            entry.rewriteSourceCharEnd = entry.sourceEndOffset ?? entry.charEnd;
-          }
-          if (packaged.extension === 'wav' && packaged.fallbackReason) {
-            entry.compressionFallbackReason = packaged.fallbackReason;
-          } else {
-            delete entry.compressionFallbackReason;
-          }
+          postProcessInFlight += 1;
+          handedOffToPostProcess = true;
+          const postProcessTask = (async () => {
+            try {
+              const packageStart = Date.now();
+              const packaged = await packager.packageBlob(capturedSynthResult.blob, {
+                targetCodec: compressionPreset.codec,
+                targetBitrateKbps: compressionPreset.opusBitrateKbps,
+                fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
+                signal: workersController.signal,
+              });
+              const packageDurationMs = Date.now() - packageStart;
+              compressionMs = packageDurationMs;
+              const slowThresholdMs = getSlowCompressionThresholdMs(capturedSynthResult.blob.size);
+              if (packageDurationMs > slowThresholdMs) {
+                const liveSlowIdx = findEntryArrayIndex(entry);
+                log.warn(`[AudioBook] Nén audio chunk kéo dài vượt ${Math.round(slowThresholdMs / 1000)} giây:`, {
+                  bookId: manifest!.bookId,
+                  entryId: capturedStableEntryId,
+                  chunkIndex: liveSlowIdx >= 0 ? entry.index : capturedEntryArrayIndex,
+                  chunkId: capturedStableEntryId,
+                  attempt: (entry.rewriteVersion ?? 0) + 1,
+                  packageDurationMs,
+                  thresholdMs: slowThresholdMs,
+                  codec: packaged.audioFormat.codec,
+                  audioBytes: capturedSynthResult.blob.size,
+                });
+                log.tts('audiobook.compress.slow', {
+                  bookId: manifest!.bookId,
+                  entryId: capturedStableEntryId,
+                  chunkId: capturedStableEntryId,
+                  attempt: (entry.rewriteVersion ?? 0) + 1,
+                  chunkIndex: liveSlowIdx >= 0 ? entry.index : capturedEntryArrayIndex,
+                  elapsedMs: packageDurationMs,
+                  audioBytes: capturedSynthResult.blob.size,
+                });
+              }
+              if (params.signal.aborted || workersController.signal.aborted) {
+                throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
+              }
 
-          manifest = recalculateManifestSummary(manifest!);
-          if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-            log.tts('audiobook.chunk.completed', {
-              requestId: `audiobook:${manifest!.bookId}:${stableEntryId}`,
-              bookId: manifest!.bookId,
-              entryId: stableEntryId,
-              chunkIndex: entry.index,
-              parentChunkIndex: cacheScope.parentChunkIndex,
-              splitDepth: resolvedSplitDepth,
-              totalChunks: manifest!.totalChunks,
-              model: synthResult.model,
-              totalKeys: getEffectiveGeminiKeys().length,
-              activeConcurrency: activeEntries.size,
-            });
-          }
-          manifest!.avgChunkDurationMs = updateMovingAvgDurationMs(
-            manifest!.avgChunkDurationMs,
-            sessionSampleCount,
-            Date.now() - chunkStartedAt,
-          );
-          sessionSampleCount += 1;
-          manifest!.audioFormat = packaged.audioFormat;
+              const currentIdxNow = findEntryArrayIndex(entry);
+              const stableFileBaseIndex = currentIdxNow >= 0 ? entry.index : capturedEntryArrayIndex;
+              const fileName = formatAudioBookChunkFileName(
+                stableFileBaseIndex,
+                packaged.extension,
+                entry.splitDepth,
+                entry.subIndex,
+              );
+              const storageWriteStartedAt = Date.now();
+              await storage.writeBinaryFile(
+                params.folderUri,
+                manifest!.bookDir,
+                fileName,
+                packaged.base64,
+                packaged.mimeType,
+              );
+              storageWriteMs = Date.now() - storageWriteStartedAt;
+              if (storageWriteMs > 1_000) {
+                log.warn('[AudioBook] Ghi file audio chunk chậm:', {
+                  bookId: manifest!.bookId,
+                  chunkId: capturedStableEntryId,
+                  chunkIndex: entry.index,
+                  elapsedMs: storageWriteMs,
+                  audioBytes: packaged.sizeBytes,
+                  fileName,
+                });
+              }
 
-          activeEntries.delete(entry);
-          activeChunkStartedAt.delete(entry);
-          log.tts('audiobook.chunk.pipeline', {
-            bookId: manifest!.bookId,
-            chunkId: stableEntryId,
-            chunkIndex: entry.index,
-            cacheHit,
-            cacheLookupMs,
-            ttsMs,
-            compressionMs,
-            storageWriteMs,
-            elapsedMs: Date.now() - chunkStartedAt,
-            sourceBytes: synthResult.blob.size,
-            packagedBytes: packaged.sizeBytes,
-            model: synthResult.model,
+              manifestMutationRevision += 1;
+              hasUnsavedManifestChanges = true;
+              entry.status = 'done';
+              entry.filePath = fileName;
+              entry.durationMs = packaged.durationMs;
+              entry.modelUsed = capturedSynthResult.model;
+              entry.primaryCacheKey = capturedPrimaryCacheKey;
+              entry.textHash = capturedCacheScope.textHash;
+              delete entry.lastError;
+              if (capturedSynthResult.isCopyrightRewrite || capturedResolvedSplitDepth > 0) {
+                entry.isCopyrightRewrite = true;
+                entry.rewriteSourceCharStart = entry.sourceStartOffset ?? entry.charStart;
+                entry.rewriteSourceCharEnd = entry.sourceEndOffset ?? entry.charEnd;
+              }
+              if (packaged.extension === 'wav' && packaged.fallbackReason) {
+                entry.compressionFallbackReason = packaged.fallbackReason;
+              } else {
+                delete entry.compressionFallbackReason;
+              }
+
+              manifest = recalculateManifestSummary(manifest!);
+              if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+                log.tts('audiobook.chunk.completed', {
+                  requestId: `audiobook:${manifest!.bookId}:${capturedStableEntryId}`,
+                  bookId: manifest!.bookId,
+                  entryId: capturedStableEntryId,
+                  chunkIndex: entry.index,
+                  parentChunkIndex: capturedCacheScope.parentChunkIndex,
+                  splitDepth: capturedResolvedSplitDepth,
+                  totalChunks: manifest!.totalChunks,
+                  model: capturedSynthResult.model,
+                  totalKeys: getEffectiveGeminiKeys().length,
+                  activeConcurrency: Math.min(activeEntries.size, workerCount),
+                });
+              }
+              manifest!.avgChunkDurationMs = updateMovingAvgDurationMs(
+                manifest!.avgChunkDurationMs,
+                sessionSampleCount,
+                Date.now() - capturedChunkStartedAt,
+              );
+              sessionSampleCount += 1;
+              manifest!.audioFormat = packaged.audioFormat;
+
+              activeEntries.delete(entry);
+              activeChunkStartedAt.delete(entry);
+              log.tts('audiobook.chunk.pipeline', {
+                bookId: manifest!.bookId,
+                chunkId: capturedStableEntryId,
+                chunkIndex: entry.index,
+                cacheHit: capturedCacheHit,
+                cacheLookupMs: capturedCacheLookupMs,
+                ttsMs: capturedTtsMs,
+                compressionMs,
+                storageWriteMs,
+                elapsedMs: Date.now() - capturedChunkStartedAt,
+                sourceBytes: capturedSynthResult.blob.size,
+                packagedBytes: packaged.sizeBytes,
+                model: capturedSynthResult.model,
+              });
+              if (!params.signal.aborted) {
+                emitSnapshot(
+                  'downloading',
+                  currentChunkIndex(),
+                  `Đã lưu ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${capturedChapterInfo}`,
+                );
+              }
+
+              scheduleManifestAndScriptsSave();
+            } catch (postError) {
+              if (!params.signal.aborted && !isAbortLikeError(postError)) {
+                if (!firstFatalError) {
+                  firstFatalError = postError;
+                  failedChunkIndex = entry.index;
+                  workersController.abort();
+                }
+              } else if (!firstFatalError && params.signal.aborted) {
+                firstFatalError = postError;
+              }
+            } finally {
+              activeEntries.delete(entry);
+              activeChunkStartedAt.delete(entry);
+              postProcessInFlight = Math.max(0, postProcessInFlight - 1);
+              wakePostProcessWaiters();
+            }
+          })();
+          postProcessTasks.add(postProcessTask);
+          void postProcessTask.finally(() => {
+            postProcessTasks.delete(postProcessTask);
           });
-          if (!params.signal.aborted) {
-            emitSnapshot(
-              'downloading',
-              currentChunkIndex(),
-              `Đã lưu ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
-            );
-          }
-
-          scheduleManifestAndScriptsSave();
         } catch (error) {
           if (params.signal.aborted) {
             if (!firstFatalError) firstFatalError = error;
@@ -3295,8 +3384,10 @@ export async function runAudioBookDownload(
           }
           return;
         } finally {
-          activeEntries.delete(entry);
-          activeChunkStartedAt.delete(entry);
+          if (!handedOffToPostProcess) {
+            activeEntries.delete(entry);
+            activeChunkStartedAt.delete(entry);
+          }
         }
       }
     };
@@ -3306,7 +3397,7 @@ export async function runAudioBookDownload(
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}`,
+          `Đang tải ${Math.min(activeEntries.size, workerCount)}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}`,
           currentActiveModel,
         );
       } else if (!ocrProducerDone && ocrPagesProgressLabel && !params.signal.aborted && !workersController.signal.aborted) {
@@ -3320,6 +3411,7 @@ export async function runAudioBookDownload(
     }, 1_000);
     try {
       await Promise.all(Array.from({ length: workerLimit }, () => downloadWorker()));
+      await drainPostProcessTasks();
       if (ocrProducerPromiseRef.current) {
         if (params.signal.aborted || firstFatalError || stopSpawning) {
           workersController.abort();
@@ -3331,6 +3423,7 @@ export async function runAudioBookDownload(
         firstFatalError = ocrProducerError;
       }
     } finally {
+      await drainPostProcessTasks();
       clearInterval(progressTimer);
       workersController.signal.removeEventListener('abort', notifyProducerAbort);
       if (manifestSaveTimer !== null) {

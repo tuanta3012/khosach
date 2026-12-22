@@ -10,11 +10,14 @@ import {
   Languages,
   HardDrive,
   AlertCircle,
+  Sparkles,
+  EyeOff,
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
   fetchZLibraryBookDetail,
   formatZLibraryLanguageLabel,
+  isLargeZLibraryPdf,
   loadZLibraryConfig,
   type ZLibraryBookItem,
 } from '../services/zlibraryService';
@@ -22,6 +25,7 @@ import { BookCover } from './BookCover';
 
 export interface ItemDownloadState {
   status: 'downloading' | 'error' | 'done';
+  requestId?: string;
   percent?: number;
   saving?: boolean;
   error?: string;
@@ -37,6 +41,8 @@ export interface ZLibraryBookDetailModalProps {
   onOpenSettings?: () => void;
   onOpenEbookReader?: (ebook: EbookRecord) => void;
   onDownload: (item: ZLibraryBookItem) => Promise<void>;
+  onCancelDownload?: (item: ZLibraryBookItem) => void;
+  onDismiss?: (item: ZLibraryBookItem) => void;
   downloadState?: ItemDownloadState;
 }
 
@@ -49,6 +55,8 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
   onOpenSettings,
   onOpenEbookReader,
   onDownload,
+  onCancelDownload,
+  onDismiss,
   downloadState,
 }) => {
   const [enrichedDetail, setEnrichedDetail] = useState<{
@@ -126,6 +134,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
   const isDownloading = downloadState?.status === 'downloading';
   const downloadPercent = downloadState?.percent;
   const isSavingFile = downloadState?.saving;
+  const isLargePdf = isLargeZLibraryPdf(item);
 
   const handleReadNow = () => {
     if (matchedLocalEbook && onOpenEbookReader) {
@@ -223,6 +232,12 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               </div>
 
               {/* Status Notice */}
+              {item.recommendationReason && !isDownloaded && (
+                <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 pt-1">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>{item.recommendationReason}</span>
+                </div>
+              )}
               {isDownloaded && (
                 <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 pt-1">
                   <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
@@ -341,6 +356,14 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             </div>
           )}
 
+          {/* Large PDF Notice */}
+          {!isDownloaded && !isDownloading && isLargePdf && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>Tệp PDF lớn ({item.fileSizeLabel}). Nên tải qua Wi-Fi và giữ kết nối ổn định.</span>
+            </div>
+          )}
+
           {/* Main Action Button */}
           {isDownloaded && matchedLocalEbook ? (
             <button
@@ -354,6 +377,24 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             <div className="flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold text-xs border border-emerald-200 dark:border-emerald-800">
               <CheckCircle2 className="w-4 h-4" />
               Sách đã có trong kho Ebook
+            </div>
+          ) : isDownloading && onCancelDownload ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled
+                className="flex-1 min-h-[46px] py-3 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2 bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-200 cursor-not-allowed"
+              >
+                <Loader2 className="w-4 h-4 animate-spin" />
+                {isSavingFile ? 'Đang lưu tệp...' : 'Đang tải xuống...'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onCancelDownload(item)}
+                className="min-h-[46px] shrink-0 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-sm cursor-pointer dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+              >
+                Hủy
+              </button>
             </div>
           ) : (
             <button
@@ -376,6 +417,19 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
                   Tải về kho Ebook {item.fileSizeLabel ? `(${item.format.toUpperCase()} · ${item.fileSizeLabel})` : `(${item.format.toUpperCase()})`}
                 </>
               )}
+            </button>
+          )}
+          {onDismiss && !isDownloaded && !isDownloading && (
+            <button
+              type="button"
+              onClick={() => {
+                onDismiss(item);
+                onClose();
+              }}
+              className="w-full py-2 px-3 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-700 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+              Ít quan tâm · Ẩn khỏi đề xuất
             </button>
           )}
         </div>

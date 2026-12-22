@@ -60,8 +60,46 @@ export const PDF_OCR_CACHE_FILE = 'pdf_ocr_cache.json';
 export interface PdfOcrCacheRecord {
   version: 1;
   totalPages: number;
+  fingerprint?: string;
   updatedAt: number;
   pages: Record<string, { text: string; updatedAt: number }>;
+}
+
+/**
+ * Computes a fast O(1) FNV-1a fingerprint from buffer size plus head/mid/tail 4KB samples
+ * so OCR cache invalidates if a different PDF with the same page count replaces the file.
+ */
+export function computePdfBufferFingerprint(buffer: ArrayBuffer | Uint8Array): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  const sampleSize = 4096;
+  let hash = 0x811c9dc5;
+  const mix = (value: number) => {
+    hash ^= value & 0xff;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  };
+  // Mix byteLength
+  mix(len);
+  mix(len >>> 8);
+  mix(len >>> 16);
+  mix(len >>> 24);
+  const sampleRange = (start: number, end: number) => {
+    const safeStart = Math.max(0, start);
+    const safeEnd = Math.min(len, end);
+    const step = Math.max(1, Math.floor((safeEnd - safeStart) / 256));
+    for (let i = safeStart; i < safeEnd; i += step) {
+      mix(bytes[i]);
+    }
+  };
+  if (len <= sampleSize * 3) {
+    sampleRange(0, len);
+  } else {
+    sampleRange(0, sampleSize);
+    const mid = Math.floor(len / 2);
+    sampleRange(mid - sampleSize / 2, mid + sampleSize / 2);
+    sampleRange(len - sampleSize, len);
+  }
+  return `${len.toString(36)}-${hash.toString(16)}`;
 }
 
 export interface PdfAudioBookExtractProgress {
@@ -102,13 +140,166 @@ const VISUAL_PAINT_OPS = new Set<number>(
   ].filter((op): op is number => typeof op === 'number'),
 );
 
-export async function extractRawTextFromPdfPage(page: PdfPageTextSourceLike): Promise<string> {
-  const textContent = await page.getTextContent();
+const RASTER_IMAGE_OPS = new Set<number>(
+  [
+    pdfjsLib.OPS?.paintImageXObject,
+    pdfjsLib.OPS?.paintInlineImageXObject,
+    pdfjsLib.OPS?.paintImageMaskXObject,
+  ].filter((op): op is number => typeof op === 'number'),
+);
+
+const SCAN_WATERMARK_PATTERN = /z-?lib(?:rary)?|b-?ok|1lib|singlelogin|downloaded\s+from|tải\s+từ|ebook\s+miễn\s+phí|camscanner|scanned\s+(?:by|with)/i;
+
+interface RawPdfTextRun {
+  str: string;
+  hasEOL: boolean;
+  x: number | null;
+  y: number | null;
+  width: number;
+  height: number;
+  rotated: boolean;
+}
+
+function joinPdfTextRuns(runs: RawPdfTextRun[]): string {
   let lines = '';
   let lastY: number | null = null;
   let lastEndX: number | null = null;
   let lastHeight = 12;
   let prevEndedWithEOL = false;
+
+  for (const run of runs) {
+    if (lines.length > 0) {
+      const dy = run.y !== null && lastY !== null ? Math.abs(run.y - lastY) : 0;
+      const lineBreakByY = run.y !== null && lastY !== null && dy > Math.max(3, lastHeight * 0.45);
+      if (prevEndedWithEOL || lineBreakByY) {
+        if (run.y !== null && lastY !== null && dy > Math.max(lastHeight, run.height) * 1.65) {
+          lines += '\n\n';
+        } else if (!lines.endsWith('\n')) {
+          lines += '\n';
+        }
+      } else if (
+        run.str.length > 0 &&
+        !/^\s/.test(run.str) &&
+        !/\s$/.test(lines) &&
+        run.x !== null &&
+        lastEndX !== null &&
+        run.x - lastEndX > Math.max(1.5, lastHeight * 0.16)
+      ) {
+        lines += ' ';
+      }
+    }
+
+    lines += run.str;
+    if (run.y !== null) lastY = run.y;
+    lastEndX = run.x !== null ? run.x + run.width : null;
+    lastHeight = run.height;
+    prevEndedWithEOL = run.hasEOL;
+  }
+
+  return lines
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .trim();
+}
+
+function reorderTwoColumnRunsIfNeeded(runs: RawPdfTextRun[]): RawPdfTextRun[] {
+  const positioned = runs.filter((r) => r.x !== null && r.y !== null && r.str.trim().length > 0);
+  if (positioned.length < 18) return runs;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const r of positioned) {
+    const startX = r.x as number;
+    const endX = startX + r.width;
+    if (startX < minX) minX = startX;
+    if (endX > maxX) maxX = endX;
+  }
+  const spanX = maxX - minX;
+  if (spanX < 280) return runs;
+
+  // Group into lines and check whether there is a clear center gutter separating two columns
+  const midX = minX + spanX * 0.5;
+  const gutterHalf = spanX * 0.03;
+  let leftOnly = 0;
+  let rightOnly = 0;
+  let crossingCenter = 0;
+  let leftMinY = Infinity;
+  let leftMaxY = -Infinity;
+  let rightMinY = Infinity;
+  let rightMaxY = -Infinity;
+
+  for (const r of positioned) {
+    const sx = r.x as number;
+    const ex = sx + r.width;
+    const y = r.y as number;
+    if (ex < midX - gutterHalf) {
+      leftOnly += 1;
+      if (y < leftMinY) leftMinY = y;
+      if (y > leftMaxY) leftMaxY = y;
+    } else if (sx > midX + gutterHalf) {
+      rightOnly += 1;
+      if (y < rightMinY) rightMinY = y;
+      if (y > rightMaxY) rightMaxY = y;
+    } else if (r.width > spanX * 0.08) {
+      crossingCenter += 1;
+    }
+  }
+
+  const totalSide = leftOnly + rightOnly;
+  const minSide = Math.min(leftOnly, rightOnly);
+  const yOverlap = Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY);
+  const isTwoColumn =
+    minSide >= 6 &&
+    totalSide >= positioned.length * 0.72 &&
+    crossingCenter <= Math.max(3, Math.floor(positioned.length * 0.08)) &&
+    yOverlap > 120;
+
+  if (!isTwoColumn) return runs;
+
+  const headerRuns: RawPdfTextRun[] = [];
+  const leftRuns: RawPdfTextRun[] = [];
+  const rightRuns: RawPdfTextRun[] = [];
+  const footerRuns: RawPdfTextRun[] = [];
+  const topThreshold = Math.max(leftMaxY, rightMaxY) - 18;
+  const bottomThreshold = Math.min(leftMinY, rightMinY) + 18;
+
+  for (const r of positioned) {
+    const sx = r.x as number;
+    const ex = sx + r.width;
+    const y = r.y as number;
+    const spansCenter = sx <= midX && ex >= midX && r.width > spanX * 0.08;
+    if (spansCenter && y >= topThreshold) {
+      headerRuns.push(r);
+    } else if (spansCenter && y <= bottomThreshold) {
+      footerRuns.push(r);
+    } else if ((sx + ex) * 0.5 < midX) {
+      leftRuns.push(r);
+    } else {
+      rightRuns.push(r);
+    }
+  }
+
+  const sortTopToBottom = (a: RawPdfTextRun, b: RawPdfTextRun) => {
+    const ay = a.y as number;
+    const by = b.y as number;
+    if (Math.abs(ay - by) > Math.max(3, Math.min(a.height, b.height) * 0.45)) {
+      return by - ay; // PDF Y increases upwards
+    }
+    return (a.x as number) - (b.x as number);
+  };
+
+  headerRuns.sort(sortTopToBottom);
+  leftRuns.sort(sortTopToBottom);
+  rightRuns.sort(sortTopToBottom);
+  footerRuns.sort(sortTopToBottom);
+
+  return [...headerRuns, ...leftRuns, ...rightRuns, ...footerRuns];
+}
+
+export async function extractRawTextFromPdfPage(page: PdfPageTextSourceLike): Promise<string> {
+  const textContent = await page.getTextContent();
+  const runs: RawPdfTextRun[] = [];
+  let hasHorizontalText = false;
 
   for (const rawItem of textContent.items) {
     if (!rawItem || typeof rawItem !== 'object' || !('str' in rawItem)) continue;
@@ -123,44 +314,32 @@ export async function extractRawTextFromPdfPage(page: PdfPageTextSourceLike): Pr
     const transform = Array.isArray(item.transform) ? item.transform : null;
     const x = transform ? Number(transform[4] ?? 0) : null;
     const y = transform ? Number(transform[5] ?? 0) : null;
-    const height = Math.max(8, Math.abs(item.height || (transform ? Number(transform[0] ?? 12) : 12) || 12));
-
-    if (lines.length > 0) {
-      const dy = y !== null && lastY !== null ? Math.abs(y - lastY) : 0;
-      const lineBreakByY = y !== null && lastY !== null && dy > Math.max(3, lastHeight * 0.45);
-      if (prevEndedWithEOL || lineBreakByY) {
-        if (y !== null && lastY !== null && dy > Math.max(lastHeight, height) * 1.65) {
-          lines += '\n\n';
-        } else if (!lines.endsWith('\n')) {
-          lines += '\n';
-        }
-      } else if (
-        str.length > 0 &&
-        !/^\s/.test(str) &&
-        !/\s$/.test(lines) &&
-        x !== null &&
-        lastEndX !== null &&
-        x - lastEndX > Math.max(1.5, lastHeight * 0.16)
-      ) {
-        lines += ' ';
-      }
+    const a = transform ? Number(transform[0] ?? 1) : 1;
+    const b = transform ? Number(transform[1] ?? 0) : 0;
+    const height = Math.max(
+      8,
+      Math.abs(item.height || (transform ? Math.hypot(a, b) : 12) || 12),
+    );
+    const rotated = transform ? Math.abs(b) > Math.abs(a) * 0.85 : false;
+    if (!rotated && str.trim().length > 0) {
+      hasHorizontalText = true;
     }
 
-    lines += str;
-    if (y !== null) lastY = y;
-    if (x !== null) {
-      lastEndX = x + Math.max(0, Number(item.width ?? 0));
-    } else {
-      lastEndX = null;
-    }
-    lastHeight = height;
-    prevEndedWithEOL = Boolean(item.hasEOL);
+    runs.push({
+      str,
+      hasEOL: Boolean(item.hasEOL),
+      x,
+      y,
+      width: Math.max(0, Number(item.width ?? 0)),
+      height,
+      rotated,
+    });
   }
 
-  return lines
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
-    .trim();
+  // Drop vertical rotated watermark stamps when normal horizontal body text exists
+  const filteredRuns = hasHorizontalText ? runs.filter((r) => !r.rotated) : runs;
+  const orderedRuns = reorderTwoColumnRunsIfNeeded(filteredRuns);
+  return joinPdfTextRuns(orderedRuns);
 }
 
 export function isGarbledPdfDigitalText(text: string): boolean {
@@ -188,21 +367,35 @@ export async function detectPdfPageNeedsOcr(
 ): Promise<{ needsOcr: boolean; hasRenderableContent: boolean }> {
   const speakable = rawDigitalText.replace(/[^\p{L}\p{N}]/gu, '');
   const garbled = isGarbledPdfDigitalText(rawDigitalText);
-  if (speakable.length >= 60 && !garbled) {
+  if (speakable.length >= 260 && !garbled) {
     return { needsOcr: false, hasRenderableContent: true };
   }
 
   let hasVisualOps = false;
+  let hasRasterImage = false;
   if (typeof page.getOperatorList === 'function') {
     try {
       const opList = await page.getOperatorList();
       const fnArray = Array.isArray(opList?.fnArray) ? opList.fnArray : [];
-      hasVisualOps = fnArray.some((op) => VISUAL_PAINT_OPS.has(op)) || fnArray.length >= 12;
+      hasRasterImage = fnArray.some((op) => RASTER_IMAGE_OPS.has(op));
+      hasVisualOps = hasRasterImage || fnArray.some((op) => VISUAL_PAINT_OPS.has(op)) || fnArray.length >= 12;
     } catch {
       hasVisualOps = true;
     }
   } else {
     hasVisualOps = true;
+  }
+
+  // Catch scanned pages that only have a tiny header/footer/Z-Library watermark stamped as text
+  if (speakable.length >= 60 && !garbled) {
+    const looksLikeWatermarkOnly =
+      hasRasterImage &&
+      speakable.length < 220 &&
+      SCAN_WATERMARK_PATTERN.test(rawDigitalText);
+    if (!looksLikeWatermarkOnly) {
+      return { needsOcr: false, hasRenderableContent: true };
+    }
+    return { needsOcr: true, hasRenderableContent: true };
   }
 
   if (!hasVisualOps && speakable.length === 0 && !garbled) {
@@ -263,10 +456,12 @@ export async function readPdfOcrCache(
   folderUri: string | undefined,
   bookDir: string | undefined,
   totalPages: number,
+  fingerprint?: string,
 ): Promise<PdfOcrCacheRecord> {
   const empty: PdfOcrCacheRecord = {
     version: 1,
     totalPages,
+    ...(fingerprint ? { fingerprint } : {}),
     updatedAt: Date.now(),
     pages: {},
   };
@@ -284,9 +479,13 @@ export async function readPdfOcrCache(
     ) {
       return empty;
     }
+    if (fingerprint && parsed.fingerprint && parsed.fingerprint !== fingerprint) {
+      return empty;
+    }
     return {
       version: 1,
       totalPages,
+      ...(fingerprint ? { fingerprint } : parsed.fingerprint ? { fingerprint: parsed.fingerprint } : {}),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       pages: { ...parsed.pages },
     };
@@ -476,27 +675,21 @@ export function buildPdfChapterStructureFromSanitizedText(
 
   const rawChunks = chunkReaderText(sanitizedText);
   const chunkCountsPerChapter = new Map<number, number>();
+  const consumedBeforeCursorByPage = new Map<number, number>();
   let rangeCursor = 0;
 
   const chapterChunks: ChapterReaderTextChunk[] = rawChunks.map((chunk) => {
     while (rangeCursor < pageRanges.length && pageRanges[rangeCursor].end <= chunk.startOffset) {
+      const doneRange = pageRanges[rangeCursor];
+      consumedBeforeCursorByPage.set(
+        doneRange.pageNumber,
+        (consumedBeforeCursorByPage.get(doneRange.pageNumber) || 0) + (doneRange.end - doneRange.start),
+      );
       rangeCursor += 1;
     }
 
     const sourceSpans: ChapterChunkSourceSpan[] = [];
     const localOffsetsWithinPage = new Map<number, number>();
-    // Compute how many characters of each page appeared prior to this chunk
-    for (let idx = 0; idx < pageRanges.length; idx += 1) {
-      const r = pageRanges[idx];
-      if (r.start >= chunk.startOffset) break;
-      const beforeOverlapEnd = Math.min(r.end, chunk.startOffset);
-      if (beforeOverlapEnd > r.start) {
-        localOffsetsWithinPage.set(
-          r.pageNumber,
-          (localOffsetsWithinPage.get(r.pageNumber) || 0) + (beforeOverlapEnd - r.start),
-        );
-      }
-    }
 
     for (let idx = rangeCursor; idx < pageRanges.length; idx += 1) {
       const r = pageRanges[idx];
@@ -506,8 +699,11 @@ export function buildPdfChapterStructureFromSanitizedText(
       if (overlapStart >= overlapEnd) continue;
 
       const pageTotalLen = Math.max(1, pageCharLengths.get(r.pageNumber) || 1);
-      const sourceStart = localOffsetsWithinPage.get(r.pageNumber) || 0;
+      const baseOffset = localOffsetsWithinPage.get(r.pageNumber) ?? (
+        (consumedBeforeCursorByPage.get(r.pageNumber) || 0) + Math.max(0, overlapStart - r.start)
+      );
       const spanCharLen = overlapEnd - overlapStart;
+      const sourceStart = Math.min(pageTotalLen, baseOffset);
       const sourceEnd = Math.min(pageTotalLen, sourceStart + spanCharLen);
       localOffsetsWithinPage.set(r.pageNumber, sourceEnd);
 
@@ -605,11 +801,18 @@ export async function extractPdfPagesForAudioBook(
     }
 
     const outlineTitles = await buildPdfChapterTitleLookup(pdfDoc);
-    const ocrCache = await readPdfOcrCache(storage, params.folderUri, params.bookDir, totalPages);
+    const pdfFingerprint = computePdfBufferFingerprint(pdfBuffer);
+    const ocrCache = await readPdfOcrCache(
+      storage,
+      params.folderUri,
+      params.bookDir,
+      totalPages,
+      pdfFingerprint,
+    );
 
     const rawPageTexts: string[] = new Array(totalPages).fill('');
     const pagesNeedingOcr: number[] = [];
-    const skippedPages: number[] = [];
+    const skippedPagesSet = new Set<number>();
     let cachedOcrHits = 0;
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
@@ -628,91 +831,128 @@ export async function extractPdfPagesForAudioBook(
       }
 
       const page = await pdfDoc.getPage(pageNumber);
-      const rawDigital = await extractRawTextFromPdfPage(page);
-      const inspection = await detectPdfPageNeedsOcr(page, rawDigital);
+      try {
+        const rawDigital = await extractRawTextFromPdfPage(page);
+        const inspection = await detectPdfPageNeedsOcr(page, rawDigital);
 
-      if (!inspection.hasRenderableContent) {
-        skippedPages.push(pageNumber);
-        rawPageTexts[pageNumber - 1] = '';
-        continue;
-      }
-
-      if (inspection.needsOcr) {
-        const cachedEntry = ocrCache.pages[String(pageNumber)];
-        if (cachedEntry && typeof cachedEntry.text === 'string') {
-          rawPageTexts[pageNumber - 1] = cachedEntry.text;
-          cachedOcrHits += 1;
-        } else {
-          pagesNeedingOcr.push(pageNumber);
+        if (!inspection.hasRenderableContent) {
+          skippedPagesSet.add(pageNumber);
+          rawPageTexts[pageNumber - 1] = '';
+          continue;
         }
-      } else {
-        rawPageTexts[pageNumber - 1] = rawDigital;
+
+        if (inspection.needsOcr) {
+          const cachedEntry = ocrCache.pages[String(pageNumber)];
+          if (cachedEntry && typeof cachedEntry.text === 'string') {
+            rawPageTexts[pageNumber - 1] = cachedEntry.text;
+            cachedOcrHits += 1;
+          } else {
+            pagesNeedingOcr.push(pageNumber);
+          }
+        } else {
+          rawPageTexts[pageNumber - 1] = rawDigital;
+        }
+      } finally {
+        page.cleanup?.();
       }
     }
 
     let ocrPagesDone = 0;
-    if (pagesNeedingOcr.length > 0) {
-      if (params.ocrPageFn === undefined && getEffectiveGeminiKeys().length === 0) {
-        throw new Error(
-          `PDF có ${pagesNeedingOcr.length} trang scan cần OCR bằng Gemini 3.5 Flash Lite, nhưng bạn chưa cấu hình Gemini API Key trong Cài đặt.`,
-        );
+    let ocrCacheDirtyCount = 0;
+    const flushOcrCacheIfDirty = async () => {
+      if (ocrCacheDirtyCount > 0) {
+        ocrCacheDirtyCount = 0;
+        await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
       }
+    };
 
-      for (let idx = 0; idx < pagesNeedingOcr.length; idx += 1) {
-        if (params.signal?.aborted) {
-          throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
-        }
-        const pageNumber = pagesNeedingOcr[idx];
-        params.onProgress?.({
-          stage: 'ocr',
-          currentPage: pageNumber,
-          totalPages,
-          ocrPagesCompleted: idx,
-          ocrPagesTotal: pagesNeedingOcr.length,
-          message: `Đang gửi ảnh trang scan ${idx + 1}/${pagesNeedingOcr.length} (trang ${pageNumber}/${totalPages}) lên Gemini 3.5 Flash Lite để OCR…`,
-        });
-
-        const rendered = await renderPage(pdfDoc, pageNumber);
-        if (params.signal?.aborted) {
-          throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+    try {
+      if (pagesNeedingOcr.length > 0) {
+        if (params.ocrPageFn === undefined && getEffectiveGeminiKeys().length === 0) {
+          throw new Error(
+            `PDF có ${pagesNeedingOcr.length} trang scan cần OCR bằng Gemini 3.5 Flash Lite, nhưng bạn chưa cấu hình Gemini API Key trong Cài đặt.`,
+          );
         }
 
-        const ocrResult = await ocrScannedPdfPageWithFallback({
-          pdfDoc,
-          pageNumber,
-          totalPages,
-          renderedFull: rendered,
-          abortSignal: params.signal,
-          priority: 'background',
-          onStatus: (message) => {
+        const ocrConcurrency = params.ocrPageFn === undefined && getEffectiveGeminiKeys().length >= 2 ? 2 : 1;
+        for (let idx = 0; idx < pagesNeedingOcr.length; idx += ocrConcurrency) {
+          if (params.signal?.aborted) {
+            throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+          }
+          const slice = pagesNeedingOcr.slice(idx, idx + ocrConcurrency);
+
+          // Render sequentially to keep peak canvas RAM low on Android WebView
+          const renderedSlice: Array<{
+            pageNumber: number;
+            rendered: { base64: string; mimeType: 'image/jpeg' | 'image/png' };
+          }> = [];
+          for (const pageNumber of slice) {
+            if (params.signal?.aborted) {
+              throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+            }
             params.onProgress?.({
               stage: 'ocr',
               currentPage: pageNumber,
               totalPages,
-              ocrPagesCompleted: idx,
+              ocrPagesCompleted: ocrPagesDone,
               ocrPagesTotal: pagesNeedingOcr.length,
-              message,
+              message: `Đang gửi ảnh trang scan ${ocrPagesDone + 1}/${pagesNeedingOcr.length} (trang ${pageNumber}/${totalPages}) lên Gemini 3.5 Flash Lite để OCR…`,
             });
-          },
-          renderFullFn: renderPage,
-          renderBandsFn: renderBands,
-          ocrPageFn: ocrPage,
-        });
+            const rendered = await renderPage(pdfDoc, pageNumber);
+            renderedSlice.push({ pageNumber, rendered });
+          }
 
-        const extractedText = ocrResult.text || '';
-        rawPageTexts[pageNumber - 1] = extractedText;
-        ocrPagesDone += 1;
-        if (ocrResult.blockedReason !== 'RECITATION') {
-          ocrCache.pages[String(pageNumber)] = {
-            text: extractedText,
-            updatedAt: Date.now(),
-          };
-          ocrCache.updatedAt = Date.now();
-          await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
-        } else {
-          skippedPages.push(pageNumber);
+          const results = await Promise.all(
+            renderedSlice.map(async ({ pageNumber, rendered }) => {
+              const ocrResult = await ocrScannedPdfPageWithFallback({
+                pdfDoc,
+                pageNumber,
+                totalPages,
+                renderedFull: rendered,
+                abortSignal: params.signal,
+                priority: 'background',
+                onStatus: (message) => {
+                  params.onProgress?.({
+                    stage: 'ocr',
+                    currentPage: pageNumber,
+                    totalPages,
+                    ocrPagesCompleted: ocrPagesDone,
+                    ocrPagesTotal: pagesNeedingOcr.length,
+                    message,
+                  });
+                },
+                renderFullFn: renderPage,
+                renderBandsFn: renderBands,
+                ocrPageFn: ocrPage,
+              });
+              return { pageNumber, ocrResult };
+            }),
+          );
+
+          for (const { pageNumber, ocrResult } of results) {
+            const extractedText = ocrResult.text || '';
+            rawPageTexts[pageNumber - 1] = extractedText;
+            ocrPagesDone += 1;
+            if (ocrResult.blockedReason !== 'RECITATION') {
+              ocrCache.pages[String(pageNumber)] = {
+                text: extractedText,
+                updatedAt: Date.now(),
+              };
+              ocrCache.updatedAt = Date.now();
+              ocrCacheDirtyCount += 1;
+            } else {
+              skippedPagesSet.add(pageNumber);
+            }
+          }
+
+          // Batch OCR cache writes (every 4 pages instead of rewriting entire JSON every page)
+          if (ocrCacheDirtyCount >= 4) {
+            await flushOcrCacheIfDirty();
+          }
         }
       }
+    } finally {
+      await flushOcrCacheIfDirty();
     }
 
     params.onProgress?.({
@@ -728,11 +968,11 @@ export async function extractPdfPagesForAudioBook(
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const pageText = rawPageTexts[pageNumber - 1] || '';
       if (!pageText.trim() || !hasSpeakableCharacters(pageText)) {
-        if (!skippedPages.includes(pageNumber)) skippedPages.push(pageNumber);
+        skippedPagesSet.add(pageNumber);
         continue;
       }
       if (isPdfTocPage(pageText)) {
-        skippedPages.push(pageNumber);
+        skippedPagesSet.add(pageNumber);
         continue;
       }
       cleanInputs.push({ pageNumber, text: pageText });
@@ -740,7 +980,7 @@ export async function extractPdfPagesForAudioBook(
 
     const { bodyPages, skippedPageNumbers: frontMatterSkipped } = selectPdfBodyPages(cleanInputs);
     for (const p of frontMatterSkipped) {
-      if (!skippedPages.includes(p)) skippedPages.push(p);
+      skippedPagesSet.add(p);
     }
 
     const sanitized = cleanPdfPagesWithMap(
@@ -760,6 +1000,7 @@ export async function extractPdfPagesForAudioBook(
       throw new Error('Không trích xuất được nội dung văn bản đọc nào từ tệp PDF này.');
     }
 
+    const skippedPages = Array.from(skippedPagesSet).sort((a, b) => a - b);
     const ocrCountTotal = ocrPagesDone + cachedOcrHits;
     log.tts('audiobook.preprocess.pdf.complete', {
       bookId: params.bookId,
@@ -896,7 +1137,14 @@ export async function extractPdfPagesRollingForAudioBook(
     }
 
     const outlineTitles = await buildPdfChapterTitleLookup(pdfDoc);
-    const ocrCache = await readPdfOcrCache(storage, params.folderUri, params.bookDir, totalPages);
+    const pdfFingerprint = computePdfBufferFingerprint(pdfBuffer);
+    const ocrCache = await readPdfOcrCache(
+      storage,
+      params.folderUri,
+      params.bookDir,
+      totalPages,
+      pdfFingerprint,
+    );
 
     let cursorPage = Math.max(1, Math.floor(params.startFromPage ?? 1));
     let batchIndex = 0;
@@ -904,206 +1152,228 @@ export async function extractPdfPagesRollingForAudioBook(
     let totalEmittedChunks = 0;
     let totalOcrNew = 0;
     let totalOcrCached = 0;
-    const allSkippedPages: number[] = [];
+    let ocrCacheDirtyCount = 0;
+    const allSkippedPagesSet = new Set<number>();
     const allBlockedPages: number[] = [];
     const lookbehindContext: Array<{ pageNumber: number; text: string }> = [];
 
-    while (cursorPage <= totalPages) {
-      if (params.signal?.aborted) {
-        throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+    const flushRollingOcrCache = async () => {
+      if (ocrCacheDirtyCount > 0) {
+        ocrCacheDirtyCount = 0;
+        await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
       }
-      if (batchIndex > 0 && params.waitIfBackpressured) {
-        await params.waitIfBackpressured();
-        if (params.signal?.aborted) {
-          throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
-        }
-      }
+    };
 
-      const targetBatchPages = batchIndex === 0 ? initialBatchSize : regularBatchSize;
-      const batchStartPage = cursorPage;
-      const batchPages: Array<{ pageNumber: number; text: string }> = [];
-      const batchSkipped: number[] = [];
-      const batchBlocked: number[] = [];
-      let batchOcrNew = 0;
-      let batchOcrCached = 0;
-      let usableBodyCount = 0;
-
+    try {
       while (cursorPage <= totalPages) {
         if (params.signal?.aborted) {
           throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
         }
-        const pageNumber = cursorPage;
-        cursorPage += 1;
+        if (batchIndex > 0 && params.waitIfBackpressured) {
+          await params.waitIfBackpressured();
+          if (params.signal?.aborted) {
+            throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+          }
+        }
 
-        const page = await pdfDoc.getPage(pageNumber);
-        const rawDigital = await extractRawTextFromPdfPage(page);
-        const inspection = await detectPdfPageNeedsOcr(page, rawDigital);
+        const targetBatchPages = batchIndex === 0 ? initialBatchSize : regularBatchSize;
+        const batchStartPage = cursorPage;
+        const batchPages: Array<{ pageNumber: number; text: string }> = [];
+        const batchSkippedSet = new Set<number>();
+        const batchBlocked: number[] = [];
+        let batchOcrNew = 0;
+        let batchOcrCached = 0;
+        let usableBodyCount = 0;
 
-        let pageText = '';
-        if (!inspection.hasRenderableContent) {
-          batchSkipped.push(pageNumber);
-        } else if (inspection.needsOcr) {
-          const cachedEntry = ocrCache.pages[String(pageNumber)];
-          if (cachedEntry && typeof cachedEntry.text === 'string') {
-            pageText = cachedEntry.text;
-            batchOcrCached += 1;
-            totalOcrCached += 1;
-          } else {
-            if (params.ocrPageFn === undefined && getEffectiveGeminiKeys().length === 0) {
-              throw new Error(
-                'PDF dạng scan cần Gemini API Key trong Cài đặt để OCR bằng Gemini 3.5 Flash Lite.',
-              );
-            }
-            params.onProgress?.({
-              stage: 'ocr',
-              currentPage: pageNumber,
-              totalPages,
-              ocrPagesCompleted: totalOcrNew + totalOcrCached,
-              ocrPagesTotal: totalPages,
-              message: `Đang gửi ảnh trang scan ${pageNumber}/${totalPages} lên Gemini 3.5 Flash Lite để OCR…`,
-            });
-            const ocrResult = await ocrScannedPdfPageWithFallback({
-              pdfDoc,
-              pageNumber,
-              totalPages,
-              abortSignal: params.signal,
-              priority: 'background',
-              onStatus: (message) => {
+        while (cursorPage <= totalPages) {
+          if (params.signal?.aborted) {
+            throw new DOMException('Đã tạm dừng OCR PDF.', 'AbortError');
+          }
+          const pageNumber = cursorPage;
+          cursorPage += 1;
+
+          const page = await pdfDoc.getPage(pageNumber);
+          let pageText = '';
+          let hasRenderableContent = false;
+          try {
+            const rawDigital = await extractRawTextFromPdfPage(page);
+            const inspection = await detectPdfPageNeedsOcr(page, rawDigital);
+            hasRenderableContent = inspection.hasRenderableContent;
+
+            if (!hasRenderableContent) {
+              batchSkippedSet.add(pageNumber);
+            } else if (inspection.needsOcr) {
+              const cachedEntry = ocrCache.pages[String(pageNumber)];
+              if (cachedEntry && typeof cachedEntry.text === 'string') {
+                pageText = cachedEntry.text;
+                batchOcrCached += 1;
+                totalOcrCached += 1;
+              } else {
+                if (params.ocrPageFn === undefined && getEffectiveGeminiKeys().length === 0) {
+                  throw new Error(
+                    'PDF dạng scan cần Gemini API Key trong Cài đặt để OCR bằng Gemini 3.5 Flash Lite.',
+                  );
+                }
                 params.onProgress?.({
                   stage: 'ocr',
                   currentPage: pageNumber,
                   totalPages,
                   ocrPagesCompleted: totalOcrNew + totalOcrCached,
                   ocrPagesTotal: totalPages,
-                  message,
+                  message: `Đang gửi ảnh trang scan ${pageNumber}/${totalPages} lên Gemini 3.5 Flash Lite để OCR…`,
                 });
-              },
-              renderFullFn: renderPage,
-              renderBandsFn: renderBands,
-              ocrPageFn: ocrPage,
-            });
-            pageText = ocrResult.text || '';
-            batchOcrNew += 1;
-            totalOcrNew += 1;
-            if (ocrResult.blockedReason === 'RECITATION') {
-              batchBlocked.push(pageNumber);
-              allBlockedPages.push(pageNumber);
-              batchSkipped.push(pageNumber);
+                const ocrResult = await ocrScannedPdfPageWithFallback({
+                  pdfDoc,
+                  pageNumber,
+                  totalPages,
+                  abortSignal: params.signal,
+                  priority: 'background',
+                  onStatus: (message) => {
+                    params.onProgress?.({
+                      stage: 'ocr',
+                      currentPage: pageNumber,
+                      totalPages,
+                      ocrPagesCompleted: totalOcrNew + totalOcrCached,
+                      ocrPagesTotal: totalPages,
+                      message,
+                    });
+                  },
+                  renderFullFn: renderPage,
+                  renderBandsFn: renderBands,
+                  ocrPageFn: ocrPage,
+                });
+                pageText = ocrResult.text || '';
+                batchOcrNew += 1;
+                totalOcrNew += 1;
+                if (ocrResult.blockedReason === 'RECITATION') {
+                  batchBlocked.push(pageNumber);
+                  allBlockedPages.push(pageNumber);
+                  batchSkippedSet.add(pageNumber);
+                } else {
+                  ocrCache.pages[String(pageNumber)] = {
+                    text: pageText,
+                    updatedAt: Date.now(),
+                  };
+                  ocrCache.updatedAt = Date.now();
+                  ocrCacheDirtyCount += 1;
+                  if (ocrCacheDirtyCount >= 4) {
+                    await flushRollingOcrCache();
+                  }
+                }
+              }
             } else {
-              ocrCache.pages[String(pageNumber)] = {
-                text: pageText,
-                updatedAt: Date.now(),
-              };
-              ocrCache.updatedAt = Date.now();
-              await writePdfOcrCache(storage, params.folderUri, params.bookDir, ocrCache);
+              pageText = rawDigital;
             }
+          } finally {
+            page.cleanup?.();
           }
-        } else {
-          pageText = rawDigital;
+
+          if (!hasRenderableContent || !pageText.trim() || !hasSpeakableCharacters(pageText)) {
+            batchSkippedSet.add(pageNumber);
+            continue;
+          }
+          if (isPdfTocPage(pageText)) {
+            batchSkippedSet.add(pageNumber);
+            continue;
+          }
+          if (!bodyStarted && isPdfMetadataOrCopyrightPage(pageText)) {
+            batchSkippedSet.add(pageNumber);
+            continue;
+          }
+
+          batchPages.push({ pageNumber, text: pageText });
+          usableBodyCount += 1;
+
+          const reachedTarget = usableBodyCount >= targetBatchPages;
+          if (reachedTarget) {
+            break;
+          }
+          if (!bodyStarted && batchPages.length === 0 && pageNumber - batchStartPage >= 18) {
+            break;
+          }
         }
 
-        if (!pageText.trim() || !hasSpeakableCharacters(pageText)) {
-          if (!batchSkipped.includes(pageNumber)) batchSkipped.push(pageNumber);
-          continue;
-        }
-        if (isPdfTocPage(pageText)) {
-          batchSkipped.push(pageNumber);
-          continue;
-        }
-        if (!bodyStarted && isPdfMetadataOrCopyrightPage(pageText)) {
-          batchSkipped.push(pageNumber);
-          continue;
+        await flushRollingOcrCache();
+
+        const isLastBatch = cursorPage > totalPages;
+        let emitPages = batchPages;
+        if (!bodyStarted && batchPages.length > 0) {
+          const selection = selectPdfBodyPages(batchPages);
+          for (const p of selection.skippedPageNumbers) {
+            batchSkippedSet.add(p);
+          }
+          emitPages = selection.bodyPages.length > 0 ? selection.bodyPages : batchPages;
+          if (emitPages.length > 0) {
+            bodyStarted = true;
+          }
         }
 
-        batchPages.push({ pageNumber, text: pageText });
-        usableBodyCount += 1;
+        const batchSkipped = Array.from(batchSkippedSet);
+        for (const p of batchSkipped) {
+          allSkippedPagesSet.add(p);
+        }
 
-        const reachedTarget = usableBodyCount >= targetBatchPages;
-        // Wait until we have at least 1 real body page before emitting the very first batch
-        if (reachedTarget) {
-          break;
-        }
-        // If we haven't started body yet and we're deep into front-matter, stop after scanning 18 pages without emitting
-        if (!bodyStarted && batchPages.length === 0 && pageNumber - batchStartPage >= 18) {
-          break;
-        }
-      }
+        let chapterMetadata: AudioBookEpubChapterMetadata[] = [];
+        let chapterChunks: ChapterReaderTextChunk[] = [];
+        let detectedLanguageSample = '';
 
-      const isLastBatch = cursorPage > totalPages;
-      let emitPages = batchPages;
-      if (!bodyStarted && batchPages.length > 0) {
-        const selection = selectPdfBodyPages(batchPages);
-        for (const p of selection.skippedPageNumbers) {
-          if (!batchSkipped.includes(p)) batchSkipped.push(p);
-        }
-        emitPages = selection.bodyPages.length > 0 ? selection.bodyPages : batchPages;
         if (emitPages.length > 0) {
-          bodyStarted = true;
+          params.onProgress?.({
+            stage: 'cleaning',
+            currentPage: Math.min(totalPages, cursorPage - 1),
+            totalPages,
+            ocrPagesCompleted: totalOcrNew + totalOcrCached,
+            ocrPagesTotal: totalPages,
+            message: `Đang làm sạch trang ${emitPages[0].pageNumber}–${emitPages[emitPages.length - 1].pageNumber}/${totalPages}…`,
+          });
+          const combinedForContext = [...lookbehindContext, ...emitPages];
+          const sanitized = cleanPdfPagesWithMap(combinedForContext, {
+            stripChapterHeaders: true,
+            emitPageRange: {
+              startIndex: lookbehindContext.length,
+              endIndex: combinedForContext.length - 1,
+            },
+          });
+          const built = buildPdfChapterStructureFromSanitizedText(
+            sanitized.text,
+            sanitized.pageMap,
+            outlineTitles,
+          );
+          chapterMetadata = built.chapterMetadata;
+          chapterChunks = built.chapterChunks;
+          detectedLanguageSample = sanitized.text.slice(0, 6000);
+
+          for (const item of emitPages) {
+            lookbehindContext.push(item);
+          }
+          while (lookbehindContext.length > 2) {
+            lookbehindContext.shift();
+          }
+        }
+
+        if (chapterChunks.length > 0 || isLastBatch) {
+          totalEmittedChunks += chapterChunks.length;
+          await params.onBatchReady({
+            batchIndex,
+            ...(metadataTitle ? { title: metadataTitle } : {}),
+            startPage: batchStartPage,
+            endPage: Math.min(totalPages, cursorPage - 1),
+            nextPage: cursorPage,
+            totalPages,
+            isLastBatch,
+            detectedLanguageSample,
+            chapterMetadata,
+            chapterChunks,
+            ocrPagesNewlyProcessed: batchOcrNew,
+            ocrPagesCached: batchOcrCached,
+            skippedPages: batchSkipped,
+            blockedPages: batchBlocked,
+          });
+          batchIndex += 1;
         }
       }
-
-      for (const p of batchSkipped) {
-        if (!allSkippedPages.includes(p)) allSkippedPages.push(p);
-      }
-
-      let chapterMetadata: AudioBookEpubChapterMetadata[] = [];
-      let chapterChunks: ChapterReaderTextChunk[] = [];
-      let detectedLanguageSample = '';
-
-      if (emitPages.length > 0) {
-        params.onProgress?.({
-          stage: 'cleaning',
-          currentPage: Math.min(totalPages, cursorPage - 1),
-          totalPages,
-          ocrPagesCompleted: totalOcrNew + totalOcrCached,
-          ocrPagesTotal: totalPages,
-          message: `Đang làm sạch trang ${emitPages[0].pageNumber}–${emitPages[emitPages.length - 1].pageNumber}/${totalPages}…`,
-        });
-        const combinedForContext = [...lookbehindContext, ...emitPages];
-        const sanitized = cleanPdfPagesWithMap(combinedForContext, {
-          stripChapterHeaders: true,
-          emitPageRange: {
-            startIndex: lookbehindContext.length,
-            endIndex: combinedForContext.length - 1,
-          },
-        });
-        const built = buildPdfChapterStructureFromSanitizedText(
-          sanitized.text,
-          sanitized.pageMap,
-          outlineTitles,
-        );
-        chapterMetadata = built.chapterMetadata;
-        chapterChunks = built.chapterChunks;
-        detectedLanguageSample = sanitized.text.slice(0, 6000);
-
-        for (const item of emitPages) {
-          lookbehindContext.push(item);
-        }
-        while (lookbehindContext.length > 2) {
-          lookbehindContext.shift();
-        }
-      }
-
-      if (chapterChunks.length > 0 || isLastBatch) {
-        totalEmittedChunks += chapterChunks.length;
-        await params.onBatchReady({
-          batchIndex,
-          ...(metadataTitle ? { title: metadataTitle } : {}),
-          startPage: batchStartPage,
-          endPage: Math.min(totalPages, cursorPage - 1),
-          nextPage: cursorPage,
-          totalPages,
-          isLastBatch,
-          detectedLanguageSample,
-          chapterMetadata,
-          chapterChunks,
-          ocrPagesNewlyProcessed: batchOcrNew,
-          ocrPagesCached: batchOcrCached,
-          skippedPages: batchSkipped,
-          blockedPages: batchBlocked,
-        });
-        batchIndex += 1;
-      }
+    } finally {
+      await flushRollingOcrCache();
     }
 
     if (totalEmittedChunks === 0 && !params.alreadyStartedBody) {
@@ -1116,7 +1386,7 @@ export async function extractPdfPagesRollingForAudioBook(
       emittedChunksCount: totalEmittedChunks,
       ocrPagesNewlyProcessed: totalOcrNew,
       ocrPagesCached: totalOcrCached,
-      skippedPages: allSkippedPages,
+      skippedPages: Array.from(allSkippedPagesSet).sort((a, b) => a - b),
       blockedPages: allBlockedPages,
     };
   } finally {

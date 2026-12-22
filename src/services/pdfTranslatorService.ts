@@ -21,6 +21,7 @@ import {
 import { getEpubGenreConfig } from './epubTranslatorService';
 import { recordPdfUnitCheckpoint, updateEpubJobMetadata } from './epubCheckpointDb';
 import { buildPdfTranslationUnits, renderPdfPageForVision } from './pdfDigitalService';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 
 const MAX_RETRIES_PER_UNIT = 5;
 const TEXT_HEDGE_DELAY_MS = 13_000;
@@ -323,7 +324,10 @@ export async function runParallelPdfTranslation(
   let sharedLoadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
   if (hasPendingVision) {
     const bytesCopy = new Uint8Array(job.epubBuffer.slice(0));
-    sharedLoadingTask = pdfjsLib.getDocument({ data: bytesCopy });
+    sharedLoadingTask = pdfjsLib.getDocument({
+      data: bytesCopy,
+      ...getPdfjsDocumentAssetOptions(),
+    });
     sharedPdfDoc = await sharedLoadingTask.promise;
   }
 

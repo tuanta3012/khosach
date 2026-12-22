@@ -23,13 +23,28 @@ import {
   toSharedZLibraryConfig,
   validateDownloadUrl,
   clearZLibraryRecommendationsCache,
+  clearZLibraryHistoryCache,
+  createZLibraryLibraryIndex,
+  dedupeZLibraryResultsWithIndex,
   fetchMixedZLibraryRecommendations,
   getZLibraryRecommendationDropReason,
   mixZLibraryRecommendationPools,
+  rotateZLibraryRecommendationSeed,
+  buildZLibraryTasteProfile,
+  recordZLibraryDownloadHistory,
+  recordZLibraryBookClick,
+  dismissZLibraryBook,
+  clearZLibraryDismissedBooks,
+  loadZLibraryTasteHistory,
   ZLIBRARY_RECOMMENDATION_CRITERIA_LIST,
+  ZLIBRARY_RECOMMENDATION_MODES,
   type ZLibraryBookItem,
   type ZLibraryRecommendationCriteria,
 } from './zlibraryService';
+import {
+  diversifyAndRankRecommendations,
+  ZLIBRARY_TASTE_HISTORY_STORAGE_KEY,
+} from './zlibraryTasteProfile';
 
 test('isZLibraryConfigured requires the service to be enabled and credentials to exist', () => {
   assert.equal(
@@ -912,4 +927,546 @@ test('buildZLibrarySearchFormBody encodes custom order and year filters', () => 
   assert.match(decoded, /yearFrom=2020/);
   assert.match(decoded, /yearTo=2026/);
 });
+
+test('ZLIBRARY_RECOMMENDATION_MODES defines all 5 personalized discovery modes', () => {
+  assert.deepEqual(
+    ZLIBRARY_RECOMMENDATION_MODES.map((m) => m.id),
+    ['for_you', 'history', 'authors', 'genres', 'discover'],
+  );
+});
+
+test('buildZLibraryTasteProfile extracts download seeds, favorite authors, and categories with recency weighting', () => {
+  const now = Date.now();
+  const localEbooks: EbookRecord[] = [
+    {
+      id: 'eb-1',
+      title: 'Rừng Na Uy',
+      author: 'Haruki Murakami',
+      category: 'Văn học',
+      filePath: 'rung-na-uy.epub',
+      format: 'epub',
+      fileAvailable: true,
+      externalSourceId: 'zlibrary:5001:hash5001',
+      lastOpenedAt: now - 2 * 24 * 60 * 60 * 1000,
+      lastProgress: 0.45,
+    },
+    {
+      id: 'eb-2',
+      title: 'Kafka Bên Bờ Biển',
+      author: 'Haruki Murakami',
+      category: 'Văn học',
+      filePath: 'kafka.epub',
+      format: 'epub',
+      fileAvailable: true,
+      isCompleted: true,
+      completedAt: now - 10 * 24 * 60 * 60 * 1000,
+    },
+    {
+      id: 'eb-3',
+      title: 'Sách chưa rõ tác giả',
+      author: 'Chưa rõ',
+      category: 'NONE',
+      filePath: 'unknown.pdf',
+      format: 'pdf',
+      fileAvailable: true,
+    },
+  ];
+  const localBooks: BookRecord[] = [
+    {
+      id: 'b-1',
+      title: 'Tâm Lý Học Về Tiền',
+      author: 'Morgan Housel',
+      category: 'Tâm lý',
+    },
+  ];
+  const remoteDownloads: ZLibraryBookItem[] = [
+    {
+      id: '9001',
+      hash: 'rem9001',
+      externalSourceId: 'zlibrary:9001:rem9001',
+      title: 'Tư Duy Nhanh Và Chậm',
+      author: 'Daniel Kahneman',
+      format: 'epub',
+      language: 'Vietnamese',
+      recommendationTags: ['Psychology'],
+    },
+  ];
+
+  const profile = buildZLibraryTasteProfile({
+    localEbooks,
+    localBooks,
+    remoteDownloads,
+    history: { downloads: [], clicks: [], dismissedIds: [] },
+    preferVietnamese: true,
+    now,
+  });
+
+  assert.equal(profile.hasPersonalSignals, true);
+  assert.equal(profile.historyCount, 2);
+  assert.ok(profile.seedBooks.some((s) => s.id === '5001' && s.hash === 'hash5001'));
+  assert.ok(profile.seedBooks.some((s) => s.id === '9001' && s.hash === 'rem9001'));
+  assert.equal(profile.topAuthors[0].raw, 'Haruki Murakami');
+  assert.equal(
+    profile.topAuthors.some((a) => a.normalized === 'chua ro'),
+    false,
+  );
+  assert.ok(profile.topCategories.some((c) => c.viQuery === 'tâm lý học'));
+  assert.ok(profile.summaryHighlights.length >= 2);
+});
+
+test('diversifyAndRankRecommendations prioritizes history/author matches and limits author repetition', () => {
+  const profile = buildZLibraryTasteProfile({
+    localEbooks: [
+      {
+        id: 'eb-1',
+        title: 'Rừng Na Uy',
+        author: 'Haruki Murakami',
+        category: 'Văn học',
+        filePath: 'rung-na-uy.epub',
+        format: 'epub',
+        fileAvailable: true,
+        externalSourceId: 'zlibrary:10:aa',
+      },
+    ],
+    localBooks: [
+      {
+        id: 'paper-1',
+        title: 'Dune',
+        author: 'Frank Herbert',
+      },
+    ],
+    history: { downloads: [], clicks: [], dismissedIds: [] },
+    preferVietnamese: true,
+  });
+
+  const candidates: ZLibraryBookItem[] = [
+    {
+      id: '1',
+      hash: 'h1',
+      externalSourceId: 'zlibrary:1:h1',
+      title: 'Sách phổ thông A',
+      author: 'Author A',
+      format: 'pdf',
+      language: 'Vietnamese',
+      recommendationPool: 'vi',
+      recommendationSource: 'discover',
+    },
+    {
+      id: '2',
+      hash: 'h2',
+      externalSourceId: 'zlibrary:2:h2',
+      title: '1Q84 Tập 1',
+      author: 'Haruki Murakami',
+      format: 'epub',
+      language: 'Vietnamese',
+      recommendationPool: 'vi',
+      recommendationSource: 'author',
+      coverUrl: 'https://covers.example.org/2.jpg',
+    },
+    {
+      id: '3',
+      hash: 'h3',
+      externalSourceId: 'zlibrary:3:h3',
+      title: '1Q84 Tập 2',
+      author: 'Haruki Murakami',
+      format: 'epub',
+      language: 'Vietnamese',
+      recommendationPool: 'vi',
+      recommendationSource: 'author',
+    },
+    {
+      id: '4',
+      hash: 'h4',
+      externalSourceId: 'zlibrary:4:h4',
+      title: '1Q84 Tập 3',
+      author: 'Haruki Murakami',
+      format: 'epub',
+      language: 'Vietnamese',
+      recommendationPool: 'vi',
+      recommendationSource: 'author',
+    },
+    {
+      id: '5',
+      hash: 'h5',
+      externalSourceId: 'zlibrary:5:h5',
+      title: 'Bản tương tự đã tải',
+      author: 'Banana Yoshimoto',
+      format: 'epub',
+      language: 'Vietnamese',
+      recommendationPool: 'vi',
+      recommendationSource: 'history',
+      recommendationSeedTitle: 'Rừng Na Uy',
+      coverUrl: 'https://covers.example.org/5.jpg',
+    },
+  ];
+
+  const ranked = diversifyAndRankRecommendations(candidates, profile, {
+    limit: 3,
+    maxPerAuthor: 2,
+    preferredViRatio: 1,
+  });
+
+  assert.equal(ranked.length, 3);
+  assert.equal(ranked[0].id, '5');
+  assert.match(ranked[0].recommendationReason || '', /Rừng Na Uy/);
+  assert.equal(ranked[1].id, '2');
+  assert.match(ranked[1].recommendationReason || '', /Haruki Murakami/);
+  assert.ok(ranked.filter((item) => item.author === 'Haruki Murakami').length <= 2);
+});
+
+test('local taste history records downloads, clicks, and dismissed IDs cleanly', () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  try {
+    recordZLibraryDownloadHistory({
+      externalSourceId: 'zlibrary:777:abc',
+      title: 'Nhà Giả Kim',
+      author: 'Paulo Coelho',
+      language: 'Vietnamese',
+    });
+    recordZLibraryBookClick({
+      externalSourceId: 'zlibrary:888:def',
+      title: 'Hoàng Tử Bé',
+      author: 'Saint-Exupéry',
+    });
+    dismissZLibraryBook('zlibrary:999:ghi');
+    dismissZLibraryBook('zlibrary:777:abc');
+    // Re-downloading removes item from dismissedIds
+    recordZLibraryDownloadHistory({
+      externalSourceId: 'zlibrary:777:abc',
+      title: 'Nhà Giả Kim',
+      author: 'Paulo Coelho',
+    });
+
+    const history = loadZLibraryTasteHistory();
+    assert.equal(history.downloads.length, 1);
+    assert.equal(history.downloads[0].id, '777');
+    assert.equal(history.clicks.length, 1);
+    assert.deepEqual(history.dismissedIds, ['zlibrary:999:ghi']);
+    clearZLibraryDismissedBooks();
+    assert.deepEqual(loadZLibraryTasteHistory().dismissedIds, []);
+  } finally {
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
+test('fetchMixedZLibraryRecommendations uses remote history and similar-book endpoints when available', async () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  clearZLibraryRecommendationsCache();
+  clearZLibraryHistoryCache();
+  const originalFetch = globalThis.fetch;
+  const requestedPaths: string[] = [];
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    requestedPaths.push(url.pathname);
+    if (url.pathname === '/eapi/info/domains') {
+      return new Response(JSON.stringify({ domains: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/eapi/user/book/downloaded') {
+      return new Response(JSON.stringify({
+        success: 1,
+        books: [{
+          id: 321,
+          hash: 'dl321',
+          title: 'Biên Niên Ký Chim Vặn Dây Cót',
+          author: 'Haruki Murakami',
+          extension: 'epub',
+          language: 'Vietnamese',
+        }],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/eapi/book/321/dl321/similar') {
+      return new Response(JSON.stringify({
+        success: 1,
+        books: [{
+          id: 654,
+          hash: 'sim654',
+          title: 'Phía Nam Biên Giới Phía Tây Mặt Trời',
+          author: 'Haruki Murakami',
+          extension: 'epub',
+          language: 'Vietnamese',
+        }],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      success: 1,
+      pagination: { current: 1, total_items: 1 },
+      books: [{
+        id: 789,
+        hash: 'srch789',
+        title: 'Người Đua Diều',
+        author: 'Khaled Hosseini',
+        extension: 'epub',
+        language: 'Vietnamese',
+      }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const result = await fetchMixedZLibraryRecommendations({
+      enabled: true,
+      mirrorUrl: 'https://personalized-test.example',
+      remixUserId: '999',
+      remixUserKey: 'secret',
+      email: '',
+    }, {
+      mode: 'history',
+      limit: 10,
+      page: 1,
+      forceRefresh: true,
+    });
+
+    assert.ok(requestedPaths.includes('/eapi/user/book/downloaded'));
+    assert.ok(requestedPaths.includes('/eapi/book/321/dl321/similar'));
+    assert.equal(result.usedPersonalization, true);
+    assert.equal(result.historyCount, 1);
+    assert.ok(result.items.some((item) => item.id === '654'));
+    assert.ok(result.items.find((item) => item.id === '654')?.recommendationReason);
+
+    const nextSeed = rotateZLibraryRecommendationSeed();
+    assert.ok(nextSeed.length > 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryRecommendationsCache();
+    clearZLibraryHistoryCache();
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
+test('indexed deduplication matches large local library accurately', () => {
+  const localEbooks: EbookRecord[] = Array.from({ length: 500 }, (_, i) => ({
+    id: `eb-${i}`,
+    title: `Sách Kho Mẫu Số ${i}`,
+    author: `Tác Giả ${i}`,
+    filePath: `book-${i}.epub`,
+    format: 'epub',
+    fileAvailable: true,
+  }));
+  localEbooks.push({
+    id: 'eb-special',
+    title: 'Đắc Nhân Tâm',
+    author: 'Dale Carnegie',
+    filePath: 'dnt.epub',
+    format: 'epub',
+    fileAvailable: true,
+  });
+
+  const index = createZLibraryLibraryIndex(localEbooks, [
+    { id: 'paper-special', title: 'Sapiens Lược Sử Loài Người', author: 'Yuval Noah Harari' },
+  ]);
+
+  const deduped = dedupeZLibraryResultsWithIndex([
+    {
+      id: '1',
+      hash: 'a',
+      externalSourceId: 'zlibrary:1:a',
+      title: 'Đắc Nhân Tâm (Tái bản 2024)',
+      author: 'Carnegie, Dale',
+      format: 'epub',
+    },
+    {
+      id: '2',
+      hash: 'b',
+      externalSourceId: 'zlibrary:2:b',
+      title: 'Sapiens Lược Sử Loài Người',
+      author: 'Yuval Noah Harari',
+      format: 'pdf',
+    },
+    {
+      id: '3',
+      hash: 'c',
+      externalSourceId: 'zlibrary:3:c',
+      title: 'Cuốn Sách Hoàn Toàn Mới',
+      author: 'Nguyễn Nhật Ánh',
+      format: 'epub',
+    },
+  ], index);
+
+  assert.equal(deduped[0].alreadyInLibrary, true);
+  assert.equal(deduped[0].matchedLocalBookId, 'eb-special');
+  assert.equal(deduped[1].alreadyInLibrary, false);
+  assert.equal(deduped[1].matchedLocalKind, 'paper');
+  assert.equal(deduped[2].alreadyInLibrary, false);
+});
+
+test('diversifyAndRankRecommendations with shuffleSeed blends sources randomly into one list', () => {
+  const profile = buildZLibraryTasteProfile({
+    localEbooks: [
+      {
+        id: 'eb-1',
+        title: 'Rừng Na Uy',
+        author: 'Haruki Murakami',
+        category: 'Văn học',
+        filePath: 'rung-na-uy.epub',
+        format: 'epub',
+        fileAvailable: true,
+        externalSourceId: 'zlibrary:10:aa',
+      },
+    ],
+    history: { downloads: [], clicks: [], dismissedIds: [] },
+    preferVietnamese: true,
+  });
+
+  const makeItem = (
+    id: string,
+    source: 'history' | 'author' | 'genre' | 'discover',
+    author: string,
+  ): ZLibraryBookItem => ({
+    id,
+    hash: `h${id}`,
+    externalSourceId: `zlibrary:${id}:h${id}`,
+    title: `Sách Tiếng Việt ${id}`,
+    author,
+    format: 'epub',
+    language: 'Vietnamese',
+    recommendationPool: 'vi',
+    recommendationSource: source,
+  });
+
+  const candidates = [
+    makeItem('1', 'history', 'Tác giả A'),
+    makeItem('2', 'history', 'Tác giả B'),
+    makeItem('3', 'author', 'Haruki Murakami'),
+    makeItem('4', 'author', 'Tác giả C'),
+    makeItem('5', 'genre', 'Tác giả D'),
+    makeItem('6', 'genre', 'Tác giả E'),
+    makeItem('7', 'discover', 'Tác giả F'),
+    makeItem('8', 'discover', 'Tác giả G'),
+  ];
+
+  const runA = diversifyAndRankRecommendations(candidates, profile, {
+    limit: 8,
+    preferredViRatio: 1,
+    shuffleSeed: 'seed-alpha',
+  });
+  const runB = diversifyAndRankRecommendations(candidates, profile, {
+    limit: 8,
+    preferredViRatio: 1,
+    shuffleSeed: 'seed-beta',
+  });
+
+  assert.equal(runA.length, 8);
+  assert.equal(runB.length, 8);
+  // First 4 items should span all 4 sources in round 1
+  const firstRoundSources = new Set(runA.slice(0, 4).map((item) => item.recommendationSource));
+  assert.equal(firstRoundSources.size, 4);
+  // Different seeds produce different blended orders
+  assert.notDeepEqual(
+    runA.map((item) => item.id),
+    runB.map((item) => item.id),
+  );
+});
+
+test('personalized recommendations strictly exclude local ebooks while keeping local paper books', async () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  clearZLibraryRecommendationsCache();
+  clearZLibraryHistoryCache();
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/eapi/info/domains') {
+      return new Response(JSON.stringify({ domains: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/eapi/user/book/downloaded') {
+      return new Response(JSON.stringify({ success: 1, books: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      success: 1,
+      pagination: { current: 1, total_items: 3 },
+      books: [
+        {
+          id: 1001,
+          hash: 'eb1001',
+          title: 'Rừng Na Uy',
+          author: 'Haruki Murakami',
+          extension: 'epub',
+          language: 'Vietnamese',
+        },
+        {
+          id: 1002,
+          hash: 'pp1002',
+          title: 'Phía Nam Biên Giới',
+          author: 'Haruki Murakami',
+          extension: 'epub',
+          language: 'Vietnamese',
+        },
+        {
+          id: 1003,
+          hash: 'nw1003',
+          title: 'Biên Niên Ký Chim Vặn Dây Cót',
+          author: 'Haruki Murakami',
+          extension: 'epub',
+          language: 'Vietnamese',
+        },
+      ],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const result = await fetchMixedZLibraryRecommendations({
+      enabled: true,
+      mirrorUrl: 'https://ebook-filter-test.example',
+      remixUserId: '888',
+      remixUserKey: 'secret',
+      email: '',
+    }, {
+      mode: 'for_you',
+      limit: 10,
+      page: 1,
+      forceRefresh: true,
+      localEbooks: [{
+        id: 'eb-owned',
+        title: 'Rừng Na Uy',
+        author: 'Haruki Murakami',
+        category: 'Văn học',
+        filePath: 'rung-na-uy.epub',
+        format: 'epub',
+        fileAvailable: true,
+      }],
+      localBooks: [{
+        id: 'paper-owned',
+        title: 'Phía Nam Biên Giới',
+        author: 'Haruki Murakami',
+        category: 'Văn học',
+      }],
+    });
+
+    assert.equal(result.items.some((item) => item.id === '1001'), false);
+    const paperMatch = result.items.find((item) => item.id === '1002');
+    assert.ok(paperMatch);
+    assert.equal(paperMatch.alreadyInLibrary, false);
+    assert.equal(paperMatch.matchedLocalKind, 'paper');
+    assert.ok(result.items.some((item) => item.id === '1003'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryRecommendationsCache();
+    clearZLibraryHistoryCache();
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
+
+
 

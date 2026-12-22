@@ -55,6 +55,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
   const [suggestedDomains, setSuggestedDomains] = useState<string[]>([]);
   const [isTesting, setIsTesting] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSavingCookie, setIsSavingCookie] = useState(false);
   const [isRefreshingQuota, setIsRefreshingQuota] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
 
@@ -130,9 +131,10 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     try {
       const result = await testZLibraryConnection({ ...config, mirrorUrl: validatedMirror });
       setSuggestedDomains(result.domains);
+      const latest = loadZLibraryConfig();
       if (result.quota) {
         persistConfig({
-          ...config,
+          ...latest,
           mirrorUrl: validatedMirror,
           quotaUsed: result.quota.used,
           quotaLimit: result.quota.limit,
@@ -167,22 +169,23 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     setIsLoggingIn(true);
     try {
       const session = await loginZLibrary(validatedMirror, emailInput, passwordInput);
+      const latest = loadZLibraryConfig();
       setPasswordInput('');
       setUserIdInput(session.remixUserId);
       setUserKeyInput(session.remixUserKey);
       setEmailInput(session.email);
       persistConfig(
         {
-          ...config,
+          ...latest,
           enabled: true,
           mirrorUrl: validatedMirror,
           remixUserId: session.remixUserId,
           remixUserKey: session.remixUserKey,
           email: session.email,
-          quotaUsed: session.quota?.used ?? config.quotaUsed ?? null,
-          quotaLimit: session.quota?.limit ?? config.quotaLimit ?? null,
-          quotaRemaining: session.quota?.remaining ?? config.quotaRemaining ?? null,
-          quotaCheckedAt: session.quota?.checkedAt ?? config.quotaCheckedAt,
+          quotaUsed: session.quota?.used ?? latest.quotaUsed ?? null,
+          quotaLimit: session.quota?.limit ?? latest.quotaLimit ?? null,
+          quotaRemaining: session.quota?.remaining ?? latest.quotaRemaining ?? null,
+          quotaCheckedAt: session.quota?.checkedAt ?? latest.quotaCheckedAt,
         },
         true,
       );
@@ -199,6 +202,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
   };
 
   const handleSaveCookies = async () => {
+    if (isSavingCookie) return;
     setStatusMessage(null);
     const validatedMirror = handleSaveMirror(mirrorInput);
     if (!validatedMirror) return;
@@ -214,36 +218,45 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       return;
     }
 
-    const updated = persistConfig(
-      {
-        ...config,
-        enabled: true,
-        mirrorUrl: validatedMirror,
-        remixUserId: nextUserId,
-        remixUserKey: nextUserKey,
-      },
-      true,
-    );
-    setUserIdInput(nextUserId);
-    setUserKeyInput(nextUserKey);
-    setCookieInput('');
-    setStatusMessage({ type: 'success', text: 'Đã lưu cookie.' });
+    const latestBefore = loadZLibraryConfig();
+    const candidateConfig: ZLibraryConfig = {
+      ...latestBefore,
+      enabled: true,
+      mirrorUrl: validatedMirror,
+      remixUserId: nextUserId,
+      remixUserKey: nextUserKey,
+    };
 
+    setIsSavingCookie(true);
     try {
-      const quota = await fetchZLibraryProfile(updated);
-      persistConfig({
-        ...updated,
-        quotaUsed: quota.used,
-        quotaLimit: quota.limit,
-        quotaRemaining: quota.remaining,
-        quotaCheckedAt: quota.checkedAt,
-      });
+      const quota = await fetchZLibraryProfile(candidateConfig);
+      const latestAfter = loadZLibraryConfig();
+      persistConfig(
+        {
+          ...latestAfter,
+          enabled: true,
+          mirrorUrl: validatedMirror,
+          remixUserId: nextUserId,
+          remixUserKey: nextUserKey,
+          quotaUsed: quota.used,
+          quotaLimit: quota.limit,
+          quotaRemaining: quota.remaining,
+          quotaCheckedAt: quota.checkedAt,
+        },
+        true,
+      );
+      setUserIdInput(nextUserId);
+      setUserKeyInput(nextUserKey);
+      setCookieInput('');
+      setStatusMessage({ type: 'success', text: 'Cookie hợp lệ · Đã lưu và đồng bộ.' });
     } catch (error) {
-      log.warn('[ZLibrary] Không lấy được quota sau khi lưu cookie:', error);
+      log.warn('[ZLibrary] Cookie không hợp lệ hoặc không xác thực được:', error);
       setStatusMessage({
-        type: 'warning',
-        text: `Đã lưu cookie, lỗi hạn mức: ${formatZLibraryError(error)}`,
+        type: 'error',
+        text: `Cookie chưa hợp lệ (đã giữ nguyên phiên cũ): ${formatZLibraryError(error)}`,
       });
+    } finally {
+      setIsSavingCookie(false);
     }
   };
 
@@ -251,9 +264,11 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     setStatusMessage(null);
     setIsRefreshingQuota(true);
     try {
-      const quota = await fetchZLibraryProfile(config);
+      const current = loadZLibraryConfig();
+      const quota = await fetchZLibraryProfile(current);
+      const latest = loadZLibraryConfig();
       persistConfig({
-        ...config,
+        ...latest,
         quotaUsed: quota.used,
         quotaLimit: quota.limit,
         quotaRemaining: quota.remaining,
@@ -419,8 +434,8 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                     key={domain}
                     type="button"
                     onClick={() => {
-                      setMirrorInput(domain);
-                      persistConfig({ ...config, mirrorUrl: domain }, true);
+                      setStatusMessage(null);
+                      handleSaveMirror(domain);
                     }}
                     className="font-medium text-[#0284C7] underline decoration-sky-200 underline-offset-2"
                   >
@@ -553,10 +568,11 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                 <button
                   type="button"
                   onClick={handleSaveCookies}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700"
+                  disabled={isSavingCookie}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
                 >
-                  <KeyRound className="h-4 w-4" />
-                  <span>Lưu cookie</span>
+                  {isSavingCookie ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                  <span>{isSavingCookie ? 'Đang kiểm tra cookie...' : 'Lưu cookie'}</span>
                 </button>
               </div>
             )}

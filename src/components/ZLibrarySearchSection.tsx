@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback, type FC } from 'react';
+import { memo, useState, useEffect, useRef, useMemo, useCallback, type FC } from 'react';
 import {
   Globe,
   Search,
@@ -12,21 +12,27 @@ import {
   User,
   Calendar,
   HardDrive,
+  ChevronDown,
+  X,
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
-  dedupeZLibraryResults,
+  cancelZLibraryDownload,
+  createZLibraryLibraryIndex,
+  dedupeZLibraryResultsWithIndex,
   downloadZLibraryBookToFolder,
   fetchZLibraryProfile,
   filterZLibraryResultsNotInEbookLibrary,
   formatZLibraryError,
   formatZLibraryLanguageLabel,
   hasZLibrarySession,
+  isLargeZLibraryPdf,
   isVietnameseBookItem,
   isZLibraryConfigured,
   loadZLibraryConfig,
-  saveZLibraryConfig,
+  recordZLibraryBookClick,
   searchZLibraryBooks,
+  updateZLibraryQuota,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
   type ZLibraryBookItem,
   type ZLibraryConfig,
@@ -35,6 +41,7 @@ import { loadLocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
 import { log } from '../utils/logger';
 import { BookCover } from './BookCover';
+import { ZLibraryBookDetailModal, type ItemDownloadState } from './ZLibraryBookDetailModal';
 
 interface ZLibrarySearchSectionProps {
   query: string;
@@ -51,13 +58,293 @@ interface ZLibrarySearchSectionProps {
   }) => Promise<EbookRecord | null>;
 }
 
-interface ItemDownloadState {
-  status: 'downloading' | 'error' | 'done';
-  percent?: number;
-  saving?: boolean;
-  error?: string;
-  savedEbookId?: string;
+const SEARCH_PAGE_LIMIT = 20;
+
+interface SearchCardActionProps {
+  item: ZLibraryBookItem;
+  dlState?: ItemDownloadState;
+  canOpenInReader: boolean;
+  matchedId?: string;
+  fullWidth: boolean;
+  onDownload: (item: ZLibraryBookItem) => void;
+  onCancelDownload: (item: ZLibraryBookItem) => void;
+  onOpenMatched: (ebookId?: string) => void;
 }
+
+const SearchActionButton = memo<SearchCardActionProps>(({
+  item,
+  dlState,
+  canOpenInReader,
+  matchedId,
+  fullWidth,
+  onDownload,
+  onCancelDownload,
+  onOpenMatched,
+}) => {
+  const isDone = dlState?.status === 'done';
+  const isDownloading = dlState?.status === 'downloading';
+  const isError = dlState?.status === 'error';
+  const formatLabel = item.format.toUpperCase();
+  const widthClass = fullWidth ? 'w-full' : 'shrink-0';
+
+  if (isDownloading) {
+    return (
+      <div className={`flex items-center gap-1.5 ${widthClass}`}>
+        <button
+          type="button"
+          disabled
+          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-200 bg-sky-50 px-3 text-[11px] sm:text-xs font-bold tabular-nums text-[#0284C7] ${fullWidth ? 'min-w-0 flex-1' : ''}`}
+        >
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <span>
+            {dlState?.saving
+              ? 'Đang lưu...'
+              : typeof dlState?.percent === 'number'
+                ? `${dlState.percent}%`
+                : 'Đang tải...'}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onCancelDownload(item);
+          }}
+          aria-label={`Hủy tải ${item.title}`}
+          className="inline-flex min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:min-w-[42px] shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 text-rose-700 active:scale-95 cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  if (isDone) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenMatched(matchedId);
+        }}
+        disabled={!canOpenInReader}
+        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-[11px] sm:text-xs font-bold text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-75 cursor-pointer ${widthClass}`}
+      >
+        {canOpenInReader ? (
+          <BookOpen className="h-3.5 w-3.5 shrink-0" />
+        ) : (
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+        )}
+        <span>{canOpenInReader ? 'Mở đọc' : `Đã tải ${formatLabel}`}</span>
+      </button>
+    );
+  }
+
+  if (isError) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onDownload(item);
+        }}
+        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200 bg-rose-50 px-3 text-[11px] sm:text-xs font-bold text-rose-700 transition hover:bg-rose-100 active:scale-95 cursor-pointer ${widthClass}`}
+      >
+        <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+        <span>Tải lại {formatLabel}</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onDownload(item);
+      }}
+      className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-[11px] sm:text-xs font-bold text-white transition hover:bg-sky-700 active:scale-95 cursor-pointer shadow-2xs ${widthClass}`}
+    >
+      <Download className="h-3.5 w-3.5 shrink-0" />
+      <span>Tải {formatLabel}</span>
+    </button>
+  );
+});
+SearchActionButton.displayName = 'SearchActionButton';
+
+interface SearchResultCardProps {
+  item: ZLibraryBookItem;
+  index: number;
+  isGrid: boolean;
+  dlState?: ItemDownloadState;
+  canOpenInReader: boolean;
+  matchedId?: string;
+  onSelect: (item: ZLibraryBookItem) => void;
+  onDownload: (item: ZLibraryBookItem) => void;
+  onCancelDownload: (item: ZLibraryBookItem) => void;
+  onOpenMatched: (ebookId?: string) => void;
+}
+
+const SearchResultCard = memo<SearchResultCardProps>(({
+  item,
+  index,
+  isGrid,
+  dlState,
+  canOpenInReader,
+  matchedId,
+  onSelect,
+  onDownload,
+  onCancelDownload,
+  onOpenMatched,
+}) => {
+  const isError = dlState?.status === 'error';
+  const isDone = dlState?.status === 'done';
+  const isVi = isVietnameseBookItem(item);
+  const languageLabel = formatZLibraryLanguageLabel(item.language);
+  const hasPaperMatch = item.matchedLocalKind === 'paper' && !isDone;
+  const isLargePdf = isLargeZLibraryPdf(item);
+
+  if (isGrid) {
+    return (
+      <article
+        onClick={() => onSelect(item)}
+        className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_290px]"
+      >
+        <div className="min-w-0">
+          <BookCover
+            coverUrl={item.coverUrl}
+            title={item.title}
+            author={item.author}
+            hasPaper={hasPaperMatch}
+            size="grid"
+          />
+          <div className="min-w-0 space-y-1 pt-2">
+            <h4 className="line-clamp-2 break-words text-xs font-extrabold leading-tight text-slate-900">
+              {item.title}
+            </h4>
+            <p className="truncate text-[11px] font-medium text-slate-600">
+              {item.author}
+            </p>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-medium tabular-nums text-slate-500">
+              <span>{item.year || 'Chưa rõ năm'}</span>
+              <span>·</span>
+              <span className={isLargePdf ? 'font-semibold text-amber-700' : undefined}>
+                {item.fileSizeLabel || '—'}
+              </span>
+              {languageLabel && (
+                <span className={isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'}>
+                  · {languageLabel}
+                </span>
+              )}
+            </div>
+            {hasPaperMatch && (
+              <p className="truncate text-[10.5px] font-semibold text-amber-700">
+                Đã có sách giấy trong kho
+              </p>
+            )}
+            {isLargePdf && !isDone && (
+              <p className="truncate text-[10.5px] font-medium text-amber-700">
+                PDF lớn · nên tải Wi-Fi
+              </p>
+            )}
+            {isError && dlState?.error && (
+              <p className="line-clamp-2 text-[10.5px] font-medium text-rose-600">
+                {dlState.error}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="mt-2 pt-1">
+          <SearchActionButton
+            item={item}
+            dlState={dlState}
+            canOpenInReader={canOpenInReader}
+            matchedId={matchedId}
+            fullWidth
+            onDownload={onDownload}
+            onCancelDownload={onCancelDownload}
+            onOpenMatched={onOpenMatched}
+          />
+        </div>
+      </article>
+    );
+  }
+
+  return (
+    <article
+      onClick={() => onSelect(item)}
+      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px]"
+    >
+      <BookCover
+        coverUrl={item.coverUrl}
+        title={item.title}
+        author={item.author}
+        hasPaper={hasPaperMatch}
+        size="sm"
+      />
+
+      <div className="min-w-0 flex-1 space-y-1">
+        <h4 className="line-clamp-2 break-words text-xs sm:text-[13px] font-extrabold leading-snug text-slate-900">
+          <span className="mr-1 font-mono font-bold text-slate-400">{index + 1}.</span>
+          {item.title}
+        </h4>
+
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-slate-100/80 pt-1 text-[11px] text-slate-600">
+          <span className="flex min-w-0 items-center gap-1 font-medium">
+            <User className="h-3 w-3 shrink-0 text-slate-400" />
+            <span className="max-w-[160px] truncate sm:max-w-[260px]">{item.author}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1 tabular-nums text-slate-500">
+            <Calendar className="h-3 w-3 shrink-0 text-slate-400" />
+            <span>{item.year || 'Chưa rõ năm'}</span>
+          </span>
+          <span className={`flex shrink-0 items-center gap-1 tabular-nums ${isLargePdf ? 'font-semibold text-amber-700' : 'text-slate-500'}`}>
+            <HardDrive className="h-3 w-3 shrink-0 text-slate-400" />
+            <span>{item.fileSizeLabel || '—'}</span>
+          </span>
+          {languageLabel && (
+            <span
+              className={`shrink-0 text-[10.5px] ${
+                isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'
+              }`}
+            >
+              {languageLabel}
+            </span>
+          )}
+        </div>
+
+        {hasPaperMatch && (
+          <p className="text-[10.5px] font-semibold text-amber-700">
+            Đã có sách giấy trong kho
+          </p>
+        )}
+        {isLargePdf && !isDone && (
+          <p className="text-[10.5px] font-medium text-amber-700">
+            PDF lớn · nên tải qua Wi-Fi
+          </p>
+        )}
+        {isError && dlState?.error && (
+          <p className="line-clamp-2 text-[11px] font-medium text-rose-600">
+            {dlState.error}
+          </p>
+        )}
+      </div>
+
+      <SearchActionButton
+        item={item}
+        dlState={dlState}
+        canOpenInReader={canOpenInReader}
+        matchedId={matchedId}
+        fullWidth={false}
+        onDownload={onDownload}
+        onCancelDownload={onCancelDownload}
+        onOpenMatched={onOpenMatched}
+      />
+    </article>
+  );
+});
+SearchResultCard.displayName = 'SearchResultCard';
 
 export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   query,
@@ -72,10 +359,14 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   const [config, setConfig] = useState<ZLibraryConfig>(() => loadZLibraryConfig());
   const [rawResults, setRawResults] = useState<ZLibraryBookItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, ItemDownloadState>>({});
+  const [selectedBookForModal, setSelectedBookForModal] = useState<ZLibraryBookItem | null>(null);
 
   const requestIdRef = useRef(0);
   const lastQueryRef = useRef('');
@@ -92,34 +383,41 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
 
   const trimmedQuery = query.trim();
 
-  // Reset Z-Library state and invalidate in-flight requests when search query changes or clears
+  // Reset Z-Library search results when query changes while preserving in-flight download states
   useEffect(() => {
     if (trimmedQuery === lastQueryRef.current) return;
     lastQueryRef.current = trimmedQuery;
     requestIdRef.current += 1;
     setRawResults([]);
     setTotalCount(0);
+    setPage(1);
+    setHasMore(false);
     setHasSearched(false);
     setIsSearching(false);
+    setIsLoadingMore(false);
     setSearchError(null);
-    setDownloadStates({});
   }, [trimmedQuery]);
 
+  // Memoized library lookup index avoids O(N*M) fuzzy re-indexing on every result/state update
+  const libraryIndex = useMemo(
+    () => createZLibraryLibraryIndex(localEbooks, localBooks),
+    [localEbooks, localBooks],
+  );
+
   const dedupedResults = useMemo(
-    () => dedupeZLibraryResults(rawResults, localEbooks, localBooks),
-    [rawResults, localEbooks, localBooks],
+    () => dedupeZLibraryResultsWithIndex(rawResults, libraryIndex),
+    [rawResults, libraryIndex],
   );
 
   // Only show books NOT already in the ebook library (keep paper-book matches visible so users can download an ebook edition).
-  // Keep items downloaded during the current search session visible so the user can open them right away.
+  // Keep items downloaded/downloading during the current session visible so the user can monitor or open them.
   const { visibleResults, hiddenEbookCount } = useMemo(() => {
     const missingFromEbooks = filterZLibraryResultsNotInEbookLibrary(dedupedResults);
     const missingIds = new Set(missingFromEbooks.map((item) => item.externalSourceId));
-    const visible = dedupedResults.filter(
-      (item) =>
-        missingIds.has(item.externalSourceId) ||
-        downloadStates[item.externalSourceId]?.status === 'done',
-    );
+    const visible = dedupedResults.filter((item) => {
+      const state = downloadStates[item.externalSourceId]?.status;
+      return missingIds.has(item.externalSourceId) || state === 'done' || state === 'downloading';
+    });
     const hidden = dedupedResults.length - visible.length;
     return { visibleResults: visible, hiddenEbookCount: hidden };
   }, [dedupedResults, downloadStates]);
@@ -129,7 +427,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     [localEbooks],
   );
 
-  const handleSearch = useCallback(async () => {
+  const executeSearch = useCallback(async (targetPage: number) => {
     const cleanQuery = trimmedQuery;
     if (cleanQuery.length < 2) return;
 
@@ -142,21 +440,53 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     }
 
     const requestId = ++requestIdRef.current;
-    setIsSearching(true);
-    setSearchError(null);
-    setHasSearched(true);
-    setDownloadStates({});
+    if (targetPage === 1) {
+      setIsSearching(true);
+      setIsLoadingMore(false);
+      setSearchError(null);
+      setHasSearched(true);
+    } else {
+      setIsLoadingMore(true);
+      setSearchError(null);
+    }
 
     try {
       log.info('[ZLibrary] Tìm kiếm thủ công:', {
         query: cleanQuery,
+        page: targetPage,
         preferVietnamese: latestConfig.preferVietnamese !== false,
       });
-      const result = await searchZLibraryBooks(latestConfig, cleanQuery, 1, 20);
+      const result = await searchZLibraryBooks(latestConfig, cleanQuery, targetPage, SEARCH_PAGE_LIMIT);
       if (requestId !== requestIdRef.current) return;
-      setRawResults(result.items);
+
+      if (targetPage === 1) {
+        setRawResults(result.items);
+      } else {
+        setRawResults((prev) => {
+          const seen = new Set(prev.map((item) => item.externalSourceId.trim().toLowerCase()));
+          const merged = [...prev];
+          for (const item of result.items) {
+            const key = item.externalSourceId.trim().toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      }
       setTotalCount(result.totalCount);
-      log.info('[ZLibrary] Nhận kết quả:', { count: result.items.length, totalCount: result.totalCount });
+      setPage(targetPage);
+      const reachedEnd = result.items.length < SEARCH_PAGE_LIMIT;
+      setHasMore(
+        !reachedEnd &&
+        (result.totalCount > 0 ? targetPage * SEARCH_PAGE_LIMIT < result.totalCount : result.items.length >= SEARCH_PAGE_LIMIT),
+      );
+      log.info('[ZLibrary] Nhận kết quả:', {
+        page: targetPage,
+        count: result.items.length,
+        totalCount: result.totalCount,
+      });
     } catch (error) {
       if (requestId !== requestIdRef.current) return;
       const message = formatZLibraryError(error);
@@ -165,9 +495,37 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     } finally {
       if (requestId === requestIdRef.current) {
         setIsSearching(false);
+        setIsLoadingMore(false);
       }
     }
   }, [trimmedQuery]);
+
+  const handleSearch = useCallback(() => {
+    void executeSearch(1);
+  }, [executeSearch]);
+
+  const handleLoadMore = useCallback(() => {
+    if (isLoadingMore || isSearching || !hasMore) return;
+    void executeSearch(page + 1);
+  }, [executeSearch, hasMore, isLoadingMore, isSearching, page]);
+
+  const handleSelectBook = useCallback((item: ZLibraryBookItem) => {
+    recordZLibraryBookClick(item);
+    setSelectedBookForModal(item);
+  }, []);
+
+  const handleCancelDownload = useCallback((item: ZLibraryBookItem) => {
+    const reqId = downloadStates[item.externalSourceId]?.requestId;
+    if (reqId) {
+      void cancelZLibraryDownload(reqId);
+    }
+    setDownloadStates((prev) => {
+      const next = { ...prev };
+      delete next[item.externalSourceId];
+      return next;
+    });
+    showToast(`Đã hủy tải "${item.title}".`, 'info');
+  }, [downloadStates, showToast]);
 
   const handleDownload = useCallback(async (item: ZLibraryBookItem) => {
     const latestConfig = loadZLibraryConfig();
@@ -190,9 +548,10 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       return;
     }
 
+    const downloadRequestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     setDownloadStates((prev) => ({
       ...prev,
-      [item.externalSourceId]: { status: 'downloading', percent: 0 },
+      [item.externalSourceId]: { status: 'downloading', requestId: downloadRequestId, percent: 0 },
     }));
 
     try {
@@ -200,16 +559,21 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         config: latestConfig,
         item,
         folderUri: selection.folderUri,
+        requestId: downloadRequestId,
         onProgress: (progress) => {
           setDownloadStates((prev) => {
             const current = prev[item.externalSourceId];
-            if (!current || current.status !== 'downloading') return prev;
+            if (!current || current.status !== 'downloading' || current.requestId !== downloadRequestId) {
+              return prev;
+            }
             const isSaving = progress.percent >= 100;
             const nextPercent = progress.percent >= 0 ? Math.min(99, progress.percent) : undefined;
+            if (current.percent === nextPercent && current.saving === isSaving) return prev;
             return {
               ...prev,
               [item.externalSourceId]: {
                 status: 'downloading',
+                requestId: downloadRequestId,
                 percent: nextPercent,
                 saving: isSaving,
               },
@@ -253,23 +617,26 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           });
       }
 
-      // Refresh quota silently without blocking or causing unhandled rejections
+      // Refresh quota silently without clearing caches or triggering a recommendation reload
       fetchZLibraryProfile(latestConfig)
         .then((quota) => {
-          const refreshed = saveZLibraryConfig({
-            ...latestConfig,
-            quotaUsed: quota.used,
-            quotaLimit: quota.limit,
-            quotaRemaining: quota.remaining,
-            quotaCheckedAt: quota.checkedAt,
-          });
-          setConfig(refreshed);
+          setConfig(updateZLibraryQuota(quota));
         })
         .catch((quotaError) => {
           log.warn('[ZLibrary] Không thể cập nhật hạn mức sau khi tải:', quotaError);
         });
     } catch (error) {
       const message = formatZLibraryError(error);
+      if (/đã hủy tải/i.test(message)) {
+        setDownloadStates((prev) => {
+          const current = prev[item.externalSourceId];
+          if (!current || current.requestId !== downloadRequestId) return prev;
+          const next = { ...prev };
+          delete next[item.externalSourceId];
+          return next;
+        });
+        return;
+      }
       log.warn('[ZLibrary] Tải sách thất bại:', {
         externalSourceId: item.externalSourceId,
         error,
@@ -299,82 +666,6 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
 
   const configured = isZLibraryConfigured(config);
   const isGrid = viewMode === 'grid';
-
-  const renderActionButton = (item: ZLibraryBookItem, fullWidth: boolean) => {
-    const dlState = downloadStates[item.externalSourceId];
-    const matchedId = dlState?.savedEbookId || (item.alreadyInLibrary ? item.matchedLocalBookId : undefined);
-    const isDone = dlState?.status === 'done';
-    const isDownloading = dlState?.status === 'downloading';
-    const isError = dlState?.status === 'error';
-    const canOpenInReader = isDone && Boolean(matchedId && localEbookById.has(matchedId) && onOpenEbookReader);
-    const formatLabel = item.format.toUpperCase();
-    const widthClass = fullWidth ? 'w-full' : 'shrink-0';
-
-    if (isDownloading) {
-      return (
-        <button
-          type="button"
-          disabled
-          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-200 bg-sky-50 px-3 text-[11px] sm:text-xs font-bold tabular-nums text-[#0284C7] ${widthClass}`}
-        >
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-          <span>
-            {dlState?.saving
-              ? 'Đang lưu...'
-              : typeof dlState?.percent === 'number'
-                ? `Đang tải ${dlState.percent}%`
-                : 'Đang tải...'}
-          </span>
-        </button>
-      );
-    }
-
-    if (isDone) {
-      return (
-        <button
-          type="button"
-          onClick={() => handleOpenMatched(matchedId)}
-          disabled={!canOpenInReader}
-          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-[11px] sm:text-xs font-bold text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-75 cursor-pointer ${widthClass}`}
-        >
-          {canOpenInReader ? (
-            <BookOpen className="h-3.5 w-3.5 shrink-0" />
-          ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-          )}
-          <span>{canOpenInReader ? 'Mở đọc' : `Đã tải ${formatLabel}`}</span>
-        </button>
-      );
-    }
-
-    if (isError) {
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            void handleDownload(item);
-          }}
-          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200 bg-rose-50 px-3 text-[11px] sm:text-xs font-bold text-rose-700 transition hover:bg-rose-100 active:scale-95 cursor-pointer ${widthClass}`}
-        >
-          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-          <span>Tải lại {formatLabel}</span>
-        </button>
-      );
-    }
-
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          void handleDownload(item);
-        }}
-        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-[11px] sm:text-xs font-bold text-white transition hover:bg-sky-700 active:scale-95 cursor-pointer shadow-2xs ${widthClass}`}
-      >
-        <Download className="h-3.5 w-3.5 shrink-0" />
-        <span>Tải {formatLabel}</span>
-      </button>
-    );
-  };
 
   return (
     <section
@@ -476,123 +767,65 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         >
           {visibleResults.map((item, idx) => {
             const dlState = downloadStates[item.externalSourceId];
-            const isError = dlState?.status === 'error';
-            const isDone = dlState?.status === 'done';
-            const isVi = isVietnameseBookItem(item);
-            const languageLabel = formatZLibraryLanguageLabel(item.language);
-            const hasPaperMatch = item.matchedLocalKind === 'paper' && !isDone;
-
-            if (isGrid) {
-              return (
-                <article
-                  key={item.externalSourceId}
-                  className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300"
-                >
-                  <div className="min-w-0">
-                    <BookCover
-                      coverUrl={item.coverUrl}
-                      title={item.title}
-                      author={item.author}
-                      hasPaper={hasPaperMatch}
-                      size="grid"
-                    />
-                    <div className="min-w-0 space-y-1 pt-2">
-                      <h4 className="line-clamp-2 break-words text-xs font-extrabold leading-tight text-slate-900">
-                        {item.title}
-                      </h4>
-                      <p className="truncate text-[11px] font-medium text-slate-600">
-                        {item.author}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-medium tabular-nums text-slate-500">
-                        <span>{item.year || 'Chưa rõ năm'}</span>
-                        <span>·</span>
-                        <span>{item.fileSizeLabel || '—'}</span>
-                        {languageLabel && (
-                          <span className={isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'}>
-                            · {languageLabel}
-                          </span>
-                        )}
-                      </div>
-                      {hasPaperMatch && (
-                        <p className="truncate text-[10.5px] font-semibold text-amber-700">
-                          Đã có sách giấy trong kho
-                        </p>
-                      )}
-                      {isError && dlState?.error && (
-                        <p className="line-clamp-2 text-[10.5px] font-medium text-rose-600">
-                          {dlState.error}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="mt-2 pt-1">{renderActionButton(item, true)}</div>
-                </article>
-              );
-            }
-
+            const matchedId = dlState?.savedEbookId || (item.alreadyInLibrary ? item.matchedLocalBookId : undefined);
+            const canOpenInReader =
+              dlState?.status === 'done' && Boolean(matchedId && localEbookById.has(matchedId) && onOpenEbookReader);
             return (
-              <article
+              <SearchResultCard
                 key={item.externalSourceId}
-                className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300"
-              >
-                <BookCover
-                  coverUrl={item.coverUrl}
-                  title={item.title}
-                  author={item.author}
-                  hasPaper={hasPaperMatch}
-                  size="sm"
-                />
-
-                <div className="min-w-0 flex-1 space-y-1">
-                  <h4 className="line-clamp-2 break-words text-xs sm:text-[13px] font-extrabold leading-snug text-slate-900">
-                    <span className="mr-1 font-mono font-bold text-slate-400">{idx + 1}.</span>
-                    {item.title}
-                  </h4>
-
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-slate-100/80 pt-1 text-[11px] text-slate-600">
-                    <span className="flex min-w-0 items-center gap-1 font-medium">
-                      <User className="h-3 w-3 shrink-0 text-slate-400" />
-                      <span className="max-w-[160px] truncate sm:max-w-[260px]">{item.author}</span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1 tabular-nums text-slate-500">
-                      <Calendar className="h-3 w-3 shrink-0 text-slate-400" />
-                      <span>{item.year || 'Chưa rõ năm'}</span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1 tabular-nums text-slate-500">
-                      <HardDrive className="h-3 w-3 shrink-0 text-slate-400" />
-                      <span>{item.fileSizeLabel || '—'}</span>
-                    </span>
-                    {languageLabel && (
-                      <span
-                        className={`shrink-0 text-[10.5px] ${
-                          isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'
-                        }`}
-                      >
-                        {languageLabel}
-                      </span>
-                    )}
-                  </div>
-
-                  {hasPaperMatch && (
-                    <p className="text-[10.5px] font-semibold text-amber-700">
-                      Đã có sách giấy trong kho
-                    </p>
-                  )}
-                  {isError && dlState?.error && (
-                    <p className="line-clamp-2 text-[11px] font-medium text-rose-600">
-                      {dlState.error}
-                    </p>
-                  )}
-                </div>
-
-                {renderActionButton(item, false)}
-              </article>
+                item={item}
+                index={idx}
+                isGrid={isGrid}
+                dlState={dlState}
+                canOpenInReader={canOpenInReader}
+                matchedId={matchedId}
+                onSelect={handleSelectBook}
+                onDownload={handleDownload}
+                onCancelDownload={handleCancelDownload}
+                onOpenMatched={handleOpenMatched}
+              />
             );
           })}
         </div>
       )}
+
+      {hasSearched && !isSearching && hasMore && (
+        <div className="flex justify-center pt-1.5 pb-1">
+          <button
+            type="button"
+            disabled={isLoadingMore}
+            onClick={handleLoadMore}
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-xs font-bold text-slate-700 hover:border-sky-300 hover:text-[#0284C7] disabled:opacity-60 cursor-pointer"
+          >
+            {isLoadingMore ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Đang tải thêm...</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" />
+                <span>Xem thêm kết quả</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      <ZLibraryBookDetailModal
+        item={selectedBookForModal}
+        isOpen={Boolean(selectedBookForModal)}
+        onClose={() => setSelectedBookForModal(null)}
+        localEbooks={localEbooks}
+        localBooks={localBooks}
+        onOpenSettings={onOpenSettings}
+        onOpenEbookReader={onOpenEbookReader}
+        onDownload={handleDownload}
+        onCancelDownload={handleCancelDownload}
+        downloadState={
+          selectedBookForModal ? downloadStates[selectedBookForModal.externalSourceId] : undefined
+        }
+      />
     </section>
   );
 };
-

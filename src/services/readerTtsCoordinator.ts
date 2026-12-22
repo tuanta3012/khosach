@@ -867,8 +867,18 @@ export class TtsApiCoordinator {
     const rpdBlockedUntil = Math.min(...states.map((state) => state.rpdBlockedUntil).filter((value) => value > at));
     if (!Number.isFinite(rpdBlockedUntil)) return;
     store.modelRpdBlocks = store.modelRpdBlocks || {};
+    const keySetHash = getKeySetHash(uniqueKeys);
+    const existingBlock = store.modelRpdBlocks[model];
+    if (
+      existingBlock &&
+      existingBlock.keySetHash === keySetHash &&
+      existingBlock.rpdBlockedDate === currentPacificDate &&
+      existingBlock.rpdBlockedUntil === rpdBlockedUntil
+    ) {
+      return;
+    }
     store.modelRpdBlocks[model] = {
-      keySetHash: getKeySetHash(uniqueKeys),
+      keySetHash,
       rpdBlockedDate: currentPacificDate,
       rpdBlockedUntil,
     };
@@ -1381,8 +1391,9 @@ export class TtsApiCoordinator {
       const preEligibleKeys = uniqueKeys.filter(
         (key) => !excludedKeys.has(key) && !this.isChannelRpdBlocked(key, model, preCheckNow),
       );
-      if (this.isModelRpdBlocked(model, uniqueKeys, preCheckNow) || (preEligibleKeys.length === 0 && modelIndex < models.length - 1)) {
-        if (uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, preCheckNow))) {
+      const alreadyModelRpdBlocked = this.isModelRpdBlocked(model, uniqueKeys, preCheckNow);
+      if (alreadyModelRpdBlocked || (preEligibleKeys.length === 0 && modelIndex < models.length - 1)) {
+        if (!alreadyModelRpdBlocked && uniqueKeys.every((key) => this.isChannelRpdBlocked(key, model, preCheckNow))) {
           this.updateModelRpdBlock(model, uniqueKeys, preCheckNow, requestId);
         }
         const block = this.getStore().modelRpdBlocks?.[model];

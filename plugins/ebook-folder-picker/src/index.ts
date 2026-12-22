@@ -148,6 +148,7 @@ export interface EbookFolderPickerPlugin {
   cacheEbook(options: { uri: string; relativePath: string }): Promise<CachedEbookFile>;
   deleteCachedEbook(options: { fileName: string }): Promise<void>;
   downloadEbookToFolder(options: DownloadEbookToFolderOptions): Promise<DownloadEbookToFolderResult>;
+  cancelDownload(options: { requestId: string }): Promise<void>;
   cancelAudioCompression(options: { requestId: string }): Promise<void>;
   addListener(
     eventName: 'scanProgress',

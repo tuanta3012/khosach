@@ -4,6 +4,31 @@ import type { BookRecord, EbookRecord } from '../types';
 import { isTrueDuplicate, normalizeForComparison } from '../utils/fuzzyMatcher';
 import { LANGUAGE_DISPLAY_NAMES, normalizeMetadataLanguageCode } from '../utils/languageDetection';
 import { log } from '../utils/logger';
+import {
+  buildZLibraryTasteProfile,
+  diversifyAndRankRecommendations,
+  ZLIBRARY_RECOMMENDATION_MODES,
+  recordZLibraryBookClick,
+  recordZLibraryDownloadHistory,
+  dismissZLibraryBook,
+  clearZLibraryDismissedBooks,
+  loadZLibraryTasteHistory,
+  type ZLibraryRecommendationMode,
+  type ZLibrarySeedBook,
+  type ZLibraryTasteProfile,
+} from './zlibraryTasteProfile';
+
+export {
+  ZLIBRARY_RECOMMENDATION_MODES,
+  recordZLibraryBookClick,
+  recordZLibraryDownloadHistory,
+  dismissZLibraryBook,
+  clearZLibraryDismissedBooks,
+  loadZLibraryTasteHistory,
+  buildZLibraryTasteProfile,
+  type ZLibraryRecommendationMode,
+  type ZLibraryTasteProfile,
+};
 
 export const ZLIBRARY_CONFIG_STORAGE_KEY = 'khosach_zlibrary_config_v1';
 export const ZLIBRARY_CONFIG_CHANGED_EVENT = 'khosach:zlib-config-changed';
@@ -82,6 +107,10 @@ export interface ZLibraryBookItem {
   recommendationTopic?: ZLibraryRecommendationCriteria;
   recommendationPool?: 'vi' | 'other';
   recommendationTags?: string[];
+  recommendationSource?: 'history' | 'author' | 'genre' | 'discover';
+  recommendationReason?: string;
+  recommendationScore?: number;
+  recommendationSeedTitle?: string;
   alreadyInLibrary?: boolean;
   matchedLocalBookId?: string;
   matchedLocalKind?: 'ebook' | 'paper';
@@ -102,11 +131,23 @@ export interface ZLibraryMixedRecommendationsResult extends ZLibrarySearchResult
   viRatio: number;
   sessionId: string;
   retryCount: number;
+  mode?: ZLibraryRecommendationMode;
+  tasteSummary?: string[];
+  historyCount?: number;
+  usedPersonalization?: boolean;
 }
 
-const RECOMMENDATION_SESSION_SEED = createRecommendationSessionSeed();
-export const ZLIBRARY_RECOMMENDATION_SESSION_ID = RECOMMENDATION_SESSION_SEED.sessionId;
-const RECOMMENDATION_SEED = RECOMMENDATION_SESSION_SEED.seed;
+let recommendationSessionState = createRecommendationSessionSeed();
+export let ZLIBRARY_RECOMMENDATION_SESSION_ID = recommendationSessionState.sessionId;
+let recommendationSeed = recommendationSessionState.seed;
+
+export function rotateZLibraryRecommendationSeed(): string {
+  recommendationSessionState = createRecommendationSessionSeed();
+  ZLIBRARY_RECOMMENDATION_SESSION_ID = recommendationSessionState.sessionId;
+  recommendationSeed = recommendationSessionState.seed;
+  clearZLibraryRecommendationsCache();
+  return recommendationSeed;
+}
 
 export interface ZLibraryDownloadProgress {
   downloadedBytes: number;
@@ -357,6 +398,7 @@ export function toSharedZLibraryConfig(config: SharedZLibraryConfig): SharedZLib
 
 function notifyConfigChanged(): void {
   clearZLibraryRecommendationsCache();
+  clearZLibraryHistoryCache();
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(ZLIBRARY_CONFIG_CHANGED_EVENT));
   }
@@ -393,7 +435,10 @@ export function loadZLibraryConfig(): ZLibraryConfig {
   }
 }
 
-export function saveZLibraryConfig(config: ZLibraryConfig): ZLibraryConfig {
+export function saveZLibraryConfig(
+  config: ZLibraryConfig,
+  options: { notify?: boolean } = {},
+): ZLibraryConfig {
   const safeConfig: ZLibraryConfig = {
     enabled: config.enabled === true,
     mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
@@ -416,8 +461,24 @@ export function saveZLibraryConfig(config: ZLibraryConfig): ZLibraryConfig {
   } catch (error) {
     log.warn('[ZLibrary] Không thể lưu cấu hình cục bộ:', error);
   }
-  notifyConfigChanged();
+  if (options.notify !== false) {
+    notifyConfigChanged();
+  }
   return safeConfig;
+}
+
+export function updateZLibraryQuota(quota: ZLibraryQuota): ZLibraryConfig {
+  const latest = loadZLibraryConfig();
+  return saveZLibraryConfig(
+    {
+      ...latest,
+      quotaUsed: quota.used,
+      quotaLimit: quota.limit,
+      quotaRemaining: quota.remaining,
+      quotaCheckedAt: quota.checkedAt,
+    },
+    { notify: false },
+  );
 }
 
 export function clearZLibrarySession(current?: ZLibraryConfig): ZLibraryConfig {
@@ -883,16 +944,70 @@ function isUnknownAuthor(author?: string): boolean {
   return !norm || norm === 'chua ro' || norm === 'khuyet danh' || norm === 'unknown' || norm === 'dang cap nhat';
 }
 
-export function dedupeZLibraryResults(
-  items: readonly ZLibraryBookItem[],
+function extractIndexKeys(title: string, author: string): string[] {
+  const keys = new Set<string>();
+  const normTitle = normalizeForComparison(title || '');
+  const normAuthor = normalizeForComparison(author || '');
+
+  if (normTitle) {
+    if (normTitle.length >= 4) {
+      keys.add(`tp:${normTitle.slice(0, 4)}`);
+    } else {
+      keys.add(`ts:${normTitle}`);
+    }
+    const titleTokens = normTitle.split(/\s+/);
+    for (const token of titleTokens) {
+      if (token.length >= 3) {
+        keys.add(`tt:${token}`);
+      } else if (titleTokens.length === 1 && token.length >= 1) {
+        keys.add(`ts:${token}`);
+      }
+    }
+  }
+
+  if (normAuthor && !isUnknownAuthor(author)) {
+    const authorTokens = normAuthor.split(/\s+/);
+    for (const token of authorTokens) {
+      if (token.length >= 4) {
+        keys.add(`at:${token}`);
+      }
+    }
+  }
+
+  return Array.from(keys);
+}
+
+export interface ZLibraryLibraryIndex {
+  ebookByExternalId: Map<string, EbookRecord>;
+  ebookByTitleAuthor: Map<string, EbookRecord>;
+  ebookByTitleOnly: Map<string, EbookRecord[]>;
+  ebookCandidateIndex: Map<string, number[]>;
+  localEbooks: readonly EbookRecord[];
+  paperByTitleAuthor: Map<string, BookRecord>;
+  paperCandidateIndex: Map<string, number[]>;
+  localBooks: readonly BookRecord[];
+}
+
+function appendToIndexList(map: Map<string, number[]>, key: string, index: number): void {
+  const existing = map.get(key);
+  if (existing) {
+    existing.push(index);
+  } else {
+    map.set(key, [index]);
+  }
+}
+
+export function createZLibraryLibraryIndex(
   localEbooks: readonly EbookRecord[],
   localBooks: readonly BookRecord[] = [],
-): ZLibraryBookItem[] {
+): ZLibraryLibraryIndex {
   const ebookByExternalId = new Map<string, EbookRecord>();
   const ebookByTitleAuthor = new Map<string, EbookRecord>();
   const ebookByTitleOnly = new Map<string, EbookRecord[]>();
+  const ebookCandidateIndex = new Map<string, number[]>();
 
-  for (const ebook of localEbooks) {
+  for (let i = 0; i < localEbooks.length; i += 1) {
+    const ebook = localEbooks[i];
     if (ebook.externalSourceId) {
       ebookByExternalId.set(ebook.externalSourceId.trim().toLowerCase(), ebook);
     }
@@ -902,20 +1017,152 @@ export function dedupeZLibraryResults(
     }
     const normTitle = normalizeForComparison(ebook.title || '');
     if (normTitle) {
-      const bucket = ebookByTitleOnly.get(normTitle) || [];
-      bucket.push(ebook);
-      ebookByTitleOnly.set(normTitle, bucket);
+      const bucket = ebookByTitleOnly.get(normTitle);
+      if (bucket) bucket.push(ebook);
+      else ebookByTitleOnly.set(normTitle, [ebook]);
+    }
+    const keys = extractIndexKeys(ebook.title, ebook.author);
+    for (const key of keys) {
+      appendToIndexList(ebookCandidateIndex, key, i);
     }
   }
 
   const paperByTitleAuthor = new Map<string, BookRecord>();
-  for (const book of localBooks) {
+  const paperCandidateIndex = new Map<string, number[]>();
+  for (let i = 0; i < localBooks.length; i += 1) {
+    const book = localBooks[i];
     const taKey = buildTitleAuthorKey(book.title, book.author);
     if (taKey && !paperByTitleAuthor.has(taKey)) {
       paperByTitleAuthor.set(taKey, book);
     }
+    const keys = extractIndexKeys(book.title, book.author);
+    for (const key of keys) {
+      appendToIndexList(paperCandidateIndex, key, i);
+    }
   }
 
+  return {
+    ebookByExternalId,
+    ebookByTitleAuthor,
+    ebookByTitleOnly,
+    ebookCandidateIndex,
+    localEbooks,
+    paperByTitleAuthor,
+    paperCandidateIndex,
+    localBooks,
+  };
+}
+
+function collectCandidateIndices(
+  indexMap: Map<string, number[]>,
+  title: string,
+  author: string,
+): number[] {
+  const keys = extractIndexKeys(title, author);
+  if (keys.length === 0) return [];
+  const hitCounts = new Map<number, number>();
+  for (const key of keys) {
+    const bucket = indexMap.get(key);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i += 1) {
+      const idx = bucket[i];
+      hitCounts.set(idx, (hitCounts.get(idx) || 0) + 1);
+    }
+  }
+  if (hitCounts.size === 0) return [];
+  // Sort by highest overlap count first so exact/strong duplicates hit on iteration 1
+  return Array.from(hitCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 24)
+    .map(([idx]) => idx);
+}
+
+export function matchZLibraryItemAgainstIndex(
+  item: ZLibraryBookItem,
+  index: ZLibraryLibraryIndex,
+): ZLibraryBookItem {
+  const extKey = item.externalSourceId.trim().toLowerCase();
+  const matchedById = index.ebookByExternalId.get(extKey);
+  const taKey = buildTitleAuthorKey(item.title, item.author);
+  const matchedEbookExact = matchedById || (taKey ? index.ebookByTitleAuthor.get(taKey) : undefined);
+
+  if (matchedEbookExact) {
+    return {
+      ...item,
+      alreadyInLibrary: true,
+      matchedLocalBookId: matchedEbookExact.id,
+      matchedLocalKind: 'ebook',
+    };
+  }
+
+  // Indexed fuzzy duplicate check against local ebooks (handles edition notes & inverted author names)
+  const ebookCandidates = collectCandidateIndices(index.ebookCandidateIndex, item.title, item.author);
+  for (let i = 0; i < ebookCandidates.length; i += 1) {
+    const ebook = index.localEbooks[ebookCandidates[i]];
+    const dup = isTrueDuplicate(
+      { title: item.title, author: item.author },
+      { title: ebook.title, author: ebook.author },
+    );
+    if (dup.isDuplicate && dup.score >= 90) {
+      return {
+        ...item,
+        alreadyInLibrary: true,
+        matchedLocalBookId: ebook.id,
+        matchedLocalKind: 'ebook',
+      };
+    }
+  }
+
+  // Weak title-only fallback when either side has unknown author and exact title matches
+  const normTitle = normalizeForComparison(item.title || '');
+  const titleCandidates = normTitle.length >= 6 ? index.ebookByTitleOnly.get(normTitle) : undefined;
+  const weakMatch = titleCandidates?.find(
+    (candidate) => isUnknownAuthor(candidate.author) || isUnknownAuthor(item.author),
+  );
+  if (weakMatch) {
+    return {
+      ...item,
+      alreadyInLibrary: true,
+      matchedLocalBookId: weakMatch.id,
+      matchedLocalKind: 'ebook',
+    };
+  }
+
+  // Match against local paper books so users can keep seeing them and download an ebook edition
+  let matchedPaper = taKey ? index.paperByTitleAuthor.get(taKey) : undefined;
+  if (!matchedPaper) {
+    const paperCandidates = collectCandidateIndices(index.paperCandidateIndex, item.title, item.author);
+    for (let i = 0; i < paperCandidates.length; i += 1) {
+      const book = index.localBooks[paperCandidates[i]];
+      const dup = isTrueDuplicate(
+        { title: item.title, author: item.author },
+        { title: book.title, author: book.author },
+      );
+      if (dup.isDuplicate && dup.score >= 90) {
+        matchedPaper = book;
+        break;
+      }
+    }
+  }
+  if (matchedPaper) {
+    return {
+      ...item,
+      alreadyInLibrary: false,
+      matchedLocalBookId: matchedPaper.id,
+      matchedLocalKind: 'paper',
+    };
+  }
+
+  return {
+    ...item,
+    alreadyInLibrary: false,
+  };
+}
+
+export function dedupeZLibraryResultsWithIndex(
+  items: readonly ZLibraryBookItem[],
+  index: ZLibraryLibraryIndex,
+): ZLibraryBookItem[] {
   const seenExternalIds = new Set<string>();
   const results: ZLibraryBookItem[] = [];
 
@@ -923,91 +1170,21 @@ export function dedupeZLibraryResults(
     const extKey = item.externalSourceId.trim().toLowerCase();
     if (seenExternalIds.has(extKey)) continue;
     seenExternalIds.add(extKey);
-
-    const matchedById = ebookByExternalId.get(extKey);
-    const taKey = buildTitleAuthorKey(item.title, item.author);
-    const matchedEbookExact = matchedById || (taKey ? ebookByTitleAuthor.get(taKey) : undefined);
-
-    if (matchedEbookExact) {
-      results.push({
-        ...item,
-        alreadyInLibrary: true,
-        matchedLocalBookId: matchedEbookExact.id,
-        matchedLocalKind: 'ebook',
-      });
-      continue;
-    }
-
-    // Fuzzy duplicate check against local ebooks (handles edition notes & inverted author names)
-    let matchedEbookFuzzy: EbookRecord | undefined;
-    for (const ebook of localEbooks) {
-      const dup = isTrueDuplicate(
-        { title: item.title, author: item.author },
-        { title: ebook.title, author: ebook.author },
-      );
-      if (dup.isDuplicate && dup.score >= 90) {
-        matchedEbookFuzzy = ebook;
-        break;
-      }
-    }
-
-    if (matchedEbookFuzzy) {
-      results.push({
-        ...item,
-        alreadyInLibrary: true,
-        matchedLocalBookId: matchedEbookFuzzy.id,
-        matchedLocalKind: 'ebook',
-      });
-      continue;
-    }
-
-    // Weak title-only fallback when either side has unknown author and exact title matches
-    const normTitle = normalizeForComparison(item.title || '');
-    const titleCandidates = normTitle.length >= 6 ? ebookByTitleOnly.get(normTitle) : undefined;
-    const weakMatch = titleCandidates?.find(
-      (candidate) => isUnknownAuthor(candidate.author) || isUnknownAuthor(item.author),
-    );
-    if (weakMatch) {
-      results.push({
-        ...item,
-        alreadyInLibrary: true,
-        matchedLocalBookId: weakMatch.id,
-        matchedLocalKind: 'ebook',
-      });
-      continue;
-    }
-
-    // Match against local paper books so users can keep seeing them and download an ebook edition
-    let matchedPaper = taKey ? paperByTitleAuthor.get(taKey) : undefined;
-    if (!matchedPaper) {
-      for (const book of localBooks) {
-        const dup = isTrueDuplicate(
-          { title: item.title, author: item.author },
-          { title: book.title, author: book.author },
-        );
-        if (dup.isDuplicate && dup.score >= 90) {
-          matchedPaper = book;
-          break;
-        }
-      }
-    }
-    if (matchedPaper) {
-      results.push({
-        ...item,
-        alreadyInLibrary: false,
-        matchedLocalBookId: matchedPaper.id,
-        matchedLocalKind: 'paper',
-      });
-      continue;
-    }
-
-    results.push({
-      ...item,
-      alreadyInLibrary: false,
-    });
+    results.push(matchZLibraryItemAgainstIndex(item, index));
   }
 
   return results;
+}
+
+export function dedupeZLibraryResults(
+  items: readonly ZLibraryBookItem[],
+  localEbooks: readonly EbookRecord[],
+  localBooks: readonly BookRecord[] = [],
+): ZLibraryBookItem[] {
+  return dedupeZLibraryResultsWithIndex(
+    items,
+    createZLibraryLibraryIndex(localEbooks, localBooks),
+  );
 }
 
 export function filterZLibraryResultsNotInEbookLibrary(
@@ -1792,10 +1969,15 @@ async function eapiRequest(options: {
       candidateCount: candidateOrigins.length,
     });
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const maxAttempts = options.useMirrorPool === false ? 2 : 3;
+  const triedOrigins = new Set<string>();
+  const requestDeadline = Date.now() + 45_000;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const requestUrl = retryUrl;
     const requestOrigin = new URL(requestUrl).origin;
+    triedOrigins.add(requestOrigin);
     const attemptStartedAt = Date.now();
+    const canRetryAgain = attempt < maxAttempts - 1 && Date.now() < requestDeadline;
     try {
       const response = await CapacitorHttp.request({
         url: requestUrl,
@@ -1808,7 +1990,7 @@ async function eapiRequest(options: {
       });
       const temporaryEapiError = hasTemporaryEapiError(response.data);
       if (
-        attempt === 0 &&
+        canRetryAgain &&
         (isRetryableHttpStatus(response.status) || temporaryEapiError)
       ) {
         recordMirrorFailure(
@@ -1846,30 +2028,31 @@ async function eapiRequest(options: {
         if (!canUseRedirect) {
           await probeMirrorPool(
             candidatePool,
-            new Set([requestOrigin]),
+            triedOrigins,
             requestId,
             poolOrigin,
           );
         }
         const retryOrigin = canUseRedirect && redirectOrigin
           ? redirectOrigin
-          : chooseMirrorOrigin(poolOrigin, candidatePool, new Set([requestOrigin])) ||
+          : chooseMirrorOrigin(poolOrigin, candidatePool, triedOrigins) ||
+            chooseMirrorOrigin(poolOrigin, candidatePool, new Set([requestOrigin])) ||
             chooseMirrorOrigin(poolOrigin, candidatePool) ||
             requestOrigin;
         retryUrl = canUseRedirect && redirectUrl
           ? redirectUrl
           : buildMirrorUrl(options.url, retryOrigin);
-        log.info('[ZLibrary] EAPI gặp lỗi tạm thời; đang thử lại một lần.', {
+        log.info('[ZLibrary] EAPI gặp lỗi tạm thời; đang thử lại mirror khác.', {
           event: 'eapi_retry',
           requestId,
-          retryCount: 1,
+          retryCount: attempt + 1,
           status: response.status,
           endpoint: new URL(requestUrl).pathname,
           sourceMirror: requestOrigin,
           retryMirror: new URL(retryUrl).origin,
           durationMs: Date.now() - attemptStartedAt,
         });
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, 400 + attempt * 250));
         continue;
       }
       if (
@@ -1901,32 +2084,33 @@ async function eapiRequest(options: {
       }
       return response;
     } catch (error) {
-      if (attempt === 0 && isRetryableZLibraryError(error)) {
+      if (canRetryAgain && isRetryableZLibraryError(error)) {
         recordMirrorFailure(requestOrigin, undefined, Date.now() - attemptStartedAt, requestId);
         options.onRetry?.();
         const discovered = await discoverEapiMirrorOrigins(poolOrigin);
         await probeMirrorPool(
           discovered.origins,
-          new Set([requestOrigin]),
+          triedOrigins,
           requestId,
           poolOrigin,
         );
         const retryOrigin =
+          chooseMirrorOrigin(poolOrigin, discovered.origins, triedOrigins) ||
           chooseMirrorOrigin(poolOrigin, discovered.origins, new Set([requestOrigin])) ||
           chooseMirrorOrigin(poolOrigin, discovered.origins) ||
           requestOrigin;
         retryUrl = buildMirrorUrl(options.url, retryOrigin);
-        log.info('[ZLibrary] Lỗi kết nối EAPI; đang thử lại một lần.', {
+        log.info('[ZLibrary] Lỗi kết nối EAPI; đang thử lại mirror khác.', {
           event: 'eapi_retry',
           requestId,
-          retryCount: 1,
+          retryCount: attempt + 1,
           endpoint: new URL(requestUrl).pathname,
           sourceMirror: requestOrigin,
           retryMirror: new URL(retryUrl).origin,
           durationMs: Date.now() - attemptStartedAt,
           error,
         });
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, 400 + attempt * 250));
         continue;
       }
       if (isRetryableZLibraryError(error)) {
@@ -1943,7 +2127,7 @@ async function eapiRequest(options: {
       throw error;
     }
   }
-  throw new Error('Không thể hoàn tất yêu cầu EAPI sau một lần thử lại.');
+  throw new Error('Không thể hoàn tất yêu cầu EAPI sau khi đã thử các mirror khả dụng.');
 }
 
 function checkHttpStatus(status: number, contextLabel: string): void {
@@ -2196,11 +2380,197 @@ export async function searchZLibraryBooks(
 }
 
 const RECOMMENDATIONS_CACHE_TTL_MS = 15 * 60 * 1000;
-const RECOMMENDATION_CACHE_VERSION = 'v3';
+const REMOTE_HISTORY_CACHE_TTL_MS = 30 * 60 * 1000;
+const REMOTE_HISTORY_FAILURE_TTL_MS = 10 * 60 * 1000;
+const SIMILAR_BOOKS_CACHE_TTL_MS = 30 * 60 * 1000;
+const RECOMMENDATION_CACHE_VERSION = 'v4';
 const RECOMMENDATION_VI_RATIO = 0.8;
 const recommendationsCache = new Map<string, { timestamp: number; result: ZLibrarySearchResult }>();
 const mixedRecommendationsCache = new Map<string, { timestamp: number; result: ZLibraryMixedRecommendationsResult }>();
 const mixedRecommendationsInFlight = new Map<string, Promise<ZLibraryMixedRecommendationsResult>>();
+const remoteHistoryCache = new Map<string, { expiresAt: number; items: ZLibraryBookItem[] }>();
+const similarBooksCache = new Map<string, { expiresAt: number; items: ZLibraryBookItem[] }>();
+
+const REMOTE_HISTORY_PERSIST_KEY = 'khosach_zlib_remote_history_cache_v1';
+const SIMILAR_BOOKS_PERSIST_KEY = 'khosach_zlib_similar_books_cache_v1';
+const MAX_PERSISTED_SIMILAR_KEYS = 24;
+const MAX_PERSISTED_ITEMS_PER_ENTRY = 30;
+let historyCacheHydrated = false;
+
+function hydratePersistedHistoryCaches(): void {
+  if (historyCacheHydrated) return;
+  historyCacheHydrated = true;
+  if (typeof localStorage === 'undefined') return;
+  const now = Date.now();
+  const hydrate = (
+    storageKey: string,
+    target: Map<string, { expiresAt: number; items: ZLibraryBookItem[] }>,
+  ) => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) return;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!isRecord(v)) continue;
+        const expiresAt = typeof v.expiresAt === 'number' ? v.expiresAt : 0;
+        const items = Array.isArray(v.items) ? (v.items as ZLibraryBookItem[]) : [];
+        if (expiresAt > now && items.length > 0) {
+          target.set(k, { expiresAt, items });
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+  };
+  hydrate(REMOTE_HISTORY_PERSIST_KEY, remoteHistoryCache);
+  hydrate(SIMILAR_BOOKS_PERSIST_KEY, similarBooksCache);
+}
+
+function persistHistoryCacheMap(
+  storageKey: string,
+  source: Map<string, { expiresAt: number; items: ZLibraryBookItem[] }>,
+  maxKeys: number,
+): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const now = Date.now();
+    const entries = Array.from(source.entries())
+      .filter(([, value]) => value.expiresAt > now && value.items.length > 0)
+      .sort((a, b) => b[1].expiresAt - a[1].expiresAt)
+      .slice(0, maxKeys);
+    const serialized: Record<string, { expiresAt: number; items: ZLibraryBookItem[] }> = {};
+    for (const [key, value] of entries) {
+      serialized[key] = {
+        expiresAt: value.expiresAt,
+        items: value.items.slice(0, MAX_PERSISTED_ITEMS_PER_ENTRY),
+      };
+    }
+    localStorage.setItem(storageKey, JSON.stringify(serialized));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearZLibraryHistoryCache(): void {
+  remoteHistoryCache.clear();
+  similarBooksCache.clear();
+  historyCacheHydrated = true;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(REMOTE_HISTORY_PERSIST_KEY);
+      localStorage.removeItem(SIMILAR_BOOKS_PERSIST_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function fetchZLibraryDownloadedHistory(
+  config: ZLibraryConfig,
+  options: { limit?: number; forceRefresh?: boolean } = {},
+): Promise<ZLibraryBookItem[]> {
+  if (!hasZLibrarySession(config)) return [];
+  hydratePersistedHistoryCaches();
+  let origin: string;
+  try {
+    origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  } catch {
+    return [];
+  }
+  const cacheKey = `${origin}|${config.remixUserId.trim()}`;
+  const cached = remoteHistoryCache.get(cacheKey);
+  if (!options.forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.items;
+  }
+
+  const limit = Math.min(50, Math.max(10, options.limit ?? 30));
+  try {
+    const endpoint = `${origin}/eapi/user/book/downloaded?page=1&limit=${limit}&order=date_saved`;
+    const response = await eapiRequest({
+      url: endpoint,
+      method: 'GET',
+      headers: buildEapiHeaders(config),
+      connectTimeout: 8000,
+      readTimeout: 12000,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      remoteHistoryCache.set(cacheKey, {
+        expiresAt: Date.now() + REMOTE_HISTORY_FAILURE_TTL_MS,
+        items: [],
+      });
+      return [];
+    }
+    const result = normalizeZLibrarySearchResponse(response.data, origin, 1);
+    remoteHistoryCache.set(cacheKey, {
+      expiresAt: Date.now() + REMOTE_HISTORY_CACHE_TTL_MS,
+      items: result.items,
+    });
+    persistHistoryCacheMap(REMOTE_HISTORY_PERSIST_KEY, remoteHistoryCache, 4);
+    return result.items;
+  } catch (error) {
+    log.debug('[ZLibraryRecommendations] Không thể đọc lịch sử tải từ mirror:', error);
+    remoteHistoryCache.set(cacheKey, {
+      expiresAt: Date.now() + REMOTE_HISTORY_FAILURE_TTL_MS,
+      items: [],
+    });
+    return [];
+  }
+}
+
+export async function fetchZLibrarySimilarBooks(
+  config: ZLibraryConfig,
+  seed: Pick<ZLibrarySeedBook, 'id' | 'hash' | 'title'>,
+  options: { forceRefresh?: boolean } = {},
+): Promise<ZLibraryBookItem[]> {
+  if (!hasZLibrarySession(config) || !seed.id || !seed.hash) return [];
+  hydratePersistedHistoryCaches();
+  let origin: string;
+  try {
+    origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  } catch {
+    return [];
+  }
+  const cacheKey = `${origin}|${seed.id}:${seed.hash}`;
+  const cached = similarBooksCache.get(cacheKey);
+  if (!options.forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.items;
+  }
+  try {
+    const endpoint = `${origin}/eapi/book/${encodeURIComponent(seed.id)}/${encodeURIComponent(seed.hash)}/similar`;
+    const response = await eapiRequest({
+      url: endpoint,
+      method: 'GET',
+      headers: buildEapiHeaders(config),
+      connectTimeout: 8000,
+      readTimeout: 12000,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      similarBooksCache.set(cacheKey, {
+        expiresAt: Date.now() + REMOTE_HISTORY_FAILURE_TTL_MS,
+        items: [],
+      });
+      return [];
+    }
+    const result = normalizeZLibrarySearchResponse(response.data, origin, 1);
+    similarBooksCache.set(cacheKey, {
+      expiresAt: Date.now() + SIMILAR_BOOKS_CACHE_TTL_MS,
+      items: result.items,
+    });
+    persistHistoryCacheMap(SIMILAR_BOOKS_PERSIST_KEY, similarBooksCache, MAX_PERSISTED_SIMILAR_KEYS);
+    return result.items;
+  } catch (error) {
+    log.debug('[ZLibraryRecommendations] Không thể lấy sách tương tự:', {
+      seedId: seed.id,
+      error,
+    });
+    similarBooksCache.set(cacheKey, {
+      expiresAt: Date.now() + REMOTE_HISTORY_FAILURE_TTL_MS,
+      items: [],
+    });
+    return [];
+  }
+}
 
 interface RecommendationTopicSpec {
   criteria: ZLibraryRecommendationCriteria;
@@ -2384,7 +2754,7 @@ function seededShuffle<T>(items: readonly T[], seedText: string): T[] {
 
 function recommendationTopicOrder(page: number): ZLibraryRecommendationCriteria[] {
   const topics = RECOMMENDATION_TOPICS.map((topic) => topic.criteria);
-  const offset = Math.floor(seededRandom(`${RECOMMENDATION_SEED}|topic-order|${page}`)() * topics.length);
+  const offset = Math.floor(seededRandom(`${recommendationSeed}|topic-order|${page}`)() * topics.length);
   return [...topics.slice(offset), ...topics.slice(0, offset)];
 }
 
@@ -2472,6 +2842,357 @@ export function mixZLibraryRecommendationPools(
   };
 }
 
+function pickRotatedSlice<T>(items: readonly T[], count: number, offset: number): T[] {
+  if (items.length === 0 || count <= 0) return [];
+  const result: T[] = [];
+  const max = Math.min(count, items.length);
+  for (let i = 0; i < max; i += 1) {
+    result.push(items[(offset + i) % items.length]);
+  }
+  return result;
+}
+
+function classifyRecommendationPool(
+  item: Pick<ZLibraryBookItem, 'language' | 'title' | 'author' | 'recommendationTags'>,
+  criteria: ZLibraryRecommendationCriteria = 'popular',
+): 'vi' | 'other' | null {
+  const viDrop = getZLibraryRecommendationDropReason(item, 'vi', criteria);
+  if (!viDrop) return 'vi';
+  if (viDrop === 'religious_classic_excluded') return null;
+  const otherDrop = getZLibraryRecommendationDropReason(item, 'other', criteria);
+  if (!otherDrop) return 'other';
+  return null;
+}
+
+async function fetchPersonalizedZLibraryRecommendations(params: {
+  config: ZLibraryConfig;
+  origin: string;
+  mode: ZLibraryRecommendationMode;
+  page: number;
+  limit: number;
+  activeSeed: string;
+  excludedIds: ReadonlySet<string>;
+  libraryIndex: ZLibraryLibraryIndex;
+  profile: ZLibraryTasteProfile;
+  startedAt: number;
+  onRetry: () => void;
+  getRetryCount: () => number;
+}): Promise<ZLibraryMixedRecommendationsResult> {
+  const {
+    config,
+    origin,
+    mode,
+    page,
+    limit,
+    activeSeed,
+    excludedIds,
+    libraryIndex,
+    profile,
+    startedAt,
+    onRetry,
+    getRetryCount,
+  } = params;
+
+  const preferVi = config.preferVietnamese !== false;
+  const searchLimit = Math.min(30, Math.max(12, Math.ceil(limit * 0.65)));
+  const candidates: ZLibraryBookItem[] = [];
+  const tasks: Array<() => Promise<void>> = [];
+  let hasMoreHint = false;
+
+  const pushSimilarTask = (seed: ZLibrarySeedBook) => {
+    tasks.push(async () => {
+      const similar = await fetchZLibrarySimilarBooks(config, seed);
+      for (const item of similar) {
+        const pool = classifyRecommendationPool(item, 'popular');
+        if (!pool) continue;
+        candidates.push({
+          ...item,
+          recommendationPool: pool,
+          recommendationSource: 'history',
+          recommendationSeedTitle: seed.title,
+        });
+      }
+    });
+  };
+
+  const pushSearchTask = (
+    query: string,
+    pool: 'vi' | 'other',
+    source: 'history' | 'author' | 'genre' | 'discover',
+    options: { order?: string; yearFrom?: number; criteria?: ZLibraryRecommendationCriteria; reason?: string; pageOverride?: number } = {},
+  ) => {
+    const targetPage = Math.max(1, options.pageOverride ?? page);
+    const criteria = options.criteria ?? 'popular';
+    tasks.push(async () => {
+      const result = await executeZLibrarySearchPass(
+        config,
+        origin,
+        query,
+        targetPage,
+        searchLimit,
+        {
+          language: pool === 'vi' ? 'vietnamese' : undefined,
+          order: options.order ?? 'popular',
+          yearFrom: options.yearFrom,
+        },
+        onRetry,
+      );
+      if (result.totalCount > targetPage * searchLimit || result.items.length >= searchLimit) {
+        hasMoreHint = true;
+      }
+      for (const item of result.items) {
+        const dropReason = getZLibraryRecommendationDropReason(item, pool, criteria);
+        if (dropReason) continue;
+        candidates.push({
+          ...item,
+          recommendationPool: pool,
+          recommendationTopic: criteria,
+          recommendationSource: source,
+          ...(options.reason ? { recommendationReason: options.reason } : {}),
+        });
+      }
+    });
+  };
+
+  const shuffledSeeds = seededShuffle(profile.seedBooks, `${activeSeed}|seeds|${mode}`);
+  const shuffledAuthors = seededShuffle(profile.topAuthors, `${activeSeed}|authors|${mode}`);
+  const shuffledCategories = seededShuffle(profile.topCategories, `${activeSeed}|categories|${mode}`);
+  const shuffledKeywords = seededShuffle(profile.topKeywords, `${activeSeed}|keywords|${mode}`);
+
+  const seedPageOffset = (page - 1) * 2;
+  const authorPageOffset = (page - 1) * 2;
+  const categoryPageOffset = (page - 1) * 2;
+  const discoveryTopic = RECOMMENDATION_TOPICS[
+    Math.floor(seededRandom(`${activeSeed}|disc|${page}`)() * RECOMMENDATION_TOPICS.length)
+  ];
+
+  if (mode === 'history') {
+    const pickedSeeds = pickRotatedSlice(shuffledSeeds, 4, (page - 1) * 4);
+    pickedSeeds.forEach(pushSimilarTask);
+    const historyAuthors = shuffledAuthors.filter((a) => a.fromHistory);
+    const fallbackAuthors = historyAuthors.length > 0 ? historyAuthors : shuffledAuthors;
+    const pickedAuthors = pickRotatedSlice(fallbackAuthors, pickedSeeds.length >= 2 ? 2 : 3, authorPageOffset);
+    pickedAuthors.forEach((author) => {
+      pushSearchTask(
+        author.raw,
+        preferVi ? 'vi' : 'other',
+        'history',
+        { reason: `Từ tác giả đã tải: ${author.raw}`, order: 'popular', pageOverride: 1 + Math.floor((page - 1) / 3) },
+      );
+    });
+    if (pickedSeeds.length === 0 && pickedAuthors.length === 0 && shuffledKeywords.length > 0) {
+      pickRotatedSlice(shuffledKeywords, 2, (page - 1) * 2).forEach((kw) => {
+        pushSearchTask(kw.raw, preferVi ? 'vi' : 'other', 'history', { order: 'popular' });
+      });
+    }
+    // Always include one serendipity discovery query so history tab stays fresh
+    pushSearchTask(
+      discoveryTopic.queries[preferVi ? 'vi' : 'other'][0],
+      preferVi ? 'vi' : 'other',
+      'discover',
+      { criteria: discoveryTopic.criteria, order: discoveryTopic.order, yearFrom: discoveryTopic.yearFrom, reason: 'Có thể bạn sẽ thích' },
+    );
+  } else if (mode === 'authors') {
+    const pickedAuthors = pickRotatedSlice(shuffledAuthors, 4, (page - 1) * 3);
+    const authorPage = 1 + Math.floor((page - 1) / Math.max(1, Math.ceil(shuffledAuthors.length / 3)));
+    pickedAuthors.forEach((author, idx) => {
+      const pool: 'vi' | 'other' = !preferVi ? 'other' : (idx === 3 ? 'other' : 'vi');
+      pushSearchTask(
+        author.raw,
+        pool,
+        'author',
+        {
+          order: 'popular',
+          reason: `Cùng tác giả ${author.raw}`,
+          pageOverride: authorPage,
+        },
+      );
+    });
+    if (pickedAuthors.length > 0 && preferVi) {
+      pushSearchTask(
+        pickedAuthors[0].raw,
+        'other',
+        'author',
+        { order: 'popular', reason: `Cùng tác giả ${pickedAuthors[0].raw}`, pageOverride: authorPage },
+      );
+    }
+    if (shuffledSeeds.length > 0 && pickedAuthors.length < 3) {
+      pickRotatedSlice(shuffledSeeds, 2, seedPageOffset).forEach(pushSimilarTask);
+    }
+  } else if (mode === 'genres') {
+    const pickedCategories = pickRotatedSlice(shuffledCategories, 3, categoryPageOffset);
+    const catPage = 1 + Math.floor((page - 1) / Math.max(1, Math.ceil(shuffledCategories.length / 3)));
+    pickedCategories.forEach((cat, idx) => {
+      const viQ = cat.viQuery || cat.raw;
+      const otherQ = cat.otherQuery || cat.raw;
+      pushSearchTask(
+        viQ,
+        'vi',
+        'genre',
+        { order: 'popular', reason: `Hợp gu ${cat.raw}`, pageOverride: catPage },
+      );
+      if (idx === 0 || !preferVi) {
+        pushSearchTask(
+          otherQ,
+          'other',
+          'genre',
+          { order: 'popular', reason: `Hợp gu ${cat.raw}`, pageOverride: catPage },
+        );
+      }
+    });
+    if (pickedCategories.length < 2 && shuffledKeywords.length > 0) {
+      pickRotatedSlice(shuffledKeywords, 2, (page - 1) * 2).forEach((kw) => {
+        pushSearchTask(kw.raw, preferVi ? 'vi' : 'other', 'genre', { order: 'popular', reason: `Chủ đề "${kw.raw}"` });
+      });
+    }
+  } else {
+    // 'for_you': balanced blend of Z-Lib download history + favorite authors + genres + serendipity
+    const pickedSeeds = pickRotatedSlice(shuffledSeeds, 2, seedPageOffset);
+    pickedSeeds.forEach(pushSimilarTask);
+
+    const pickedAuthors = pickRotatedSlice(shuffledAuthors, 2, authorPageOffset);
+    const authorPage = 1 + Math.floor((page - 1) / Math.max(1, Math.ceil(shuffledAuthors.length / 2)));
+    pickedAuthors.forEach((author) => {
+      pushSearchTask(
+        author.raw,
+        preferVi ? 'vi' : 'other',
+        'author',
+        { order: 'popular', reason: `Cùng tác giả ${author.raw}`, pageOverride: authorPage },
+      );
+    });
+
+    const pickedCategories = pickRotatedSlice(shuffledCategories, 2, categoryPageOffset);
+    const catPage = 1 + Math.floor((page - 1) / Math.max(1, Math.ceil(shuffledCategories.length / 2)));
+    pickedCategories.forEach((cat, idx) => {
+      const queryText = idx === 0 && preferVi ? (cat.viQuery || cat.raw) : (cat.otherQuery || cat.viQuery || cat.raw);
+      const pool: 'vi' | 'other' = idx === 0 && preferVi ? 'vi' : (!preferVi ? 'other' : 'other');
+      pushSearchTask(
+        queryText,
+        pool,
+        'genre',
+        { order: 'popular', reason: `Hợp gu ${cat.raw}`, pageOverride: catPage },
+      );
+    });
+    if (pickedCategories.length === 0 && shuffledKeywords.length > 0) {
+      pushSearchTask(
+        shuffledKeywords[(page - 1) % shuffledKeywords.length].raw,
+        preferVi ? 'vi' : 'other',
+        'genre',
+        { order: 'popular', reason: 'Theo đầu sách bạn đã đọc' },
+      );
+    }
+
+    // Serendipity discovery slice
+    pushSearchTask(
+      discoveryTopic.queries[preferVi ? 'vi' : 'other'][page % 2],
+      preferVi ? 'vi' : 'other',
+      'discover',
+      {
+        criteria: discoveryTopic.criteria,
+        order: discoveryTopic.order,
+        yearFrom: discoveryTopic.yearFrom,
+        reason: discoveryTopic.criteria === 'trending'
+          ? 'Xu hướng mới'
+          : discoveryTopic.criteria === 'classic_vn'
+            ? 'Tác phẩm kinh điển'
+            : 'Được đọc nhiều',
+      },
+    );
+    if (preferVi) {
+      pushSearchTask(
+        discoveryTopic.queries.vi[(page + 1) % 2],
+        'vi',
+        'discover',
+        {
+          criteria: discoveryTopic.criteria,
+          order: discoveryTopic.order,
+          yearFrom: discoveryTopic.yearFrom,
+          reason: 'Khám phá thêm',
+        },
+      );
+    }
+  }
+
+  // Ensure tasks are executed with bounded concurrency (max 4)
+  const settled = await settleWithConcurrency(tasks, 4);
+  const fulfilledCount = settled.filter((r) => r.status === 'fulfilled').length;
+  const firstFailure = settled.find((r) => r.status === 'rejected');
+  if (fulfilledCount === 0 && firstFailure?.status === 'rejected') {
+    throw firstFailure.reason;
+  }
+
+  // Single-pass dedupe against library index + dismissed IDs + already-seen IDs
+  const seenKeys = new Set<string>(excludedIds);
+  for (const dismissed of profile.dismissedIds) {
+    seenKeys.add(dismissed);
+  }
+  const uniqueAvailable: ZLibraryBookItem[] = [];
+  for (const candidate of candidates) {
+    const extKey = candidate.externalSourceId.trim().toLowerCase();
+    if (seenKeys.has(extKey)) continue;
+    const matched = matchZLibraryItemAgainstIndex(candidate, libraryIndex);
+    if (matched.alreadyInLibrary) continue;
+    seenKeys.add(extKey);
+    uniqueAvailable.push(matched);
+  }
+
+  // Also avoid repeating exact same (normalized title + author) edition across mirrors
+  const seenTitleAuthors = new Set<string>();
+  const dedupedEditions = uniqueAvailable.filter((item) => {
+    const taKey = buildTitleAuthorKey(item.title, item.author);
+    if (!taKey) return true;
+    if (seenTitleAuthors.has(taKey)) return false;
+    seenTitleAuthors.add(taKey);
+    return true;
+  });
+
+  const ranked = diversifyAndRankRecommendations(dedupedEditions, profile, {
+    limit,
+    maxPerAuthor: mode === 'authors' ? 4 : 2,
+    preferredViRatio: profile.preferredViRatio,
+    shuffleSeed: `${activeSeed}|${mode}|${page}`,
+  });
+
+  const viCount = ranked.filter((item) => item.recommendationPool === 'vi').length;
+  const otherCount = ranked.length - viCount;
+  const viTarget = Math.round(limit * profile.preferredViRatio);
+
+  const result: ZLibraryMixedRecommendationsResult = {
+    items: ranked,
+    totalCount: ranked.length,
+    page,
+    mirrorUrl: origin,
+    hasMore: hasMoreHint || (ranked.length > 0 && page < 10),
+    fallbackUsed: preferVi && viCount < Math.floor(viTarget * 0.6),
+    viCount,
+    otherCount,
+    viRatio: ranked.length > 0 ? viCount / ranked.length : 0,
+    sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
+    retryCount: getRetryCount(),
+    mode,
+    tasteSummary: profile.summaryHighlights,
+    historyCount: profile.historyCount,
+    usedPersonalization: true,
+  };
+
+  log.info('[ZLibraryRecommendations] Personalized page metrics', {
+    event: 'recommendation_personalized_complete',
+    mode,
+    page,
+    seedCount: profile.seedBooks.length,
+    authorCount: profile.topAuthors.length,
+    categoryCount: profile.topCategories.length,
+    historyCount: profile.historyCount,
+    rawCandidateCount: candidates.length,
+    renderedCount: ranked.length,
+    viCount,
+    otherCount,
+    durationMs: Date.now() - startedAt,
+  });
+
+  return result;
+}
+
 export async function fetchMixedZLibraryRecommendations(
   config: ZLibraryConfig,
   options: {
@@ -2481,6 +3202,8 @@ export async function fetchMixedZLibraryRecommendations(
     excludeIds?: readonly string[];
     localEbooks?: readonly EbookRecord[];
     localBooks?: readonly BookRecord[];
+    mode?: ZLibraryRecommendationMode;
+    rotationSeed?: string;
   } = {},
 ): Promise<ZLibraryMixedRecommendationsResult> {
   const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
@@ -2490,15 +3213,19 @@ export async function fetchMixedZLibraryRecommendations(
 
   const page = Math.max(1, options.page || 1);
   const limit = Math.min(50, Math.max(5, options.limit || 30));
+  const mode: ZLibraryRecommendationMode = options.mode || 'for_you';
+  const activeSeed = options.rotationSeed || recommendationSeed;
   const bucketLimit = Math.min(40, Math.max(12, Math.ceil(limit / RECOMMENDATION_TOPICS.length) * 2));
   const excludedIds = new Set((options.excludeIds || []).map((id) => id.trim().toLowerCase()).filter(Boolean));
+  const localEbooks = options.localEbooks || [];
+  const localBooks = options.localBooks || [];
   const localSignatures = [
-    ...(options.localEbooks || []).map((ebook) =>
+    ...localEbooks.map((ebook) =>
       `ebook:${ebook.id}:${ebook.externalSourceId || ''}:${buildTitleAuthorKey(ebook.title, ebook.author)}`),
-    ...(options.localBooks || []).map((book) =>
+    ...localBooks.map((book) =>
       `book:${book.id}:${buildTitleAuthorKey(book.title, book.author)}`),
   ];
-  const cacheKey = `${origin}|recommendations|${RECOMMENDATION_CACHE_VERSION}|80-20|${RECOMMENDATION_SEED}|${page}|${limit}|${fingerprintStrings(Array.from(excludedIds))}|${fingerprintStrings(localSignatures)}`;
+  const cacheKey = `${origin}|recommendations|${RECOMMENDATION_CACHE_VERSION}|${mode}|${activeSeed}|${page}|${limit}|${fingerprintStrings(Array.from(excludedIds))}|${fingerprintStrings(localSignatures)}`;
   if (!options.forceRefresh) {
     const cached = mixedRecommendationsCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < RECOMMENDATIONS_CACHE_TTL_MS) return cached.result;
@@ -2512,6 +3239,38 @@ export async function fetchMixedZLibraryRecommendations(
     const onRetry = () => {
       retryCount += 1;
     };
+    const libraryIndex = createZLibraryLibraryIndex(localEbooks, localBooks);
+
+    // Build personalized feed when mode !== 'discover' and user has history or local library signals
+    if (mode !== 'discover') {
+      const remoteDownloads = await fetchZLibraryDownloadedHistory(config, {
+        limit: 30,
+        forceRefresh: Boolean(options.forceRefresh && page === 1),
+      });
+      const profile = buildZLibraryTasteProfile({
+        localEbooks,
+        localBooks,
+        remoteDownloads,
+        preferVietnamese: config.preferVietnamese,
+      });
+      if (profile.hasPersonalSignals) {
+        return fetchPersonalizedZLibraryRecommendations({
+          config,
+          origin,
+          mode,
+          page,
+          limit,
+          activeSeed,
+          excludedIds,
+          libraryIndex,
+          profile,
+          startedAt,
+          onRetry,
+          getRetryCount: () => retryCount,
+        });
+      }
+    }
+
     const buckets = new Map<string, RecommendationBucket>();
     for (const topic of RECOMMENDATION_TOPICS) {
       for (const pool of ['vi', 'other'] as const) {
@@ -2590,18 +3349,15 @@ export async function fetchMixedZLibraryRecommendations(
       }
     });
 
+    const dismissedIds = new Set(loadZLibraryTasteHistory().dismissedIds);
     const viBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
     const otherBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
-    const globalSeen = new Set(excludedIds);
+    const globalSeen = new Set([...excludedIds, ...dismissedIds]);
     for (const pool of ['vi', 'other'] as const) {
       const target = pool === 'vi' ? viBuckets : otherBuckets;
       for (const topic of RECOMMENDATION_TOPICS) {
         const bucket = buckets.get(`${topic.criteria}:${pool}`)!;
-        const localCompared = dedupeZLibraryResults(
-          bucket.items,
-          options.localEbooks || [],
-          options.localBooks || [],
-        );
+        const localCompared = dedupeZLibraryResultsWithIndex(bucket.items, libraryIndex);
         const localFiltered = filterZLibraryResultsNotInEbookLibrary(localCompared);
         if (localFiltered.length < localCompared.length) {
           for (let index = localFiltered.length; index < localCompared.length; index += 1) {
@@ -2610,7 +3366,7 @@ export async function fetchMixedZLibraryRecommendations(
         }
         const shuffled = seededShuffle(
           localFiltered,
-          `${RECOMMENDATION_SEED}|${topic.criteria}|${pool}|${page}`,
+          `${activeSeed}|${topic.criteria}|${pool}|${page}`,
         );
         const unique = shuffled.filter((item) => {
           const key = item.externalSourceId.trim().toLowerCase();
@@ -2626,7 +3382,19 @@ export async function fetchMixedZLibraryRecommendations(
     }
 
     const mixedResult = mixZLibraryRecommendationPools(viBuckets, otherBuckets, limit, page);
-    const mixed = mixedResult.items;
+    const mixed = mixedResult.items.map((item) => ({
+      ...item,
+      recommendationSource: item.recommendationSource || ('discover' as const),
+      recommendationReason: item.recommendationReason || (
+        item.matchedLocalKind === 'paper'
+          ? 'Bạn có bản sách giấy'
+          : item.recommendationTopic === 'trending'
+            ? 'Xu hướng mới'
+            : item.recommendationTopic === 'classic_vn'
+              ? 'Tác phẩm kinh điển'
+              : 'Được đọc nhiều'
+      ),
+    }));
     const fallbackUsed = mixedResult.fallbackUsed;
 
     const bucketStatistics = RECOMMENDATION_TOPICS.flatMap((topic) =>
@@ -2660,6 +3428,8 @@ export async function fetchMixedZLibraryRecommendations(
       viRatio: mixed.length > 0 ? viCount / mixed.length : 0,
       sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
       retryCount,
+      mode,
+      usedPersonalization: false,
     };
     log.info('[ZLibraryRecommendations] Rendered page metrics', {
       event: 'recommendation_page_complete',
@@ -2829,13 +3599,54 @@ export async function resolveZLibraryDownloadUrl(
   throw new Error('Z-Library không trả về liên kết tải hợp lệ cho cuốn sách này.');
 }
 
+export const ZLIBRARY_LARGE_PDF_BYTES = 50 * 1024 * 1024;
+
+export function parseZLibraryFileSizeBytes(item: Pick<ZLibraryBookItem, 'fileSizeLabel' | 'fileSizeBytes'>): number {
+  if (typeof item.fileSizeBytes === 'number' && Number.isFinite(item.fileSizeBytes) && item.fileSizeBytes > 0) {
+    return item.fileSizeBytes;
+  }
+  const label = (item.fileSizeLabel || '').trim().toUpperCase().replace(',', '.');
+  const match = label.match(/(\d+(?:\.\d+)?)\s*(KB|MB|GB|B)\b/);
+  if (!match) return 0;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  switch (match[2]) {
+    case 'GB':
+      return Math.round(value * 1024 * 1024 * 1024);
+    case 'MB':
+      return Math.round(value * 1024 * 1024);
+    case 'KB':
+      return Math.round(value * 1024);
+    default:
+      return Math.round(value);
+  }
+}
+
+export function isLargeZLibraryPdf(item: Pick<ZLibraryBookItem, 'format' | 'fileSizeLabel' | 'fileSizeBytes'>): boolean {
+  if (item.format !== 'pdf') return false;
+  return parseZLibraryFileSizeBytes(item) >= ZLIBRARY_LARGE_PDF_BYTES;
+}
+
+export async function cancelZLibraryDownload(requestId: string): Promise<void> {
+  const cleanId = requestId.trim();
+  if (!cleanId) return;
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+  try {
+    await EbookFolderPicker.cancelDownload({ requestId: cleanId });
+  } catch (err) {
+    log.debug('[ZLibrary] Không thể gửi yêu cầu hủy tải:', err);
+  }
+}
+
 export async function downloadZLibraryBookToFolder(options: {
   config: ZLibraryConfig;
   item: ZLibraryBookItem;
   folderUri: string;
+  requestId?: string;
+  signal?: AbortSignal;
   onProgress?: (progress: ZLibraryDownloadProgress) => void;
 }): Promise<DownloadEbookToFolderResult> {
-  const { config, item, folderUri, onProgress } = options;
+  const { config, item, folderUri, onProgress, signal } = options;
   if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
     throw new Error('Tính năng tải trực tiếp vào thư mục ebook chỉ khả dụng trên Android APK.');
   }
@@ -2845,15 +3656,27 @@ export async function downloadZLibraryBookToFolder(options: {
   if (!hasZLibrarySession(config)) {
     throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
   }
+  if (signal?.aborted) {
+    throw new Error('Đã hủy tải sách.');
+  }
 
   const fileName = sanitizeDownloadFileName(item.title, item.author, item.format);
-  const requestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const requestId = options.requestId?.trim() || `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const startedAt = Date.now();
   let retryCount = 0;
   let progressListener: PluginListenerHandle | null = null;
   let disposed = false;
+  const handleAbort = () => {
+    void cancelZLibraryDownload(requestId);
+  };
+  if (signal) {
+    signal.addEventListener('abort', handleAbort, { once: true });
+  }
   try {
     let downloadUrl = await resolveZLibraryDownloadUrl(config, item);
+    if (signal?.aborted) {
+      throw new Error('Đã hủy tải sách.');
+    }
     log.info('[ZLibrary] event=download_start', {
       requestId,
       externalSourceId: item.externalSourceId,
@@ -2875,6 +3698,9 @@ export async function downloadZLibraryBookToFolder(options: {
 
     let result: DownloadEbookToFolderResult | null = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted) {
+        throw new Error('Đã hủy tải sách.');
+      }
       try {
         result = await EbookFolderPicker.downloadEbookToFolder({
           uri: folderUri,
@@ -2890,6 +3716,9 @@ export async function downloadZLibraryBookToFolder(options: {
         });
         break;
       } catch (error) {
+        if (signal?.aborted || /đã hủy tải/i.test(String(error))) {
+          throw new Error('Đã hủy tải sách.');
+        }
         if (attempt !== 0 || !isRetryableZLibraryError(error)) throw error;
         retryCount = 1;
         log.info('[ZLibrary] Lỗi tải file tạm thời; đang thử lại một lần.', {
@@ -2921,6 +3750,7 @@ export async function downloadZLibraryBookToFolder(options: {
       }
     }
     if (!result) throw new Error('Không thể tải tệp Z-Library sau một lần thử lại.');
+    recordZLibraryDownloadHistory(item);
     log.info('[ZLibrary] event=download_complete', {
       requestId,
       externalSourceId: item.externalSourceId,
@@ -2942,6 +3772,9 @@ export async function downloadZLibraryBookToFolder(options: {
     throw error;
   } finally {
     disposed = true;
+    if (signal) {
+      signal.removeEventListener('abort', handleAbort);
+    }
     if (progressListener) {
       progressListener.remove().catch((err) => {
         log.warn('[ZLibrary] Không thể đóng listener tiến trình tải:', err);

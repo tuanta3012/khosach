@@ -1026,9 +1026,10 @@ export async function parseDigitalPdfCore(
     let maxSamplePageChars = 0;
     for (const p of samplePagesSet) {
       if (stopSignal?.current) throw new Error('Đã hủy tách trang theo yêu cầu.');
+      let samplePage: pdfjsLib.PDFPageProxy | null = null;
       try {
-        const page = await pdfDoc.getPage(p);
-        const tc = await page.getTextContent();
+        samplePage = await pdfDoc.getPage(p);
+        const tc = await samplePage.getTextContent();
         const text = tc.items
           .map((it: any) => (typeof it?.str === 'string' ? it.str : ''))
           .join('')
@@ -1038,7 +1039,9 @@ export async function parseDigitalPdfCore(
         if (sampleCharCount >= 80 || maxSamplePageChars >= 30) {
           break;
         }
-      } catch {}
+      } catch {} finally {
+        samplePage?.cleanup?.();
+      }
     }
 
     if (sampleCharCount < 35 && maxSamplePageChars < 20) {
@@ -1094,88 +1097,99 @@ export async function parseDigitalPdfCore(
       }
 
       const page = await pdfDoc.getPage(pageNumber);
-      const viewport = page.getViewport({ scale: 1 });
-      const tc = await page.getTextContent().catch(() => ({ items: [], styles: {} as Record<string, { fontFamily?: string }> }));
-
-      const runs: PositionedTextRun[] = [];
-      for (const rawItem of tc.items || []) {
-        const item = rawItem as any;
-        if (typeof item?.str !== 'string' || !item.str) continue;
-        if (!item.str.trim() && item.str.length <= 1) continue;
-        if (!Array.isArray(item.transform) || item.transform.length < 6) continue;
-
-        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-        if (!Number.isFinite(tx[4]) || !Number.isFinite(tx[5])) continue;
-
-        const fontSize = Math.max(
-          5,
-          Math.round((Math.hypot(tx[0], tx[1]) || item.height || 11) * 10) / 10
-        );
-        const family = (tc.styles?.[item.fontName]?.fontFamily || item.fontName || '').toLowerCase();
-
-        runs.push({
-          str: item.str,
-          x: tx[4],
-          y: tx[5],
-          width: Math.max(0, Number(item.width) || 0),
-          height: Math.max(fontSize, Number(item.height) || fontSize),
-          fontSize,
-          fontName: item.fontName || '',
-          isMono: /mono|courier|consolas|menlo|code/.test(family),
-          isBold: /bold|black|heavy|semibold/.test(family),
-          hasEOL: Boolean(item.hasEOL),
-        });
-
-        const roundedSize = Math.round(fontSize * 2) / 2;
-        fontSizeFreq.set(
-          roundedSize,
-          (fontSizeFreq.get(roundedSize) || 0) + item.str.trim().length
-        );
-      }
-
-      const lines = buildLinesFromRuns(runs, tc.styles || {});
-      const { isMultiColumn, hasTables } = detectMultiColumnAndTables(lines, viewport.width);
-      const joinedRawText = lines.map((l) => l.text).join('\n');
-      const hasMathOrGarbled = detectMathOrGarbledText(joinedRawText);
-
+      let viewport: { width: number; height: number; transform: number[] };
+      let lines: PositionedLine[];
+      let isMultiColumn: boolean;
+      let hasTables: boolean;
+      let hasMathOrGarbled: boolean;
       const assetIds: string[] = [];
       const figureBoxes: PdfFigureBox[] = [];
       const figurePlacements: FigurePlacement[] = [];
       let totalFigureArea = 0;
 
       try {
-        const detectedBoxes = await detectPageFigureBoxes(page, viewport, hasTables);
-        totalDetectedBoxes += detectedBoxes.length;
-        for (let fIdx = 0; fIdx < detectedBoxes.length; fIdx++) {
-          const b = detectedBoxes[fIdx];
-          const assetId = `p${pageNumber}_fig${fIdx + 1}`;
-          const area = Math.max(0, b.maxX - b.minX) * Math.max(0, b.maxY - b.minY);
-          assetIds.push(assetId);
-          figureBoxes.push({
-            assetId,
-            minX: Math.round(b.minX),
-            minY: Math.round(b.minY),
-            maxX: Math.round(b.maxX),
-            maxY: Math.round(b.maxY),
+        viewport = page.getViewport({ scale: 1 });
+        const tc = await page.getTextContent().catch(() => ({ items: [], styles: {} as Record<string, { fontFamily?: string }> }));
+
+        const runs: PositionedTextRun[] = [];
+        for (const rawItem of tc.items || []) {
+          const item = rawItem as any;
+          if (typeof item?.str !== 'string' || !item.str) continue;
+          if (!item.str.trim() && item.str.length <= 1) continue;
+          if (!Array.isArray(item.transform) || item.transform.length < 6) continue;
+
+          const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+          if (!Number.isFinite(tx[4]) || !Number.isFinite(tx[5])) continue;
+
+          const fontSize = Math.max(
+            5,
+            Math.round((Math.hypot(tx[0], tx[1]) || item.height || 11) * 10) / 10
+          );
+          const family = (tc.styles?.[item.fontName]?.fontFamily || item.fontName || '').toLowerCase();
+
+          runs.push({
+            str: item.str,
+            x: tx[4],
+            y: tx[5],
+            width: Math.max(0, Number(item.width) || 0),
+            height: Math.max(fontSize, Number(item.height) || fontSize),
+            fontSize,
+            fontName: item.fontName || '',
+            isMono: /mono|courier|consolas|menlo|code/.test(family),
+            isBold: /bold|black|heavy|semibold/.test(family),
+            hasEOL: Boolean(item.hasEOL),
           });
-          figurePlacements.push({
-            assetId,
-            minY: b.minY,
-            maxY: b.maxY,
-            area,
-          });
-          totalFigureArea += area;
+
+          const roundedSize = Math.round(fontSize * 2) / 2;
+          fontSizeFreq.set(
+            roundedSize,
+            (fontSizeFreq.get(roundedSize) || 0) + item.str.trim().length
+          );
         }
-      } catch (figErr) {
-        figureDetectErrors += 1;
-        log.warn(`[PdfParser] Bỏ qua dò khung hình trang ${pageNumber}:`, figErr);
-        if (
-          adapter.isWorker &&
-          totalDetectedBoxes === 0 &&
-          (pageNumber <= 5 || figureDetectErrors >= 3)
-        ) {
-          throw new Error('Worker gặp lỗi dò khung hình ảnh PDF, chuyển về luồng chính.');
+
+        lines = buildLinesFromRuns(runs, tc.styles || {});
+        const layoutInfo = detectMultiColumnAndTables(lines, viewport.width);
+        isMultiColumn = layoutInfo.isMultiColumn;
+        hasTables = layoutInfo.hasTables;
+        const joinedRawText = lines.map((l) => l.text).join('\n');
+        hasMathOrGarbled = detectMathOrGarbledText(joinedRawText);
+
+        try {
+          const detectedBoxes = await detectPageFigureBoxes(page, viewport as any, hasTables);
+          totalDetectedBoxes += detectedBoxes.length;
+          for (let fIdx = 0; fIdx < detectedBoxes.length; fIdx++) {
+            const b = detectedBoxes[fIdx];
+            const assetId = `p${pageNumber}_fig${fIdx + 1}`;
+            const area = Math.max(0, b.maxX - b.minX) * Math.max(0, b.maxY - b.minY);
+            assetIds.push(assetId);
+            figureBoxes.push({
+              assetId,
+              minX: Math.round(b.minX),
+              minY: Math.round(b.minY),
+              maxX: Math.round(b.maxX),
+              maxY: Math.round(b.maxY),
+            });
+            figurePlacements.push({
+              assetId,
+              minY: b.minY,
+              maxY: b.maxY,
+              area,
+            });
+            totalFigureArea += area;
+          }
+        } catch (figErr) {
+          figureDetectErrors += 1;
+          log.warn(`[PdfParser] Bỏ qua dò khung hình trang ${pageNumber}:`, figErr);
+          if (
+            adapter.isWorker &&
+            totalDetectedBoxes === 0 &&
+            (pageNumber <= 5 || figureDetectErrors >= 3)
+          ) {
+            throw new Error('Worker gặp lỗi dò khung hình ảnh PDF, chuyển về luồng chính.');
+          }
         }
+      } finally {
+        page.cleanup?.();
       }
 
       const pageArea = Math.max(1, viewport.width * viewport.height);

@@ -129,16 +129,23 @@ export const AUDIOBOOK_SPEECH_PROFILE = {
   fallbackContainer: 'm4a' as const,
 };
 
+export function getSlowCompressionThresholdMs(audioBytes: number): number {
+  // ~18MB PCM (~6.5 phút) nén Opus mất ~14-18s trên Android; cảnh báo khi chậm hơn ~600KB/s hoặc > 5s
+  return Math.max(5_000, Math.round(Math.max(0, audioBytes) / 600));
+}
+
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   }
   const chunkSize = 0x8000;
-  let binary = '';
+  const parts: string[] = new Array(Math.ceil(bytes.length / chunkSize));
+  let partIdx = 0;
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    parts[partIdx] = String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    partIdx += 1;
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {
@@ -640,7 +647,7 @@ class AndroidAudioCompressor implements AudioCompressor {
             input.durationMs,
           );
           const opusElapsedMs = Date.now() - compressionStartedAt;
-          if (opusElapsedMs > 2_000) {
+          if (opusElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
             log.tts('audiobook.compress.native.slow', {
               codec: 'opus',
               elapsedMs: opusElapsedMs,
@@ -695,7 +702,7 @@ class AndroidAudioCompressor implements AudioCompressor {
           input.durationMs,
         );
         const aacElapsedMs = Date.now() - aacStartedAt;
-        if (aacElapsedMs > 2_000) {
+        if (aacElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
           log.tts('audiobook.compress.native.slow', {
             codec: 'aac',
             elapsedMs: aacElapsedMs,

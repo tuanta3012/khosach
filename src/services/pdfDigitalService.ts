@@ -375,6 +375,7 @@ export async function renderPdfPageForVision(
   } finally {
     canvas.width = 0;
     canvas.height = 0;
+    page.cleanup?.();
   }
 }
 
@@ -445,6 +446,7 @@ export async function renderPdfPageBandsForVision(
   } finally {
     canvas.width = 0;
     canvas.height = 0;
+    page.cleanup?.();
   }
 }
 
@@ -905,8 +907,9 @@ export async function ensureAssetsExtracted(
     const pdfDoc = await loadingTask.promise;
     for (let i = 0; i < remainingMissingPages.length; i++) {
       const p = remainingMissingPages[i];
+      let pageProxy: pdfjsLib.PDFPageProxy | null = null;
       try {
-        const pageProxy = await pdfDoc.getPage(p.pageNumber);
+        pageProxy = await pdfDoc.getPage(p.pageNumber);
         const baseVp = pageProxy.getViewport({ scale: 1 });
         const cropped = await cropFiguresFromPage(
           pageProxy,
@@ -925,6 +928,8 @@ export async function ensureAssetsExtracted(
         }
       } catch (err) {
         log.warn(`[PdfExport] Bỏ qua trích xuất ảnh trang ${p.pageNumber}:`, err);
+      } finally {
+        pageProxy?.cleanup?.();
       }
 
       const pct = 2 + Math.round(((i + 1) / remainingMissingPages.length) * 10);

@@ -55,7 +55,7 @@ export type PdfExportWorkerResponse =
 
 function normalizeDim(val: number): number {
   if (!Number.isFinite(val) || val <= 0) return 1;
-  return Math.min(4096, Math.max(1, Math.round(val)));
+  return Math.min(3072, Math.max(1, Math.round(val)));
 }
 
 async function yieldInWorker(pageNumber: number): Promise<void> {

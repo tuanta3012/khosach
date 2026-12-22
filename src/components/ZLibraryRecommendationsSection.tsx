@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback, type FC } from 'react';
+import { memo, useState, useEffect, useRef, useMemo, useCallback, type FC } from 'react';
 import {
   Download,
   BookOpen,
@@ -7,29 +7,39 @@ import {
   AlertCircle,
   Settings,
   Compass,
+  ArrowUp,
+  ChevronDown,
+  Sparkles,
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
-  clearZLibraryRecommendationsCache,
-  dedupeZLibraryResults,
+  cancelZLibraryDownload,
+  createZLibraryLibraryIndex,
+  dismissZLibraryBook,
   downloadZLibraryBookToFolder,
   fetchMixedZLibraryRecommendations,
+  fetchZLibraryProfile,
   formatZLibraryError,
   isZLibraryConfigured,
   loadZLibraryConfig,
+  matchZLibraryItemAgainstIndex,
+  recordZLibraryBookClick,
+  updateZLibraryQuota,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
+  ZLIBRARY_RECOMMENDATION_SESSION_ID,
   type ZLibraryBookItem,
   type ZLibraryConfig,
+  type ZLibraryLibraryIndex,
   type ZLibraryMixedRecommendationsResult,
-  ZLIBRARY_RECOMMENDATION_SESSION_ID,
 } from '../services/zlibraryService';
+import { normalizeForComparison } from '../utils/fuzzyMatcher';
 import { loadLocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
 import { log } from '../utils/logger';
 import { BookCover } from './BookCover';
 import { ZLibraryBookDetailModal, type ItemDownloadState } from './ZLibraryBookDetailModal';
 
-type RecommendationLoadTrigger = 'initial' | 'refresh' | 'scroll' | 'manual' | 'auto-empty';
+type RecommendationLoadTrigger = 'initial' | 'refresh' | 'manual';
 
 export interface ZLibraryRecommendationsSectionProps {
   localEbooks: EbookRecord[];
@@ -46,12 +56,228 @@ export interface ZLibraryRecommendationsSectionProps {
   viewMode?: 'list' | 'grid' | 'chart';
 }
 
+interface RecommendationCardProps {
+  item: ZLibraryBookItem;
+  downloadState?: ItemDownloadState;
+  matchedLocalEbook?: EbookRecord;
+  onSelect: (item: ZLibraryBookItem) => void;
+  onDownload: (item: ZLibraryBookItem) => void;
+  onOpenEbookReader?: (ebook: EbookRecord) => void;
+}
+
+const RecommendationListCard = memo<RecommendationCardProps>(({
+  item,
+  downloadState,
+  matchedLocalEbook,
+  onSelect,
+  onDownload,
+  onOpenEbookReader,
+}) => {
+  const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
+  const isItemDownloading = downloadState?.status === 'downloading';
+
+  return (
+    <div
+      onClick={() => onSelect(item)}
+      className="group relative flex items-center gap-3.5 p-3 rounded-2xl bg-white border border-slate-200/80 active:bg-slate-50 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px]"
+    >
+      {/* Thumbnail Cover */}
+      <div className="relative w-14 sm:w-16 aspect-[3/4] shrink-0 rounded-lg overflow-hidden bg-slate-100">
+        <BookCover
+          coverUrl={item.coverUrl}
+          title={item.title}
+          author={item.author}
+          className="w-full h-full object-cover"
+          size="sm"
+        />
+        <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-slate-900/75 text-[9px] font-bold text-white uppercase tracking-wider">
+          {item.format}
+        </span>
+      </div>
+
+      {/* Details */}
+      <div className="flex-1 min-w-0 space-y-0.5">
+        <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-snug line-clamp-1">
+          {item.title}
+        </h4>
+        <p className="text-xs text-slate-500 truncate font-medium">
+          {item.author}
+        </p>
+        {item.recommendationReason && (
+          <p className="text-[11px] text-emerald-700 font-medium truncate">
+            {item.recommendationReason}
+          </p>
+        )}
+        <div className="flex items-center gap-2 text-[11px] text-slate-400">
+          {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
+          {item.fileSizeLabel && item.year && <span aria-hidden="true">·</span>}
+          {item.year && <span>{item.year}</span>}
+        </div>
+      </div>
+
+      {/* Action Button */}
+      <div className="shrink-0 flex items-center gap-2 pr-1">
+        {isItemDownloading ? (
+          <div className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center">
+            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+          </div>
+        ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenEbookReader(matchedLocalEbook);
+            }}
+            className="px-3 py-2 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Đọc sách</span>
+          </button>
+        ) : isItemDownloaded ? (
+          <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="hidden sm:inline">Đã có</span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDownload(item);
+            }}
+            className="px-3 py-2 rounded-xl bg-[#10B981] active:bg-[#059669] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Tải về</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+RecommendationListCard.displayName = 'RecommendationListCard';
+
+const RecommendationGridCard = memo<RecommendationCardProps>(({
+  item,
+  downloadState,
+  matchedLocalEbook,
+  onSelect,
+  onDownload,
+  onOpenEbookReader,
+}) => {
+  const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
+  const isItemDownloading = downloadState?.status === 'downloading';
+
+  return (
+    <div
+      onClick={() => onSelect(item)}
+      className="group relative flex flex-col rounded-xl overflow-hidden bg-white border border-slate-200/80 active:scale-[0.98] cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_260px]"
+    >
+      {/* 3:4 Book Cover Container */}
+      <div className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden">
+        <BookCover
+          coverUrl={item.coverUrl}
+          title={item.title}
+          author={item.author}
+          className="w-full h-full object-cover"
+          size="grid"
+        />
+
+        {/* Format Badge (Top Left) — solid translucent bg avoids expensive Android GPU blur */}
+        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-slate-900/75 text-[10px] font-bold text-white uppercase tracking-wider">
+          {item.format}
+        </span>
+
+        {/* Status Overlay Badge (Top Right) */}
+        {isItemDownloaded && (
+          <span
+            className="absolute top-1.5 right-1.5 p-1 rounded-full bg-emerald-600 text-white"
+            title="Đã có trong kho Ebook"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+          </span>
+        )}
+
+        {/* Quick Download / Action Button on Cover Bottom Right */}
+        <div className="absolute bottom-1.5 right-1.5">
+          {isItemDownloading ? (
+            <div className="w-8 h-8 rounded-full bg-slate-900/80 text-white flex items-center justify-center">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+            </div>
+          ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenEbookReader(matchedLocalEbook);
+              }}
+              className="w-8 h-8 rounded-full bg-emerald-600 active:bg-emerald-700 text-white flex items-center justify-center cursor-pointer"
+              title="Đọc sách ngay"
+              aria-label="Đọc sách ngay"
+            >
+              <BookOpen className="w-4 h-4" />
+            </button>
+          ) : !isItemDownloaded ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownload(item);
+              }}
+              className="w-8 h-8 rounded-full bg-slate-900/75 active:bg-[#059669] text-white flex items-center justify-center cursor-pointer"
+              title="Tải về kho Ebook"
+              aria-label="Tải về kho Ebook"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Book Card Content */}
+      <div className="p-2.5 flex-1 flex flex-col justify-between gap-1">
+        <div>
+          <h4
+            className="text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug"
+            title={item.title}
+          >
+            {item.title}
+          </h4>
+          <p
+            className="text-[11px] sm:text-xs text-slate-500 truncate mt-0.5"
+            title={item.author}
+          >
+            {item.author}
+          </p>
+        </div>
+
+        <div className="space-y-0.5">
+          {item.recommendationReason && (
+            <p className="text-[10px] sm:text-[11px] font-medium text-emerald-700 truncate">
+              {item.recommendationReason}
+            </p>
+          )}
+          <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-slate-400 truncate">
+            {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
+            {item.fileSizeLabel && item.year && (
+              <span aria-hidden="true">·</span>
+            )}
+            {item.year && <span>{item.year}</span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+RecommendationGridCard.displayName = 'RecommendationGridCard';
+
 export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionProps> = ({
   localEbooks,
   localBooks,
   onOpenSettings,
   onOpenEbookReader,
   onRegisterDownloadedEbook,
+  searchFilterQuery = '',
   viewMode = 'grid',
 }) => {
   const { showToast } = useToast();
@@ -66,22 +292,26 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   const [recommendationMeta, setRecommendationMeta] = useState<ZLibraryMixedRecommendationsResult | null>(null);
   const [selectedBookForModal, setSelectedBookForModal] = useState<ZLibraryBookItem | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, ItemDownloadState>>({});
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
 
   const requestIdRef = useRef(0);
   const activeRequestRef = useRef<{ requestId: number; page: number; trigger: RecommendationLoadTrigger } | null>(null);
-  const emptyPagesRef = useRef(0);
   const rawItemsRef = useRef<ZLibraryBookItem[]>([]);
   const localEbooksRef = useRef(localEbooks);
   const localBooksRef = useRef(localBooks);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const sectionRef = useRef<HTMLDivElement | null>(null);
+  const dedupeCacheRef = useRef<{
+    index: ZLibraryLibraryIndex | null;
+    results: Map<string, ZLibraryBookItem>;
+  }>({ index: null, results: new Map() });
+
   localEbooksRef.current = localEbooks;
   localBooksRef.current = localBooks;
 
-  // Session-scoped service cache keeps the feed stable when this tab remounts.
   const loadRecommendations = useCallback(async (
     isRefresh = false,
     targetPage = 1,
-    trigger: RecommendationLoadTrigger = isRefresh ? 'refresh' : targetPage === 1 ? 'initial' : 'scroll',
+    trigger: RecommendationLoadTrigger = isRefresh ? 'refresh' : targetPage === 1 ? 'initial' : 'manual',
   ) => {
     const latestConfig = loadZLibraryConfig();
     setConfig(latestConfig);
@@ -93,7 +323,6 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       setIsLoadingMore(false);
       setError(null);
       setLoadMoreHint(null);
-      emptyPagesRef.current = 0;
       rawItemsRef.current = [];
       setRawItems([]);
       setRecommendationMeta(null);
@@ -102,50 +331,29 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     }
 
     if (!isRefresh && activeRequestRef.current) {
-      log.debug('[ZLibraryRecommendations] event=load_suppressed', {
-        requestId: activeRequestRef.current.requestId,
-        activePage: activeRequestRef.current.page,
-        requestedPage: targetPage,
-        trigger,
-      });
       return;
     }
 
     const reqId = ++requestIdRef.current;
     activeRequestRef.current = { requestId: reqId, page: targetPage, trigger };
     const startedAt = Date.now();
-    let autoAdvanceToPage: number | null = null;
-    let newItemsCount = 0;
     if (targetPage === 1) {
-      emptyPagesRef.current = 0;
       setLoadMoreHint(null);
-    } else if (trigger === 'manual') {
-      setLoadMoreHint(null);
-    }
-    if (targetPage === 1) {
       setIsLoading(true);
       setIsLoadingMore(false);
     } else {
+      setLoadMoreHint(null);
       setIsLoading(false);
       setIsLoadingMore(true);
     }
     setError(null);
 
     try {
-      if (isRefresh) {
-        clearZLibraryRecommendationsCache();
-      }
-
-      log.info('[ZLibraryRecommendations] event=load_start', {
-        requestId: reqId,
-        sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
-        page: targetPage,
-        trigger,
-      });
       const result = await fetchMixedZLibraryRecommendations(latestConfig, {
         page: targetPage,
         limit: 30,
         forceRefresh: isRefresh,
+        mode: 'for_you',
         excludeIds: targetPage > 1
           ? rawItemsRef.current.map((item) => item.externalSourceId)
           : [],
@@ -155,6 +363,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       if (reqId !== requestIdRef.current) return;
 
+      let newItemsCount = 0;
       if (targetPage === 1) {
         rawItemsRef.current = result.items;
         setRawItems(result.items);
@@ -175,38 +384,31 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         newItemsCount = appended.length - previousLength;
       }
 
-      if (newItemsCount > 0 || !result.hasMore) {
-        emptyPagesRef.current = 0;
-      } else {
-        emptyPagesRef.current += 1;
-      }
       setRecommendationMeta((previous) => targetPage > 1 && previous
-        ? { ...result, fallbackUsed: previous.fallbackUsed || result.fallbackUsed }
+        ? {
+          ...result,
+          fallbackUsed: previous.fallbackUsed || result.fallbackUsed,
+          tasteSummary: result.tasteSummary?.length ? result.tasteSummary : previous.tasteSummary,
+          historyCount: result.historyCount ?? previous.historyCount,
+        }
         : result);
       setHasMore(result.hasMore);
       setPage(targetPage);
-      if (newItemsCount === 0 && result.hasMore) {
-        setLoadMoreHint('Không có sách mới phù hợp ở các trang vừa kiểm tra.');
-        if (trigger !== 'manual' && emptyPagesRef.current <= 1) {
-          autoAdvanceToPage = targetPage + 1;
-        }
-      } else {
-        setLoadMoreHint(null);
+
+      if (newItemsCount === 0 && targetPage > 1 && result.hasMore) {
+        setLoadMoreHint('Các trang tiếp theo chưa có thêm sách mới phù hợp.');
       }
+
       log.info('[ZLibraryRecommendations] event=load_complete', {
         requestId: reqId,
         sessionId: result.sessionId,
+        mode: 'for_you',
         page: targetPage,
         trigger,
-        fetchedCount: result.items.length,
         appendedCount: newItemsCount,
         totalVisibleCount: rawItemsRef.current.length,
-        viCount: result.viCount,
-        otherCount: result.otherCount,
-        viRatio: result.viRatio,
-        hasMore: result.hasMore,
-        retryCount: result.retryCount,
-        emptyPagesInARow: emptyPagesRef.current,
+        usedPersonalization: Boolean(result.usedPersonalization),
+        historyCount: result.historyCount ?? 0,
         durationMs: Date.now() - startedAt,
       });
     } catch (err) {
@@ -216,6 +418,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       log.warn('[ZLibraryRecommendations] event=load_failed', {
         requestId: reqId,
         sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
+        mode: 'for_you',
         page: targetPage,
         trigger,
         durationMs: Date.now() - startedAt,
@@ -228,20 +431,12 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         setIsLoadingMore(false);
       }
     }
-    if (autoAdvanceToPage && reqId === requestIdRef.current) {
-      log.info('[ZLibraryRecommendations] event=empty_page_auto_advance', {
-        requestId: reqId,
-        fromPage: targetPage,
-        toPage: autoAdvanceToPage,
-      });
-      void loadRecommendations(false, autoAdvanceToPage, 'auto-empty');
-    }
   }, []);
 
   useEffect(() => {
     const handleConfigChange = () => {
       setConfig(loadZLibraryConfig());
-      void loadRecommendations(true, 1);
+      void loadRecommendations(true, 1, 'refresh');
     };
     window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
     return () => {
@@ -250,65 +445,98 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   }, [loadRecommendations]);
 
   useEffect(() => {
-    void loadRecommendations(false, 1);
+    void loadRecommendations(false, 1, 'initial');
   }, [loadRecommendations]);
 
-  // The parent library viewport owns scrolling; listen there for touch and wheel scrolling.
-  const handleScroll = useCallback(
-    (event: Event) => {
-      const target = event.currentTarget as HTMLElement;
-      const threshold = 120;
-      if (
-        target.scrollHeight - target.scrollTop - target.clientHeight <= threshold &&
-        !isLoading &&
-        !isLoadingMore &&
-        !activeRequestRef.current &&
-        hasMore &&
-        !loadMoreHint
-      ) {
-        void loadRecommendations(false, page + 1, 'scroll');
+  // Build normalized lookup index once per library change (O(1) lookup instead of O(N*M) fuzzy scans)
+  const libraryIndex = useMemo(
+    () => createZLibraryLibraryIndex(localEbooks, localBooks),
+    [localEbooks, localBooks],
+  );
+
+  // Incrementally dedupe only newly appended items against the memoized library index
+  const visibleItems = useMemo(() => {
+    if (dedupeCacheRef.current.index !== libraryIndex) {
+      dedupeCacheRef.current = { index: libraryIndex, results: new Map() };
+    }
+    const cache = dedupeCacheRef.current.results;
+    const seen = new Set<string>();
+    const normalizedFilter = normalizeForComparison(searchFilterQuery || '');
+    const results: ZLibraryBookItem[] = [];
+
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const item = rawItems[i];
+      const extKey = item.externalSourceId.trim().toLowerCase();
+      if (seen.has(extKey) || dismissedIds.has(extKey)) continue;
+      seen.add(extKey);
+
+      let matched = cache.get(extKey);
+      if (!matched) {
+        matched = matchZLibraryItemAgainstIndex(item, libraryIndex);
+        cache.set(extKey, matched);
       }
-    },
-    [isLoading, isLoadingMore, hasMore, loadMoreHint, page, loadRecommendations],
-  );
 
-  useEffect(() => {
-    const scrollElement = scrollContainerRef.current?.closest('#book-list-scroll-area');
-    if (!scrollElement) return;
-    scrollElement.addEventListener('scroll', handleScroll, { passive: true });
-    return () => scrollElement.removeEventListener('scroll', handleScroll);
-  }, [handleScroll]);
+      // Strictly hide books already in local ebook library; allow books owned only in paper library
+      if (matched.alreadyInLibrary) {
+        const dlState = downloadStates[item.externalSourceId];
+        if (!dlState || (dlState.status !== 'downloading' && dlState.status !== 'done')) {
+          continue;
+        }
+      }
 
-  useEffect(() => {
-    if (rawItems.length === 0 || !recommendationMeta) return;
-    const viCount = rawItems.filter((item) => item.recommendationPool === 'vi').length;
-    const otherCount = rawItems.length - viCount;
-    log.info('[ZLibraryRecommendations] Render metrics', {
-      event: 'recommendation_render',
-      viCount,
-      otherCount,
-      viRatio: rawItems.length > 0 ? viCount / rawItems.length : 0,
-      sessionId: recommendationMeta.sessionId,
-      page,
-      retryCount: recommendationMeta.retryCount,
-      fallbackUsed: recommendationMeta.fallbackUsed,
-      hasMore,
-    });
-  }, [rawItems, page, recommendationMeta, hasMore]);
+      if (normalizedFilter) {
+        const hay = normalizeForComparison(`${matched.title} ${matched.author} ${matched.recommendationReason || ''}`);
+        if (!hay.includes(normalizedFilter)) continue;
+      }
 
-  // Deduplicate against local ebooks and books
-  const dedupedItems = useMemo(
-    () => dedupeZLibraryResults(rawItems, localEbooks, localBooks),
-    [rawItems, localEbooks, localBooks],
-  );
+      results.push(matched);
+    }
+
+    return results;
+  }, [rawItems, libraryIndex, dismissedIds, searchFilterQuery, downloadStates]);
 
   const localEbookById = useMemo(
     () => new Map(localEbooks.map((e) => [e.id, e])),
     [localEbooks],
   );
 
-  // Handle book download
-  const handleDownload = async (item: ZLibraryBookItem) => {
+  const handleScrollToTop = useCallback(() => {
+    const scrollEl = sectionRef.current?.closest('#book-list-scroll-area');
+    if (scrollEl) {
+      scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  const handleSelectBook = useCallback((item: ZLibraryBookItem) => {
+    recordZLibraryBookClick(item);
+    setSelectedBookForModal(item);
+  }, []);
+
+  const handleDismissBook = useCallback((item: ZLibraryBookItem) => {
+    const extKey = item.externalSourceId.trim().toLowerCase();
+    dismissZLibraryBook(item.externalSourceId);
+    setDismissedIds((prev) => {
+      const next = new Set(prev);
+      next.add(extKey);
+      return next;
+    });
+    showToast('Đã ẩn sách khỏi danh sách đề xuất.', 'info');
+  }, [showToast]);
+
+  const handleCancelDownload = useCallback((item: ZLibraryBookItem) => {
+    const reqId = downloadStates[item.externalSourceId]?.requestId;
+    if (reqId) {
+      void cancelZLibraryDownload(reqId);
+    }
+    setDownloadStates((prev) => {
+      const next = { ...prev };
+      delete next[item.externalSourceId];
+      return next;
+    });
+    showToast(`Đã hủy tải "${item.title}".`, 'info');
+  }, [downloadStates, showToast]);
+
+  const handleDownload = useCallback(async (item: ZLibraryBookItem) => {
     const latestConfig = loadZLibraryConfig();
     if (!isZLibraryConfigured(latestConfig)) {
       showToast('Chưa cấu hình tài khoản Z-Library. Vui lòng mở Cài đặt.', 'warning');
@@ -323,9 +551,10 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       return;
     }
 
+    const downloadRequestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     setDownloadStates((prev) => ({
       ...prev,
-      [item.externalSourceId]: { status: 'downloading', percent: 0 },
+      [item.externalSourceId]: { status: 'downloading', requestId: downloadRequestId, percent: 0 },
     }));
 
     try {
@@ -333,16 +562,21 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         config: latestConfig,
         item,
         folderUri: selection.folderUri,
+        requestId: downloadRequestId,
         onProgress: (progress) => {
           setDownloadStates((prev) => {
             const current = prev[item.externalSourceId];
-            if (!current || current.status !== 'downloading') return prev;
+            if (!current || current.status !== 'downloading' || current.requestId !== downloadRequestId) {
+              return prev;
+            }
             const isSaving = progress.percent >= 100;
             const nextPercent = progress.percent >= 0 ? Math.min(99, progress.percent) : undefined;
+            if (current.percent === nextPercent && current.saving === isSaving) return prev;
             return {
               ...prev,
               [item.externalSourceId]: {
                 status: 'downloading',
+                requestId: downloadRequestId,
                 percent: nextPercent,
                 saving: isSaving,
               },
@@ -384,8 +618,27 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           showToast('Đã tải sách nhưng chưa cập nhật kho ebook. Hãy quét lại thư mục.', 'warning');
         });
       }
+
+      // Refresh quota silently without wiping recommendation cache or triggering a reload
+      void fetchZLibraryProfile(latestConfig)
+        .then((quota) => {
+          setConfig(updateZLibraryQuota(quota));
+        })
+        .catch((quotaError) => {
+          log.debug('[ZLibraryRecommendations] Không thể cập nhật hạn mức sau khi tải:', quotaError);
+        });
     } catch (err) {
       const msg = formatZLibraryError(err);
+      if (/đã hủy tải/i.test(msg)) {
+        setDownloadStates((prev) => {
+          const current = prev[item.externalSourceId];
+          if (!current || current.requestId !== downloadRequestId) return prev;
+          const next = { ...prev };
+          delete next[item.externalSourceId];
+          return next;
+        });
+        return;
+      }
       setDownloadStates((prev) => ({
         ...prev,
         [item.externalSourceId]: {
@@ -395,25 +648,50 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       }));
       showToast(`Lỗi tải sách: ${msg}`, 'error');
     }
-  };
+  }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
 
   const isConfigured = isZLibraryConfigured(config);
+  const tasteSummaryText = useMemo(() => {
+    if (!recommendationMeta?.usedPersonalization) return null;
+    const parts: string[] = [];
+    if (recommendationMeta.historyCount && recommendationMeta.historyCount > 0) {
+      parts.push(`${recommendationMeta.historyCount} sách đã tải`);
+    }
+    if (recommendationMeta.tasteSummary && recommendationMeta.tasteSummary.length > 0) {
+      parts.push(...recommendationMeta.tasteSummary);
+    }
+    return parts.length > 0 ? parts.join(' · ') : null;
+  }, [recommendationMeta]);
 
   return (
     <div
-      ref={scrollContainerRef}
-      className="w-full space-y-3 pb-8 bg-white text-slate-900 rounded-2xl min-h-full"
+      ref={sectionRef}
+      className="w-full space-y-3 pb-10 bg-white text-slate-900 rounded-2xl min-h-full"
     >
-      {isConfigured && recommendationMeta?.fallbackUsed && (
-        <div className="sticky top-0 z-10 px-3 py-1.5 rounded-lg bg-amber-50/95 border border-amber-200 text-[11px] text-amber-800">
-          Ít sách tiếng Việt trên mirror hiện tại
+      {/* Compact Unified Header Bar */}
+      {isConfigured && (tasteSummaryText || recommendationMeta?.fallbackUsed) && (
+        <div className="space-y-1.5 pt-0.5">
+          {tasteSummaryText && (
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 px-1 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="truncate">
+                Trộn ngẫu nhiên theo gu: {tasteSummaryText}
+              </span>
+            </div>
+          )}
+
+          {recommendationMeta?.fallbackUsed && (
+            <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
+              Ít sách tiếng Việt phù hợp trên mirror hiện tại, đã bổ sung thêm đầu sách quốc tế.
+            </div>
+          )}
         </div>
       )}
 
       {/* Unconfigured Z-Library Banner */}
       {!isConfigured && (
         <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-3 my-4">
-          <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto shadow-xs">
+          <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
             <Compass className="w-6 h-6" />
           </div>
           <div className="space-y-1">
@@ -421,13 +699,14 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
               Khám phá sách chọn lọc từ Z-Library
             </h3>
             <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-              Bạn có thể duyệt và tải trực tiếp hàng ngàn tựa sách tiếng Việt và quốc tế chọn lọc sau khi liên kết tài khoản hoặc Mirror Z-Library.
+              Bạn có thể duyệt và tải trực tiếp hàng ngàn tựa sách tiếng Việt và quốc tế chọn lọc theo đúng gu đọc sau khi liên kết tài khoản Z-Library.
             </p>
           </div>
           {onOpenSettings && (
             <button
+              type="button"
               onClick={onOpenSettings}
-              className="inline-flex items-center gap-2 px-4 py-2 bg-[#10B981] hover:bg-[#059669] text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-[#10B981] hover:bg-[#059669] text-white rounded-xl text-xs font-bold cursor-pointer"
             >
               <Settings className="w-4 h-4" />
               Mở Cài đặt Z-Library
@@ -443,7 +722,8 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           <div className="flex-1 space-y-1">
             <p className="font-semibold">{error}</p>
             <button
-              onClick={() => void loadRecommendations(true, 1)}
+              type="button"
+              onClick={() => void loadRecommendations(true, 1, 'refresh')}
               className="text-emerald-700 hover:underline font-bold cursor-pointer"
             >
               Thử tải lại
@@ -458,7 +738,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           {Array.from({ length: 12 }).map((_, idx) => (
             <div
               key={idx}
-              className="rounded-xl overflow-hidden bg-white border border-slate-100 p-2.5 space-y-2 animate-pulse shadow-2xs"
+              className="rounded-xl overflow-hidden bg-white border border-slate-100 p-2.5 space-y-2 animate-pulse"
             >
               <div className="aspect-[3/4] w-full bg-slate-200 rounded-lg" />
               <div className="h-3.5 bg-slate-200 rounded-sm w-4/5" />
@@ -469,241 +749,110 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       )}
 
       {/* Empty State */}
-      {isConfigured && !isLoading && dedupedItems.length === 0 && !error && (
-        <div className="py-12 text-center space-y-2">
+      {isConfigured && !isLoading && visibleItems.length === 0 && !error && (
+        <div className="py-12 text-center space-y-2.5">
           <p className="text-xs text-slate-500">
-            Không tìm thấy sách đề xuất nào.
+            {searchFilterQuery.trim()
+              ? 'Không có sách đề xuất nào khớp từ khóa lọc hiện tại.'
+              : 'Chưa tìm thấy sách đề xuất mới ngoài kho Ebook của bạn.'}
           </p>
-          <button
-            onClick={() => void loadRecommendations(true, 1)}
-            className="text-xs text-emerald-600 font-semibold hover:underline cursor-pointer"
-          >
-            Làm mới danh sách
-          </button>
         </div>
       )}
 
       {/* Recommended Books Grid or List */}
-      {isConfigured && dedupedItems.length > 0 && (
+      {isConfigured && visibleItems.length > 0 && (
         viewMode === 'list' ? (
           <div className="space-y-2 pt-1">
-            {dedupedItems.map((item) => {
+            {visibleItems.map((item) => {
               const dlState = downloadStates[item.externalSourceId];
-              const isItemDownloaded = dlState?.status === 'done' || item.alreadyInLibrary;
-              const isItemDownloading = dlState?.status === 'downloading';
               const matchedLocalEbook =
                 (dlState?.savedEbookId && localEbookById.get(dlState.savedEbookId)) ||
                 (item.matchedLocalKind === 'ebook' && item.matchedLocalBookId
                   ? localEbookById.get(item.matchedLocalBookId)
                   : undefined);
-
               return (
-                <div
+                <RecommendationListCard
                   key={item.externalSourceId}
-                  onClick={() => setSelectedBookForModal(item)}
-                  className="group relative flex items-center gap-3.5 p-3 rounded-2xl bg-white border border-slate-200/80 shadow-2xs hover:shadow-md transition active:scale-[0.99] cursor-pointer"
-                >
-                  {/* Thumbnail Cover */}
-                  <div className="relative w-14 sm:w-16 aspect-[3/4] shrink-0 rounded-lg overflow-hidden bg-slate-100 shadow-2xs">
-                    <BookCover
-                      coverUrl={item.coverUrl}
-                      title={item.title}
-                      author={item.author}
-                      className="w-full h-full object-cover"
-                      size="sm"
-                    />
-                    <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-black/60 text-[9px] font-bold text-white uppercase tracking-wider">
-                      {item.format}
-                    </span>
-                  </div>
-
-                  {/* Details */}
-                  <div className="flex-1 min-w-0 space-y-1">
-                    <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-snug line-clamp-1 group-hover:text-emerald-600 transition">
-                      {item.title}
-                    </h4>
-                    <p className="text-xs text-slate-500 truncate font-medium">
-                      {item.author}
-                    </p>
-                    <div className="flex items-center gap-2 text-[11px] text-slate-400 pt-0.5">
-                      {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
-                      {item.fileSizeLabel && item.year && <span aria-hidden="true">·</span>}
-                      {item.year && <span>{item.year}</span>}
-                    </div>
-                  </div>
-
-                  {/* Action Button */}
-                  <div className="shrink-0 flex items-center gap-2 pr-1">
-                    {isItemDownloading ? (
-                      <div className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center">
-                        <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                      </div>
-                    ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenEbookReader(matchedLocalEbook);
-                        }}
-                        className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition active:scale-95 cursor-pointer"
-                      >
-                        <BookOpen className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Đọc sách</span>
-                      </button>
-                    ) : isItemDownloaded ? (
-                      <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span className="hidden sm:inline">Đã có</span>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDownload(item);
-                        }}
-                        className="px-3 py-2 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition active:scale-95 cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Tải về</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
+                  item={item}
+                  downloadState={dlState}
+                  matchedLocalEbook={matchedLocalEbook}
+                  onSelect={handleSelectBook}
+                  onDownload={(target) => void handleDownload(target)}
+                  onOpenEbookReader={onOpenEbookReader}
+                />
               );
             })}
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 pt-1">
-            {dedupedItems.map((item) => {
+            {visibleItems.map((item) => {
               const dlState = downloadStates[item.externalSourceId];
-              const isItemDownloaded = dlState?.status === 'done' || item.alreadyInLibrary;
-              const isItemDownloading = dlState?.status === 'downloading';
               const matchedLocalEbook =
                 (dlState?.savedEbookId && localEbookById.get(dlState.savedEbookId)) ||
                 (item.matchedLocalKind === 'ebook' && item.matchedLocalBookId
                   ? localEbookById.get(item.matchedLocalBookId)
                   : undefined);
-
               return (
-                <div
+                <RecommendationGridCard
                   key={item.externalSourceId}
-                  onClick={() => setSelectedBookForModal(item)}
-                  className="group relative flex flex-col rounded-xl overflow-hidden bg-white border border-slate-200/80 shadow-2xs hover:shadow-md transition active:scale-[0.98] cursor-pointer"
-                >
-                  {/* 3:4 Book Cover Container */}
-                  <div className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden">
-                    <BookCover
-                      coverUrl={item.coverUrl}
-                      title={item.title}
-                      author={item.author}
-                      className="w-full h-full object-cover group-hover:scale-102 transition duration-300"
-                      size="grid"
-                    />
-
-                    {/* Format Badge (Top Left) */}
-                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/60 backdrop-blur-xs text-[10px] font-bold text-white uppercase tracking-wider">
-                      {item.format}
-                    </span>
-
-                    {/* Status Overlay Badge (Top Right) */}
-                    {isItemDownloaded && (
-                      <span
-                        className="absolute top-1.5 right-1.5 p-1 rounded-full bg-emerald-600 text-white shadow-xs"
-                        title="Đã có trong kho Ebook"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                      </span>
-                    )}
-
-                    {/* Quick Download / Action Button on Cover Bottom Right */}
-                    <div className="absolute bottom-1.5 right-1.5">
-                      {isItemDownloading ? (
-                        <div className="w-8 h-8 rounded-full bg-black/70 backdrop-blur-xs text-white flex items-center justify-center">
-                          <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-                        </div>
-                      ) : isItemDownloaded && matchedLocalEbook && onOpenEbookReader ? (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenEbookReader(matchedLocalEbook);
-                          }}
-                          className="w-8 h-8 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shadow-md transition active:scale-90 cursor-pointer"
-                          title="Đọc sách ngay"
-                          aria-label="Đọc sách ngay"
-                        >
-                          <BookOpen className="w-4 h-4" />
-                        </button>
-                      ) : !isItemDownloaded ? (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDownload(item);
-                          }}
-                          className="w-8 h-8 rounded-full bg-black/60 hover:bg-[#10B981] text-white flex items-center justify-center shadow-md transition active:scale-90 cursor-pointer"
-                          title="Tải về kho Ebook"
-                          aria-label="Tải về kho Ebook"
-                        >
-                          <Download className="w-4 h-4" />
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {/* Book Card Content */}
-                  <div className="p-2.5 flex-1 flex flex-col justify-between space-y-1">
-                    <div>
-                      <h4
-                        className="text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-emerald-600 transition"
-                        title={item.title}
-                      >
-                        {item.title}
-                      </h4>
-                      <p
-                        className="text-[11px] sm:text-xs text-slate-500 truncate mt-0.5"
-                        title={item.author}
-                      >
-                        {item.author}
-                      </p>
-                    </div>
-
-                    {/* Clean Unboxed Metadata */}
-                    <div className="pt-1 flex items-center gap-1.5 text-[10px] sm:text-[11px] text-slate-400 truncate">
-                      {item.fileSizeLabel && <span>{item.fileSizeLabel}</span>}
-                      {item.fileSizeLabel && item.year && (
-                        <span aria-hidden="true">·</span>
-                      )}
-                      {item.year && <span>{item.year}</span>}
-                    </div>
-                  </div>
-                </div>
+                  item={item}
+                  downloadState={dlState}
+                  matchedLocalEbook={matchedLocalEbook}
+                  onSelect={handleSelectBook}
+                  onDownload={(target) => void handleDownload(target)}
+                  onOpenEbookReader={onOpenEbookReader}
+                />
               );
             })}
           </div>
         )
       )}
 
-      {/* Loading More Indicator */}
-      {isLoadingMore && (
-        <div className="py-6 text-center">
-          <Loader2 className="w-6 h-6 animate-spin mx-auto text-emerald-600" />
-          <p className="mt-2 text-[11px] text-slate-500">Đang tải thêm sách...</p>
+      {/* Smooth Explicit Pagination Controls (replaces laggy scroll-event infinite loading) */}
+      {isConfigured && !isLoading && visibleItems.length > 0 && (
+        <div className="pt-4 pb-2 flex flex-col items-center gap-2.5">
+          {loadMoreHint && (
+            <p className="text-[11px] text-slate-500 text-center px-4">{loadMoreHint}</p>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {hasMore ? (
+              <button
+                type="button"
+                disabled={isLoadingMore}
+                onClick={() => void loadRecommendations(false, page + 1, 'manual')}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 active:bg-slate-800 disabled:bg-slate-400 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+              >
+                {isLoadingMore ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Đang tải thêm sách...
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-4 h-4" />
+                    Xem thêm sách
+                  </>
+                )}
+              </button>
+            ) : (
+              <p className="text-[11px] text-slate-400 px-2">
+                Đã hiển thị hết sách phù hợp ở lượt này.
+              </p>
+            )}
+
+            {visibleItems.length > 24 && (
+              <button
+                type="button"
+                onClick={handleScrollToTop}
+                aria-label="Lên đầu trang"
+                className="min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-200 bg-white active:bg-slate-50 text-slate-600 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+                Đầu trang
+              </button>
+            )}
+          </div>
         </div>
-      )}
-      {isConfigured && !isLoading && !isLoadingMore && hasMore && loadMoreHint && (
-        <div className="py-4 text-center space-y-2">
-          <p className="text-[11px] text-slate-500">{loadMoreHint}</p>
-          <button
-            type="button"
-            onClick={() => void loadRecommendations(false, page + 1, 'manual')}
-            className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
-          >
-            Tải trang tiếp theo
-          </button>
-        </div>
-      )}
-      {isConfigured && !isLoading && !isLoadingMore && rawItems.length > 0 && !hasMore && (
-        <p className="py-4 text-center text-[11px] text-slate-400">
-          Đã tải hết sách đề xuất trên mirror này.
-        </p>
       )}
 
       {/* Book Detail Modal */}
@@ -716,6 +865,8 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         onOpenSettings={onOpenSettings}
         onOpenEbookReader={onOpenEbookReader}
         onDownload={handleDownload}
+        onCancelDownload={handleCancelDownload}
+        onDismiss={handleDismissBook}
         downloadState={
           selectedBookForModal ? downloadStates[selectedBookForModal.externalSourceId] : undefined
         }
