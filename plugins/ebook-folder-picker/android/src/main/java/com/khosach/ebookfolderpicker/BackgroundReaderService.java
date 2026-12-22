@@ -169,6 +169,7 @@ public class BackgroundReaderService extends Service {
     private boolean hasAudioFocus = false;
     private boolean pausedByTransientAudioFocus = false;
     private boolean foregroundStarted = false;
+    private long lastWakeLockRenewAtMs = 0L;
 
     private String currentPlaybackId = "";
     private String currentFilePath = "";
@@ -288,6 +289,9 @@ public class BackgroundReaderService extends Service {
                     }
                     if (System.currentTimeMillis() - lastNativePersistAtMs >= 2500L) {
                         persistOfflineQueuePosition(false);
+                    }
+                    if (System.currentTimeMillis() - lastWakeLockRenewAtMs >= 10 * 60 * 1000L) {
+                        acquireWakeLocks();
                     }
                     publishSnapshotOnMain();
                     emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs);
@@ -1389,6 +1393,7 @@ public class BackgroundReaderService extends Service {
         }
 
         currentState = "idle";
+        acquireWakeLocks();
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();
@@ -2164,9 +2169,10 @@ public class BackgroundReaderService extends Service {
     }
 
     private void acquireWakeLocks() {
+        lastWakeLockRenewAtMs = System.currentTimeMillis();
         try {
             if (wakeLock != null) {
-                wakeLock.acquire(30 * 60 * 1000L);
+                wakeLock.acquire(45 * 60 * 1000L);
             }
         } catch (Exception error) {
             Log.w(TAG, "Could not acquire wakeLock", error);

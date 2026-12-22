@@ -185,6 +185,36 @@ export function isCopyrightFallbackAbort(error: unknown): boolean {
   return error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error);
 }
 
+export function isTransientOnlineTtsPlaybackError(error: unknown): boolean {
+  if (!error) return false;
+  if (isCopyrightFallbackAbort(error)) return false;
+  if (error instanceof DOMException && error.name === 'AbortError') return false;
+  const errObj = typeof error === 'object'
+    ? (error as { name?: string; message?: string; status?: number; quotaKind?: string; failureKind?: string })
+    : null;
+  if (errObj?.name === 'AbortError') return false;
+  const kind = String(errObj?.quotaKind || errObj?.failureKind || '').toUpperCase();
+  if (kind === 'NON_RETRYABLE' || kind === 'AUTH' || kind === 'RPD' || kind === 'MODEL_NOT_FOUND') {
+    return false;
+  }
+  const status = errObj?.status;
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422) {
+    return false;
+  }
+  if (kind === 'TRANSIENT' || kind === 'RPM' || kind === 'TPM') {
+    return true;
+  }
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : String(errObj?.message || '');
+  return /timeout|timed out|socket|network|failed to fetch|load failed|econn|connection|dns|offline|unavailable|overloaded|high demand|temporar/i.test(message);
+}
+
 export function formatAudioBookErrorMessage(error: unknown): string {
   const apiErr = error && typeof error === 'object'
     ? (error as {

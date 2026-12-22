@@ -9,6 +9,7 @@ import {
   getReaderErrorMessage,
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
+  isTransientOnlineTtsPlaybackError,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
   resolveOnlineSyncAction,
@@ -120,6 +121,23 @@ test('isCopyrightFallbackAbort detects CopyrightRetryFailedError and HTTP 400 re
   );
   assert.equal(
     isCopyrightFallbackAbort(Object.assign(new Error('Service unavailable copyright'), { status: 503 })),
+    false,
+  );
+});
+
+test('isTransientOnlineTtsPlaybackError retries transient network/5xx/rate errors and skips aborts, auth, RPD, and copyright', () => {
+  assert.equal(isTransientOnlineTtsPlaybackError(new TypeError('Failed to fetch')), true);
+  assert.equal(isTransientOnlineTtsPlaybackError(new Error('Socket closed due to timeout')), true);
+  assert.equal(isTransientOnlineTtsPlaybackError(Object.assign(new Error('Overloaded'), { status: 503 })), true);
+  assert.equal(isTransientOnlineTtsPlaybackError(Object.assign(new Error('Rate limit'), { status: 429, quotaKind: 'RPM' })), true);
+
+  assert.equal(isTransientOnlineTtsPlaybackError(Object.assign(new Error('Aborted'), { name: 'AbortError' })), false);
+  assert.equal(isTransientOnlineTtsPlaybackError(Object.assign(new Error('Invalid key'), { status: 401, quotaKind: 'AUTH' })), false);
+  assert.equal(isTransientOnlineTtsPlaybackError(Object.assign(new Error('Daily quota'), { status: 429, quotaKind: 'RPD' })), false);
+  assert.equal(
+    isTransientOnlineTtsPlaybackError(
+      new CopyrightRetryFailedError('Blocked', 'post_rewrite_tts_copyright_blocked', 'gemini-3.8-flash-lite-tts'),
+    ),
     false,
   );
 });

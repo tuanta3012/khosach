@@ -663,10 +663,10 @@ export function chunkEpubChapters(
   });
 }
 
-export const ONLINE_FIRST_CHUNK_MIN_WORDS = 300;
-export const ONLINE_FIRST_CHUNK_TARGET_WORDS = 325;
-export const ONLINE_FIRST_CHUNK_MAX_WORDS = 350;
-const ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS = 240;
+export const ONLINE_FIRST_CHUNK_MIN_WORDS = 250;
+export const ONLINE_FIRST_CHUNK_TARGET_WORDS = 275;
+export const ONLINE_FIRST_CHUNK_MAX_WORDS = 300;
+const ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS = 200;
 
 export function chunkReaderTextForOnline(
   text: string,
@@ -719,8 +719,8 @@ export function chunkReaderTextForOnline(
       remainingText.length > 0 &&
       remainingText.length <= 420 &&
       remainingWordCount <= 75 &&
-      mergedWordCount <= 425 &&
-      text.length - start <= 2600
+      mergedWordCount <= 375 &&
+      text.length - start <= 2400
     ) {
       end = text.length;
       while (end > start && /\s/.test(text[end - 1])) end -= 1;

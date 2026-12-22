@@ -97,15 +97,119 @@ export interface ReaderTtsVoice {
   description: string;
 }
 
+export type ReaderTtsSpeakerRole = 'single' | 'narrator' | 'character';
+
+export const MAX_TTS_STYLE_LENGTH = 500;
+
+const HANOI_ACCENT_LOCK_PREFIX = 'Bắt buộc giọng Hà Nội miền Bắc chuẩn.';
+const HANOI_ACCENT_CHARACTER_PREFIX = 'Bắt buộc giọng Hà Nội miền Bắc chuẩn (thoại nhân vật tự nhiên).';
+const HANOI_ACCENT_LOCK_SUFFIX = 'Giữ chuẩn giọng Hà Nội miền Bắc, cấm lẫn giọng miền Nam hay miền Trung.';
+
+const MALE_SPEAKER_CUES = '(anh, ông, chàng, hắn, cậu, bố, cha, chú, bác, thằng, gã, lão, cụ ông, con trai, bạn trai, chồng, tên...)';
+const FEMALE_SPEAKER_CUES = '(cô, chị, bà, nàng, em gái, mẹ, má, dì, mợ, cô ấy, bà ấy, con gái, bạn gái, vợ, bé gái...)';
+
+export interface DialogueGenderRouting {
+  narratorVoice: string;
+  narratorGender: ReaderTtsGender | null;
+  character1Voice: string;
+  character1Gender: ReaderTtsGender | null;
+  isOppositeGenderSplit: boolean;
+  systemRule: string;
+  promptRule: string;
+}
+
+function getReaderTtsVoiceGender(voiceId?: string): ReaderTtsGender | null {
+  if (!voiceId) return null;
+  return READER_TTS_VOICES.find((voice) => voice.id === voiceId)?.gender ?? null;
+}
+
+export function resolveDialogueGenderRouting(settings: ReaderTtsSettings): DialogueGenderRouting {
+  const preset = getTtsVoicePreset(settings.presetId);
+  const narratorVoice = settings.narratorVoice || DEFAULT_SETTINGS.narratorVoice;
+  const character1Voice = settings.character1Voice || preset.characterVoices[0] || 'Vindemiatrix';
+  const narratorGender = getReaderTtsVoiceGender(narratorVoice);
+  const character1Gender = getReaderTtsVoiceGender(character1Voice);
+  const isOppositeGenderSplit = Boolean(
+    narratorGender && character1Gender && narratorGender !== character1Gender,
+  );
+
+  if (isOppositeGenderSplit && narratorGender && character1Gender) {
+    const narratorGenderLabel = narratorGender === 'male' ? 'nam' : 'nữ';
+    const characterGenderLabel = character1Gender === 'male' ? 'nam' : 'nữ';
+    const narratorCues = narratorGender === 'male' ? MALE_SPEAKER_CUES : FEMALE_SPEAKER_CUES;
+    const characterCues = character1Gender === 'male' ? MALE_SPEAKER_CUES : FEMALE_SPEAKER_CUES;
+    const systemRule = [
+      `Chế độ hội thoại chỉ dùng đúng 2 nhãn JSON: "Narrator" (giọng ${narratorGenderLabel}: ${narratorVoice}) và "Character 1" (giọng ${characterGenderLabel}: ${character1Voice}). Tuyệt đối không tạo "Character 2" hoặc nhãn vai khác.`,
+      `Quy tắc tách giọng theo giới tính: vì người dẫn chuyện là giọng ${narratorGenderLabel} và nhân vật chính là giọng ${characterGenderLabel}, hãy phân toàn bộ lời dẫn chuyện VÀ lời thoại trực tiếp của các nhân vật ${narratorGenderLabel} ${narratorCues} vào "Narrator"; phân lời thoại trực tiếp của các nhân vật ${characterGenderLabel} ${characterCues} vào "Character 1".`,
+      'Dựa vào ngữ cảnh, tên riêng, đại từ xưng hô và thứ tự đối đáp luân phiên để xác định đúng giới tính người nói; chỉ mặc định gán "Character 1" cho lời thoại trực tiếp khi hoàn toàn không rõ giới tính.',
+      `Phần dẫn lời thoại (ví dụ: "cô nói:", "anh đáp:") luôn giữ ở "Narrator", chỉ phần câu nói trực tiếp của nhân vật ${characterGenderLabel} mới gán "Character 1".`,
+    ].join('\n');
+    const promptRule = `- Phân vai theo giới tính (chỉ dùng đúng 2 nhãn "Narrator" và "Character 1", cấm tạo "Character 2"): Narrator (${narratorGenderLabel}, ${narratorVoice}) đọc toàn bộ lời dẫn + thoại trực tiếp của nhân vật ${narratorGenderLabel} ${narratorCues}; Character 1 (${characterGenderLabel}, ${character1Voice}) đọc thoại trực tiếp của nhân vật ${characterGenderLabel} ${characterCues} (chỉ mặc định Character 1 khi hoàn toàn không rõ giới tính).`;
+    return {
+      narratorVoice,
+      narratorGender,
+      character1Voice,
+      character1Gender,
+      isOppositeGenderSplit: true,
+      systemRule,
+      promptRule,
+    };
+  }
+
+  const systemRule = `Chế độ hội thoại chỉ dùng đúng 2 nhãn JSON: "Narrator" (dẫn chuyện, giọng: ${narratorVoice}) và "Character 1" (nhân vật chính / lời thoại trực tiếp có dấu hiệu lời nói, giọng: ${character1Voice}). Tuyệt đối không tạo "Character 2" hoặc nhãn vai khác.`;
+  const promptRule = `- Chỉ dùng đúng 2 nhãn "Narrator" (dẫn chuyện, ${narratorVoice}) và "Character 1" (nhân vật chính / câu thoại có dấu hiệu lời nói, ${character1Voice}); không tạo "Character 2".`;
+  return {
+    narratorVoice,
+    narratorGender,
+    character1Voice,
+    character1Gender,
+    isOppositeGenderSplit: false,
+    systemRule,
+    promptRule,
+  };
+}
+
+function clampTtsStyleWithLocks(prefix: string, body: string, suffix: string, maxLength = MAX_TTS_STYLE_LENGTH): string {
+  const cleanPrefix = prefix.trim();
+  const cleanSuffix = suffix.trim();
+  const cleanBody = body.replace(/\s+/g, ' ').trim();
+  const full = cleanBody
+    ? `${cleanPrefix} ${cleanBody} ${cleanSuffix}`
+    : `${cleanPrefix} ${cleanSuffix}`;
+  if (full.length <= maxLength) return full;
+
+  const available = maxLength - cleanPrefix.length - cleanSuffix.length - 2;
+  if (available <= 0) {
+    return `${cleanPrefix} ${cleanSuffix}`.slice(0, maxLength).trim();
+  }
+  const sliced = cleanBody.slice(0, available);
+  const breakIndex = Math.max(
+    sliced.lastIndexOf(','),
+    sliced.lastIndexOf(';'),
+    sliced.lastIndexOf('.'),
+    sliced.lastIndexOf(' '),
+  );
+  const trimmedBody = (breakIndex > available * 0.55 ? sliced.slice(0, breakIndex) : sliced)
+    .replace(/[,;:\s]+$/g, '')
+    .trim();
+  const finalBody = trimmedBody ? (/[.!?]$/.test(trimmedBody) ? trimmedBody : `${trimmedBody}.`) : '';
+  const candidate = finalBody
+    ? `${cleanPrefix} ${finalBody} ${cleanSuffix}`
+    : `${cleanPrefix} ${cleanSuffix}`;
+  return candidate.length <= maxLength ? candidate : `${cleanPrefix} ${cleanSuffix}`.slice(0, maxLength).trim();
+}
+
 export function buildReaderDialogueSystemInstruction(settings: ReaderTtsSettings): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
+  const routing = resolveDialogueGenderRouting(settings);
   return [
-    'Bạn là biên tập viên phân vai cho sách nói tiếng Việt.',
+    'Bạn là biên tập viên phân vai cho sách nói tiếng Việt (chất giọng Hà Nội miền Bắc chuẩn).',
     `Preset giọng đọc: ${preset.name} (${preset.id}).`,
     'Tuân thủ đầy đủ định hướng văn phong dưới đây khi xác định người dẫn chuyện, nhân vật và cách xưng hô. Không rút gọn, diễn giải lại hoặc bỏ qua định hướng này:',
     stylePrompt,
-    'Giữ nguyên tuyệt đối nội dung và thứ tự câu chữ; chế độ hội thoại chỉ dùng Narrator và Character 1 (nhân vật chính), chỉ gán Character 1 khi có dấu hiệu lời nói rõ ràng.',
+    'Giữ nguyên tuyệt đối nội dung và thứ tự câu chữ; chỉ gán Character 1 khi có dấu hiệu lời nói trực tiếp rõ ràng.',
+    routing.systemRule,
   ].join('\n\n');
 }
 
@@ -732,12 +836,10 @@ export function buildCompressRewritePrompt(
 export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderTtsSettings): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
-  const narratorVoice = settings.narratorVoice || DEFAULT_SETTINGS.narratorVoice;
-  const character1Voice = settings.character1Voice || preset.characterVoices[0] || 'Algenib';
-  const character2Voice = settings.character2Voice || preset.characterVoices[1] || character1Voice;
+  const routing = resolveDialogueGenderRouting(settings);
 
   return [
-    'Bạn là biên tập viên cao cấp kiêm đạo diễn lồng tiếng sách nói (AudioBook) tiếng Việt.',
+    'Bạn là biên tập viên cao cấp kiêm đạo diễn lồng tiếng sách nói (AudioBook) tiếng Việt (giọng Hà Nội miền Bắc chuẩn).',
     'Nhiệm vụ của bạn là viết lại chống trích dẫn/bản quyền và phân vai hội thoại trong cùng một lần xử lý.',
     '',
     'QUY TẮC BẮT BUỘC:',
@@ -745,7 +847,7 @@ export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderT
     '2. Chống phình chữ nghiêm ngặt: Tổng số từ phần lời nói ("text") PHẢI nằm trong khoảng 0.90x–1.15x so với bản gốc. Cấm thêm lời dẫn mở đầu/kết thúc, bình luận phụ hoặc tách nhỏ thành quá nhiều lượt thoại thừa.',
     '3. Thay đổi cấu trúc diễn đạt súc tích: Biến đổi trật tự câu và dùng từ đồng nghĩa tiếng Việt tự nhiên cho TTS mà không kéo dài câu.',
     '4. Giữ nguyên lời thoại và sắc thái nhân vật.',
-    '5. Chế độ hội thoại chỉ dùng 2 nhãn: "Narrator" (dẫn chuyện, giọng: ' + narratorVoice + ') và "Character 1" (thoại nhân vật, giọng: ' + character1Voice + '; dự phòng: ' + character2Voice + '). Không tạo thêm nhãn vai khác.',
+    `5. ${routing.systemRule}`,
     `Preset giọng đọc: ${preset.name} (${preset.id}).`,
     'Định hướng văn phong preset:',
     stylePrompt,
@@ -761,18 +863,16 @@ export function buildDialogueCopyrightRewritePrompt(
 ): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
-  const characterVoices = Array.from(
-    new Set([settings.character1Voice, settings.character2Voice].filter(Boolean)),
-  );
+  const routing = resolveDialogueGenderRouting(settings);
   const words = originalWordCount ?? countVietnameseWords(chunkText);
   const targetMaxWords = Math.max(8, Math.floor(words * 1.15));
   return [
-    `Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây (bản gốc ${words} từ) cho TTS, đồng thời phân vai hội thoại.`,
+    `Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây (bản gốc ${words} từ) cho TTS giọng Hà Nội miền Bắc chuẩn, đồng thời phân vai hội thoại.`,
     'Yêu cầu:',
     '- Trả về đúng JSON format: { "segments": [{ "speaker": "Narrator" | "Character 1", "text": "..." }] }.',
-    '- Dùng nhãn "Narrator" cho dẫn chuyện và "Character 1" cho thoại nhân vật; không tách lượt thoại vụn vặt và không thêm lời dẫn/bình luận ngoài văn bản.',
+    routing.promptRule,
+    '- Không tách lượt thoại vụn vặt và không thêm lời dẫn/bình luận ngoài văn bản.',
     `- Tuân thủ định hướng văn phong preset (${preset.name}):\n${stylePrompt}`,
-    `- Phân bổ vai rõ ràng giữa Narrator (${settings.narratorVoice}) và giọng nhân vật (${characterVoices.join(', ')}).`,
     '- Giữ nguyên tên riêng, số liệu, ngôi kể, lời thoại và thứ tự diễn biến.',
     `- Ràng buộc số từ phần thoại: giữ sát bản gốc từ 0.85x đến 1.15x (mục tiêu <= ${targetMaxWords} từ, tuyệt đối không viết phình dài).`,
     '',
@@ -1409,10 +1509,11 @@ export async function segmentReaderDialogue(
     stylePromptCharacters: stylePrompt.length,
     totalKeys: keys.length,
   });
+  const routing = resolveDialogueGenderRouting(settings);
   const prompt = [
     'Chia đoạn văn sau thành các lượt dẫn chuyện và lời thoại.',
-    'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker (Narrator hoặc Character 1) và text.',
-    'Chế độ hội thoại chỉ hỗ trợ dẫn chuyện và nhân vật chính; không tạo Character 2 hoặc vai thứ hai.',
+    'Trả về JSON object có thuộc tính segments, mỗi phần gồm speaker ("Narrator" hoặc "Character 1") và text.',
+    routing.promptRule,
     'Giữ nguyên nội dung, thứ tự và ngôn ngữ. Chỉ gán Character 1 cho câu thoại có dấu hiệu lời nói.',
     'Không thêm lời dẫn, không bỏ sót văn bản.',
     `Định hướng văn phong đầy đủ của preset:\n${stylePrompt}`,
@@ -2461,9 +2562,14 @@ export function resolveReaderTtsDialogue(
     return { segments: validSegments, settings };
   }
 
+  const onlyCharacter1 =
+    speakers.length === 1 &&
+    speakers[0] === 'Character1' &&
+    Boolean(settings.character1Voice);
+  const fallbackVoice = onlyCharacter1 ? settings.character1Voice : settings.narratorVoice;
   return {
     segments: validSegments.length ? validSegments : [{ speaker: 'Narrator', text: fallbackText }],
-    settings: { ...settings, mode: 'single', singleVoice: settings.narratorVoice },
+    settings: { ...settings, mode: 'single', singleVoice: fallbackVoice },
   };
 }
 
@@ -3146,16 +3252,43 @@ async function generateAudioForSegments(
   }
 }
 
-export function buildEffectiveTtsStyle(settings: ReaderTtsSettings, voiceId?: string): string {
+export function buildEffectiveTtsStyle(
+  settings: ReaderTtsSettings,
+  voiceId?: string,
+  speakerRole: ReaderTtsSpeakerRole = 'single',
+): string {
   const targetVoiceId = voiceId || (settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice);
   if (settings.languageCode && settings.languageCode !== 'vi') {
     const langName = LANGUAGE_NATIVE_PROMPT_NAMES[settings.languageCode] || 'the original language';
     return `Natural, clear, expressive audiobook narration in ${langName}. Warm, steady pacing, accurate native pronunciation, and natural pauses between sentences and paragraphs.`;
   }
   const voice = READER_TTS_VOICES.find((item) => item.id === targetVoiceId);
-  const toneDesc = voice ? `${voice.tone}, phù hợp thể loại ${voice.bestFor}` : 'truyền cảm, ấm áp';
-  const stylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
-  return `${stylePrompt} Âm sắc ${toneDesc}, phát âm tròn vành rõ chữ, giữ thanh điệu chuẩn xác.`;
+  const rawStylePrompt = settings.stylePrompt?.trim() || getTtsVoicePreset(settings.presetId).stylePrompt;
+  const sanitizedBaseStyle = rawStylePrompt
+    .replace(/(?:không|cấm)\s*(?:pha|lẫn)\s*giọng[^.,;]*[.,;]?/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (speakerRole === 'character') {
+    const tonePart = voice ? `Âm sắc ${voice.tone}.` : 'Âm sắc tự nhiên, truyền cảm.';
+    const characterBody = `${tonePart} Phát âm tròn vành rõ chữ chuẩn Hà Nội, biểu cảm đối đáp tự nhiên đúng vai nhân vật, không đọc cứng như phát thanh viên.`;
+    return clampTtsStyleWithLocks(
+      HANOI_ACCENT_CHARACTER_PREFIX,
+      characterBody,
+      HANOI_ACCENT_LOCK_SUFFIX,
+    );
+  }
+
+  const toneDesc = voice ? `${voice.tone}` : 'truyền cảm, ấm áp';
+  const normalizedBase = sanitizedBaseStyle.replace(/[.]+$/g, '');
+  const narratorBody = normalizedBase
+    ? `${normalizedBase}. Âm sắc ${toneDesc}, tròn vành rõ chữ, thanh điệu chuẩn xác.`
+    : `Âm sắc ${toneDesc}, phát âm tròn vành rõ chữ, thanh điệu chuẩn xác.`;
+  return clampTtsStyleWithLocks(
+    HANOI_ACCENT_LOCK_PREFIX,
+    narratorBody,
+    HANOI_ACCENT_LOCK_SUFFIX,
+  );
 }
 
 export async function blobToBase64(blob: Blob): Promise<string> {
@@ -3186,7 +3319,12 @@ function buildTtsPayload(
     speaker === 'Character1' || speaker === 'Character2' ? 'Character 1' : 'Narrator';
   const content = segments.map((segment) => {
     const speakerVoice = multiSpeaker ? voiceFor(segment.speaker) : settings.singleVoice;
-    const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice);
+    const speakerRole: ReaderTtsSpeakerRole = !multiSpeaker
+      ? 'single'
+      : segment.speaker === 'Narrator'
+        ? 'narrator'
+        : 'character';
+    const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice, speakerRole);
     return {
       type: 'text',
       text: segment.text,
@@ -3554,12 +3692,12 @@ export async function createReaderTtsAudioCacheKey(
   const stableChunkIndex = scope?.parentChunkIndex ?? scope?.chunkIndex;
   const languageCode = scope?.languageCode || settings.languageCode;
   const source = JSON.stringify({
-    cacheVersion: 5,
+    cacheVersion: 6,
     cachePurpose,
     cacheCodec: READER_AUDIO_CACHE_CODEC,
     cacheBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
     dialogueModel: DIALOGUE_MODEL,
-    dialoguePromptVersion: 3,
+    dialoguePromptVersion: 4,
     text: text.replace(/\s+/g, ' ').trim(),
     ...(scope?.bookId ? { bookId: scope.bookId } : {}),
     ...(scope?.unitId ? { unitId: scope.unitId } : {}),

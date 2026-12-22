@@ -42,16 +42,16 @@ test('chunkReaderText splits long prose into bounded 1100-1300 word chunks on cl
   }
 });
 
-test('chunkReaderTextForOnline starts with a fast 300-350 word first chunk followed by standard chunks', () => {
-  // ~22 words/sentence * 300 sentences ≈ 6,600 words -> ~325 first chunk + standard chunks
+test('chunkReaderTextForOnline starts with a fast 250-300 word first chunk followed by standard chunks', () => {
+  // ~22 words/sentence * 300 sentences ≈ 6,600 words -> ~275 first chunk + standard chunks
   const text = buildLongVietnameseProse(300);
   const chunks = chunkReaderTextForOnline(text);
 
   assert.ok(chunks.length >= 5);
   const firstWords = countWords(chunks[0].text);
   assert.ok(
-    firstWords >= 300 && firstWords <= 350,
-    `Expected first online chunk word count in [300, 350], got ${firstWords}`,
+    firstWords >= 250 && firstWords <= 300,
+    `Expected first online chunk word count in [250, 300], got ${firstWords}`,
   );
   assert.match(chunks[0].text.trim(), /[.!?]$/);
 

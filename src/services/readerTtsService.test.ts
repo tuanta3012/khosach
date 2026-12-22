@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { DEFAULT_TTS_VOICE_PRESET, TTS_VOICE_PRESETS } from '../config/ttsVoicePresets';
 import {
   buildCopyrightRewritePrompt,
+  buildDialogueCopyrightRewriteSystemInstruction,
+  buildEffectiveTtsStyle,
   buildReaderDialogueSystemInstruction,
   computeChunkTextHash,
   COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO,
@@ -17,11 +19,13 @@ import {
   createReaderTtsAudioCacheKey,
   formatAudioBookChunkCacheKey,
   generateReaderTtsAudio,
+  MAX_TTS_STYLE_LENGTH,
   READER_AUDIO_CACHE_BITRATE_KBPS,
   READER_AUDIO_CACHE_CODEC,
   READER_ONLINE_AUDIO_CACHE_TTL_MS,
   READER_TTS_VOICES,
   isReaderTtsAudioCacheExpired,
+  resolveDialogueGenderRouting,
   resolveReaderTtsDialogue,
   rewriteChunkForTtsCopyrightRetry,
   splitTextIntoBalancedHalves,
@@ -87,15 +91,79 @@ test('online cache expires after 90 days while voice preview cache does not expi
   assert.equal(isReaderTtsAudioCacheExpired(Number.NaN, 'voice-preview', now), true);
 });
 
-test('falls back to the narrator as a single speaker when dialogue has fewer than two speakers', () => {
+test('keeps character1 voice as a single speaker when a dialogue chunk contains only Character1 lines', () => {
   const resolved = resolveReaderTtsDialogue(
     [{ speaker: 'Character1', text: 'Xin chào.' }],
     settings,
     'Xin chào.',
   );
   assert.equal(resolved.settings.mode, 'single');
-  assert.equal(resolved.settings.singleVoice, settings.narratorVoice);
+  assert.equal(resolved.settings.singleVoice, settings.character1Voice);
   assert.equal(resolved.segments.length, 1);
+});
+
+test('locks Hanoi Northern accent at start and end across all presets, voices, and roles within 500 chars', () => {
+  const roles = ['single', 'narrator', 'character'] as const;
+  for (const preset of TTS_VOICE_PRESETS) {
+    for (const voice of READER_TTS_VOICES) {
+      for (const role of roles) {
+        const style = buildEffectiveTtsStyle({
+          ...settings,
+          presetId: preset.id,
+          stylePrompt: preset.stylePrompt,
+        }, voice.id, role);
+        assert.ok(style.length <= MAX_TTS_STYLE_LENGTH, `${preset.id}/${voice.id}/${role} exceeded ${MAX_TTS_STYLE_LENGTH}: ${style.length}`);
+        assert.ok(style.startsWith('Bắt buộc giọng Hà Nội miền Bắc chuẩn'), `missing start lock: ${style}`);
+        assert.ok(style.endsWith('Giữ chuẩn giọng Hà Nội miền Bắc, cấm lẫn giọng miền Nam hay miền Trung.'), `missing end lock: ${style}`);
+      }
+    }
+  }
+
+  const legacyStyle = buildEffectiveTtsStyle({
+    ...settings,
+    stylePrompt: 'Đọc truyền cảm, ấm áp.',
+  }, 'Vindemiatrix', 'narrator');
+  assert.ok(legacyStyle.startsWith('Bắt buộc giọng Hà Nội miền Bắc chuẩn'));
+  assert.ok(legacyStyle.includes('Đọc truyền cảm, ấm áp.'));
+  assert.ok(legacyStyle.endsWith('cấm lẫn giọng miền Nam hay miền Trung.'));
+
+  const characterStyle = buildEffectiveTtsStyle(settings, 'Vindemiatrix', 'character');
+  const narratorStyle = buildEffectiveTtsStyle(settings, 'Enceladus', 'narrator');
+  assert.ok(characterStyle.includes('thoại nhân vật tự nhiên'));
+  assert.ok(characterStyle.includes('không đọc cứng như phát thanh viên'));
+  assert.notEqual(characterStyle, narratorStyle);
+});
+
+test('splits dialogue speakers by gender when narrator and character1 have opposite genders', () => {
+  const maleNarratorFemaleChar: ReaderTtsSettings = {
+    ...settings,
+    narratorVoice: 'Enceladus',
+    character1Voice: 'Vindemiatrix',
+  };
+  const maleNarratorRouting = resolveDialogueGenderRouting(maleNarratorFemaleChar);
+  assert.equal(maleNarratorRouting.isOppositeGenderSplit, true);
+  assert.ok(maleNarratorRouting.systemRule.includes('nhân vật nam'));
+  assert.ok(maleNarratorRouting.systemRule.includes('nhân vật nữ'));
+  assert.ok(buildReaderDialogueSystemInstruction(maleNarratorFemaleChar).includes('tách giọng theo giới tính'));
+  assert.ok(buildDialogueCopyrightRewriteSystemInstruction(maleNarratorFemaleChar).includes('tách giọng theo giới tính'));
+
+  const femaleNarratorMaleChar: ReaderTtsSettings = {
+    ...settings,
+    narratorVoice: 'Vindemiatrix',
+    character1Voice: 'Enceladus',
+  };
+  const femaleNarratorRouting = resolveDialogueGenderRouting(femaleNarratorMaleChar);
+  assert.equal(femaleNarratorRouting.isOppositeGenderSplit, true);
+  assert.ok(femaleNarratorRouting.systemRule.includes('người dẫn chuyện là giọng nữ'));
+  assert.ok(femaleNarratorRouting.systemRule.includes('nhân vật chính là giọng nam'));
+
+  const sameGenderRouting = resolveDialogueGenderRouting({
+    ...settings,
+    narratorVoice: 'Enceladus',
+    character1Voice: 'Charon',
+  });
+  assert.equal(sameGenderRouting.isOppositeGenderSplit, false);
+  assert.ok(!sameGenderRouting.systemRule.includes('tách giọng theo giới tính'));
 });
 
 test('drops punctuation-only dialogue segments and blocks TTS requests without letters or numbers', async () => {

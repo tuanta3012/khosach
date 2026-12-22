@@ -51,7 +51,7 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     suggestedVoices: ['Gacrux', 'Orus'],
     narratorVoice: 'Rasalgethi',
     characterVoices: ['Gacrux', 'Charon'],
-    stylePrompt: 'Giọng Hà Nội miền Bắc chuẩn, điềm đạm, chững chạc, phát âm rành mạch từng câu chữ, nhịp độ ổn định.',
+    stylePrompt: 'Giọng Hà Nội (miền Bắc chuẩn), điềm đạm, chững chạc, phát âm rành mạch từng câu chữ, nhịp độ ổn định, không lẫn giọng miền Nam hay miền Trung, giữ đồng nhất suốt các đoạn.',
     categoryKeywords: ['lịch sử', 'hồi ký', 'tri thức', 'kiến thức', 'khoa học', 'giáo dục'],
   },
   {
@@ -61,7 +61,7 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     suggestedVoices: ['Achird'],
     narratorVoice: 'Sulafat',
     characterVoices: ['Callirrhoe', 'Achird'],
-    stylePrompt: 'Giọng Hà Nội miền Bắc chuẩn, tự nhiên, thân thiện, rõ ràng, dễ nghe ở tốc độ bình thường lẫn tăng tốc.',
+    stylePrompt: 'Giọng Hà Nội (miền Bắc chuẩn), tự nhiên, thân thiện, rõ ràng, dễ nghe ở tốc độ bình thường lẫn tăng tốc, không lẫn giọng miền Nam hay miền Trung, giữ đồng nhất suốt các đoạn.',
     categoryKeywords: ['kỹ năng', 'kinh doanh', 'kinh tế', 'phát triển bản thân', 'self-help'],
   },
   {
@@ -71,7 +71,7 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     suggestedVoices: ['Kore', 'Fenrir'],
     narratorVoice: 'Algenib',
     characterVoices: ['Kore', 'Fenrir'],
-    stylePrompt: 'Giọng Hà Nội miền Bắc chuẩn, trầm sâu, giàu không khí kịch tính, nhấn nhá rõ cao trào nhưng vẫn rành mạch.',
+    stylePrompt: 'Giọng Hà Nội (miền Bắc chuẩn), trầm sâu, giàu không khí kịch tính, nhấn nhá rõ cao trào nhưng vẫn rành mạch, không lẫn giọng miền Nam hay miền Trung, giữ đồng nhất suốt các đoạn.',
     categoryKeywords: ['trinh thám', 'kinh dị', 'kiếm hiệp', 'hành động', 'bí ẩn'],
   },
   {
@@ -81,7 +81,7 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     suggestedVoices: ['Puck', 'Zephyr'],
     narratorVoice: 'Autonoe',
     characterVoices: ['Leda', 'Puck'],
-    stylePrompt: 'Giọng Hà Nội miền Bắc chuẩn, tươi sáng, sinh động, biểu cảm tự nhiên, ngắt nhịp rõ ràng.',
+    stylePrompt: 'Giọng Hà Nội (miền Bắc chuẩn), tươi sáng, sinh động, biểu cảm tự nhiên, ngắt nhịp rõ ràng, không lẫn giọng miền Nam hay miền Trung, giữ đồng nhất suốt các đoạn.',
     categoryKeywords: ['thiếu nhi', 'trẻ em', 'tản văn', 'hài hước', 'vui tươi'],
   },
 ] as const;
