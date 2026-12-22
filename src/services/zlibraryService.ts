@@ -1155,16 +1155,31 @@ async function executeZLibrarySearchPass(
     yearFrom: opts.yearFrom,
     yearTo: opts.yearTo,
   });
-  const response = await eapiRequest({
-    url: `${origin}/eapi/book/search`,
-    method: 'POST',
-    headers: buildEapiHeaders(config, {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    }),
-    data: formBody,
-  });
-  checkHttpStatus(response.status, 'Tìm kiếm Z-Library');
-  return normalizeZLibrarySearchResponse(response.data, origin, page);
+
+  let lastError: unknown = null;
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await eapiRequest({
+        url: `${origin}/eapi/book/search`,
+        method: 'POST',
+        headers: buildEapiHeaders(config, {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        }),
+        data: formBody,
+      });
+      checkHttpStatus(response.status, 'Tìm kiếm Z-Library');
+      return normalizeZLibrarySearchResponse(response.data, origin, page);
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts) {
+        log.warn(`[ZLibrary] Lỗi kết nối tìm kiếm (lần thử ${attempt}/${maxAttempts}), tự động thử lại...`, err);
+        await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+        continue;
+      }
+    }
+  }
+  throw lastError;
 }
 
 export async function searchZLibraryBooks(
@@ -1250,6 +1265,100 @@ export async function searchZLibraryBooks(
 
 const RECOMMENDATIONS_CACHE_TTL_MS = 15 * 60 * 1000;
 const recommendationsCache = new Map<string, { timestamp: number; result: ZLibrarySearchResult }>();
+
+export async function fetchMixedZLibraryRecommendations(
+  config: ZLibraryConfig,
+  options: {
+    page?: number;
+    limit?: number;
+    forceRefresh?: boolean;
+  } = {},
+): Promise<ZLibrarySearchResult> {
+  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
+  if (!hasZLibrarySession(config)) {
+    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
+  }
+
+  const page = Math.max(1, options.page || 1);
+  const limit = Math.min(50, Math.max(20, options.limit || 30));
+  const cacheKey = `${origin}|mixed_feed|${page}|${limit}`;
+
+  if (!options.forceRefresh) {
+    const cached = recommendationsCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < RECOMMENDATIONS_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  // Fetch in parallel across the 4 criteria: classic_vn, popular, newest, trending
+  const criteriaList: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'newest', 'trending'];
+  const settled = await Promise.allSettled(
+    criteriaList.map((crit) =>
+      fetchZLibraryRecommendations(config, crit, { page, limit: 20, languageMode: 'all', forceRefresh: options.forceRefresh })
+    )
+  );
+
+  const collectedItems: ZLibraryBookItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const res of settled) {
+    if (res.status === 'fulfilled' && res.value?.items) {
+      for (const item of res.value.items) {
+        const key = item.externalSourceId.trim().toLowerCase();
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        collectedItems.push(item);
+      }
+    }
+  }
+
+  // Shuffle / randomize items so every visit / refresh gives a fresh mixed sequence
+  for (let i = collectedItems.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [collectedItems[i], collectedItems[j]] = [collectedItems[j], collectedItems[i]];
+  }
+
+  // Enforce 80% Vietnamese ratio vs 20% other languages approximately
+  const viBooks: ZLibraryBookItem[] = [];
+  const otherBooks: ZLibraryBookItem[] = [];
+
+  for (const item of collectedItems) {
+    if (isVietnameseBookItem(item)) {
+      viBooks.push(item);
+    } else {
+      otherBooks.push(item);
+    }
+  }
+
+  const mixedFinal: ZLibraryBookItem[] = [];
+  let viIdx = 0;
+  let otherIdx = 0;
+
+  while (viIdx < viBooks.length || otherIdx < otherBooks.length) {
+    // Add ~4 Vietnamese books
+    for (let k = 0; k < 4 && viIdx < viBooks.length; k++) {
+      mixedFinal.push(viBooks[viIdx++]);
+    }
+    // Add ~1 other language book
+    for (let k = 0; k < 1 && otherIdx < otherBooks.length; k++) {
+      mixedFinal.push(otherBooks[otherIdx++]);
+    }
+  }
+
+  const finalResult: ZLibrarySearchResult = {
+    items: mixedFinal,
+    totalCount: mixedFinal.length,
+    page,
+    mirrorUrl: origin,
+  };
+
+  recommendationsCache.set(cacheKey, {
+    timestamp: Date.now(),
+    result: finalResult,
+  });
+
+  return finalResult;
+}
 
 export function clearZLibraryRecommendationsCache(): void {
   recommendationsCache.clear();
