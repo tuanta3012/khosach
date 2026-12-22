@@ -1172,6 +1172,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           'engine.open',
           () => activeEngine.open(source, initialLocator, {
             cachedLocations: matchedLocationsJson,
+            ...(format === 'pdf' ? { preserveSourceBuffer: isAudioBookFormat } : {}),
             onLocationsGenerated: (locationsJson) => {
               void saveEpubLocationsCache({
                 fileKey,

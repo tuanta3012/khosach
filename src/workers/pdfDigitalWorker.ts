@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ParsedPdfData, PdfExtractedAsset, PdfFigureBox } from '../types';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import {
   cropFiguresFromPage,
   parseDigitalPdfCore,
@@ -244,6 +245,7 @@ workerScope.onmessage = async (event: MessageEvent<PdfWorkerRequest>) => {
     const bytesCopy = new Uint8Array(payload.buffer);
     const loadingTask = pdfjsLib.getDocument({
       data: bytesCopy,
+      ...getPdfjsDocumentAssetOptions(),
       ...(workerAdapter.documentOptions || {}),
     } as any);
 

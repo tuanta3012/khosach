@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.1.39",
+  "version": "1.1.40",
   "buildAab": false,
   "type": "module",
   "scripts": {

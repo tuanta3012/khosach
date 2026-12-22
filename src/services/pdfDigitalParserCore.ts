@@ -1,5 +1,6 @@
 import { log } from '../utils/logger';
 import * as pdfjsLib from 'pdfjs-dist';
+import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import {
   ParsedPdfData,
   PdfBlockTag,
@@ -980,6 +981,7 @@ export async function parseDigitalPdfCore(
   const bytesCopy = new Uint8Array(arrayBuffer.slice(0));
   const loadingTask = pdfjsLib.getDocument({
     data: bytesCopy,
+    ...getPdfjsDocumentAssetOptions(),
     ...(adapter.documentOptions || {}),
   } as any);
 

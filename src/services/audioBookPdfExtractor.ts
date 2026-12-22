@@ -669,7 +669,7 @@ export async function extractPdfPagesForAudioBook(
           totalPages,
           ocrPagesCompleted: idx,
           ocrPagesTotal: pagesNeedingOcr.length,
-          message: `Đang OCR trang scan ${idx + 1}/${pagesNeedingOcr.length} (trang ${pageNumber}/${totalPages}) bằng Gemini 3.5 Flash Lite…`,
+          message: `Đang gửi ảnh trang scan ${idx + 1}/${pagesNeedingOcr.length} (trang ${pageNumber}/${totalPages}) lên Gemini 3.5 Flash Lite để OCR…`,
         });
 
         const rendered = await renderPage(pdfDoc, pageNumber);
@@ -960,7 +960,7 @@ export async function extractPdfPagesRollingForAudioBook(
               totalPages,
               ocrPagesCompleted: totalOcrNew + totalOcrCached,
               ocrPagesTotal: totalPages,
-              message: `Đang OCR cuốn chiếu trang ${pageNumber}/${totalPages} bằng Gemini 3.5 Flash Lite…`,
+              message: `Đang gửi ảnh trang scan ${pageNumber}/${totalPages} lên Gemini 3.5 Flash Lite để OCR…`,
             });
             const ocrResult = await ocrScannedPdfPageWithFallback({
               pdfDoc,

@@ -15,11 +15,13 @@ import {
   downloadZLibraryBookToFolder,
   fetchMixedZLibraryRecommendations,
   formatZLibraryError,
-  hasZLibrarySession,
+  isZLibraryConfigured,
   loadZLibraryConfig,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
   type ZLibraryBookItem,
   type ZLibraryConfig,
+  type ZLibraryMixedRecommendationsResult,
+  ZLIBRARY_RECOMMENDATION_SESSION_ID,
 } from '../services/zlibraryService';
 import { loadLocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
@@ -57,38 +59,37 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
-  const [hasMore, setHasMore] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
+  const [recommendationMeta, setRecommendationMeta] = useState<ZLibraryMixedRecommendationsResult | null>(null);
   const [selectedBookForModal, setSelectedBookForModal] = useState<ZLibraryBookItem | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, ItemDownloadState>>({});
 
   const requestIdRef = useRef(0);
+  const rawItemsRef = useRef<ZLibraryBookItem[]>([]);
+  const localEbooksRef = useRef(localEbooks);
+  const localBooksRef = useRef(localBooks);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  localEbooksRef.current = localEbooks;
+  localBooksRef.current = localBooks;
 
-  // Sync config when updated from Settings
-  useEffect(() => {
-    const handleConfigChange = () => {
-      setConfig(loadZLibraryConfig());
-    };
-    window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
-    return () => {
-      window.removeEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
-    };
-  }, []);
-
-  // Load mixed randomized recommendations on initial mount / entry
+  // Session-scoped service cache keeps the feed stable when this tab remounts.
   const loadRecommendations = useCallback(async (isRefresh = false, targetPage = 1) => {
     const latestConfig = loadZLibraryConfig();
     setConfig(latestConfig);
+    const reqId = ++requestIdRef.current;
 
-    if (!hasZLibrarySession(latestConfig)) {
+    if (!isZLibraryConfigured(latestConfig)) {
       setIsLoading(false);
       setIsLoadingMore(false);
       setError(null);
+      rawItemsRef.current = [];
       setRawItems([]);
+      setRecommendationMeta(null);
+      setHasMore(false);
       return;
     }
 
-    const reqId = ++requestIdRef.current;
+    let continuePastEmptyPage = false;
     if (targetPage === 1) {
       setIsLoading(true);
     } else {
@@ -101,34 +102,49 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         clearZLibraryRecommendationsCache();
       }
 
-      log.info('[ZLibraryRecommendations] Tải nguồn đề xuất ngẫu nhiên hỗn hợp:', { page: targetPage });
+      log.info('[ZLibraryRecommendations] Tải trang đề xuất:', {
+        sessionId: ZLIBRARY_RECOMMENDATION_SESSION_ID,
+        page: targetPage,
+      });
       const result = await fetchMixedZLibraryRecommendations(latestConfig, {
         page: targetPage,
         limit: 30,
-        forceRefresh: isRefresh || targetPage === 1,
+        forceRefresh: isRefresh,
+        excludeIds: targetPage > 1
+          ? rawItemsRef.current.map((item) => item.externalSourceId)
+          : [],
+        localEbooks: localEbooksRef.current,
+        localBooks: localBooksRef.current,
       });
 
       if (reqId !== requestIdRef.current) return;
 
       if (targetPage === 1) {
+        rawItemsRef.current = result.items;
         setRawItems(result.items);
+        continuePastEmptyPage = result.items.length === 0 && result.hasMore;
       } else {
-        setRawItems((prev) => {
-          const seen = new Set(prev.map((i) => i.externalSourceId));
-          const appended = [...prev];
-          for (const item of result.items) {
-            const key = item.externalSourceId.trim().toLowerCase();
-            if (!seen.has(key)) {
-              seen.add(key);
-              appended.push(item);
-            }
+        const previousLength = rawItemsRef.current.length;
+        const seen = new Set(rawItemsRef.current.map((item) => item.externalSourceId.trim().toLowerCase()));
+        const appended = [...rawItemsRef.current];
+        for (const item of result.items) {
+          const key = item.externalSourceId.trim().toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            appended.push(item);
           }
-          return appended;
-        });
+        }
+        rawItemsRef.current = appended;
+        setRawItems(appended);
+        continuePastEmptyPage = appended.length === previousLength && result.hasMore;
       }
 
-      setHasMore(result.items.length > 0);
+      setRecommendationMeta((previous) => targetPage > 1 && previous
+        ? { ...result, fallbackUsed: previous.fallbackUsed || result.fallbackUsed }
+        : result);
+      setHasMore(result.hasMore);
       setPage(targetPage);
+      if (continuePastEmptyPage) void loadRecommendations(false, targetPage + 1);
     } catch (err) {
       if (reqId !== requestIdRef.current) return;
       const msg = formatZLibraryError(err);
@@ -142,15 +158,25 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     }
   }, []);
 
-  // Fresh randomization every time the user enters this tab
   useEffect(() => {
-    void loadRecommendations(true, 1);
+    const handleConfigChange = () => {
+      setConfig(loadZLibraryConfig());
+      void loadRecommendations(true, 1);
+    };
+    window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
+    return () => {
+      window.removeEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
+    };
   }, [loadRecommendations]);
 
-  // Infinite scroll listener for loading more books on scroll up/down
+  useEffect(() => {
+    void loadRecommendations(false, 1);
+  }, [loadRecommendations]);
+
+  // The parent library viewport owns scrolling; listen there for touch and wheel scrolling.
   const handleScroll = useCallback(
-    (e: React.UIEvent<HTMLDivElement>) => {
-      const target = e.currentTarget;
+    (event: Event) => {
+      const target = event.currentTarget as HTMLElement;
       const threshold = 120;
       if (
         target.scrollHeight - target.scrollTop - target.clientHeight <= threshold &&
@@ -163,6 +189,27 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     },
     [isLoading, isLoadingMore, hasMore, page, loadRecommendations],
   );
+
+  useEffect(() => {
+    const scrollElement = scrollContainerRef.current?.closest('#book-list-scroll-area');
+    if (!scrollElement) return;
+    scrollElement.addEventListener('scroll', handleScroll, { passive: true });
+    return () => scrollElement.removeEventListener('scroll', handleScroll);
+  }, [handleScroll]);
+
+  useEffect(() => {
+    if (rawItems.length === 0 || !recommendationMeta) return;
+    const viCount = rawItems.filter((item) => item.recommendationPool === 'vi').length;
+    const otherCount = rawItems.length - viCount;
+    log.info('[ZLibraryRecommendations] Render metrics', {
+      viCount,
+      otherCount,
+      viRatio: rawItems.length > 0 ? viCount / rawItems.length : 0,
+      sessionId: recommendationMeta.sessionId,
+      page,
+      retryCount: recommendationMeta.retryCount,
+    });
+  }, [rawItems, page, recommendationMeta]);
 
   // Deduplicate against local ebooks and books
   const dedupedItems = useMemo(
@@ -178,7 +225,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   // Handle book download
   const handleDownload = async (item: ZLibraryBookItem) => {
     const latestConfig = loadZLibraryConfig();
-    if (!hasZLibrarySession(latestConfig)) {
+    if (!isZLibraryConfigured(latestConfig)) {
       showToast('Chưa cấu hình tài khoản Z-Library. Vui lòng mở Cài đặt.', 'warning');
       onOpenSettings?.();
       return;
@@ -247,6 +294,9 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
               },
             };
           });
+        }).catch((registerError) => {
+          log.warn('[ZLibraryRecommendations] Không thể cập nhật kho ebook sau khi tải:', registerError);
+          showToast('Đã tải sách nhưng chưa cập nhật kho ebook. Hãy quét lại thư mục.', 'warning');
         });
       }
     } catch (err) {
@@ -262,14 +312,19 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     }
   };
 
-  const isConfigured = hasZLibrarySession(config);
+  const isConfigured = isZLibraryConfigured(config);
 
   return (
     <div
       ref={scrollContainerRef}
-      onScroll={handleScroll}
       className="w-full space-y-3 pb-8 bg-white text-slate-900 rounded-2xl min-h-full"
     >
+      {isConfigured && recommendationMeta?.fallbackUsed && (
+        <div className="sticky top-0 z-10 px-3 py-1.5 rounded-lg bg-amber-50/95 border border-amber-200 text-[11px] text-amber-800">
+          Ít sách tiếng Việt trên mirror hiện tại
+        </div>
+      )}
+
       {/* Unconfigured Z-Library Banner */}
       {!isConfigured && (
         <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-3 my-4">
@@ -545,7 +600,13 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {isLoadingMore && (
         <div className="py-6 text-center">
           <Loader2 className="w-6 h-6 animate-spin mx-auto text-emerald-600" />
+          <p className="mt-2 text-[11px] text-slate-500">Đang tải thêm sách...</p>
         </div>
+      )}
+      {isConfigured && !isLoading && !isLoadingMore && rawItems.length > 0 && !hasMore && (
+        <p className="py-4 text-center text-[11px] text-slate-400">
+          Đã tải hết sách đề xuất trên mirror này.
+        </p>
       )}
 
       {/* Book Detail Modal */}

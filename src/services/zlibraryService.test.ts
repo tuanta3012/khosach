@@ -12,6 +12,8 @@ import {
   hasVietnameseDiacritics,
   isVietnameseBookItem,
   normalizeAndValidateHttpsUrl,
+  fetchZLibraryDomains,
+  isZLibraryConfigured,
   normalizeSharedZLibraryConfig,
   normalizeZLibrarySearchResponse,
   parseCookiePair,
@@ -20,8 +22,66 @@ import {
   toSharedZLibraryConfig,
   validateDownloadUrl,
   clearZLibraryRecommendationsCache,
+  getZLibraryRecommendationDropReason,
+  mixZLibraryRecommendationPools,
   ZLIBRARY_RECOMMENDATION_CRITERIA_LIST,
+  type ZLibraryBookItem,
+  type ZLibraryRecommendationCriteria,
 } from './zlibraryService';
+
+test('isZLibraryConfigured requires the service to be enabled and credentials to exist', () => {
+  assert.equal(
+    isZLibraryConfigured({
+      enabled: true,
+      mirrorUrl: 'https://z-lib.sk',
+      remixUserId: '123',
+      remixUserKey: 'key',
+      email: '',
+    }),
+    true,
+  );
+  assert.equal(
+    isZLibraryConfigured({
+      enabled: false,
+      mirrorUrl: 'https://z-lib.sk',
+      remixUserId: '123',
+      remixUserKey: 'key',
+      email: '',
+    }),
+    false,
+  );
+});
+
+test('EAPI retries a temporary mirror failure once against a validated advertised mirror', async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (urls.length === 1) return new Response('', { status: 503 });
+    return new Response(
+      JSON.stringify({
+        domains: [
+          'https://mirror-alt.example',
+          'http://insecure.example',
+          'https://localhost',
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const domains = await fetchZLibraryDomains('https://z-lib.sk');
+    assert.deepEqual(domains, ['https://z-lib.sk', 'https://mirror-alt.example']);
+    assert.equal(urls.length, 3);
+    assert.equal(urls[0], 'https://z-lib.sk/eapi/info/domains');
+    assert.equal(urls[1], 'https://z-lib.sk/eapi/info/domains');
+    assert.equal(urls[2], 'https://mirror-alt.example/eapi/info/domains');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('normalizeAndValidateHttpsUrl accepts public HTTPS origins and rejects unsafe URLs', () => {
   assert.equal(normalizeAndValidateHttpsUrl('z-lib.sk'), 'https://z-lib.sk');
@@ -416,9 +476,153 @@ test('formatZLibraryError replaces HTTP 307, 502, and 404 codes with friendly Vi
 
 test('ZLIBRARY_RECOMMENDATION_CRITERIA_LIST contains all 4 required criteria', () => {
   const ids = ZLIBRARY_RECOMMENDATION_CRITERIA_LIST.map((c) => c.id);
-  assert.deepEqual(ids, ['classic_vn', 'popular', 'newest', 'trending']);
+  assert.deepEqual(ids, ['classic_vn', 'popular', 'downloaded', 'trending']);
   assert.equal(typeof clearZLibraryRecommendationsCache, 'function');
   clearZLibraryRecommendationsCache();
+});
+
+test('recommendation Vietnamese pool strictly rejects mismatched, CJK, and unaccented metadata', () => {
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Đắc Nhân Tâm', author: 'Dale Carnegie', language: 'English' },
+      'vi',
+      'popular',
+    ),
+    'lang_mismatch',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: '三体', author: '刘慈欣', language: 'Vietnamese' },
+      'vi',
+      'popular',
+    ),
+    'cjk_script',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Clean Code', author: 'Robert Martin', language: 'Vietnamese' },
+      'vi',
+      'popular',
+    ),
+    'no_vietnamese_diacritics',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Clean Code', author: 'Nguyễn Văn A', language: 'Vietnamese' },
+      'vi',
+      'popular',
+    ),
+    'no_vietnamese_diacritics',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Đắc Nhân Tâm', author: 'Dale Carnegie', language: 'Vietnamese' },
+      'vi',
+      'popular',
+    ),
+    undefined,
+  );
+});
+
+test('classic recommendations exclude religious books by title, author, and metadata tags', () => {
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Kinh Thánh', author: 'Unknown' },
+      'vi',
+      'classic_vn',
+    ),
+    'religious_classic_excluded',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Collected works', author: 'Thomas Aquinas' },
+      'other',
+      'classic_vn',
+    ),
+    'religious_classic_excluded',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'A classic novel', author: 'A. Author', recommendationTags: ['Religion'] },
+      'other',
+      'classic_vn',
+    ),
+    'religious_classic_excluded',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Tuyển tập', author: 'Unknown', recommendationTags: ['Phật giáo'] },
+      'vi',
+      'classic_vn',
+    ),
+    'religious_classic_excluded',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Kinh sách và nghi lễ', author: 'Unknown' },
+      'vi',
+      'classic_vn',
+    ),
+    'religious_classic_excluded',
+  );
+  assert.equal(
+    getZLibraryRecommendationDropReason(
+      { title: 'Tắt đèn', author: 'Ngô Tất Tố' },
+      'vi',
+      'classic_vn',
+    ),
+    undefined,
+  );
+});
+
+test('recommendation mixer keeps the 80/20 ratio and balances all four topics', () => {
+  const topics: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'downloaded', 'trending'];
+  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'other', count: number) =>
+    Array.from({ length: count }, (_, index): ZLibraryBookItem => ({
+      id: `${topic}-${pool}-${index}`,
+      hash: `${topic}-${pool}-${index}`,
+      externalSourceId: `${topic}-${pool}-${index}`,
+      title: `Book ${index}`,
+      author: 'Author',
+      format: 'epub',
+      recommendationPool: pool,
+      recommendationTopic: topic,
+    }));
+  const viBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'vi', 10)]));
+  const otherBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other', 10)]));
+
+  const result = mixZLibraryRecommendationPools(viBuckets, otherBuckets, 30, 1);
+  assert.equal(result.items.length, 30);
+  assert.equal(result.viCount, 24);
+  assert.equal(result.otherCount, 6);
+  assert.equal(result.fallbackUsed, false);
+  assert.deepEqual(
+    new Set(result.items.map((item) => item.recommendationTopic)),
+    new Set(topics),
+  );
+});
+
+test('recommendation mixer uses other-language books only for a Vietnamese shortage', () => {
+  const topics: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'downloaded', 'trending'];
+  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'other', count: number) =>
+    Array.from({ length: count }, (_, index): ZLibraryBookItem => ({
+      id: `${topic}-${pool}-${index}`,
+      hash: `${topic}-${pool}-${index}`,
+      externalSourceId: `${topic}-${pool}-${index}`,
+      title: `Book ${index}`,
+      author: 'Author',
+      format: 'epub',
+      recommendationPool: pool,
+      recommendationTopic: topic,
+    }));
+  const viBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'vi', 5)]));
+  const otherBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other', 5)]));
+
+  const result = mixZLibraryRecommendationPools(viBuckets, otherBuckets, 30, 1);
+  assert.equal(result.viCount, 20);
+  assert.equal(result.otherCount, 10);
+  assert.equal(result.items.length, 30);
+  assert.equal(result.fallbackUsed, true);
 });
 
 test('buildZLibrarySearchFormBody encodes custom order and year filters', () => {
