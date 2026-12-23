@@ -4,6 +4,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import {
   ArrowLeft,
+  Bookmark,
   BookOpen,
   Check,
   ChevronLeft,
@@ -17,6 +18,7 @@ import {
   Minus,
   Moon,
   Pause,
+  Pencil,
   Plus,
   Play,
   RotateCcw,
@@ -59,8 +61,13 @@ import {
   flushPendingFirestoreProgressSync,
   pickLatestReaderProgress,
 } from '../services/firestoreProgressService';
+import {
+  loadLocalReaderPrefs,
+  saveLocalReaderPrefs,
+} from '../services/firestoreStateSyncService';
+import { mergeEbookBookmarks } from '../services/ebookLibraryService';
 import { loadLocalEbookSelection } from '../utils/localEbookStorage';
-import type { EbookRecord } from '../types';
+import type { EbookBookmark, EbookRecord, SyncedReaderPrefs } from '../types';
 import { isBookProgressCompleted, recordLibraryTabInteraction } from '../utils/bookSort';
 import { registerBackButtonHandler } from '../services/backButtonService';
 import {
@@ -164,11 +171,15 @@ interface ReaderViewProps {
   folderUri?: string;
   bookId?: string;
   initialBookProgress?: Partial<EbookRecord>;
+  initialBookmarks?: EbookBookmark[];
   category?: string;
   onClose: () => void;
   onReaderOpened?: (openedAt: number) => Promise<void>;
   onAudioBookStatusChanged?: (ebookId: string, hasAudioBook: boolean) => Promise<void>;
   onEbookCompleted?: (ebookId: string, isCompleted: boolean, completedAt: number) => Promise<void>;
+  onBookmarksChanged?: (ebookId: string, bookmarks: EbookBookmark[], updatedAt: number) => Promise<void>;
+  onReaderPrefsChanged?: (prefs: SyncedReaderPrefs) => void;
+  onTtsPrefsChanged?: () => void;
 }
 
 const READER_THEMES: Array<{ value: ReaderTheme; label: string }> = [
@@ -256,11 +267,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   folderUri,
   bookId,
   initialBookProgress,
+  initialBookmarks,
   category,
   onClose,
   onReaderOpened,
   onAudioBookStatusChanged,
   onEbookCompleted,
+  onBookmarksChanged,
+  onReaderPrefsChanged,
+  onTtsPrefsChanged,
 }) => {
   const format = useMemo(() => getReaderFormat(filePath), [filePath]);
   const safeTitle = title || filePath.split('/').pop() || 'Ebook';
@@ -420,10 +435,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   });
   const [scrubbingProgress, setScrubbingProgress] = useState<number | null>(null);
   const [contents, setContents] = useState<ReaderContentsItem[]>([]);
-  const [theme, setTheme] = useState<ReaderTheme>('light');
-  const [fontSize, setFontSize] = useState(18);
-  const [pdfZoom, setPdfZoom] = useState(1);
+  const initialReaderPrefs = useMemo(() => loadLocalReaderPrefs(), []);
+  const [theme, setTheme] = useState<ReaderTheme>(initialReaderPrefs.theme);
+  const [fontSize, setFontSize] = useState(initialReaderPrefs.fontSize);
+  const [pdfZoom, setPdfZoom] = useState(initialReaderPrefs.pdfZoom);
   pdfZoomRef.current = pdfZoom;
+  const [bookmarks, setBookmarks] = useState<EbookBookmark[]>(() => initialBookmarks || []);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [bookmarkNoteDraft, setBookmarkNoteDraft] = useState('');
+  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+  const [editingBookmarkNote, setEditingBookmarkNote] = useState('');
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -1037,6 +1058,107 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           throw new Error('Chưa có quyền truy cập thư mục ebook. Hãy chọn lại thư mục trong Cài đặt.');
         }
 
+        const earlyCachedManifest =
+          isAudioBookFormat && audioBookDir
+            ? (offlineManifestRef.current || readCachedAudioBookManifest(folderUri, audioBookDir))
+            : null;
+        if (earlyCachedManifest && !cancelled) {
+          resolvedAudioBookDirRef.current = earlyCachedManifest.bookDir || audioBookDir;
+          offlineManifestRef.current = earlyCachedManifest;
+          setAudioBookManifest(earlyCachedManifest);
+          const cachedAvailability = getAudioBookAvailability(earlyCachedManifest);
+          setAudioBookAvailability(cachedAvailability);
+          setAudioBookDownload({
+            state: cachedAvailability === 'complete'
+              ? 'completed'
+              : cachedAvailability === 'partial'
+                ? 'paused'
+                : 'idle',
+            completedChunks: earlyCachedManifest.completedChunks,
+            totalChunks: earlyCachedManifest.totalChunks,
+            percent: earlyCachedManifest.totalChunks > 0
+              ? Math.round((earlyCachedManifest.completedChunks / earlyCachedManifest.totalChunks) * 100)
+              : 0,
+            avgChunkDurationMs: earlyCachedManifest.avgChunkDurationMs,
+            estimatedRemainingMs: cachedAvailability === 'partial'
+              ? estimateRemainingDownloadMs(earlyCachedManifest)
+              : null,
+            currentChunkIndex: cachedAvailability === 'partial'
+              ? earlyCachedManifest.completedChunks
+              : 0,
+            currentChunkPercent: 0,
+            message: cachedAvailability === 'complete'
+              ? `Đã tải sẵn ${earlyCachedManifest.totalChunks} đoạn AudioBook offline.`
+              : cachedAvailability === 'partial'
+                ? `Đã tải ${earlyCachedManifest.completedChunks}/${earlyCachedManifest.totalChunks} đoạn.`
+                : '',
+            manifest: earlyCachedManifest,
+          });
+          if (cachedAvailability === 'complete') {
+            void onAudioBookStatusChanged?.(resolvedBookId, true).catch((error: unknown) => {
+              log.warn('[AudioBook] Không thể lưu trạng thái hoàn tất vào thư viện ebook:', error);
+            });
+          }
+        }
+        const earlyLookupTarget =
+          isAudioBookFormat && audioBookDir
+            ? {
+                bookId: resolvedBookId,
+                bookTitle: safeTitle,
+                filePath,
+                expectedBookDir: earlyCachedManifest?.bookDir || audioBookDir,
+              }
+            : null;
+        const earlyFastLookupPromise = earlyLookupTarget
+          ? resolveAudioBookPackage(
+              folderUri,
+              earlyLookupTarget,
+              undefined,
+              false,
+              false,
+            )
+          : null;
+        if (earlyFastLookupPromise) {
+          fastAudioBookLookupPromiseRef.current = earlyFastLookupPromise;
+          void earlyFastLookupPromise.then((fastInspection) => {
+            if (cancelled || !fastInspection.manifest) return;
+            resolvedAudioBookDirRef.current = fastInspection.bookDir;
+            offlineManifestRef.current = fastInspection.manifest;
+            setAudioBookManifest(fastInspection.manifest);
+            setAudioBookAvailability(fastInspection.status);
+            setAudioBookDownload({
+              state: fastInspection.status === 'complete'
+                ? 'completed'
+                : fastInspection.status === 'partial'
+                  ? 'paused'
+                  : 'idle',
+              completedChunks: fastInspection.manifest.completedChunks,
+              totalChunks: fastInspection.manifest.totalChunks,
+              percent: fastInspection.manifest.totalChunks > 0
+                ? Math.round((fastInspection.manifest.completedChunks / fastInspection.manifest.totalChunks) * 100)
+                : 0,
+              avgChunkDurationMs: fastInspection.manifest.avgChunkDurationMs,
+              estimatedRemainingMs: fastInspection.status === 'partial'
+                ? estimateRemainingDownloadMs(fastInspection.manifest)
+                : null,
+              currentChunkIndex: fastInspection.manifest.completedChunks,
+              currentChunkPercent: 0,
+              message: fastInspection.status === 'complete'
+                ? `Đã tải sẵn ${fastInspection.manifest.totalChunks} đoạn AudioBook offline.`
+                : fastInspection.status === 'partial'
+                  ? `Đã tải ${fastInspection.manifest.completedChunks}/${fastInspection.manifest.totalChunks} đoạn.`
+                  : '',
+              manifest: fastInspection.manifest,
+            });
+            if (fastInspection.status === 'complete') {
+              updateTtsPlayerState('idle', 'Sẵn sàng nghe AudioBook offline (không cần mạng).');
+              void onAudioBookStatusChanged?.(resolvedBookId, true).catch((error: unknown) => {
+                log.warn('[AudioBook] Không thể lưu trạng thái hoàn tất vào thư viện ebook:', error);
+              });
+            }
+          }).catch(() => undefined);
+        }
+
         const progressPromise = traceStage(
           'progress.load',
           () => loadReaderProgress(fileKey, legacyFileKey),
@@ -1053,7 +1175,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ? fetchSingleEbookProgress(canonicalRelativePath).catch(() => null)
             : Promise.resolve(null);
 
-        const initialNativeBookDir = resolvedAudioBookDirRef.current || audioBookDir;
+        const initialNativeBookDir = earlyCachedManifest?.bookDir || resolvedAudioBookDirRef.current || audioBookDir;
         const nativeAudioPromise =
           isNativeBackgroundAudio && isAudioBookFormat && folderUri && initialNativeBookDir
             ? BackgroundReaderAudio.getLastOfflinePosition({
@@ -1167,6 +1289,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ...(resolvedPosition.completedAt !== undefined ? { completedAt: resolvedPosition.completedAt } : {}),
             }
           : savedProgress;
+
+        if (
+          resolvedPosition &&
+          resolvedPosition.source !== 'indexeddb' &&
+          effectiveSavedProgress &&
+          (format === 'epub' || format === 'pdf') &&
+          effectiveSavedProgress.updatedAt > (savedProgress?.updatedAt || 0)
+        ) {
+          void saveReaderProgress(effectiveSavedProgress, {
+            skipCloud: resolvedPosition.source === 'firestore',
+          }).catch(() => undefined);
+        }
 
         const initialLocator = effectiveSavedProgress?.format === format && effectiveSavedProgress.locator
           ? effectiveSavedProgress.locator
@@ -1347,47 +1481,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (isAudioBookFormat && audioBookDir) {
           const cachedManifest =
             offlineManifestRef.current ||
-            readCachedAudioBookManifest(folderUri, audioBookDir);
+            earlyCachedManifest;
           if (cachedManifest) {
-            offlineManifestRef.current = cachedManifest;
-            setAudioBookManifest(cachedManifest);
             hydrateSavedAudioResume(cachedManifest);
-            const cachedAvailability = getAudioBookAvailability(cachedManifest);
-            setAudioBookAvailability(cachedAvailability);
-            setAudioBookDownload({
-              state: cachedAvailability === 'complete'
-                ? 'completed'
-                : cachedAvailability === 'partial'
-                  ? 'paused'
-                  : 'idle',
-              completedChunks: cachedManifest.completedChunks,
-              totalChunks: cachedManifest.totalChunks,
-              percent: cachedManifest.totalChunks > 0
-                ? Math.round((cachedManifest.completedChunks / cachedManifest.totalChunks) * 100)
-                : 0,
-              avgChunkDurationMs: cachedManifest.avgChunkDurationMs,
-              estimatedRemainingMs: cachedAvailability === 'partial'
-                ? estimateRemainingDownloadMs(cachedManifest)
-                : null,
-              currentChunkIndex: cachedAvailability === 'partial'
-                ? cachedManifest.completedChunks
-                : 0,
-              currentChunkPercent: 0,
-              message: cachedAvailability === 'complete'
-                ? `Đã tải sẵn ${cachedManifest.totalChunks} đoạn AudioBook offline.`
-                : cachedAvailability === 'partial'
-                  ? `Đã tải ${cachedManifest.completedChunks}/${cachedManifest.totalChunks} đoạn.`
-                  : '',
-              manifest: cachedManifest,
-            });
           }
-          const lookupTarget = {
+          const lookupTarget = earlyLookupTarget || {
             bookId: resolvedBookId,
             bookTitle: safeTitle,
             filePath,
             expectedBookDir: audioBookDir,
           };
-          const fastLookupPromise = resolveAudioBookPackage(
+          const fastLookupPromise = earlyFastLookupPromise || resolveAudioBookPackage(
             folderUri,
             lookupTarget,
             undefined,
@@ -1745,6 +1849,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         );
         pdfZoomRef.current = nextZoom;
         setPdfZoom(nextZoom);
+        const savedPrefs = saveLocalReaderPrefs({ pdfZoom: nextZoom });
+        onReaderPrefsChanged?.(savedPrefs);
       }
     };
 
@@ -1865,16 +1971,129 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return task;
   };
 
+  const persistReaderPrefs = (patch: Partial<SyncedReaderPrefs>) => {
+    const savedPrefs = saveLocalReaderPrefs(patch);
+    onReaderPrefsChanged?.(savedPrefs);
+  };
+
+  useEffect(() => {
+    if (!initialBookmarks || initialBookmarks.length === 0) return;
+    setBookmarks((prev) => mergeEbookBookmarks(prev, initialBookmarks));
+  }, [initialBookmarks]);
+
+  const activeBookmarks = useMemo(
+    () =>
+      bookmarks
+        .filter((item) => !item.deleted && Boolean(item.locator))
+        .sort((a, b) => (a.progress ?? 0) - (b.progress ?? 0) || b.createdAt - a.createdAt),
+    [bookmarks],
+  );
+
+  const isCurrentLocatorBookmarked = useMemo(
+    () => Boolean(location.locator && activeBookmarks.some((item) => item.locator === location.locator)),
+    [activeBookmarks, location.locator],
+  );
+
+  const commitBookmarks = (nextList: EbookBookmark[], updatedAt = Date.now()) => {
+    setBookmarks(nextList);
+    if (bookId) {
+      void onBookmarksChanged?.(bookId, nextList, updatedAt).catch((err) => {
+        log.warn('[Reader] Không thể lưu dấu trang:', err);
+      });
+    }
+  };
+
+  const handleSaveCurrentBookmark = () => {
+    const currentLocator = (latestLocationRef.current?.locator || location.locator || '').trim();
+    if (!currentLocator) return;
+    const now = Date.now();
+    const noteText = bookmarkNoteDraft.trim().slice(0, 500);
+    const currentProgress = Math.min(1, Math.max(0, latestLocationRef.current?.progress ?? location.progress ?? 0));
+    const currentLoc = latestLocationRef.current || location;
+    const selectedChapterLabel = selectedTocLocator
+      ? contents.find((item) => item.locator === selectedTocLocator)?.label
+      : undefined;
+    const pageLabel =
+      typeof currentLoc.current === 'number' && typeof currentLoc.total === 'number' && currentLoc.total > 0
+        ? `Trang ${currentLoc.current}/${currentLoc.total}`
+        : undefined;
+    const currentLabel = (
+      selectedChapterLabel ||
+      pageLabel ||
+      `Vị trí ${Math.round(currentProgress * 100)}%`
+    ).trim().slice(0, 120);
+    const existing = bookmarks.find((item) => !item.deleted && item.locator === currentLocator);
+    const nextList = existing
+      ? bookmarks.map((item) =>
+          item.id === existing.id
+            ? {
+                ...item,
+                label: currentLabel,
+                progress: currentProgress,
+                ...(noteText ? { note: noteText } : {}),
+                updatedAt: now,
+              }
+            : item,
+        )
+      : [
+          ...bookmarks,
+          {
+            id: `bm_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+            locator: currentLocator,
+            label: currentLabel,
+            ...(noteText ? { note: noteText } : {}),
+            progress: currentProgress,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ];
+    setBookmarkNoteDraft('');
+    commitBookmarks(nextList, now);
+  };
+
+  const handleDeleteBookmark = (bookmarkId: string) => {
+    const now = Date.now();
+    const nextList = bookmarks.map((item) =>
+      item.id === bookmarkId
+        ? { ...item, deleted: true, updatedAt: now }
+        : item,
+    );
+    if (editingBookmarkId === bookmarkId) {
+      setEditingBookmarkId(null);
+      setEditingBookmarkNote('');
+    }
+    commitBookmarks(nextList, now);
+  };
+
+  const handleSaveEditedBookmarkNote = (bookmarkId: string) => {
+    const now = Date.now();
+    const noteText = editingBookmarkNote.trim().slice(0, 500);
+    const nextList = bookmarks.map((item) =>
+      item.id === bookmarkId
+        ? {
+            ...item,
+            note: noteText || undefined,
+            updatedAt: now,
+          }
+        : item,
+    );
+    setEditingBookmarkId(null);
+    setEditingBookmarkNote('');
+    commitBookmarks(nextList, now);
+  };
+
   const adjustTextSize = (direction: -1 | 1) => {
     const engine = engineRef.current;
     if (!engine) return;
     if (format === 'pdf') {
       const nextZoom = Math.min(3, Math.max(1, Number((pdfZoom + direction * 0.25).toFixed(2))));
       setPdfZoom(nextZoom);
+      persistReaderPrefs({ pdfZoom: nextZoom });
       return;
     }
     const nextSize = Math.min(30, Math.max(12, fontSize + direction * 2));
     setFontSize(nextSize);
+    persistReaderPrefs({ fontSize: nextSize });
   };
 
   const parseSpineIndexFromUnitId = (unitId: string): number => {
@@ -5582,6 +5801,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
       setAudioBookManifest((prev) => (prev ? { ...prev, voiceConfig: newVoiceConfig } : prev));
       setTtsSettingsOpen(false);
+      onTtsPrefsChanged?.();
     } catch (error) {
       updateTtsPlayerState('error', error instanceof Error ? error.message : 'Không thể lưu cấu hình giọng đọc.');
     }
@@ -6086,6 +6306,154 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
               <div className="ml-auto flex items-center gap-1">
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContentsOpen(false);
+                      setBookmarksOpen((prev) => !prev);
+                    }}
+                    aria-label="Dấu trang và ghi chú"
+                    title="Dấu trang & ghi chú"
+                    aria-expanded={bookmarksOpen}
+                    className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border transition ${
+                      isCurrentLocatorBookmarked
+                        ? 'border-amber-300 bg-amber-50 text-amber-600'
+                        : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Bookmark className={`h-4 w-4 ${isCurrentLocatorBookmarked ? 'fill-amber-500 text-amber-600' : ''}`} />
+                  </button>
+                  {bookmarksOpen && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Đóng danh sách dấu trang"
+                        className="fixed inset-0 z-30 cursor-default bg-slate-900/20"
+                        onClick={() => setBookmarksOpen(false)}
+                      />
+                      <div className="fixed inset-x-3 top-28 z-40 max-h-[65dvh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-3 text-slate-900 shadow-2xl sm:inset-x-auto sm:right-4 sm:w-80">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-bold uppercase tracking-wide text-slate-600">
+                            Dấu trang ({activeBookmarks.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setBookmarksOpen(false)}
+                            aria-label="Đóng"
+                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                        <div className="mb-3 flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={bookmarkNoteDraft}
+                            onChange={(e) => setBookmarkNoteDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveCurrentBookmark();
+                            }}
+                            placeholder="Ghi chú ngắn (tùy chọn)..."
+                            maxLength={200}
+                            className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSaveCurrentBookmark}
+                            disabled={!location.locator}
+                            className="flex h-9 shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                          >
+                            <Bookmark className="h-3.5 w-3.5" />
+                            <span>{isCurrentLocatorBookmarked ? 'Cập nhật' : 'Lưu'}</span>
+                          </button>
+                        </div>
+                        {activeBookmarks.length === 0 ? (
+                          <p className="py-4 text-center text-xs text-slate-500">
+                            Chưa có dấu trang nào trong sách này.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {activeBookmarks.map((bm) => (
+                              <div
+                                key={bm.id}
+                                className="rounded-xl border border-slate-100 bg-slate-50/80 p-2"
+                              >
+                                <div className="flex items-start justify-between gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setBookmarksOpen(false);
+                                      void runEngineAction((engine) => engine.goTo(bm.locator));
+                                    }}
+                                    className="min-w-0 flex-1 text-left"
+                                  >
+                                    <span className="block truncate text-xs font-semibold text-slate-800">
+                                      {bm.label}
+                                    </span>
+                                    {typeof bm.progress === 'number' && (
+                                      <span className="text-[11px] tabular-nums text-sky-700">
+                                        {Math.round(bm.progress * 100)}%
+                                      </span>
+                                    )}
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      aria-label="Sửa ghi chú"
+                                      onClick={() => {
+                                        setEditingBookmarkId(bm.id);
+                                        setEditingBookmarkNote(bm.note || '');
+                                      }}
+                                      className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-white hover:text-sky-700"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label="Xóa dấu trang"
+                                      onClick={() => handleDeleteBookmark(bm.id)}
+                                      className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-white hover:text-rose-600"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                                {editingBookmarkId === bm.id ? (
+                                  <div className="mt-1.5 flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      value={editingBookmarkNote}
+                                      onChange={(e) => setEditingBookmarkNote(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleSaveEditedBookmarkNote(bm.id);
+                                      }}
+                                      maxLength={200}
+                                      className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs outline-none focus:border-sky-500"
+                                      placeholder="Nhập ghi chú..."
+                                    />
+                                    <button
+                                      type="button"
+                                      aria-label="Lưu ghi chú"
+                                      onClick={() => handleSaveEditedBookmarkNote(bm.id)}
+                                      className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-600 text-white"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                ) : bm.note ? (
+                                  <p className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-snug text-slate-600">
+                                    {bm.note}
+                                  </p>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={openTtsSettings}
@@ -6122,7 +6490,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <button
                       key={option.value}
                       type="button"
-                      onClick={() => setTheme(option.value)}
+                      onClick={() => {
+                        setTheme(option.value);
+                        persistReaderPrefs({ theme: option.value });
+                      }}
                       aria-label={option.label}
                       title={option.label}
                       aria-pressed={theme === option.value}
@@ -7231,6 +7602,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           onClick={() => {
                             const saved = saveAudioBookCompressionMode(modeKey);
                             setAudioBookCompressionMode(saved);
+                            onTtsPrefsChanged?.();
                           }}
                           className={`flex min-h-[48px] flex-col items-center justify-center rounded-xl px-2 py-1.5 text-center transition disabled:opacity-60 ${
                             selected ? sheetPalette.segmentActive : sheetPalette.segmentIdle

@@ -57,6 +57,11 @@ service cloud.firestore {
           'lastAudioDurationSec',
           'isCompleted',
           'completedAt',
+          'hasAudioBook',
+          'audioBookUpdatedAt',
+          'audioBookUpdatedBy',
+          'audioBookCleanupScheduledAt',
+          'audioBookCleanedAt',
           'deviceId',
           'createdAt',
           'updatedAt'
@@ -77,6 +82,58 @@ service cloud.firestore {
         && (!('lastAudioDurationSec' in data) || data.lastAudioDurationSec is number)
         && (!('isCompleted' in data) || data.isCompleted is bool)
         && (!('completedAt' in data) || data.completedAt is number)
+        && (!('hasAudioBook' in data) || data.hasAudioBook is bool)
+        && (!('audioBookUpdatedAt' in data) || data.audioBookUpdatedAt is number)
+        && (!('audioBookUpdatedBy' in data) || (data.audioBookUpdatedBy is string && data.audioBookUpdatedBy.size() <= 64))
+        && (!('audioBookCleanupScheduledAt' in data) || data.audioBookCleanupScheduledAt is number)
+        && (!('audioBookCleanedAt' in data) || data.audioBookCleanedAt is number)
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSyncPreferences(data) {
+      return data.keys().hasAll(['userId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'readerPrefs',
+          'ttsPrefs',
+          'zlibraryQuota',
+          'zlibraryTaste',
+          'libraryCuration',
+          'deviceId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && (!('readerPrefs' in data) || data.readerPrefs is map)
+        && (!('ttsPrefs' in data) || data.ttsPrefs is map)
+        && (!('zlibraryQuota' in data) || data.zlibraryQuota is map)
+        && (!('zlibraryTaste' in data) || data.zlibraryTaste is map)
+        && (!('libraryCuration' in data) || data.libraryCuration is map)
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEbookBookmarksDoc(data) {
+      return data.keys().hasAll(['userId', 'bookKey', 'normalizedPath', 'items', 'updatedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'bookKey',
+          'normalizedPath',
+          'items',
+          'updatedAtMs',
+          'deviceId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.bookKey is string && isValidBookKey(data.bookKey)
+        && data.normalizedPath is string && data.normalizedPath.size() > 0 && data.normalizedPath.size() <= 512
+        && data.items is list && data.items.size() <= 100
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.updatedAtMs is number
         && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -183,6 +240,57 @@ service cloud.firestore {
         && (!('isCompleted' in existing()) || existing().isCompleted == false || incoming().isCompleted == true)
         && (!('completedAt' in existing()) || incoming().completedAt == existing().completedAt)
         && isValidEbookProgress(incoming());
+      allow delete: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey);
+    }
+
+    // Tùy chỉnh đọc/TTS, quota Z-Library theo ngày, gu đề xuất và sự kiện dọn kho cá nhân hóa
+    match /users/{userId}/preferences/{docId} {
+      allow list: if false;
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'sync_state';
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && docId == 'sync_state'
+        && incoming().userId == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidUserSyncPreferences(incoming());
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && docId == 'sync_state'
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isValidUserSyncPreferences(incoming());
+      allow delete: if false;
+    }
+
+    // Dấu trang, ghi chú và highlight cho từng ebook: chỉ chính chủ
+    match /users/{userId}/ebook_bookmarks/{bookKey} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(userId) && isValidBookKey(bookKey);
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey)
+        && incoming().userId == userId
+        && incoming().bookKey == bookKey
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidEbookBookmarksDoc(incoming());
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey)
+        && incoming().userId == existing().userId
+        && incoming().bookKey == existing().bookKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isValidEbookBookmarksDoc(incoming());
       allow delete: if isVerifiedUser()
         && isOwner(userId)
         && isValidId(userId)

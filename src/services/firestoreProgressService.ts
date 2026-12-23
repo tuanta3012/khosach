@@ -84,7 +84,7 @@ export async function handleFirestoreError(
 
 export const ACTIVE_PROGRESS_WINDOW_LIMIT = 150;
 export const COMPLETED_DOC_PRUNE_AGE_MS = 90 * 24 * 60 * 60 * 1000;
-export const FIRESTORE_PROGRESS_DEBOUNCE_MS = 12_000;
+export const FIRESTORE_PROGRESS_DEBOUNCE_MS = 4_000;
 
 const PENDING_FIRESTORE_PROGRESS_QUEUE_KEY = 'khosach_pending_firestore_progress_v1';
 
@@ -114,6 +114,11 @@ export interface RemoteEbookProgressDoc {
   lastReaderUpdatedAt: number;
   isCompleted?: boolean;
   completedAt?: number;
+  hasAudioBook?: boolean;
+  audioBookUpdatedAt?: number;
+  audioBookUpdatedBy?: string;
+  audioBookCleanupScheduledAt?: number;
+  audioBookCleanedAt?: number;
   deviceId?: string;
 }
 
@@ -122,6 +127,23 @@ export interface EbookProgressCloudSyncPayload {
   relativePath?: string;
   bookTitle?: string;
   progress: ReaderProgress;
+  immediate?: boolean;
+}
+
+export interface AudioBookStatusCloudSyncPayload {
+  relativePath: string;
+  format: 'epub' | 'pdf';
+  bookTitle?: string;
+  hasAudioBook: boolean;
+  audioBookUpdatedAt: number;
+  audioBookUpdatedBy?: string;
+  audioBookCleanupScheduledAt?: number | null;
+  audioBookCleanedAt?: number | null;
+  isCompleted?: boolean;
+  completedAt?: number;
+  lastLocator?: string;
+  lastProgress?: number;
+  lastReaderUpdatedAt?: number;
   immediate?: boolean;
 }
 
@@ -139,6 +161,11 @@ interface PendingCloudProgressEntry {
   lastReaderUpdatedAt: number;
   isCompleted?: boolean;
   completedAt?: number;
+  hasAudioBook?: boolean;
+  audioBookUpdatedAt?: number;
+  audioBookUpdatedBy?: string;
+  audioBookCleanupScheduledAt?: number | null;
+  audioBookCleanedAt?: number | null;
 }
 
 const knownRemoteDocsByBookKey = new Map<string, RemoteEbookProgressDoc>();
@@ -271,6 +298,9 @@ export function hasMeaningfulReadingProgress(entry: {
   audio?: ReaderAudioResumePosition | null;
   lastAudioChunkIndex?: number;
   isCompleted?: boolean;
+  hasAudioBook?: boolean;
+  audioBookUpdatedAt?: number;
+  audioBookCleanedAt?: number | null;
 }): boolean {
   if (entry.isCompleted === true) return true;
   if (typeof entry.lastProgress === 'number' && entry.lastProgress > 0) return true;
@@ -278,6 +308,9 @@ export function hasMeaningfulReadingProgress(entry: {
   if (typeof entry.lastTtsLocator === 'string' && entry.lastTtsLocator.trim().length > 0) return true;
   if (entry.audio !== undefined && entry.audio !== null) return true;
   if (typeof entry.lastAudioChunkIndex === 'number' && entry.lastAudioChunkIndex >= 0) return true;
+  if (entry.hasAudioBook === true) return true;
+  if (typeof entry.audioBookCleanedAt === 'number' && entry.audioBookCleanedAt > 0) return true;
+  if (typeof entry.audioBookUpdatedAt === 'number' && entry.audioBookUpdatedAt > 0) return true;
   return false;
 }
 
@@ -376,6 +409,11 @@ function parseRemoteDoc(raw: unknown): RemoteEbookProgressDoc | null {
     lastReaderUpdatedAt: item.lastReaderUpdatedAt,
     ...(typeof item.isCompleted === 'boolean' ? { isCompleted: item.isCompleted } : {}),
     ...(typeof item.completedAt === 'number' ? { completedAt: item.completedAt } : {}),
+    ...(typeof item.hasAudioBook === 'boolean' ? { hasAudioBook: item.hasAudioBook } : {}),
+    ...(typeof item.audioBookUpdatedAt === 'number' ? { audioBookUpdatedAt: item.audioBookUpdatedAt } : {}),
+    ...(typeof item.audioBookUpdatedBy === 'string' ? { audioBookUpdatedBy: item.audioBookUpdatedBy } : {}),
+    ...(typeof item.audioBookCleanupScheduledAt === 'number' ? { audioBookCleanupScheduledAt: item.audioBookCleanupScheduledAt } : {}),
+    ...(typeof item.audioBookCleanedAt === 'number' ? { audioBookCleanedAt: item.audioBookCleanedAt } : {}),
     ...(typeof item.deviceId === 'string' ? { deviceId: item.deviceId } : {}),
   };
 }
@@ -386,6 +424,9 @@ function buildEntrySignature(entry: PendingCloudProgressEntry): string {
     : entry.audio
       ? `${entry.audio.chunkIndex}:${Math.round(entry.audio.timeSec)}`
       : 'keep';
+  const audioBookPart = entry.hasAudioBook !== undefined
+    ? `${entry.hasAudioBook ? 'ab1' : 'ab0'}:${entry.audioBookUpdatedAt || 0}:${entry.audioBookCleanupScheduledAt ?? ''}:${entry.audioBookCleanedAt ?? ''}`
+    : '';
   return [
     entry.format,
     entry.lastLocator || '',
@@ -394,6 +435,7 @@ function buildEntrySignature(entry: PendingCloudProgressEntry): string {
     String(entry.lastTtsOffset ?? -1),
     audioPart,
     entry.isCompleted ? 'done' : '',
+    audioBookPart,
   ].join('|');
 }
 
@@ -602,6 +644,17 @@ async function writePendingProgressEntry(
   const requiredTitle = cleanTitle ?? clampString(cleanPath.split('/').pop(), TITLE_MAX_LEN) ?? 'Ebook';
   const requiredLocator = cleanLocator ?? '';
   const requiredProgress = cleanProgress ?? 0;
+  const cleanHasAudioBook = typeof entry.hasAudioBook === 'boolean' ? entry.hasAudioBook : undefined;
+  const cleanAudioBookUpdatedAt = clampNonNegativeNumber(entry.audioBookUpdatedAt);
+  const cleanAudioBookUpdatedBy = entry.audioBookUpdatedBy ? sanitizeDeviceId(entry.audioBookUpdatedBy) : undefined;
+  const cleanAudioBookCleanupScheduledAt =
+    entry.audioBookCleanupScheduledAt === null
+      ? null
+      : clampNonNegativeNumber(entry.audioBookCleanupScheduledAt);
+  const cleanAudioBookCleanedAt =
+    entry.audioBookCleanedAt === null
+      ? null
+      : clampNonNegativeNumber(entry.audioBookCleanedAt);
 
   if (!existingRemote) {
     const createPayload: Record<string, unknown> = {
@@ -621,6 +674,15 @@ async function writePendingProgressEntry(
       lastReaderUpdatedAt: Math.max(cleanUpdatedAt, 1),
       ...(resolvedIsCompleted ? { isCompleted: true } : {}),
       ...(resolvedCompletedAt !== undefined ? { completedAt: resolvedCompletedAt } : {}),
+      ...(cleanHasAudioBook !== undefined ? { hasAudioBook: cleanHasAudioBook } : {}),
+      ...(cleanAudioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: cleanAudioBookUpdatedAt } : {}),
+      ...(cleanAudioBookUpdatedBy !== undefined ? { audioBookUpdatedBy: cleanAudioBookUpdatedBy } : {}),
+      ...(typeof cleanAudioBookCleanupScheduledAt === 'number'
+        ? { audioBookCleanupScheduledAt: cleanAudioBookCleanupScheduledAt }
+        : {}),
+      ...(typeof cleanAudioBookCleanedAt === 'number'
+        ? { audioBookCleanedAt: cleanAudioBookCleanedAt }
+        : {}),
       ...(cleanDeviceId !== undefined ? { deviceId: cleanDeviceId } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -645,6 +707,15 @@ async function writePendingProgressEntry(
         lastReaderUpdatedAt: Math.max(cleanUpdatedAt, 1),
         ...(resolvedIsCompleted ? { isCompleted: true } : {}),
         ...(resolvedCompletedAt !== undefined ? { completedAt: resolvedCompletedAt } : {}),
+        ...(cleanHasAudioBook !== undefined ? { hasAudioBook: cleanHasAudioBook } : {}),
+        ...(cleanAudioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: cleanAudioBookUpdatedAt } : {}),
+        ...(cleanAudioBookUpdatedBy !== undefined ? { audioBookUpdatedBy: cleanAudioBookUpdatedBy } : {}),
+        ...(typeof cleanAudioBookCleanupScheduledAt === 'number'
+          ? { audioBookCleanupScheduledAt: cleanAudioBookCleanupScheduledAt }
+          : {}),
+        ...(typeof cleanAudioBookCleanedAt === 'number'
+          ? { audioBookCleanedAt: cleanAudioBookCleanedAt }
+          : {}),
         ...(cleanDeviceId !== undefined ? { deviceId: cleanDeviceId } : {}),
       });
       return true;
@@ -658,37 +729,75 @@ async function writePendingProgressEntry(
     }
   }
 
-  // Skip no-op remote update if remote timestamp is already >= local entry
+  const hasNewerProgress = cleanUpdatedAt >= existingRemote.lastReaderUpdatedAt;
+  const hasNewerAudioBookStatus =
+    cleanHasAudioBook !== undefined &&
+    (cleanAudioBookUpdatedAt ?? 0) > (existingRemote.audioBookUpdatedAt ?? 0);
+  const newlyCompleted = resolvedIsCompleted && !existingRemote.isCompleted;
+  const audioBookCleanupChanged =
+    (typeof cleanAudioBookCleanupScheduledAt === 'number' &&
+      cleanAudioBookCleanupScheduledAt !== existingRemote.audioBookCleanupScheduledAt) ||
+    (cleanAudioBookCleanupScheduledAt === null &&
+      existingRemote.audioBookCleanupScheduledAt !== undefined) ||
+    (typeof cleanAudioBookCleanedAt === 'number' &&
+      cleanAudioBookCleanedAt !== existingRemote.audioBookCleanedAt) ||
+    (cleanAudioBookCleanedAt === null &&
+      existingRemote.audioBookCleanedAt !== undefined);
+
+  // Skip no-op remote update if remote timestamp is already >= local entry and no AudioBook/completion update is newer
   if (
     existingRemote.lastReaderUpdatedAt > cleanUpdatedAt &&
-    !(resolvedIsCompleted && !existingRemote.isCompleted)
+    !newlyCompleted &&
+    !hasNewerAudioBookStatus &&
+    !audioBookCleanupChanged
   ) {
     return true;
   }
 
+  const resolvedUpdatedAt = Math.max(existingRemote.lastReaderUpdatedAt, cleanUpdatedAt);
+
   const updatePayload: Record<string, unknown | FieldValue> = {
     ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
-    ...(cleanOpenedAt !== undefined ? { lastOpenedAt: cleanOpenedAt } : {}),
-    ...(cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
-    ...(cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
-    ...(cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
-    ...(cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
+    ...(cleanOpenedAt !== undefined ? { lastOpenedAt: Math.max(existingRemote.lastOpenedAt || 0, cleanOpenedAt) } : {}),
+    ...(hasNewerProgress && cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
+    ...(hasNewerProgress && cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
+    ...(hasNewerProgress && cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
+    ...(hasNewerProgress && cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
     ...(entry.audio === null
       ? {
           lastAudioChunkIndex: deleteField(),
           lastAudioTimeSec: deleteField(),
           lastAudioDurationSec: deleteField(),
         }
-      : {
-          ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
-          ...(cleanAudioTime !== undefined ? { lastAudioTimeSec: cleanAudioTime } : {}),
-          ...(cleanAudioDuration !== undefined ? { lastAudioDurationSec: cleanAudioDuration } : {}),
-        }),
-    lastReaderUpdatedAt: cleanUpdatedAt,
-    ...(resolvedIsCompleted && !existingRemote.isCompleted ? { isCompleted: true } : {}),
+      : hasNewerProgress
+        ? {
+            ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
+            ...(cleanAudioTime !== undefined ? { lastAudioTimeSec: cleanAudioTime } : {}),
+            ...(cleanAudioDuration !== undefined ? { lastAudioDurationSec: cleanAudioDuration } : {}),
+          }
+        : {}),
+    lastReaderUpdatedAt: resolvedUpdatedAt,
+    ...(newlyCompleted ? { isCompleted: true } : {}),
     ...(resolvedCompletedAt !== undefined && existingRemote.completedAt === undefined
       ? { completedAt: resolvedCompletedAt }
       : {}),
+    ...(hasNewerAudioBookStatus || (cleanHasAudioBook !== undefined && existingRemote.hasAudioBook === undefined)
+      ? {
+          hasAudioBook: cleanHasAudioBook,
+          ...(cleanAudioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: cleanAudioBookUpdatedAt } : {}),
+          ...(cleanAudioBookUpdatedBy !== undefined ? { audioBookUpdatedBy: cleanAudioBookUpdatedBy } : {}),
+        }
+      : {}),
+    ...(cleanAudioBookCleanupScheduledAt === null
+      ? { audioBookCleanupScheduledAt: deleteField() }
+      : typeof cleanAudioBookCleanupScheduledAt === 'number'
+        ? { audioBookCleanupScheduledAt: cleanAudioBookCleanupScheduledAt }
+        : {}),
+    ...(cleanAudioBookCleanedAt === null
+      ? { audioBookCleanedAt: deleteField() }
+      : typeof cleanAudioBookCleanedAt === 'number'
+        ? { audioBookCleanedAt: cleanAudioBookCleanedAt }
+        : {}),
     ...(cleanDeviceId !== undefined ? { deviceId: cleanDeviceId } : {}),
     updatedAt: serverTimestamp(),
   };
@@ -698,25 +807,44 @@ async function writePendingProgressEntry(
     knownRemoteDocsByBookKey.set(entry.bookKey, {
       ...existingRemote,
       ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
-      ...(cleanOpenedAt !== undefined ? { lastOpenedAt: cleanOpenedAt } : {}),
-      ...(cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
-      ...(cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
-      ...(cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
-      ...(cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
+      ...(cleanOpenedAt !== undefined ? { lastOpenedAt: Math.max(existingRemote.lastOpenedAt || 0, cleanOpenedAt) } : {}),
+      ...(hasNewerProgress && cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
+      ...(hasNewerProgress && cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
+      ...(hasNewerProgress && cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
+      ...(hasNewerProgress && cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
       ...(entry.audio === null
         ? {
             lastAudioChunkIndex: undefined,
             lastAudioTimeSec: undefined,
             lastAudioDurationSec: undefined,
           }
-        : {
-            ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
-            ...(cleanAudioTime !== undefined ? { lastAudioTimeSec: cleanAudioTime } : {}),
-            ...(cleanAudioDuration !== undefined ? { lastAudioDurationSec: cleanAudioDuration } : {}),
-          }),
-      lastReaderUpdatedAt: cleanUpdatedAt,
+        : hasNewerProgress
+          ? {
+              ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
+              ...(cleanAudioTime !== undefined ? { lastAudioTimeSec: cleanAudioTime } : {}),
+              ...(cleanAudioDuration !== undefined ? { lastAudioDurationSec: cleanAudioDuration } : {}),
+            }
+          : {}),
+      lastReaderUpdatedAt: resolvedUpdatedAt,
       ...(resolvedIsCompleted ? { isCompleted: true } : {}),
       ...(resolvedCompletedAt !== undefined ? { completedAt: resolvedCompletedAt } : {}),
+      ...(hasNewerAudioBookStatus || (cleanHasAudioBook !== undefined && existingRemote.hasAudioBook === undefined)
+        ? {
+            hasAudioBook: cleanHasAudioBook,
+            ...(cleanAudioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: cleanAudioBookUpdatedAt } : {}),
+            ...(cleanAudioBookUpdatedBy !== undefined ? { audioBookUpdatedBy: cleanAudioBookUpdatedBy } : {}),
+          }
+        : {}),
+      ...(cleanAudioBookCleanupScheduledAt === null
+        ? { audioBookCleanupScheduledAt: undefined }
+        : typeof cleanAudioBookCleanupScheduledAt === 'number'
+          ? { audioBookCleanupScheduledAt: cleanAudioBookCleanupScheduledAt }
+          : {}),
+      ...(cleanAudioBookCleanedAt === null
+        ? { audioBookCleanedAt: undefined }
+        : typeof cleanAudioBookCleanedAt === 'number'
+          ? { audioBookCleanedAt: cleanAudioBookCleanedAt }
+          : {}),
       ...(cleanDeviceId !== undefined ? { deviceId: cleanDeviceId } : {}),
     });
     return true;
@@ -855,10 +983,66 @@ export function queueEbookProgressCloudSync(event: EbookProgressCloudSyncPayload
       return;
     }
 
-    pendingQueueByBookKey.set(bookKey, entry);
+    pendingQueueByBookKey.set(bookKey, {
+      ...pendingQueueByBookKey.get(bookKey),
+      ...entry,
+    });
     savePersistedPendingQueue();
 
     if (event.immediate) {
+      await flushPendingFirestoreProgressSync();
+      return;
+    }
+
+    if (syncDebounceTimer !== null) return;
+    syncDebounceTimer = setTimeout(() => {
+      syncDebounceTimer = null;
+      void flushPendingFirestoreProgressSync();
+    }, FIRESTORE_PROGRESS_DEBOUNCE_MS);
+  })();
+}
+
+export function queueAudioBookStatusCloudSync(event: AudioBookStatusCloudSyncPayload): void {
+  void (async () => {
+    const normalizedPath = normalizePath(event.relativePath) || normalizeProgressRelativePath(event.relativePath);
+    if (!normalizedPath) return;
+    const bookKey = await computeProgressBookKey(normalizedPath);
+    if (!bookKey) return;
+
+    const existingQueued = pendingQueueByBookKey.get(bookKey);
+    const entry: PendingCloudProgressEntry = {
+      ...existingQueued,
+      normalizedPath,
+      bookKey,
+      format: event.format,
+      ...(event.bookTitle ? { title: event.bookTitle } : {}),
+      ...(event.lastLocator !== undefined && !existingQueued?.lastLocator ? { lastLocator: event.lastLocator } : {}),
+      ...(event.lastProgress !== undefined && existingQueued?.lastProgress === undefined
+        ? { lastProgress: event.lastProgress }
+        : {}),
+      lastReaderUpdatedAt: Math.max(
+        existingQueued?.lastReaderUpdatedAt || 0,
+        event.lastReaderUpdatedAt || 0,
+        event.audioBookUpdatedAt || 0,
+        1,
+      ),
+      ...(event.isCompleted ? { isCompleted: true } : {}),
+      ...(event.completedAt !== undefined ? { completedAt: event.completedAt } : {}),
+      hasAudioBook: event.hasAudioBook,
+      audioBookUpdatedAt: event.audioBookUpdatedAt,
+      ...(event.audioBookUpdatedBy ? { audioBookUpdatedBy: event.audioBookUpdatedBy } : {}),
+      ...(event.audioBookCleanupScheduledAt !== undefined
+        ? { audioBookCleanupScheduledAt: event.audioBookCleanupScheduledAt }
+        : {}),
+      ...(event.audioBookCleanedAt !== undefined
+        ? { audioBookCleanedAt: event.audioBookCleanedAt }
+        : {}),
+    };
+
+    pendingQueueByBookKey.set(bookKey, entry);
+    savePersistedPendingQueue();
+
+    if (event.immediate !== false) {
       await flushPendingFirestoreProgressSync();
       return;
     }
@@ -1017,8 +1201,35 @@ export function pickLatestReaderProgress(params: {
     .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
   const maxOpenedAt = Math.max(0, ...candidates.map((c) => c.lastOpenedAt || 0));
 
+  let resolvedLocator = winner.locator;
+  let resolvedProgress = winner.progress;
+  if (!resolvedLocator) {
+    const fallbackWithLocator = candidates.find((c) => Boolean(c.locator));
+    if (fallbackWithLocator) {
+      resolvedLocator = fallbackWithLocator.locator;
+      if (!resolvedProgress && fallbackWithLocator.progress > 0) {
+        resolvedProgress = fallbackWithLocator.progress;
+      }
+    }
+  }
+
+  const resolvedTts =
+    winner.tts ??
+    candidates.find((c) => c.tts && (!resolvedLocator || c.tts.locator === resolvedLocator))?.tts;
+
+  // Respect explicit audio === null (manual reset/clear) on the winning record;
+  // otherwise keep the newest non-null audio resume position from any source.
+  const resolvedAudio =
+    winner.audio !== undefined
+      ? winner.audio
+      : candidates.find((c) => c.audio !== undefined && c.audio !== null)?.audio;
+
   return {
     ...winner,
+    locator: resolvedLocator,
+    progress: resolvedProgress,
+    ...(resolvedTts ? { tts: resolvedTts } : {}),
+    ...(resolvedAudio !== undefined ? { audio: resolvedAudio } : {}),
     ...(maxOpenedAt > 0 ? { lastOpenedAt: maxOpenedAt } : {}),
     ...(anyCompleted ? { isCompleted: true } : {}),
     ...(anyCompleted && completedCandidates.length > 0 ? { completedAt: Math.min(...completedCandidates) } : {}),
@@ -1058,7 +1269,15 @@ export async function seedRecentEbookProgressToFirestore(
 
     const existingRemote = knownRemoteDocsByBookKey.get(bookKey);
     const localUpdatedAt = Math.max(book.lastReaderUpdatedAt || 0, book.lastOpenedAt || 0, 1);
-    if (existingRemote && existingRemote.lastReaderUpdatedAt >= localUpdatedAt) {
+    const localAudioBookUpdatedAt = Math.max(book.audioBookUpdatedAt || 0, book.audioBookCleanedAt || 0);
+    const remoteAudioBookUpdatedAt = Math.max(
+      existingRemote?.audioBookUpdatedAt || 0,
+      existingRemote?.audioBookCleanedAt || 0,
+    );
+    const needsAudioBookSync =
+      book.hasAudioBook !== undefined &&
+      (existingRemote?.hasAudioBook === undefined || localAudioBookUpdatedAt > remoteAudioBookUpdatedAt);
+    if (existingRemote && existingRemote.lastReaderUpdatedAt >= localUpdatedAt && !needsAudioBookSync) {
       continue;
     }
 
@@ -1088,6 +1307,13 @@ export async function seedRecentEbookProgressToFirestore(
       lastReaderUpdatedAt: localUpdatedAt,
       ...(book.isCompleted ? { isCompleted: true } : {}),
       ...(book.completedAt ? { completedAt: book.completedAt } : {}),
+      ...(book.hasAudioBook !== undefined ? { hasAudioBook: book.hasAudioBook } : {}),
+      ...(book.audioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: book.audioBookUpdatedAt } : {}),
+      ...(book.audioBookUpdatedBy ? { audioBookUpdatedBy: book.audioBookUpdatedBy } : {}),
+      ...(book.audioBookCleanupScheduledAt !== undefined
+        ? { audioBookCleanupScheduledAt: book.audioBookCleanupScheduledAt }
+        : {}),
+      ...(book.audioBookCleanedAt !== undefined ? { audioBookCleanedAt: book.audioBookCleanedAt } : {}),
     });
     queued += 1;
   }

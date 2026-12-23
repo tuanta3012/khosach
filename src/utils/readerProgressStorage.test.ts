@@ -178,3 +178,48 @@ test('flushPendingLibraryJsonProgressSync writes canonical rel:: key progress to
   }
 });
 
+test('saveReaderProgress honors skipCloud and prevents older out-of-order writes from overwriting newer progress', async () => {
+  const hookEvents: number[] = [];
+  const { setReaderProgressCloudSyncHook } = await import('./readerProgressStorage');
+  setReaderProgressCloudSyncHook((ev) => {
+    hookEvents.push(ev.progress.updatedAt);
+  });
+
+  try {
+    const key = buildCanonicalReaderProgressKey('Van Hoc/Order Test.epub');
+    await saveReaderProgress(
+      {
+        fileKey: key,
+        format: 'epub',
+        locator: 'epubcfi(/6/20!/2)',
+        progress: 0.75,
+        updatedAt: 5000,
+        lastOpenedAt: 5100,
+      },
+      { immediate: true, skipCloud: true },
+    );
+    assert.deepEqual(hookEvents, []);
+
+    await saveReaderProgress(
+      {
+        fileKey: key,
+        format: 'epub',
+        locator: 'epubcfi(/6/4!/2)',
+        progress: 0.1,
+        updatedAt: 2000,
+        lastOpenedAt: 2100,
+      },
+      { immediate: true, skipCloud: true },
+    );
+
+    const loaded = await loadReaderProgress(key);
+    assert.ok(loaded);
+    assert.equal(loaded.locator, 'epubcfi(/6/20!/2)');
+    assert.equal(loaded.progress, 0.75);
+    assert.equal(loaded.updatedAt, 5000);
+    assert.equal(loaded.lastOpenedAt, 5100);
+  } finally {
+    setReaderProgressCloudSyncHook(null);
+  }
+});
+

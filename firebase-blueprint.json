@@ -74,11 +74,49 @@
         "lastAudioDurationSec": { "type": "number" },
         "isCompleted": { "type": "boolean" },
         "completedAt": { "type": "number" },
+        "hasAudioBook": { "type": "boolean" },
+        "audioBookUpdatedAt": { "type": "number" },
+        "audioBookUpdatedBy": { "type": "string", "maxLength": 64 },
+        "audioBookCleanupScheduledAt": { "type": "number" },
+        "audioBookCleanedAt": { "type": "number" },
         "deviceId": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["userId", "bookKey", "normalizedPath", "title", "format", "lastLocator", "lastProgress", "lastReaderUpdatedAt", "createdAt", "updatedAt"]
+    },
+    "UserSyncPreferences": {
+      "title": "UserSyncPreferences",
+      "description": "Tùy chỉnh đọc/TTS, quota Z-Library theo ngày (không chứa email/mật khẩu/token), gu đề xuất và sự kiện dọn kho đồng bộ song song với JSON thiết bị",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "readerPrefs": { "type": "object" },
+        "ttsPrefs": { "type": "object" },
+        "zlibraryQuota": { "type": "object" },
+        "zlibraryTaste": { "type": "object" },
+        "libraryCuration": { "type": "object" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "createdAt", "updatedAt"]
+    },
+    "EbookBookmarksDoc": {
+      "title": "EbookBookmarksDoc",
+      "description": "Danh sách dấu trang, ghi chú và highlight của từng ebook (tối đa 100 mục/sách)",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "bookKey": { "type": "string", "maxLength": 64 },
+        "normalizedPath": { "type": "string", "maxLength": 512 },
+        "items": { "type": "array" },
+        "updatedAtMs": { "type": "number" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "bookKey", "normalizedPath", "items", "updatedAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -100,7 +138,15 @@
     },
     "/users/{userId}/ebook_progress/{bookKey}": {
       "schema": "EbookReadingProgress",
-      "description": "Tiến độ đọc/nghe cá nhân hóa theo từng tài khoản người dùng"
+      "description": "Tiến độ đọc/nghe và trạng thái AudioBook cá nhân hóa theo từng tài khoản người dùng"
+    },
+    "/users/{userId}/preferences/{docId}": {
+      "schema": "UserSyncPreferences",
+      "description": "Tùy chỉnh đọc/TTS, quota/gu Z-Library và sự kiện dọn kho cá nhân hóa"
+    },
+    "/users/{userId}/ebook_bookmarks/{bookKey}": {
+      "schema": "EbookBookmarksDoc",
+      "description": "Dấu trang và ghi chú theo từng cuốn ebook"
     }
   }
 }

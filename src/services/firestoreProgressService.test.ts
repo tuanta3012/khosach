@@ -33,6 +33,9 @@ test('hasMeaningfulReadingProgress skips unread 0% books and keeps real progress
   assert.equal(hasMeaningfulReadingProgress({ lastTtsLocator: 'epubcfi(/6/6!/2)' }), true);
   assert.equal(hasMeaningfulReadingProgress({ audio: { chunkIndex: 2, timeSec: 15, updatedAt: 100 } }), true);
   assert.equal(hasMeaningfulReadingProgress({ isCompleted: true }), true);
+  assert.equal(hasMeaningfulReadingProgress({ hasAudioBook: true }), true);
+  assert.equal(hasMeaningfulReadingProgress({ audioBookCleanedAt: 5000 }), true);
+  assert.equal(hasMeaningfulReadingProgress({ audioBookUpdatedAt: 1000 }), true);
 });
 
 test('pickLatestReaderProgress resolves winner by latest updatedAt across IndexedDB, JSON, and Firestore', () => {
@@ -95,4 +98,57 @@ test('pickLatestReaderProgress resolves winner by latest updatedAt across Indexe
   assert.equal(resolved.isCompleted, true);
   assert.equal(resolved.completedAt, 2400);
   assert.equal(resolved.lastOpenedAt, 3000);
+});
+
+test('pickLatestReaderProgress preserves non-empty locator and audio when newer source omits them, while honoring explicit audio:null', () => {
+  const indexedDb = {
+    fileKey: 'rel::book2.epub',
+    format: 'epub',
+    locator: 'epubcfi(/6/10!/2)',
+    progress: 0.42,
+    updatedAt: 2000,
+    audio: { chunkIndex: 3, timeSec: 18, updatedAt: 2000 },
+    tts: { locator: 'epubcfi(/6/10!/2)', offset: 55 },
+  };
+  const newerPartialFirestore: RemoteEbookProgressDoc = {
+    userId: 'uid-1',
+    bookKey: 'b'.repeat(64),
+    normalizedPath: 'book2.epub',
+    format: 'epub',
+    lastLocator: '',
+    lastProgress: 0,
+    lastReaderUpdatedAt: 5000,
+  };
+
+  const merged = pickLatestReaderProgress({
+    format: 'epub',
+    indexedDb,
+    firestoreDoc: newerPartialFirestore,
+  });
+  assert.ok(merged);
+  assert.equal(merged.source, 'firestore');
+  assert.equal(merged.locator, 'epubcfi(/6/10!/2)');
+  assert.equal(merged.progress, 0.42);
+  assert.equal(merged.audio?.chunkIndex, 3);
+  assert.equal(merged.tts?.offset, 55);
+
+  const clearedAudioIdb = {
+    fileKey: 'rel::book2.epub',
+    format: 'epub',
+    locator: 'epubcfi(/6/12!/2)',
+    progress: 0.6,
+    updatedAt: 6000,
+    audio: null,
+  };
+  const withCleared = pickLatestReaderProgress({
+    format: 'epub',
+    indexedDb: clearedAudioIdb,
+    firestoreDoc: {
+      ...newerPartialFirestore,
+      lastAudioChunkIndex: 3,
+      lastAudioTimeSec: 18,
+    },
+  });
+  assert.ok(withCleared);
+  assert.equal(withCleared.audio, null);
 });

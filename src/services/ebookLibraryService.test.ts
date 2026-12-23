@@ -17,9 +17,13 @@ import {
   isEpubMetadataComplete,
   loadCachedEbookLibrary,
   loadEbookLibrary,
+  mergeEbookBookmarks,
   mergeEbookLibrarySnapshots,
   mergeEbookRecords,
   mergeScannedEbookFiles,
+  mergeSyncedZLibraryQuota,
+  mergeSyncedZLibraryTaste,
+  normalizeSyncedZLibraryQuota,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
   saveEbookLibrary,
@@ -1023,4 +1027,339 @@ test('canSafelyDeleteLegacyLibraryFile checks metadata and reading progress inte
     true,
   );
 });
+
+test('mergeScannedEbookFiles heals stale/recoverable EPUB writeback errors while preserving invalid_archive errors', () => {
+  const baseFields = {
+    title: 'Miếng Ngon Hà Nội',
+    author: 'Vũ Bằng',
+    publisher: 'NXB Văn Học',
+    category: 'Văn học Việt Nam',
+    summary: 'Tóm tắt sách',
+    cover_url: 'https://example.com/cover.jpg',
+    format: 'epub' as const,
+    fileModifiedAt: 1000,
+  };
+  const matchingErrorBook = ebook({
+    ...baseFields,
+    id: 'eb-heal-synced',
+    filePath: 'Mieng Ngon.epub',
+    metadataWritebackStatus: 'error',
+    metadataWritebackError: '[io_error] Transient error',
+  });
+  const emptyErrorBook = ebook({
+    ...baseFields,
+    id: 'eb-heal-empty',
+    filePath: 'Empty Error.epub',
+    metadataWritebackStatus: 'error',
+    metadataWritebackError: '',
+  });
+  const corruptErrorBook = ebook({
+    ...baseFields,
+    id: 'eb-keep-corrupt',
+    filePath: 'Corrupt.epub',
+    metadataWritebackStatus: 'error',
+    metadataWritebackError: '[invalid_archive] Cấu trúc tệp EPUB/OPF không hợp lệ để cập nhật metadata.',
+  });
+
+  const merged = mergeScannedEbookFiles(
+    [matchingErrorBook, emptyErrorBook, corruptErrorBook],
+    ['Folder/Mieng Ngon.epub', 'Folder/Empty Error.epub', 'Folder/Corrupt.epub'],
+    'Folder',
+    [],
+    {
+      'Mieng Ngon.epub': {
+        title: baseFields.title,
+        author: baseFields.author,
+        publisher: baseFields.publisher,
+        category: baseFields.category,
+        summary: baseFields.summary,
+        coverUrl: baseFields.cover_url,
+      },
+    },
+    {
+      'Folder/Mieng Ngon.epub': 1000,
+      'Folder/Empty Error.epub': 1000,
+      'Folder/Corrupt.epub': 1000,
+    },
+  );
+
+  const byId = new Map(merged.map((item) => [item.id, item]));
+  assert.equal(byId.get('eb-heal-synced')?.metadataWritebackStatus, 'synced');
+  assert.equal(byId.get('eb-heal-synced')?.metadataWritebackError, undefined);
+  assert.equal(byId.get('eb-heal-empty')?.metadataWritebackStatus, 'pending');
+  assert.equal(byId.get('eb-heal-empty')?.metadataWritebackError, undefined);
+  assert.equal(byId.get('eb-keep-corrupt')?.metadataWritebackStatus, 'error');
+});
+
+test('mergeEbookRecords preserves hasAudioBook on tied timestamps unless cleaned', () => {
+  const withoutAudio = ebook({
+    id: 'eb-1',
+    hasAudioBook: false,
+  });
+  const withAudio = ebook({
+    id: 'eb-1',
+    hasAudioBook: true,
+    audioBookLocalStatus: 'ready',
+  });
+  assert.equal(mergeEbookRecords(withoutAudio, withAudio).hasAudioBook, true);
+  assert.equal(mergeEbookRecords(withAudio, withoutAudio).hasAudioBook, true);
+
+  const cleaned = ebook({
+    id: 'eb-1',
+    hasAudioBook: false,
+    audioBookCleanedAt: 5000,
+  });
+  assert.equal(mergeEbookRecords(withAudio, cleaned).hasAudioBook, false);
+});
+
+test('canSafelyDeleteLegacyLibraryFile checks hasAudioBook, isCompleted, and completedAt integrity', () => {
+  const legacyBook = ebook({
+    id: 'eb-audio-leg',
+    filePath: 'Books/Audio.epub',
+    title: 'Audio Book',
+    hasAudioBook: true,
+    isCompleted: true,
+    completedAt: 123456,
+  });
+  const legacyLib: EbookLibraryFile = {
+    schemaVersion: 6,
+    updatedAt: 2000,
+    books: [legacyBook],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
+  const missingAudio: EbookLibraryFile = {
+    ...legacyLib,
+    schemaVersion: 7,
+    books: [{ ...legacyBook, hasAudioBook: false }],
+  };
+  const missingCompleted: EbookLibraryFile = {
+    ...legacyLib,
+    schemaVersion: 7,
+    books: [{ ...legacyBook, isCompleted: false }],
+  };
+  const missingCompletedAt: EbookLibraryFile = {
+    ...legacyLib,
+    schemaVersion: 7,
+    books: [{ ...legacyBook, completedAt: undefined }],
+  };
+  const complete: EbookLibraryFile = {
+    ...legacyLib,
+    schemaVersion: 7,
+    books: [legacyBook],
+  };
+
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, missingAudio, missingAudio), false);
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, missingCompleted, missingCompleted), false);
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, missingCompletedAt, missingCompletedAt), false);
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, complete, complete), true);
+});
+
+test('mergeEbookBookmarks keeps newest edits and honors delete tombstones', () => {
+  const local = [
+    {
+      id: 'bm-1',
+      locator: 'epubcfi(/6/4!/2)',
+      label: 'Chương 1',
+      note: 'Ghi chú cũ',
+      progress: 0.1,
+      createdAt: 1000,
+      updatedAt: 1500,
+    },
+    {
+      id: 'bm-2',
+      locator: 'epubcfi(/6/8!/2)',
+      label: 'Chương 2',
+      progress: 0.3,
+      createdAt: 1000,
+      updatedAt: 1200,
+    },
+  ];
+  const remote = [
+    {
+      id: 'bm-1',
+      locator: 'epubcfi(/6/4!/2)',
+      label: 'Chương 1',
+      note: 'Ghi chú mới',
+      progress: 0.1,
+      createdAt: 1000,
+      updatedAt: 2500,
+    },
+    {
+      id: 'bm-2',
+      locator: 'epubcfi(/6/8!/2)',
+      label: 'Chương 2',
+      progress: 0.3,
+      createdAt: 1000,
+      updatedAt: 3000,
+      deleted: true,
+    },
+  ];
+
+  const merged = mergeEbookBookmarks(local, remote);
+  const byId = new Map(merged.map((item) => [item.id, item]));
+  assert.equal(byId.get('bm-1')?.note, 'Ghi chú mới');
+  assert.equal(byId.get('bm-2')?.deleted, true);
+});
+
+test('normalizeSyncedZLibraryQuota strips email-keyed entries and merges daily quota monotonically', () => {
+  const normalized = normalizeSyncedZLibraryQuota({
+    date: '2026-12-23',
+    updatedAt: 2000,
+    byAccount: {
+      'user@example.com': { downloadsUsed: 9, downloadsLimit: 10, exhausted: true, updatedAt: 2000 },
+      '12345678': { downloadsUsed: 4, downloadsLimit: 10, exhausted: false, updatedAt: 2000 },
+    },
+  });
+  assert.ok(normalized);
+  assert.equal('user@example.com' in normalized.byAccount, false);
+  assert.equal(normalized.byAccount['12345678']?.downloadsUsed, 4);
+
+  const merged = mergeSyncedZLibraryQuota(normalized, {
+    date: '2026-12-23',
+    updatedAt: 3000,
+    byAccount: {
+      '12345678': { downloadsUsed: 10, downloadsLimit: 10, exhausted: true, updatedAt: 3000 },
+      '87654321': { downloadsUsed: 2, downloadsLimit: 10, exhausted: false, updatedAt: 2500 },
+    },
+  });
+  assert.ok(merged);
+  assert.equal(merged.byAccount['12345678']?.downloadsUsed, 10);
+  assert.equal(merged.byAccount['12345678']?.exhausted, true);
+  assert.equal(merged.byAccount['87654321']?.downloadsUsed, 2);
+});
+
+test('mergeEbookLibrarySnapshots merges readerPrefs, ttsPrefs, zlibraryQuota, zlibraryTaste, and bookmarks', () => {
+  const olderLib: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 1000,
+    deviceId: 'devA',
+    books: [
+      ebook({
+        id: 'eb-sync',
+        filePath: 'Sync/Book.epub',
+        bookmarks: [
+          {
+            id: 'bm-a',
+            locator: 'epubcfi(/6/2!/2)',
+            label: 'Đoạn 1',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+        bookmarksUpdatedAt: 1000,
+      }),
+    ],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+    readerPrefs: { theme: 'light', fontSize: 16, pdfZoom: 1, updatedAt: 1000 },
+    ttsPrefs: {
+      mode: 'single',
+      singleVoice: 'Charon',
+      narratorVoice: 'Charon',
+      character1Voice: 'Vindemiatrix',
+      character2Voice: 'Aoede',
+      stylePreset: 'night-vov',
+      presetId: 'literature',
+      presetManuallySelected: false,
+      stylePrompt: 'Warm',
+      languageOverride: 'auto',
+      foreignGender: 'female',
+      compressionMode: 'medium',
+      updatedAt: 1000,
+    },
+    zlibraryQuota: {
+      date: '2026-12-23',
+      byAccount: { '111': { downloadsUsed: 3, downloadsLimit: 10, exhausted: false, updatedAt: 1000 } },
+      updatedAt: 1000,
+    },
+    zlibraryTaste: {
+      downloads: [{ externalSourceId: 'zlibrary:1:aaa', title: 'Book A', author: 'A', timestamp: 1000 }],
+      clicks: [],
+      dismissedIds: ['zlibrary:9:zzz'],
+      updatedAt: 1000,
+    },
+  };
+  const newerLib: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 2000,
+    deviceId: 'devB',
+    books: [
+      ebook({
+        id: 'eb-sync',
+        filePath: 'Sync/Book.epub',
+        bookmarks: [
+          {
+            id: 'bm-b',
+            locator: 'epubcfi(/6/6!/2)',
+            label: 'Đoạn 3',
+            createdAt: 2000,
+            updatedAt: 2000,
+          },
+        ],
+        bookmarksUpdatedAt: 2000,
+      }),
+    ],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+    readerPrefs: { theme: 'sepia', fontSize: 20, pdfZoom: 1.25, updatedAt: 2000 },
+    ttsPrefs: {
+      ...olderLib.ttsPrefs!,
+      compressionMode: 'max',
+      updatedAt: 2000,
+    },
+    zlibraryQuota: {
+      date: '2026-12-23',
+      byAccount: { '111': { downloadsUsed: 7, downloadsLimit: 10, exhausted: false, updatedAt: 2000 } },
+      updatedAt: 2000,
+    },
+    zlibraryTaste: {
+      downloads: [{ externalSourceId: 'zlibrary:2:bbb', title: 'Book B', author: 'B', timestamp: 2000 }],
+      clicks: [],
+      dismissedIds: ['zlibrary:8:yyy'],
+      updatedAt: 2000,
+    },
+  };
+
+  const merged = mergeEbookLibrarySnapshots([
+    { fileName: 'ebook-library_A_devA.json', library: olderLib, isCurrentDevice: true },
+    { fileName: 'ebook-library_B_devB.json', library: newerLib },
+  ]).library;
+  assert.equal(merged.readerPrefs?.theme, 'sepia');
+  assert.equal(merged.readerPrefs?.fontSize, 20);
+  assert.equal(merged.ttsPrefs?.compressionMode, 'max');
+  assert.equal(merged.zlibraryQuota?.byAccount['111']?.downloadsUsed, 7);
+  assert.equal(merged.zlibraryTaste?.downloads.length, 2);
+  assert.equal(merged.zlibraryTaste?.dismissedIds.length, 2);
+  assert.equal(merged.books[0]?.bookmarks?.length, 2);
+
+  const boundedTaste = mergeSyncedZLibraryTaste(
+    {
+      downloads: Array.from({ length: 25 }, (_, i) => ({
+        externalSourceId: `zlibrary:${i}:h`,
+        title: `D${i}`,
+        author: 'A',
+        timestamp: 1000 + i,
+      })),
+      clicks: [],
+      dismissedIds: Array.from({ length: 40 }, (_, i) => `d-${i}`),
+      updatedAt: 2000,
+    },
+    {
+      downloads: Array.from({ length: 25 }, (_, i) => ({
+        externalSourceId: `zlibrary:${i + 100}:h`,
+        title: `D${i + 100}`,
+        author: 'A',
+        timestamp: 2000 + i,
+      })),
+      clicks: [],
+      dismissedIds: Array.from({ length: 40 }, (_, i) => `x-${i}`),
+      updatedAt: 3000,
+    },
+  );
+  assert.ok(boundedTaste);
+  assert.equal(boundedTaste.downloads.length, 30);
+  assert.equal(boundedTaste.dismissedIds.length, 50);
+});
+
 

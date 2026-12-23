@@ -230,7 +230,11 @@ function resolveLibraryJsonTarget(fileKey: string): { folderUri: string; filePat
   }
 }
 
-function updateLibraryJsonProgress(fileKey: string, updates: LibraryJsonProgressPatch): void {
+function updateLibraryJsonProgress(
+  fileKey: string,
+  updates: LibraryJsonProgressPatch,
+  immediate = false,
+): void {
   const target = resolveLibraryJsonTarget(fileKey);
   if (!target) return;
   const { folderUri, filePath } = target;
@@ -241,14 +245,42 @@ function updateLibraryJsonProgress(fileKey: string, updates: LibraryJsonProgress
     pendingLibraryProgressByFolder.set(folderUri, folderMap);
   }
   const prevPatch = folderMap.get(filePath) || {};
+  const maxOpenedAt = Math.max(prevPatch.lastOpenedAt || 0, updates.lastOpenedAt || 0) || undefined;
+  const maxUpdatedAt = Math.max(prevPatch.updatedAt || 0, updates.updatedAt || 0) || undefined;
+  const isNewerOrEqual = (updates.updatedAt || 0) >= (prevPatch.updatedAt || 0);
   folderMap.set(filePath, {
     ...prevPatch,
-    ...updates,
+    ...(isNewerOrEqual
+      ? {
+          ...(updates.locator !== undefined ? { locator: updates.locator } : {}),
+          ...(updates.progress !== undefined ? { progress: updates.progress } : {}),
+          ...(updates.tts !== undefined ? { tts: updates.tts } : {}),
+          ...(updates.audio !== undefined ? { audio: updates.audio } : {}),
+        }
+      : {
+          ...(prevPatch.locator === undefined && updates.locator !== undefined ? { locator: updates.locator } : {}),
+          ...(prevPatch.progress === undefined && updates.progress !== undefined ? { progress: updates.progress } : {}),
+          ...(prevPatch.tts === undefined && updates.tts !== undefined ? { tts: updates.tts } : {}),
+          ...(prevPatch.audio === undefined && updates.audio !== undefined ? { audio: updates.audio } : {}),
+        }),
+    ...(maxOpenedAt !== undefined ? { lastOpenedAt: maxOpenedAt } : {}),
+    ...(maxUpdatedAt !== undefined ? { updatedAt: maxUpdatedAt } : {}),
+    ...(prevPatch.isCompleted || updates.isCompleted
+      ? {
+          isCompleted: true,
+          completedAt: prevPatch.completedAt ?? updates.completedAt,
+        }
+      : {}),
   });
 
   const prevTimer = libraryProgressTimersByFolder.get(folderUri);
   if (prevTimer !== undefined) {
     clearTimeout(prevTimer);
+    libraryProgressTimersByFolder.delete(folderUri);
+  }
+  if (immediate) {
+    void enqueueFolderLibraryProgressFlush(folderUri);
+    return;
   }
   const timer = setTimeout(() => {
     libraryProgressTimersByFolder.delete(folderUri);
@@ -496,6 +528,7 @@ const lastSavedFingerprintByFileKey = new Map<string, string>();
 const pendingProgressSavesByFileKey = new Map<string, {
   progress: ReaderProgress;
   fingerprint: string;
+  immediateJson?: boolean;
   resolvers: Array<() => void>;
   rejectors: Array<(error: unknown) => void>;
 }>();
@@ -518,13 +551,22 @@ function buildProgressFingerprint(progress: ReaderProgress): string {
   ].join('|');
 }
 
-async function persistReaderProgressImmediate(progress: ReaderProgress, fingerprint: string): Promise<void> {
+async function persistReaderProgressImmediate(
+  progress: ReaderProgress,
+  fingerprint: string,
+  immediateJson = false,
+): Promise<void> {
   const startedAt = Date.now();
   log.debug('[ReaderProgress] save event=start');
   const database = await openDatabase();
   let resolvedAudio: ReaderAudioResumePosition | null | undefined = progress.audio;
   let resolvedCompleted: boolean | undefined = progress.isCompleted;
   let resolvedCompletedAt: number | undefined = progress.completedAt;
+  let resolvedLocator = progress.locator;
+  let resolvedProgress = progress.progress;
+  let resolvedUpdatedAt = progress.updatedAt;
+  let resolvedTts = progress.tts;
+  let resolvedLastOpenedAt = progress.lastOpenedAt;
   await new Promise<void>((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
     const store = transaction.objectStore(STORE_NAME);
@@ -532,8 +574,15 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
     request.onsuccess = () => {
       const existing: unknown = request.result;
       const validExisting = isReaderProgress(existing, progress.fileKey) ? existing : null;
-      const lastOpenedAt = validExisting?.lastOpenedAt;
-      if (progress.audio === undefined && validExisting?.audio) {
+      const maxOpenedAt = Math.max(validExisting?.lastOpenedAt || 0, progress.lastOpenedAt || 0) || undefined;
+      resolvedLastOpenedAt = maxOpenedAt;
+      if (validExisting && validExisting.updatedAt > progress.updatedAt) {
+        resolvedLocator = validExisting.locator || progress.locator;
+        resolvedProgress = validExisting.locator ? validExisting.progress : progress.progress;
+        resolvedUpdatedAt = validExisting.updatedAt;
+        resolvedTts = validExisting.tts ?? progress.tts;
+        resolvedAudio = validExisting.audio !== undefined ? validExisting.audio : progress.audio;
+      } else if (progress.audio === undefined && validExisting?.audio) {
         resolvedAudio = validExisting.audio;
       }
       if (validExisting?.isCompleted) {
@@ -542,12 +591,16 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
       }
       const nextRecord: ReaderProgress = {
         ...progress,
-        ...(lastOpenedAt ? { lastOpenedAt } : {}),
+        locator: resolvedLocator,
+        progress: resolvedProgress,
+        updatedAt: resolvedUpdatedAt,
+        ...(resolvedTts ? { tts: resolvedTts } : {}),
+        ...(resolvedLastOpenedAt ? { lastOpenedAt: resolvedLastOpenedAt } : {}),
         ...(resolvedAudio ? { audio: resolvedAudio } : {}),
         ...(resolvedCompleted ? { isCompleted: true } : {}),
         ...(resolvedCompletedAt ? { completedAt: resolvedCompletedAt } : {}),
       };
-      if (progress.audio === null) {
+      if (progress.audio === null && (!validExisting || validExisting.updatedAt <= progress.updatedAt)) {
         delete nextRecord.audio;
       }
       store.put(nextRecord);
@@ -559,14 +612,14 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
       lastSavedFingerprintByFileKey.set(progress.fileKey, fingerprint);
       log.debug(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
       updateLibraryJsonProgress(progress.fileKey, {
-        locator: progress.locator,
-        progress: progress.progress,
-        tts: progress.tts,
-        ...(progress.audio !== undefined ? { audio: progress.audio } : {}),
+        locator: resolvedLocator,
+        progress: resolvedProgress,
+        ...(resolvedTts !== undefined ? { tts: resolvedTts } : {}),
+        ...(resolvedAudio !== undefined ? { audio: resolvedAudio } : {}),
         ...(resolvedCompleted ? { isCompleted: true, completedAt: resolvedCompletedAt } : {}),
-        updatedAt: progress.updatedAt,
-        lastOpenedAt: progress.lastOpenedAt,
-      });
+        updatedAt: resolvedUpdatedAt,
+        ...(resolvedLastOpenedAt !== undefined ? { lastOpenedAt: resolvedLastOpenedAt } : {}),
+      }, immediateJson);
       resolve();
     };
     transaction.onerror = () => {
@@ -614,7 +667,11 @@ export async function flushPendingReaderProgressSave(
       });
     }
     try {
-      await persistReaderProgressImmediate(pending.progress, pending.fingerprint);
+      await persistReaderProgressImmediate(
+        pending.progress,
+        pending.fingerprint,
+        Boolean(pending.immediateJson || options?.immediateCloud),
+      );
       for (const resolve of pending.resolvers) resolve();
     } catch (error) {
       for (const reject of pending.rejectors) reject(error);
@@ -624,9 +681,9 @@ export async function flushPendingReaderProgressSave(
 
 export async function saveReaderProgress(
   progress: ReaderProgress,
-  options?: { immediate?: boolean },
+  options?: { immediate?: boolean; skipCloud?: boolean },
 ): Promise<void> {
-  if (cloudSyncHook) {
+  if (!options?.skipCloud && cloudSyncHook) {
     const binding = registeredBindingsByKey.get(progress.fileKey);
     cloudSyncHook({
       fileKey: progress.fileKey,
@@ -650,12 +707,14 @@ export async function saveReaderProgress(
     if (existing) {
       existing.progress = progress;
       existing.fingerprint = fingerprint;
+      if (options?.immediate) existing.immediateJson = true;
       existing.resolvers.push(resolve);
       existing.rejectors.push(reject);
     } else {
       pendingProgressSavesByFileKey.set(progress.fileKey, {
         progress,
         fingerprint,
+        immediateJson: options?.immediate === true,
         resolvers: [resolve],
         rejectors: [reject],
       });

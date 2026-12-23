@@ -6,11 +6,16 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   BookRecord,
   DeletedEbookTombstone,
+  EbookBookmark,
   EbookRecord,
   BookDeleteFailure,
   EbookLibraryFile,
   EbookRefreshProgress,
   LibrarySettings,
+  SyncedReaderPrefs,
+  SyncedTtsPrefs,
+  SyncedZLibraryQuotaState,
+  SyncedZLibraryTasteState,
   AuthUser,
   UserRole,
 } from './types';
@@ -171,7 +176,10 @@ import {
   loadCurrentDeviceEbookLibrary,
   loadEbookLibrary,
   loadMergedEbookLibraryDetails,
+  mergeEbookBookmarks,
   mergeScannedEbookFiles,
+  mergeSyncedZLibraryQuota,
+  mergeSyncedZLibraryTaste,
   normalizePath,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
@@ -180,8 +188,25 @@ import {
   verifyAndDeleteLegacyLibraryFile,
   writeEpubMetadataToSource,
   classifyEpubWritebackError,
+  isRecoverableEpubWritebackError,
 } from './services/ebookLibraryService';
-import type { ZLibraryBookItem } from './services/zlibraryService';
+import {
+  ZLIBRARY_QUOTA_CHANGED_EVENT,
+  applySyncedZLibraryQuota,
+  buildSyncedZLibraryQuotaState,
+  type ZLibraryBookItem,
+} from './services/zlibraryService';
+import {
+  ZLIBRARY_TASTE_CHANGED_EVENT,
+  loadZLibraryTasteHistory,
+  saveZLibraryTasteHistory,
+} from './services/zlibraryTasteProfile';
+import {
+  READER_TTS_STYLE_PRESETS,
+  loadReaderTtsSettings,
+  saveReaderTtsSettings,
+} from './services/readerTtsService';
+import { saveAudioBookCompressionMode } from './services/audioPackager';
 import {
   AUDIOBOOK_CLEANUP_DELAY_MS,
   enqueueCompletedAudioBookCleanups,
@@ -201,10 +226,24 @@ import {
   deleteEbookProgressFromFirestore,
   flushPendingFirestoreProgressSync,
   pickLatestReaderProgress,
+  queueAudioBookStatusCloudSync,
   queueEbookProgressCloudSync,
   seedRecentEbookProgressToFirestore,
   subscribeEbookProgressWindow,
 } from './services/firestoreProgressService';
+import {
+  buildSyncedLibraryCuration,
+  buildSyncedTtsPrefsFromLocal,
+  buildSyncedZLibraryTasteFromLocal,
+  flushPendingFirestoreStateSync,
+  getKnownRemoteSyncState,
+  loadLocalReaderPrefs,
+  queueEbookBookmarksCloudSync,
+  queueUserSyncStatePatch,
+  saveLocalReaderPrefs,
+  subscribeEbookBookmarksWindow,
+  subscribeUserSyncState,
+} from './services/firestoreStateSyncService';
 
 const BACKGROUND_SYNC_COOLDOWN_MS = 30 * 60 * 1000;
 const WORKSPACE_LINK_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -354,6 +393,130 @@ export default function App() {
     await updateTask;
     return persistedBooks;
   }, [isEbookLibraryOperationCurrent]);
+  const ttsPrefsUpdatedAtRef = useRef<number>((() => {
+    try {
+      return Number(localStorage.getItem('khosach_tts_prefs_updated_at_v1') || '0') || 0;
+    } catch {
+      return 0;
+    }
+  })());
+  const applyRemoteTtsPrefsLocal = useCallback((prefs: SyncedTtsPrefs): boolean => {
+    if (!prefs || prefs.updatedAt <= ttsPrefsUpdatedAtRef.current) return false;
+    const current = loadReaderTtsSettings();
+    const matchedStyle = READER_TTS_STYLE_PRESETS.find((preset) => preset.id === prefs.stylePreset);
+    saveReaderTtsSettings({
+      ...current,
+      mode: prefs.mode,
+      singleVoice: prefs.singleVoice || current.singleVoice,
+      narratorVoice: prefs.narratorVoice || current.narratorVoice,
+      characterVoice: prefs.character1Voice || current.characterVoice,
+      character1Voice: prefs.character1Voice || current.character1Voice,
+      character2Voice: prefs.character2Voice || current.character2Voice,
+      stylePreset: prefs.stylePreset || current.stylePreset,
+      style: matchedStyle?.style || current.style,
+      presetId: prefs.presetId || current.presetId,
+      presetManuallySelected: prefs.presetManuallySelected,
+      stylePrompt: prefs.stylePrompt || current.stylePrompt,
+      languageOverride: prefs.languageOverride,
+      foreignGender: prefs.foreignGender,
+    });
+    saveAudioBookCompressionMode(prefs.compressionMode);
+    ttsPrefsUpdatedAtRef.current = prefs.updatedAt;
+    try {
+      localStorage.setItem('khosach_tts_prefs_updated_at_v1', String(prefs.updatedAt));
+    } catch {}
+    return true;
+  }, []);
+  const persistLibraryGlobalStateToDeviceJson = useCallback(async (patch: {
+    readerPrefs?: SyncedReaderPrefs;
+    ttsPrefs?: SyncedTtsPrefs;
+    zlibraryQuota?: SyncedZLibraryQuotaState;
+    zlibraryTaste?: SyncedZLibraryTasteState;
+    blockedFiles?: string[];
+    ignoredDuplicatePairs?: string[];
+    deletedBooks?: Record<string, DeletedEbookTombstone>;
+    removeBooksByPath?: Set<string>;
+  }): Promise<void> => {
+    const selection = loadLocalEbookSelection();
+    const folderUri = selection.folderUri || '';
+    const updateTask = ebookMutationQueueRef.current.then(async () => {
+      const existingLibrary = await loadCurrentDeviceEbookLibrary(folderUri).catch(() => null);
+      const baseBooks = existingLibrary?.books.length ? existingLibrary.books : ebookBooksRef.current;
+      const nextBooks = patch.removeBooksByPath && patch.removeBooksByPath.size > 0
+        ? baseBooks.filter((book) => !patch.removeBooksByPath!.has(normalizePath(book.filePath)))
+        : baseBooks;
+      const savedLibrary = await saveEbookLibrary(
+        folderUri,
+        nextBooks,
+        patch.blockedFiles ?? existingLibrary?.blockedFiles,
+        patch.ignoredDuplicatePairs ?? existingLibrary?.ignoredDuplicatePairs,
+        existingLibrary?.knownFilePaths,
+        patch.deletedBooks ?? existingLibrary?.deletedBooks,
+        {
+          readerPrefs: patch.readerPrefs ?? existingLibrary?.readerPrefs,
+          ttsPrefs: patch.ttsPrefs ?? existingLibrary?.ttsPrefs,
+          zlibraryQuota: patch.zlibraryQuota ?? existingLibrary?.zlibraryQuota,
+          zlibraryTaste: patch.zlibraryTaste ?? existingLibrary?.zlibraryTaste,
+        },
+      );
+      if (patch.removeBooksByPath && patch.removeBooksByPath.size > 0) {
+        ebookBooksRef.current = savedLibrary.books;
+        setEbookBooks(savedLibrary.books);
+        const selectionKey = selection.folderUri || selection.folderName;
+        if (selectionKey) saveCachedEbookLibrary(selectionKey, savedLibrary.books);
+      }
+    });
+    ebookMutationQueueRef.current = updateTask.then(() => undefined, () => undefined);
+    await updateTask;
+  }, []);
+  const applyMergedZLibraryTasteLocal = useCallback((incoming?: SyncedZLibraryTasteState): {
+    changed: boolean;
+    merged: SyncedZLibraryTasteState;
+  } => {
+    const localHistory = loadZLibraryTasteHistory();
+    const localState = buildSyncedZLibraryTasteFromLocal(localHistory);
+    const merged = mergeSyncedZLibraryTaste(localState, incoming) || localState;
+    const prevKey = JSON.stringify({
+      d: localState.downloads.map((x) => `${x.externalSourceId}:${x.timestamp}`),
+      c: localState.clicks.map((x) => `${x.externalSourceId}:${x.timestamp}`),
+      x: localState.dismissedIds,
+    });
+    const nextKey = JSON.stringify({
+      d: merged.downloads.map((x) => `${x.externalSourceId}:${x.timestamp}`),
+      c: merged.clicks.map((x) => `${x.externalSourceId}:${x.timestamp}`),
+      x: merged.dismissedIds,
+    });
+    if (prevKey !== nextKey) {
+      saveZLibraryTasteHistory(
+        {
+          downloads: merged.downloads.map((entry) => ({
+            externalSourceId: entry.externalSourceId,
+            ...(entry.id ? { id: entry.id } : {}),
+            ...(entry.hash ? { hash: entry.hash } : {}),
+            title: entry.title,
+            author: entry.author,
+            ...(entry.language ? { language: entry.language } : {}),
+            ...(entry.recommendationTags ? { tags: entry.recommendationTags } : {}),
+            timestamp: entry.timestamp,
+          })),
+          clicks: merged.clicks.map((entry) => ({
+            externalSourceId: entry.externalSourceId,
+            ...(entry.id ? { id: entry.id } : {}),
+            ...(entry.hash ? { hash: entry.hash } : {}),
+            title: entry.title,
+            author: entry.author,
+            ...(entry.language ? { language: entry.language } : {}),
+            ...(entry.recommendationTags ? { tags: entry.recommendationTags } : {}),
+            timestamp: entry.timestamp,
+          })),
+          dismissedIds: merged.dismissedIds,
+        },
+        { notify: false },
+      );
+      return { changed: true, merged };
+    }
+    return { changed: false, merged };
+  }, []);
   const [isLoading, setIsLoading] = useState(true);
   const [isLocalBooksReady, setIsLocalBooksReady] = useState(false);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
@@ -654,6 +817,38 @@ export default function App() {
       if (selectionKey) {
         saveCachedEbookLibrary(selectionKey, currentLibrary.books);
       }
+      // Áp dụng các trạng thái đồng bộ đa thiết bị từ Device JSON (NAS) & đẩy ngược lên Firestore nếu mới hơn
+      if (currentLibrary.readerPrefs) {
+        const localPrefs = loadLocalReaderPrefs();
+        if (currentLibrary.readerPrefs.updatedAt > localPrefs.updatedAt) {
+          saveLocalReaderPrefs(currentLibrary.readerPrefs);
+        }
+        const remotePrefs = getKnownRemoteSyncState()?.readerPrefs;
+        if (!remotePrefs || currentLibrary.readerPrefs.updatedAt > remotePrefs.updatedAt) {
+          queueUserSyncStatePatch({ readerPrefs: currentLibrary.readerPrefs });
+        }
+      }
+      if (currentLibrary.ttsPrefs) {
+        applyRemoteTtsPrefsLocal(currentLibrary.ttsPrefs);
+        const remoteTts = getKnownRemoteSyncState()?.ttsPrefs;
+        if (!remoteTts || currentLibrary.ttsPrefs.updatedAt > remoteTts.updatedAt) {
+          queueUserSyncStatePatch({ ttsPrefs: currentLibrary.ttsPrefs });
+        }
+      }
+      if (currentLibrary.zlibraryQuota) {
+        const localQuota = buildSyncedZLibraryQuotaState();
+        const mergedQuota = mergeSyncedZLibraryQuota(localQuota, currentLibrary.zlibraryQuota);
+        if (mergedQuota) {
+          applySyncedZLibraryQuota(mergedQuota);
+          queueUserSyncStatePatch({ zlibraryQuota: mergedQuota });
+        }
+      }
+      if (currentLibrary.zlibraryTaste) {
+        const { changed, merged } = applyMergedZLibraryTasteLocal(currentLibrary.zlibraryTaste);
+        if (changed) {
+          queueUserSyncStatePatch({ zlibraryTaste: merged });
+        }
+      }
       const reconcileAudioBookFlags = async (booksToCheck: EbookRecord[]): Promise<EbookRecord[]> => {
         let reconciled = booksToCheck;
         try {
@@ -848,7 +1043,11 @@ export default function App() {
             const existing = existingByPath.get(relativePath.replace(/\\/g, '/').toLocaleLowerCase());
             if (!existing) return true;
             const scannedTimestamp = fileModifiedAt[`${folderName}/${relativePath}`] || fileModifiedAt[relativePath];
+            const hasRecoverableError =
+              existing.metadataWritebackStatus === 'error' &&
+              isRecoverableEpubWritebackError(existing.metadataWritebackError);
             return !existing.fileModifiedAt ||
+              hasRecoverableError ||
               Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
@@ -1326,6 +1525,34 @@ export default function App() {
       });
       if (patches.size > 0) {
         await persistEbookWritebackPatches(folderUri, generation, patches);
+        cleanupResult.books.forEach((nextBook) => {
+          const patch = patches.get(nextBook.id);
+          if (!patch) return;
+          if (
+            patch.hasAudioBook !== undefined ||
+            patch.audioBookCleanedAt !== undefined ||
+            patch.audioBookCleanupScheduledAt !== undefined
+          ) {
+            queueAudioBookStatusCloudSync({
+              relativePath: nextBook.filePath,
+              format: nextBook.format,
+              bookTitle: nextBook.title,
+              hasAudioBook: Boolean(nextBook.hasAudioBook),
+              audioBookUpdatedAt: patch.audioBookUpdatedAt || nextBook.audioBookUpdatedAt || now,
+              audioBookUpdatedBy: patch.audioBookUpdatedBy || nextBook.audioBookUpdatedBy,
+              audioBookCleanupScheduledAt:
+                nextBook.audioBookCleanupScheduledAt === undefined ? null : nextBook.audioBookCleanupScheduledAt,
+              audioBookCleanedAt:
+                nextBook.audioBookCleanedAt === undefined ? null : nextBook.audioBookCleanedAt,
+              isCompleted: nextBook.isCompleted,
+              completedAt: nextBook.completedAt,
+              lastLocator: nextBook.lastLocator,
+              lastProgress: nextBook.lastProgress,
+              lastReaderUpdatedAt: nextBook.lastReaderUpdatedAt,
+              immediate: true,
+            });
+          }
+        });
       }
       if (cleanupResult.cleanedBooks.length > 0) {
         showToast(
@@ -1375,12 +1602,25 @@ export default function App() {
   const handleAudioBookStatusChanged = useCallback(async (ebookId: string, hasAudioBook: boolean) => {
     if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
     const existing = ebookBooksRef.current.find((book) => book.id === ebookId);
+    const desiredLocalStatus = hasAudioBook ? 'ready' : undefined;
+    const needsCleanupSchedule =
+      hasAudioBook &&
+      Boolean(existing?.isCompleted) &&
+      !existing?.audioBookCleanupScheduledAt;
+    if (
+      existing &&
+      existing.hasAudioBook === hasAudioBook &&
+      existing.audioBookLocalStatus === desiredLocalStatus &&
+      !needsCleanupSchedule
+    ) {
+      return;
+    }
     const deviceId = (await getOrResolveDeviceIdentity().catch(() => null))?.shortDeviceId || getCachedDeviceIdSync() || undefined;
     const patch: Partial<EbookRecord> = {
       hasAudioBook,
       audioBookUpdatedAt: Date.now(),
       ...(deviceId ? { audioBookUpdatedBy: deviceId } : {}),
-      audioBookLocalStatus: hasAudioBook ? 'ready' : undefined,
+      audioBookLocalStatus: desiredLocalStatus,
     };
     if (!hasAudioBook) {
       patch.audioBookCleanupScheduledAt = undefined;
@@ -1391,15 +1631,79 @@ export default function App() {
       patch.audioBookCleanupScheduledAt = baseCompletedAt + AUDIOBOOK_CLEANUP_DELAY_MS;
       patch.audioBookCleanedAt = undefined;
     }
+    if (existing) {
+      const optimisticBooks = ebookBooksRef.current.map((book) =>
+        book.id === ebookId ? { ...book, ...patch } : book,
+      );
+      ebookBooksRef.current = optimisticBooks;
+      setEbookBooks(optimisticBooks);
+    }
     const updatedBooks = await persistEbookWritebackPatches(
       readerFile.folderUri || '',
       ebookLibraryGenerationRef.current,
       new Map([[ebookId, patch]]),
     );
-    if (updatedBooks.find((book) => book.id === ebookId)?.hasAudioBook !== hasAudioBook) {
+    const savedBook = updatedBooks.find((book) => book.id === ebookId);
+    if (savedBook?.hasAudioBook !== hasAudioBook) {
       throw new Error('Không thể đồng bộ trạng thái audiobook vào JSON ebook.');
     }
+    queueAudioBookStatusCloudSync({
+      relativePath: savedBook.filePath,
+      format: savedBook.format,
+      bookTitle: savedBook.title,
+      hasAudioBook,
+      audioBookUpdatedAt: patch.audioBookUpdatedAt || Date.now(),
+      audioBookUpdatedBy: patch.audioBookUpdatedBy,
+      audioBookCleanupScheduledAt:
+        savedBook.audioBookCleanupScheduledAt === undefined ? null : savedBook.audioBookCleanupScheduledAt,
+      audioBookCleanedAt:
+        savedBook.audioBookCleanedAt === undefined ? null : savedBook.audioBookCleanedAt,
+      isCompleted: savedBook.isCompleted,
+      completedAt: savedBook.completedAt,
+      lastLocator: savedBook.lastLocator,
+      lastProgress: savedBook.lastProgress,
+      lastReaderUpdatedAt: savedBook.lastReaderUpdatedAt,
+      immediate: true,
+    });
   }, [persistEbookWritebackPatches, readerFile]);
+  const handleBookmarksChanged = useCallback(async (
+    ebookId: string,
+    bookmarks: EbookBookmark[],
+    updatedAt: number,
+  ) => {
+    const target = ebookBooksRef.current.find((book) => book.id === ebookId);
+    if (!target) return;
+    const selection = loadLocalEbookSelection();
+    const folderUri = readerFile?.folderUri || selection.folderUri || '';
+    await persistEbookWritebackPatches(
+      folderUri,
+      ebookLibraryGenerationRef.current,
+      new Map([[ebookId, { bookmarks, bookmarksUpdatedAt: updatedAt }]]),
+    );
+    queueEbookBookmarksCloudSync({
+      relativePath: target.filePath,
+      items: bookmarks,
+      updatedAtMs: updatedAt,
+    });
+  }, [persistEbookWritebackPatches, readerFile]);
+  const handleReaderPrefsChanged = useCallback((prefs: SyncedReaderPrefs) => {
+    void persistLibraryGlobalStateToDeviceJson({ readerPrefs: prefs }).catch((err) => {
+      log.warn('[ReaderPrefs] Không thể lưu tùy chỉnh đọc vào device JSON:', err);
+    });
+    queueUserSyncStatePatch({ readerPrefs: prefs });
+  }, [persistLibraryGlobalStateToDeviceJson]);
+  const handleTtsPrefsChanged = useCallback(() => {
+    const now = Date.now();
+    const ttsPrefs = buildSyncedTtsPrefsFromLocal(now);
+    ttsPrefsUpdatedAtRef.current = ttsPrefs.updatedAt;
+    try {
+      localStorage.setItem('khosach_tts_prefs_updated_at_v1', String(ttsPrefs.updatedAt));
+    } catch {}
+    void persistLibraryGlobalStateToDeviceJson({ ttsPrefs }).catch((err) => {
+      log.warn('[TtsPrefs] Không thể lưu tùy chỉnh TTS vào device JSON:', err);
+    });
+    queueUserSyncStatePatch({ ttsPrefs });
+  }, [persistLibraryGlobalStateToDeviceJson]);
   const handleEbookCompleted = useCallback(async (ebookId: string, isCompleted: boolean, completedAt: number) => {
     if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
     const existing = ebookBooksRef.current.find((book) => book.id === ebookId);
@@ -1963,13 +2267,35 @@ export default function App() {
       void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
       void flushPendingLibraryJsonProgressSync();
       void flushPendingFirestoreProgressSync();
+      void flushPendingFirestoreStateSync();
+    };
+    const handleOnline = () => {
+      void flushPendingFirestoreProgressSync();
+      void flushPendingFirestoreStateSync();
+    };
+    const handleQuotaChanged = () => {
+      const zlibraryQuota = buildSyncedZLibraryQuotaState();
+      if (Object.keys(zlibraryQuota.byAccount).length === 0) return;
+      void persistLibraryGlobalStateToDeviceJson({ zlibraryQuota }).catch(() => {});
+      queueUserSyncStatePatch({ zlibraryQuota });
+    };
+    const handleTasteChanged = () => {
+      const zlibraryTaste = buildSyncedZLibraryTasteFromLocal(undefined, Date.now());
+      void persistLibraryGlobalStateToDeviceJson({ zlibraryTaste }).catch(() => {});
+      queueUserSyncStatePatch({ zlibraryTaste });
     };
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener(ZLIBRARY_QUOTA_CHANGED_EVENT, handleQuotaChanged);
+    window.addEventListener(ZLIBRARY_TASTE_CHANGED_EVENT, handleTasteChanged);
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener(ZLIBRARY_QUOTA_CHANGED_EVENT, handleQuotaChanged);
+      window.removeEventListener(ZLIBRARY_TASTE_CHANGED_EVENT, handleTasteChanged);
       setReaderProgressCloudSyncHook(null);
     };
-  }, []);
+  }, [persistLibraryGlobalStateToDeviceJson]);
 
   // Lắng nghe cửa sổ tiến độ đọc/nghe trên Firestore (≤ 150 sách đang hoạt động)
   useEffect(() => {
@@ -2007,33 +2333,55 @@ export default function App() {
           const localUpdatedAt = book.lastReaderUpdatedAt || 0;
           const isNewer = winner.updatedAt > localUpdatedAt;
           const newlyCompleted = Boolean(winner.isCompleted && !book.isCompleted);
-          if (!isNewer && !newlyCompleted) continue;
+          const remoteAudioBookNewer =
+            remote.hasAudioBook !== undefined &&
+            Math.max(remote.audioBookUpdatedAt || 0, remote.audioBookCleanedAt || 0) >
+              Math.max(book.audioBookUpdatedAt || 0, book.audioBookCleanedAt || 0);
+          if (!isNewer && !newlyCompleted && !remoteAudioBookNewer) continue;
 
           patches.set(book.id, {
-            lastLocator: winner.locator,
-            lastProgress: winner.progress,
-            lastReaderUpdatedAt: winner.updatedAt,
-            ...(winner.lastOpenedAt ? { lastOpenedAt: Math.max(book.lastOpenedAt || 0, winner.lastOpenedAt) } : {}),
-            ...(winner.tts
-              ? { lastTtsLocator: winner.tts.locator, lastTtsOffset: winner.tts.offset }
-              : {}),
-            ...(winner.audio
+            ...(isNewer || newlyCompleted
               ? {
-                  lastAudioChunkIndex: winner.audio.chunkIndex,
-                  lastAudioTimeSec: winner.audio.timeSec,
-                  ...(winner.audio.durationSec !== undefined
-                    ? { lastAudioDurationSec: winner.audio.durationSec }
+                  lastLocator: winner.locator,
+                  lastProgress: winner.progress,
+                  lastReaderUpdatedAt: winner.updatedAt,
+                  ...(winner.lastOpenedAt ? { lastOpenedAt: Math.max(book.lastOpenedAt || 0, winner.lastOpenedAt) } : {}),
+                  ...(winner.tts
+                    ? { lastTtsLocator: winner.tts.locator, lastTtsOffset: winner.tts.offset }
                     : {}),
+                  ...(winner.audio
+                    ? {
+                        lastAudioChunkIndex: winner.audio.chunkIndex,
+                        lastAudioTimeSec: winner.audio.timeSec,
+                        ...(winner.audio.durationSec !== undefined
+                          ? { lastAudioDurationSec: winner.audio.durationSec }
+                          : {}),
+                      }
+                    : winner.audio === null
+                      ? {
+                          lastAudioChunkIndex: undefined,
+                          lastAudioTimeSec: undefined,
+                          lastAudioDurationSec: undefined,
+                        }
+                      : {}),
+                  ...(winner.isCompleted ? { isCompleted: true } : {}),
+                  ...(winner.completedAt ? { completedAt: winner.completedAt } : {}),
                 }
-              : winner.audio === null
-                ? {
-                    lastAudioChunkIndex: undefined,
-                    lastAudioTimeSec: undefined,
-                    lastAudioDurationSec: undefined,
-                  }
-                : {}),
-            ...(winner.isCompleted ? { isCompleted: true } : {}),
-            ...(winner.completedAt ? { completedAt: winner.completedAt } : {}),
+              : {}),
+            ...(remoteAudioBookNewer
+              ? {
+                  hasAudioBook: remote.hasAudioBook,
+                  ...(remote.audioBookUpdatedAt !== undefined ? { audioBookUpdatedAt: remote.audioBookUpdatedAt } : {}),
+                  ...(remote.audioBookUpdatedBy ? { audioBookUpdatedBy: remote.audioBookUpdatedBy } : {}),
+                  ...(remote.audioBookCleanupScheduledAt !== undefined
+                    ? { audioBookCleanupScheduledAt: remote.audioBookCleanupScheduledAt }
+                    : {}),
+                  ...(remote.audioBookCleanedAt !== undefined
+                    ? { audioBookCleanedAt: remote.audioBookCleanedAt }
+                    : {}),
+                  ...(remote.hasAudioBook ? { audioBookLocalStatus: book.audioBookLocalStatus || 'syncing' } : { audioBookLocalStatus: undefined }),
+                }
+              : {}),
           });
         }
 
@@ -2052,10 +2400,165 @@ export default function App() {
         log.warn('[FirestoreProgress] Lỗi đồng bộ realtime tiến độ đọc:', error);
       },
     );
+    const unsubState = subscribeUserSyncState(
+      firebaseUid,
+      (remoteState) => {
+        if (!remoteState) {
+          // Seed initial local state once if remote sync_state doesn't exist yet
+          const localPrefs = loadLocalReaderPrefs();
+          const zlibraryQuota = buildSyncedZLibraryQuotaState();
+          const zlibraryTaste = buildSyncedZLibraryTasteFromLocal();
+          queueUserSyncStatePatch({
+            ...(localPrefs.updatedAt > 0 ? { readerPrefs: localPrefs } : {}),
+            ...(ttsPrefsUpdatedAtRef.current > 0 ? { ttsPrefs: buildSyncedTtsPrefsFromLocal(ttsPrefsUpdatedAtRef.current) } : {}),
+            ...(Object.keys(zlibraryQuota.byAccount).length > 0 ? { zlibraryQuota } : {}),
+            ...(zlibraryTaste.downloads.length > 0 || zlibraryTaste.clicks.length > 0 || zlibraryTaste.dismissedIds.length > 0
+              ? { zlibraryTaste }
+              : {}),
+          });
+          return;
+        }
+        const jsonPatch: {
+          readerPrefs?: SyncedReaderPrefs;
+          ttsPrefs?: SyncedTtsPrefs;
+          zlibraryQuota?: SyncedZLibraryQuotaState;
+          zlibraryTaste?: SyncedZLibraryTasteState;
+          blockedFiles?: string[];
+          ignoredDuplicatePairs?: string[];
+          deletedBooks?: Record<string, DeletedEbookTombstone>;
+          removeBooksByPath?: Set<string>;
+        } = {};
+        let hasJsonPatch = false;
+
+        if (remoteState.readerPrefs) {
+          const localPrefs = loadLocalReaderPrefs();
+          if (remoteState.readerPrefs.updatedAt > localPrefs.updatedAt) {
+            saveLocalReaderPrefs(remoteState.readerPrefs);
+            jsonPatch.readerPrefs = remoteState.readerPrefs;
+            hasJsonPatch = true;
+          }
+        }
+        if (remoteState.ttsPrefs) {
+          if (applyRemoteTtsPrefsLocal(remoteState.ttsPrefs)) {
+            jsonPatch.ttsPrefs = remoteState.ttsPrefs;
+            hasJsonPatch = true;
+          }
+        }
+        if (remoteState.zlibraryQuota) {
+          const localQuota = buildSyncedZLibraryQuotaState();
+          const mergedQuota = mergeSyncedZLibraryQuota(localQuota, remoteState.zlibraryQuota);
+          if (mergedQuota) {
+            if (applySyncedZLibraryQuota(mergedQuota)) {
+              jsonPatch.zlibraryQuota = mergedQuota;
+              hasJsonPatch = true;
+            }
+          }
+        }
+        if (remoteState.zlibraryTaste) {
+          const { changed, merged } = applyMergedZLibraryTasteLocal(remoteState.zlibraryTaste);
+          if (changed) {
+            jsonPatch.zlibraryTaste = merged;
+            hasJsonPatch = true;
+          }
+        }
+        if (remoteState.libraryCuration) {
+          void (async () => {
+            const selection = loadLocalEbookSelection();
+            const existingLib = await loadCurrentDeviceEbookLibrary(selection.folderUri || '').catch(() => null);
+            const mergedDeleted: Record<string, DeletedEbookTombstone> = {
+              ...(existingLib?.deletedBooks || {}),
+            };
+            let curationChanged = false;
+            const removeBooksByPath = new Set<string>();
+            for (const [key, remoteTombstone] of Object.entries(remoteState.libraryCuration!.deletedBooks || {})) {
+              const norm = normalizePath(remoteTombstone.filePath || key);
+              const existingTombstone = mergedDeleted[norm];
+              if (!existingTombstone || remoteTombstone.deletedAt > existingTombstone.deletedAt) {
+                mergedDeleted[norm] = remoteTombstone;
+                removeBooksByPath.add(norm);
+                curationChanged = true;
+              }
+            }
+            const nextBlocked = Array.from(
+              new Set([...(existingLib?.blockedFiles || []), ...(remoteState.libraryCuration!.blockedFiles || [])]),
+            );
+            const nextIgnored = Array.from(
+              new Set([
+                ...(existingLib?.ignoredDuplicatePairs || []),
+                ...(remoteState.libraryCuration!.ignoredDuplicatePairs || []),
+              ]),
+            );
+            if (nextBlocked.length !== (existingLib?.blockedFiles || []).length) curationChanged = true;
+            if (nextIgnored.length !== (existingLib?.ignoredDuplicatePairs || []).length) curationChanged = true;
+            if (curationChanged) {
+              await persistLibraryGlobalStateToDeviceJson({
+                deletedBooks: mergedDeleted,
+                blockedFiles: nextBlocked,
+                ignoredDuplicatePairs: nextIgnored,
+                removeBooksByPath,
+              });
+            }
+          })().catch((err) => {
+            log.warn('[FirestoreState] Không thể hợp nhất sự kiện dọn kho về device JSON:', err);
+          });
+        }
+        if (hasJsonPatch) {
+          void persistLibraryGlobalStateToDeviceJson(jsonPatch).catch((err) => {
+            log.warn('[FirestoreState] Không thể lưu tùy chỉnh đồng bộ về device JSON:', err);
+          });
+        }
+      },
+      (error) => {
+        log.warn('[FirestoreState] Lỗi đồng bộ realtime sync_state:', error);
+      },
+    );
+    const unsubBookmarks = subscribeEbookBookmarksWindow(
+      firebaseUid,
+      (remoteBookmarkDocs) => {
+        if (remoteBookmarkDocs.length === 0 || ebookBooksRef.current.length === 0) return;
+        const remoteByNormPath = new Map(
+          remoteBookmarkDocs.map((docItem) => [normalizePath(docItem.normalizedPath), docItem]),
+        );
+        const patches = new Map<string, Partial<EbookRecord>>();
+        for (const book of ebookBooksRef.current) {
+          const remoteDoc = remoteByNormPath.get(normalizePath(book.filePath));
+          if (!remoteDoc) continue;
+          const merged = mergeEbookBookmarks(book.bookmarks, remoteDoc.items);
+          const localUpdatedAt = book.bookmarksUpdatedAt || 0;
+          if (remoteDoc.updatedAtMs > localUpdatedAt || merged.length !== (book.bookmarks?.length || 0)) {
+            patches.set(book.id, {
+              bookmarks: merged,
+              bookmarksUpdatedAt: Math.max(localUpdatedAt, remoteDoc.updatedAtMs),
+            });
+          }
+        }
+        if (patches.size > 0) {
+          const selection = loadLocalEbookSelection();
+          void persistEbookWritebackPatches(
+            selection.folderUri || '',
+            ebookLibraryGenerationRef.current,
+            patches,
+          ).catch((err) => {
+            log.warn('[FirestoreState] Không thể lưu bookmark đồng bộ về device JSON:', err);
+          });
+        }
+      },
+      (error) => {
+        log.warn('[FirestoreState] Lỗi đồng bộ realtime bookmarks:', error);
+      },
+    );
     return () => {
       unsubscribe();
+      unsubState();
+      unsubBookmarks();
     };
-  }, [firebaseUid, persistEbookWritebackPatches]);
+  }, [
+    applyMergedZLibraryTasteLocal,
+    applyRemoteTtsPrefsLocal,
+    firebaseUid,
+    persistEbookWritebackPatches,
+    persistLibraryGlobalStateToDeviceJson,
+  ]);
 
   // Khởi tạo Auth listener
   useEffect(() => {
@@ -4106,19 +4609,26 @@ export default function App() {
                 ...(deletedBy ? { deletedBy } : {}),
               };
             }
-            return {
-              library: await saveEbookLibrary(
-                selection.folderUri || '',
-                library.books.filter((ebook) => !optimisticDeletedEbookIds.has(ebook.id)),
-                library.blockedFiles.filter((filePath) => !deletingPaths.has(normalizePath(filePath))),
-                Array.from(new Set([
-                  ...library.ignoredDuplicatePairs,
-                  ...(options?.ignoredDuplicatePairsToAdd || []),
-                ])),
-                library.knownFilePaths?.filter((filePath) => !deletingPaths.has(normalizePath(filePath))),
-                nextDeletedBooks,
-              ),
-            };
+            const savedLib = await saveEbookLibrary(
+              selection.folderUri || '',
+              library.books.filter((ebook) => !optimisticDeletedEbookIds.has(ebook.id)),
+              library.blockedFiles.filter((filePath) => !deletingPaths.has(normalizePath(filePath))),
+              Array.from(new Set([
+                ...library.ignoredDuplicatePairs,
+                ...(options?.ignoredDuplicatePairsToAdd || []),
+              ])),
+              library.knownFilePaths?.filter((filePath) => !deletingPaths.has(normalizePath(filePath))),
+              nextDeletedBooks,
+            );
+            queueUserSyncStatePatch({
+              libraryCuration: buildSyncedLibraryCuration({
+                deletedBooks: savedLib.deletedBooks,
+                blockedFiles: savedLib.blockedFiles,
+                ignoredDuplicatePairs: savedLib.ignoredDuplicatePairs,
+                updatedAt: savedLib.updatedAt,
+              }),
+            });
+            return { library: savedLib };
           } catch (error) {
             return { error };
           }
@@ -4271,6 +4781,14 @@ export default function App() {
             knownFilePaths,
             nextDeletedBooks,
           );
+          queueUserSyncStatePatch({
+            libraryCuration: buildSyncedLibraryCuration({
+              deletedBooks: savedLibrary.deletedBooks,
+              blockedFiles: savedLibrary.blockedFiles,
+              ignoredDuplicatePairs: savedLibrary.ignoredDuplicatePairs,
+              updatedAt: savedLibrary.updatedAt,
+            }),
+          });
           optimisticSavedLibrary = savedLibrary;
           jsonSaveError = undefined;
         } catch (error) {
@@ -4958,16 +5476,21 @@ export default function App() {
             folderUri={readerFile.folderUri}
             bookId={readerFile.ebookId}
             initialBookProgress={activeEbook}
+            initialBookmarks={activeEbook?.bookmarks}
             category={readerFile.category}
             onClose={() => {
               void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
               void flushPendingLibraryJsonProgressSync(readerFile.folderUri);
               void flushPendingFirestoreProgressSync();
+              void flushPendingFirestoreStateSync();
               setReaderFile(null);
             }}
             onReaderOpened={handleReaderOpened}
             onAudioBookStatusChanged={handleAudioBookStatusChanged}
             onEbookCompleted={handleEbookCompleted}
+            onBookmarksChanged={handleBookmarksChanged}
+            onReaderPrefsChanged={handleReaderPrefsChanged}
+            onTtsPrefsChanged={handleTtsPrefsChanged}
           />
         );
       })()}

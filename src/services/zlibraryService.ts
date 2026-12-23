@@ -32,6 +32,7 @@ export {
 
 export const ZLIBRARY_CONFIG_STORAGE_KEY = 'khosach_zlibrary_config_v1';
 export const ZLIBRARY_CONFIG_CHANGED_EVENT = 'khosach:zlib-config-changed';
+export const ZLIBRARY_QUOTA_CHANGED_EVENT = 'khosach:zlib-quota-changed';
 export const DEFAULT_ZLIBRARY_MIRROR_URL = 'https://z-lib.sk';
 
 export interface SharedZLibraryAccount {
@@ -826,18 +827,148 @@ export function updateZLibraryAccountQuota(
   quota: ZLibraryQuota,
 ): ZLibraryConfig {
   const latest = loadZLibraryConfig();
-  return saveZLibraryConfig(
+  const saved = saveZLibraryConfig(
     applyQuotaToZLibraryAccount(latest, accountId, quota),
     { notify: false },
   );
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(ZLIBRARY_QUOTA_CHANGED_EVENT));
+  }
+  return saved;
 }
 
 export function updateZLibraryQuota(quota: ZLibraryQuota): ZLibraryConfig {
   const latest = loadZLibraryConfig();
-  return saveZLibraryConfig(
+  const saved = saveZLibraryConfig(
     applyQuotaToZLibraryAccount(latest, latest.remixUserId, quota),
     { notify: false },
   );
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(ZLIBRARY_QUOTA_CHANGED_EVENT));
+  }
+  return saved;
+}
+
+export function buildSyncedZLibraryQuotaState(
+  config: ZLibraryConfig = loadZLibraryConfig(),
+  todayKey = getLocalDateKey(),
+): import('../types').SyncedZLibraryQuotaState {
+  const accounts = getZLibraryAccounts(config);
+  const byAccount: Record<string, import('../types').SyncedZLibraryQuotaEntry> = {};
+  let maxUpdatedAt = 0;
+
+  for (const acc of accounts) {
+    const accountKey = (acc.remixUserId || acc.id || '').trim();
+    if (!accountKey || accountKey.includes('@')) continue;
+    const exhaustedToday = isZLibraryAccountExhaustedToday(acc, todayKey);
+    const checkedToday =
+      typeof acc.quotaCheckedAt === 'number' &&
+      acc.quotaCheckedAt > 0 &&
+      getLocalDateKey(acc.quotaCheckedAt) === todayKey;
+    if (!checkedToday && !exhaustedToday) continue;
+
+    const downloadsLimit =
+      typeof acc.quotaLimit === 'number' && Number.isFinite(acc.quotaLimit) && acc.quotaLimit >= 0
+        ? Math.round(acc.quotaLimit)
+        : 0;
+    const downloadsUsed =
+      typeof acc.quotaUsed === 'number' && Number.isFinite(acc.quotaUsed) && acc.quotaUsed >= 0
+        ? Math.round(acc.quotaUsed)
+        : exhaustedToday && downloadsLimit > 0
+          ? downloadsLimit
+          : 0;
+    const updatedAt = Math.max(0, Math.round(acc.quotaCheckedAt || Date.now()));
+    byAccount[accountKey] = {
+      downloadsUsed,
+      downloadsLimit,
+      exhausted: exhaustedToday,
+      updatedAt,
+    };
+    if (updatedAt > maxUpdatedAt) maxUpdatedAt = updatedAt;
+  }
+
+  return {
+    date: todayKey,
+    byAccount,
+    updatedAt: maxUpdatedAt || 0,
+  };
+}
+
+export function applySyncedZLibraryQuota(
+  quotaState: import('../types').SyncedZLibraryQuotaState,
+  todayKey = getLocalDateKey(),
+): boolean {
+  if (!quotaState || quotaState.date !== todayKey || !quotaState.byAccount) {
+    return false;
+  }
+  const latest = loadZLibraryConfig();
+  const accounts = getZLibraryAccounts(latest);
+  if (accounts.length === 0) return false;
+
+  let changed = false;
+  const nextAccounts = accounts.map((acc) => {
+    const remote = quotaState.byAccount[acc.remixUserId] || quotaState.byAccount[acc.id];
+    if (!remote) return acc;
+
+    const localCheckedToday =
+      typeof acc.quotaCheckedAt === 'number' &&
+      acc.quotaCheckedAt > 0 &&
+      getLocalDateKey(acc.quotaCheckedAt) === todayKey;
+    const localUsed = localCheckedToday && typeof acc.quotaUsed === 'number' ? acc.quotaUsed : 0;
+    const localExhausted = isZLibraryAccountExhaustedToday(acc, todayKey);
+    const localUpdatedAt = localCheckedToday ? acc.quotaCheckedAt || 0 : 0;
+
+    const shouldApply =
+      remote.downloadsUsed > localUsed ||
+      (remote.exhausted && !localExhausted) ||
+      (remote.updatedAt > localUpdatedAt &&
+        (remote.downloadsUsed !== localUsed ||
+          remote.downloadsLimit !== (acc.quotaLimit ?? 0) ||
+          remote.exhausted !== localExhausted));
+
+    if (!shouldApply) return acc;
+    changed = true;
+
+    const nextLimit = remote.downloadsLimit > 0 ? remote.downloadsLimit : (acc.quotaLimit ?? null);
+    const nextUsed = Math.max(localUsed, remote.downloadsUsed);
+    const nextExhausted = localExhausted || remote.exhausted;
+    const nextRemaining =
+      nextExhausted
+        ? 0
+        : nextLimit !== null
+          ? Math.max(0, nextLimit - nextUsed)
+          : acc.quotaRemaining ?? null;
+
+    const updated: ZLibraryAccount = {
+      ...acc,
+      quotaUsed: nextUsed,
+      quotaLimit: nextLimit,
+      quotaRemaining: nextRemaining,
+      quotaCheckedAt: Math.max(localUpdatedAt, remote.updatedAt),
+    };
+    if (nextExhausted) {
+      updated.quotaExhaustedDate = todayKey;
+    } else {
+      delete updated.quotaExhaustedDate;
+    }
+    return updated;
+  });
+
+  if (!changed) return false;
+
+  const active = nextAccounts.find((acc) => acc.remixUserId === latest.remixUserId) || nextAccounts[0];
+  saveZLibraryConfig(
+    {
+      ...latest,
+      quotaUsed: active?.quotaUsed ?? null,
+      quotaLimit: active?.quotaLimit ?? null,
+      quotaRemaining: active?.quotaRemaining ?? null,
+      quotaCheckedAt: active?.quotaCheckedAt,
+      accounts: nextAccounts,
+    },
+    { notify: false },
+  );
+  return true;
 }
 
 export function markZLibraryAccountExhausted(
@@ -4369,6 +4500,9 @@ export async function downloadZLibraryBookToFolder(options: {
           lastQuotaError = error;
           workingConfig = markZLibraryAccountExhausted(workingConfig, candidate.remixUserId);
           saveZLibraryConfig(workingConfig, { notify: false });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new CustomEvent(ZLIBRARY_QUOTA_CHANGED_EVENT));
+          }
           if (accountIdx + 1 < candidates.length) {
             continue;
           }

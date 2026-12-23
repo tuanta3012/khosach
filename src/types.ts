@@ -47,6 +47,81 @@ export interface EbookRecord extends BookRecord {
   audioBookUpdatedAt?: number;
   audioBookUpdatedBy?: string;
   audioBookLocalStatus?: 'ready' | 'syncing';
+  bookmarks?: EbookBookmark[];
+  bookmarksUpdatedAt?: number;
+}
+
+export interface EbookBookmark {
+  id: string;
+  locator: string;
+  label: string;
+  note?: string;
+  color?: 'amber' | 'sky' | 'emerald' | 'rose';
+  progress?: number;
+  createdAt: number;
+  updatedAt: number;
+  deleted?: boolean;
+}
+
+export interface SyncedReaderPrefs {
+  theme: 'light' | 'sepia' | 'dark';
+  fontSize: number;
+  pdfZoom: number;
+  updatedAt: number;
+}
+
+export interface SyncedTtsPrefs {
+  mode: 'single' | 'dialogue';
+  singleVoice: string;
+  narratorVoice: string;
+  character1Voice: string;
+  character2Voice: string;
+  stylePreset: string;
+  presetId: string;
+  presetManuallySelected: boolean;
+  stylePrompt: string;
+  languageOverride: 'auto' | 'vi' | 'foreign';
+  foreignGender: 'male' | 'female';
+  compressionMode: 'light' | 'medium' | 'max';
+  updatedAt: number;
+}
+
+export interface SyncedZLibraryQuotaEntry {
+  downloadsUsed: number;
+  downloadsLimit: number;
+  exhausted: boolean;
+  updatedAt: number;
+}
+
+export interface SyncedZLibraryQuotaState {
+  date: string; // YYYY-MM-DD (local date)
+  byAccount: Record<string, SyncedZLibraryQuotaEntry>;
+  updatedAt: number;
+}
+
+export interface SyncedZLibraryTasteEntry {
+  externalSourceId: string;
+  id?: string;
+  hash?: string;
+  title: string;
+  author: string;
+  language?: string;
+  recommendationTags?: string[];
+  timestamp: number;
+}
+
+export interface SyncedZLibraryTasteState {
+  downloads: SyncedZLibraryTasteEntry[];
+  clicks: SyncedZLibraryTasteEntry[];
+  dismissedIds: string[];
+  updatedAt: number;
+}
+
+export interface SyncedLibraryCurationState {
+  deletedBooks: Record<string, DeletedEbookTombstone>;
+  blockedFiles: string[];
+  ignoredDuplicatePairs: string[];
+  updatedAt: number;
 }
 
 export interface DeletedEbookTombstone {
@@ -80,6 +155,10 @@ export interface EbookLibraryFile {
   deviceId?: string;
   deviceName?: string;
   deletedBooks?: Record<string, DeletedEbookTombstone>;
+  readerPrefs?: SyncedReaderPrefs;
+  ttsPrefs?: SyncedTtsPrefs;
+  zlibraryQuota?: SyncedZLibraryQuotaState;
+  zlibraryTaste?: SyncedZLibraryTasteState;
 }
 
 export interface DraftBookItem {

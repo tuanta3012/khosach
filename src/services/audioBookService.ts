@@ -487,7 +487,7 @@ function parseScannedAudioBook(packageScan: AudioBookPackageScan): ParsedScanned
     const existingAudioFiles = new Set(
       packageScan.files
         .filter((file) => file.sizeBytes > 0)
-        .map((file) => file.fileName),
+        .map((file) => file.fileName.normalize('NFC')),
     );
     let doneCount = 0;
     const allChunksDoneWithFiles = value.chunks.every((chunk) => {
@@ -497,13 +497,15 @@ function parseScannedAudioBook(packageScan: AudioBookPackageScan): ParsedScanned
         entry.status === 'done' &&
         typeof entry.filePath === 'string' &&
         entry.filePath.length > 0 &&
-        existingAudioFiles.has(entry.filePath);
+        existingAudioFiles.has(entry.filePath.normalize('NFC'));
       if (ok) doneCount += 1;
       return ok;
     });
+    const hasExpectedCount =
+      typeof value.totalChunks !== 'number' || value.totalChunks === value.chunks.length;
     const isComplete =
       value.pdfOcrComplete !== false &&
-      value.totalChunks === value.chunks.length &&
+      hasExpectedCount &&
       allChunksDoneWithFiles;
     const sourcePathKey = normalizePortableEbookPath(
       typeof value.sourceFilePath === 'string' ? value.sourceFilePath : '',
@@ -595,12 +597,13 @@ function pickBestMatchingPackage(
 
     const basename = extractPortableBasename(normalizedTargetPath);
     const baseCandidates = basename ? index.byBasename.get(basename) : undefined;
-    if (baseCandidates && baseCandidates.length === 1) {
-      const candidate = baseCandidates[0];
+    if (baseCandidates && baseCandidates.length > 0) {
       const targetTitleKey = normalizePortableKey(target.bookTitle);
-      if (!targetTitleKey || !candidate.titleKey || candidate.titleKey === targetTitleKey) {
-        return candidate;
-      }
+      const matchingTitleCandidates = baseCandidates.filter(
+        (candidate) => !targetTitleKey || !candidate.titleKey || candidate.titleKey === targetTitleKey,
+      );
+      const baseMatch = pickBest(matchingTitleCandidates);
+      if (baseMatch) return baseMatch;
     }
   }
 
@@ -663,7 +666,13 @@ export async function reconcileEbookAudioBookStatus(
       if (book.audioBookCleanedAt) {
         return { ...book, hasAudioBook: false, audioBookLocalStatus: undefined };
       }
-      if (book.audioBookUpdatedBy && currentDeviceId && book.audioBookUpdatedBy !== currentDeviceId) {
+      // Preserve legacy records migrated without audioBookUpdatedBy and records created
+      // on another device as 'syncing' instead of wiping hasAudioBook when a local scan
+      // does not yet find a matching complete package.
+      const isCreatedByOtherOrLegacy =
+        !book.audioBookUpdatedBy ||
+        (Boolean(currentDeviceId) && book.audioBookUpdatedBy !== currentDeviceId);
+      if (isCreatedByOtherOrLegacy) {
         if (book.audioBookLocalStatus === 'syncing') return book;
         return { ...book, hasAudioBook: true, audioBookLocalStatus: 'syncing' as const };
       }

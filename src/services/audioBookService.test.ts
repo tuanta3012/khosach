@@ -145,3 +145,66 @@ test('reconcileEbookAudioBookStatus marks locally complete AudioBook as ready', 
   assert.equal(result[0].hasAudioBook, true);
   assert.equal(result[0].audioBookLocalStatus, 'ready');
 });
+
+test('reconcileEbookAudioBookStatus preserves legacy hasAudioBook without audioBookUpdatedBy when not cleaned', async () => {
+  const legacyBook = ebook({
+    id: 'ebook-legacy-audio',
+    title: 'Sách Audio Cũ',
+    hasAudioBook: true,
+    audioBookUpdatedBy: undefined,
+    audioBookCleanedAt: undefined,
+  });
+  const storage = mockAudioStorage(new Set());
+  const result = await reconcileEbookAudioBookStatus([legacyBook], 'content://folder', storage, 'phone01');
+  assert.equal(result[0].hasAudioBook, true);
+  assert.equal(result[0].audioBookLocalStatus, 'syncing');
+});
+
+test('reconcileEbookAudioBookStatus matches NFC/NFD filenames and picks best complete duplicate basename package', async () => {
+  const nfdFileName = 'Chu\u031B\u01A1ng_01.m4a';
+  const nfcFileName = nfdFileName.normalize('NFC');
+  const book = ebook({
+    id: 'ebook-new-id',
+    title: 'Tiểu Thuyết Hay',
+    filePath: 'Tieu Thuyet Hay.epub',
+    hasAudioBook: false,
+  });
+  const buildManifest = (bookId: string, complete: boolean, chunkFile: string) => JSON.stringify({
+    version: 1,
+    bookId,
+    bookDir: `dir_${bookId}`,
+    bookTitle: 'Tiểu Thuyết Hay',
+    sourceFilePath: 'OtherRoot/Tieu Thuyet Hay.epub',
+    format: 'epub',
+    totalChunks: 1,
+    completedChunks: complete ? 1 : 0,
+    chunks: [
+      {
+        index: 0,
+        status: complete ? 'done' : 'pending',
+        filePath: chunkFile,
+      },
+    ],
+    updatedAt: complete ? 2000 : 1000,
+  });
+
+  const storage: AudioBookStorageBackend = {
+    ...mockAudioStorage(new Set()),
+    scanAllPackages: async () => [
+      {
+        bookDir: 'old_incomplete_dir',
+        files: [],
+        manifestContent: buildManifest('legacy-id-a', false, nfcFileName),
+      },
+      {
+        bookDir: 'old_complete_dir',
+        files: [{ fileName: nfdFileName, sizeBytes: 2048 }],
+        manifestContent: buildManifest('legacy-id-b', true, nfcFileName),
+      },
+    ],
+  };
+
+  const result = await reconcileEbookAudioBookStatus([book], 'content://folder', storage, 'phone01');
+  assert.equal(result[0].hasAudioBook, true);
+  assert.equal(result[0].audioBookLocalStatus, 'ready');
+});

@@ -5,8 +5,14 @@ import {
   NORMALIZE_FIELD_KEYS,
   type BookRecord,
   type DeletedEbookTombstone,
+  type EbookBookmark,
   type EbookLibraryFile,
   type EbookRecord,
+  type SyncedReaderPrefs,
+  type SyncedTtsPrefs,
+  type SyncedZLibraryQuotaState,
+  type SyncedZLibraryTasteEntry,
+  type SyncedZLibraryTasteState,
 } from '../types';
 import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
@@ -152,6 +158,267 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(['ready', 'syncing'].includes(String(value.audioBookLocalStatus))
       ? { audioBookLocalStatus: value.audioBookLocalStatus as 'ready' | 'syncing' }
       : {}),
+    ...(() => {
+      const normalizedBookmarks = normalizeBookmarksList(value.bookmarks);
+      return normalizedBookmarks.length > 0 ? { bookmarks: normalizedBookmarks } : {};
+    })(),
+    ...(typeof value.bookmarksUpdatedAt === 'number' && Number.isFinite(value.bookmarksUpdatedAt) && value.bookmarksUpdatedAt > 0
+      ? { bookmarksUpdatedAt: value.bookmarksUpdatedAt }
+      : {}),
+  };
+}
+
+export function normalizeBookmarksList(raw: unknown): EbookBookmark[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, EbookBookmark>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim().slice(0, 64) : '';
+    const locator = typeof item.locator === 'string' ? item.locator.trim().slice(0, 1024) : '';
+    const label = typeof item.label === 'string' ? item.label.trim().slice(0, 200) : '';
+    const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0;
+    const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : updatedAt;
+    if (!id || !locator || updatedAt <= 0) continue;
+    const color =
+      item.color === 'amber' || item.color === 'sky' || item.color === 'emerald' || item.color === 'rose'
+        ? item.color
+        : undefined;
+    const entry: EbookBookmark = {
+      id,
+      locator,
+      label: label || 'Dấu trang',
+      ...(typeof item.note === 'string' && item.note.trim() ? { note: item.note.trim().slice(0, 1000) } : {}),
+      ...(color ? { color } : {}),
+      ...(typeof item.progress === 'number' && Number.isFinite(item.progress)
+        ? { progress: Math.min(1, Math.max(0, item.progress)) }
+        : {}),
+      createdAt,
+      updatedAt,
+      ...(item.deleted === true ? { deleted: true } : {}),
+    };
+    const existing = byId.get(id);
+    if (!existing || entry.updatedAt >= existing.updatedAt) {
+      byId.set(id, entry);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 100);
+}
+
+export function mergeEbookBookmarks(
+  left?: EbookBookmark[],
+  right?: EbookBookmark[],
+): EbookBookmark[] {
+  const byId = new Map<string, EbookBookmark>();
+  for (const item of [...(left || []), ...(right || [])]) {
+    if (!item || !item.id) continue;
+    const existing = byId.get(item.id);
+    if (!existing || (item.updatedAt || 0) > (existing.updatedAt || 0)) {
+      byId.set(item.id, item);
+    } else if ((item.updatedAt || 0) === (existing.updatedAt || 0) && item.deleted && !existing.deleted) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 100);
+}
+
+export function normalizeSyncedReaderPrefs(raw: unknown): SyncedReaderPrefs | undefined {
+  if (!isRecord(raw)) return undefined;
+  const theme = raw.theme === 'dark' || raw.theme === 'sepia' || raw.theme === 'light' ? raw.theme : null;
+  const fontSize = typeof raw.fontSize === 'number' && Number.isFinite(raw.fontSize)
+    ? Math.min(30, Math.max(12, Math.round(raw.fontSize)))
+    : null;
+  const pdfZoom = typeof raw.pdfZoom === 'number' && Number.isFinite(raw.pdfZoom)
+    ? Math.min(3, Math.max(1, Number(raw.pdfZoom.toFixed(2))))
+    : null;
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+    ? raw.updatedAt
+    : 0;
+  if (!theme || fontSize === null || pdfZoom === null || updatedAt <= 0) return undefined;
+  return { theme, fontSize, pdfZoom, updatedAt };
+}
+
+export function normalizeSyncedTtsPrefs(raw: unknown): SyncedTtsPrefs | undefined {
+  if (!isRecord(raw)) return undefined;
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+    ? raw.updatedAt
+    : 0;
+  if (updatedAt <= 0) return undefined;
+  const mode = raw.mode === 'dialogue' ? 'dialogue' : 'single';
+  const languageOverride = raw.languageOverride === 'vi' || raw.languageOverride === 'foreign' ? raw.languageOverride : 'auto';
+  const foreignGender = raw.foreignGender === 'male' ? 'male' : 'female';
+  const compressionMode = raw.compressionMode === 'light' || raw.compressionMode === 'max' ? raw.compressionMode : 'medium';
+  const str = (v: unknown, max = 128) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  return {
+    mode,
+    singleVoice: str(raw.singleVoice, 64),
+    narratorVoice: str(raw.narratorVoice, 64),
+    character1Voice: str(raw.character1Voice, 64),
+    character2Voice: str(raw.character2Voice, 64),
+    stylePreset: str(raw.stylePreset, 64),
+    presetId: str(raw.presetId, 64),
+    presetManuallySelected: raw.presetManuallySelected === true,
+    stylePrompt: str(raw.stylePrompt, 1000),
+    languageOverride,
+    foreignGender,
+    compressionMode,
+    updatedAt,
+  };
+}
+
+export function normalizeSyncedZLibraryQuota(raw: unknown): SyncedZLibraryQuotaState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date.trim())
+    ? raw.date.trim()
+    : '';
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+    ? raw.updatedAt
+    : 0;
+  if (!date || !isRecord(raw.byAccount)) return undefined;
+  const byAccount: SyncedZLibraryQuotaState['byAccount'] = {};
+  for (const [key, entry] of Object.entries(raw.byAccount)) {
+    const cleanKey = key.trim().slice(0, 64);
+    if (!cleanKey || !isRecord(entry) || cleanKey.includes('@')) continue;
+    const used = typeof entry.downloadsUsed === 'number' && Number.isFinite(entry.downloadsUsed)
+      ? Math.max(0, Math.floor(entry.downloadsUsed))
+      : 0;
+    const limit = typeof entry.downloadsLimit === 'number' && Number.isFinite(entry.downloadsLimit)
+      ? Math.max(0, Math.floor(entry.downloadsLimit))
+      : 0;
+    const entryUpdated = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+      ? entry.updatedAt
+      : updatedAt;
+    byAccount[cleanKey] = {
+      downloadsUsed: used,
+      downloadsLimit: limit,
+      exhausted: entry.exhausted === true || (limit > 0 && used >= limit),
+      updatedAt: entryUpdated,
+    };
+  }
+  return { date, byAccount, updatedAt: updatedAt || Date.now() };
+}
+
+export function mergeSyncedZLibraryQuota(
+  left?: SyncedZLibraryQuotaState,
+  right?: SyncedZLibraryQuotaState,
+): SyncedZLibraryQuotaState | undefined {
+  if (!left) return right;
+  if (!right) return left;
+  if (right.date > left.date) return right;
+  if (left.date > right.date) return left;
+  const byAccount: SyncedZLibraryQuotaState['byAccount'] = { ...left.byAccount };
+  for (const [accountKey, rEntry] of Object.entries(right.byAccount)) {
+    const lEntry = byAccount[accountKey];
+    if (!lEntry) {
+      byAccount[accountKey] = rEntry;
+      continue;
+    }
+    const downloadsUsed = Math.max(lEntry.downloadsUsed, rEntry.downloadsUsed);
+    const downloadsLimit = rEntry.updatedAt >= lEntry.updatedAt
+      ? (rEntry.downloadsLimit || lEntry.downloadsLimit)
+      : (lEntry.downloadsLimit || rEntry.downloadsLimit);
+    const exhausted = Boolean(
+      lEntry.exhausted ||
+      rEntry.exhausted ||
+      (downloadsLimit > 0 && downloadsUsed >= downloadsLimit),
+    );
+    byAccount[accountKey] = {
+      downloadsUsed,
+      downloadsLimit,
+      exhausted,
+      updatedAt: Math.max(lEntry.updatedAt, rEntry.updatedAt),
+    };
+  }
+  return {
+    date: left.date,
+    byAccount,
+    updatedAt: Math.max(left.updatedAt, right.updatedAt),
+  };
+}
+
+export function normalizeSyncedZLibraryTaste(raw: unknown): SyncedZLibraryTasteState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+    ? raw.updatedAt
+    : 0;
+  const cleanEntries = (arr: unknown, limit: number): SyncedZLibraryTasteEntry[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: SyncedZLibraryTasteEntry[] = [];
+    for (const item of arr) {
+      if (!isRecord(item)) continue;
+      const ext = typeof item.externalSourceId === 'string' ? item.externalSourceId.trim().slice(0, 128) : '';
+      const title = typeof item.title === 'string' ? item.title.trim().slice(0, 240) : '';
+      const author = typeof item.author === 'string' ? item.author.trim().slice(0, 160) : '';
+      const timestamp = typeof item.timestamp === 'number' && Number.isFinite(item.timestamp) ? item.timestamp : 0;
+      if (!ext || !title || timestamp <= 0) continue;
+      out.push({
+        externalSourceId: ext,
+        ...(typeof item.id === 'string' && item.id.trim() ? { id: item.id.trim().slice(0, 64) } : {}),
+        ...(typeof item.hash === 'string' && item.hash.trim() ? { hash: item.hash.trim().slice(0, 64) } : {}),
+        title,
+        author,
+        ...(typeof item.language === 'string' && item.language.trim() ? { language: item.language.trim().slice(0, 24) } : {}),
+        ...(Array.isArray(item.recommendationTags)
+          ? {
+              recommendationTags: item.recommendationTags
+                .filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+                .map((t) => t.trim().slice(0, 48))
+                .slice(0, 6),
+            }
+          : {}),
+        timestamp,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+  const dismissedIds = Array.isArray(raw.dismissedIds)
+    ? Array.from(new Set(
+        raw.dismissedIds
+          .filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+          .map((id) => id.trim().toLowerCase().slice(0, 128)),
+      )).slice(0, 50)
+    : [];
+  const downloads = cleanEntries(raw.downloads, 30);
+  const clicks = cleanEntries(raw.clicks, 30);
+  if (downloads.length === 0 && clicks.length === 0 && dismissedIds.length === 0 && updatedAt <= 0) {
+    return undefined;
+  }
+  return {
+    downloads,
+    clicks,
+    dismissedIds,
+    updatedAt: updatedAt || Date.now(),
+  };
+}
+
+export function mergeSyncedZLibraryTaste(
+  left?: SyncedZLibraryTasteState,
+  right?: SyncedZLibraryTasteState,
+): SyncedZLibraryTasteState | undefined {
+  if (!left) return right;
+  if (!right) return left;
+  const mergeList = (a: SyncedZLibraryTasteEntry[], b: SyncedZLibraryTasteEntry[], limit: number) => {
+    const byId = new Map<string, SyncedZLibraryTasteEntry>();
+    for (const item of [...a, ...b]) {
+      const key = item.externalSourceId.toLowerCase();
+      const existing = byId.get(key);
+      if (!existing || item.timestamp > existing.timestamp) {
+        byId.set(key, item);
+      }
+    }
+    return Array.from(byId.values())
+      .sort((x, y) => y.timestamp - x.timestamp)
+      .slice(0, limit);
+  };
+  return {
+    downloads: mergeList(left.downloads, right.downloads, 30),
+    clicks: mergeList(left.clicks, right.clicks, 30),
+    dismissedIds: Array.from(new Set([...left.dismissedIds, ...right.dismissedIds])).slice(0, 50),
+    updatedAt: Math.max(left.updatedAt, right.updatedAt),
   };
 }
 
@@ -217,6 +484,11 @@ function parseLibraryFile(content: string): EbookLibraryFile {
     }
   }
 
+  const readerPrefs = normalizeSyncedReaderPrefs(parsed.readerPrefs);
+  const ttsPrefs = normalizeSyncedTtsPrefs(parsed.ttsPrefs);
+  const zlibraryQuota = normalizeSyncedZLibraryQuota(parsed.zlibraryQuota);
+  const zlibraryTaste = normalizeSyncedZLibraryTaste(parsed.zlibraryTaste);
+
   return {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
@@ -227,6 +499,10 @@ function parseLibraryFile(content: string): EbookLibraryFile {
     ...(typeof parsed.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
     ...(typeof parsed.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
     ...(Object.keys(deletedBooks).length > 0 ? { deletedBooks } : {}),
+    ...(readerPrefs ? { readerPrefs } : {}),
+    ...(ttsPrefs ? { ttsPrefs } : {}),
+    ...(zlibraryQuota ? { zlibraryQuota } : {}),
+    ...(zlibraryTaste ? { zlibraryTaste } : {}),
   };
 }
 
@@ -501,13 +777,21 @@ export async function saveEbookLibrary(
     deviceId?: string;
     deviceName?: string;
     fileName?: string;
+    readerPrefs?: SyncedReaderPrefs;
+    ttsPrefs?: SyncedTtsPrefs;
+    zlibraryQuota?: SyncedZLibraryQuotaState;
+    zlibraryTaste?: SyncedZLibraryTasteState;
   },
 ): Promise<EbookLibraryFile> {
   const needsExistingFields =
     blockedFiles === undefined ||
     ignoredDuplicatePairs === undefined ||
     knownFilePaths === undefined ||
-    deletedBooks === undefined;
+    deletedBooks === undefined ||
+    options?.readerPrefs === undefined ||
+    options?.ttsPrefs === undefined ||
+    options?.zlibraryQuota === undefined ||
+    options?.zlibraryTaste === undefined;
   const existingLibrary = needsExistingFields
     ? await loadCurrentDeviceEbookLibrary(folderUri)
     : null;
@@ -525,6 +809,10 @@ export async function saveEbookLibrary(
       : deviceIdentity.libraryFileName;
   const resolvedKnownFilePaths = knownFilePaths ?? existingLibrary?.knownFilePaths;
   const resolvedDeletedBooks = deletedBooks ?? existingLibrary?.deletedBooks;
+  const resolvedReaderPrefs = options?.readerPrefs ?? existingLibrary?.readerPrefs;
+  const resolvedTtsPrefs = options?.ttsPrefs ?? existingLibrary?.ttsPrefs;
+  const resolvedZLibraryQuota = options?.zlibraryQuota ?? existingLibrary?.zlibraryQuota;
+  const resolvedZLibraryTaste = options?.zlibraryTaste ?? existingLibrary?.zlibraryTaste;
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
@@ -551,6 +839,10 @@ export async function saveEbookLibrary(
     ...(resolvedDeletedBooks && Object.keys(resolvedDeletedBooks).length > 0
       ? { deletedBooks: resolvedDeletedBooks }
       : {}),
+    ...(resolvedReaderPrefs ? { readerPrefs: resolvedReaderPrefs } : {}),
+    ...(resolvedTtsPrefs ? { ttsPrefs: resolvedTtsPrefs } : {}),
+    ...(resolvedZLibraryQuota ? { zlibraryQuota: resolvedZLibraryQuota } : {}),
+    ...(resolvedZLibraryTaste ? { zlibraryTaste: resolvedZLibraryTaste } : {}),
   };
   const content = JSON.stringify(library, null, 2);
   if (!folderUri || !Capacitor.isNativePlatform()) {
@@ -692,21 +984,45 @@ export function mergeScannedEbookFiles(
           : {}),
       };
       if (book.format === 'epub') {
-        if (sourceChanged && extracted && sourceSignature) {
+        if (extracted && sourceSignature) {
           const mergedSignature = getEpubMetadataSignature(mergedBook);
           const metadataMatchesSource = mergedSignature === sourceSignature;
-          mergedBook.metadataWritebackStatus = metadataMatchesSource ? 'synced' : 'pending';
-          mergedBook.metadataWritebackError = undefined;
-          if (metadataMatchesSource) {
-            mergedBook.metadataWritebackSignature = mergedSignature;
+          if (sourceChanged) {
+            mergedBook.metadataWritebackStatus = metadataMatchesSource ? 'synced' : 'pending';
+            mergedBook.metadataWritebackError = undefined;
+            if (metadataMatchesSource) {
+              mergedBook.metadataWritebackSignature = mergedSignature;
+            }
+          } else if (mergedBook.metadataWritebackStatus === 'error') {
+            if (metadataMatchesSource) {
+              mergedBook.metadataWritebackStatus = 'synced';
+              mergedBook.metadataWritebackSignature = mergedSignature;
+              mergedBook.metadataWritebackError = undefined;
+            } else if (isRecoverableEpubWritebackError(mergedBook.metadataWritebackError)) {
+              mergedBook.metadataWritebackStatus = 'pending';
+              mergedBook.metadataWritebackError = undefined;
+            }
           }
         } else if (sourceChanged) {
           // FolderSync may touch fileModifiedAt before metadata re-extraction runs;
           // avoid flashing a permanent red error triangle unless an actual writeback fails.
-          if (mergedBook.metadataWritebackStatus === 'synced') {
+          if (
+            mergedBook.metadataWritebackStatus === 'synced' ||
+            (
+              mergedBook.metadataWritebackStatus === 'error' &&
+              isRecoverableEpubWritebackError(mergedBook.metadataWritebackError)
+            )
+          ) {
             mergedBook.metadataWritebackStatus = 'pending';
             mergedBook.metadataWritebackError = undefined;
           }
+        } else if (
+          mergedBook.metadataWritebackStatus === 'error' &&
+          !mergedBook.metadataWritebackError?.trim()
+        ) {
+          // Legacy records without a diagnostic error message should re-verify instead of staying stuck in error.
+          mergedBook.metadataWritebackStatus = 'pending';
+          mergedBook.metadataWritebackError = undefined;
         }
       }
       next.set(book.id, mergedBook);
@@ -789,7 +1105,24 @@ export function mergeEbookRecords(left: EbookRecord, right: EbookRecord): EbookR
 
   const leftAudioTime = left.audioBookUpdatedAt ?? 0;
   const rightAudioTime = right.audioBookUpdatedAt ?? 0;
-  const audioWinner = rightAudioTime > leftAudioTime ? right : left;
+  let audioWinner: EbookRecord;
+  if (rightAudioTime > leftAudioTime) {
+    audioWinner = right;
+  } else if (leftAudioTime > rightAudioTime) {
+    audioWinner = left;
+  } else if (right.audioBookCleanedAt && !left.audioBookCleanedAt) {
+    audioWinner = right;
+  } else if (left.audioBookCleanedAt && !right.audioBookCleanedAt) {
+    audioWinner = left;
+  } else if (right.hasAudioBook && !left.hasAudioBook) {
+    audioWinner = right;
+  } else if (left.hasAudioBook && !right.hasAudioBook) {
+    audioWinner = left;
+  } else if (right.audioBookLocalStatus === 'ready' && left.audioBookLocalStatus !== 'ready') {
+    audioWinner = right;
+  } else {
+    audioWinner = left;
+  }
 
   const isCompleted = Boolean(left.isCompleted || right.isCompleted);
   const completedAt = isCompleted
@@ -816,6 +1149,14 @@ export function mergeEbookRecords(left: EbookRecord, right: EbookRecord): EbookR
     lastAudioChunkIndex: audioWinner.lastAudioChunkIndex,
     lastAudioTimeSec: audioWinner.lastAudioTimeSec,
     lastAudioDurationSec: audioWinner.lastAudioDurationSec,
+    ...(() => {
+      const mergedBookmarks = mergeEbookBookmarks(left.bookmarks, right.bookmarks);
+      const maxBookmarksUpdated = Math.max(left.bookmarksUpdatedAt || 0, right.bookmarksUpdatedAt || 0);
+      return {
+        ...(mergedBookmarks.length > 0 ? { bookmarks: mergedBookmarks } : {}),
+        ...(maxBookmarksUpdated > 0 ? { bookmarksUpdatedAt: maxBookmarksUpdated } : {}),
+      };
+    })(),
     fileAvailable: Boolean(left.fileAvailable || right.fileAvailable),
     fileModifiedAt: Math.max(left.fileModifiedAt || 0, right.fileModifiedAt || 0) || undefined,
   };
@@ -905,6 +1246,30 @@ export function mergeEbookLibrarySnapshots(
     Date.now(),
   );
 
+  let mergedReaderPrefs: SyncedReaderPrefs | undefined;
+  let mergedTtsPrefs: SyncedTtsPrefs | undefined;
+  let mergedZLibraryQuota: SyncedZLibraryQuotaState | undefined;
+  let mergedZLibraryTaste: SyncedZLibraryTasteState | undefined;
+
+  for (const snap of snapshots) {
+    if (snap.library.readerPrefs) {
+      if (!mergedReaderPrefs || snap.library.readerPrefs.updatedAt > mergedReaderPrefs.updatedAt) {
+        mergedReaderPrefs = snap.library.readerPrefs;
+      }
+    }
+    if (snap.library.ttsPrefs) {
+      if (!mergedTtsPrefs || snap.library.ttsPrefs.updatedAt > mergedTtsPrefs.updatedAt) {
+        mergedTtsPrefs = snap.library.ttsPrefs;
+      }
+    }
+    if (snap.library.zlibraryQuota) {
+      mergedZLibraryQuota = mergeSyncedZLibraryQuota(mergedZLibraryQuota, snap.library.zlibraryQuota);
+    }
+    if (snap.library.zlibraryTaste) {
+      mergedZLibraryTaste = mergeSyncedZLibraryTaste(mergedZLibraryTaste, snap.library.zlibraryTaste);
+    }
+  }
+
   return {
     library: {
       schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
@@ -913,6 +1278,10 @@ export function mergeEbookLibrarySnapshots(
       blockedFiles: Array.from(blockedSet),
       ignoredDuplicatePairs: Array.from(ignoredPairsSet),
       deletedBooks: allTombstones,
+      ...(mergedReaderPrefs ? { readerPrefs: mergedReaderPrefs } : {}),
+      ...(mergedTtsPrefs ? { ttsPrefs: mergedTtsPrefs } : {}),
+      ...(mergedZLibraryQuota ? { zlibraryQuota: mergedZLibraryQuota } : {}),
+      ...(mergedZLibraryTaste ? { zlibraryTaste: mergedZLibraryTaste } : {}),
     },
     remoteFilePaths,
     hasConflicts,
@@ -976,6 +1345,17 @@ export function canSafelyDeleteLegacyLibraryFile(
       const readBackReaderTime = readBackBook.lastReaderUpdatedAt ?? 0;
       const legacyReaderTime = legacyBook.lastReaderUpdatedAt ?? 0;
       if (readBackReaderTime <= legacyReaderTime) return false;
+    }
+    if (legacyBook.hasAudioBook && !readBackBook.hasAudioBook && !readBackBook.audioBookCleanedAt) {
+      const readBackAudioTime = readBackBook.audioBookUpdatedAt ?? 0;
+      const legacyAudioTime = legacyBook.audioBookUpdatedAt ?? 0;
+      if (readBackAudioTime <= legacyAudioTime) return false;
+    }
+    if (legacyBook.isCompleted && !readBackBook.isCompleted) {
+      return false;
+    }
+    if (legacyBook.completedAt && !readBackBook.completedAt) {
+      return false;
     }
   }
 
@@ -1126,6 +1506,18 @@ export function classifyEpubWritebackError(error: unknown): {
     kind: 'io_error',
     userMessage: raw || 'Lỗi I/O khi ghi metadata vào tệp EPUB qua SAF.',
   };
+}
+
+export function isRecoverableEpubWritebackError(errorMessage?: string): boolean {
+  const trimmed = (errorMessage || '').trim();
+  if (!trimmed) return true;
+  if (/^\[(invalid_archive|saf_read_only)\]/i.test(trimmed)) return false;
+  if (/^\[(file_missing|permission_denied|io_error)\]/i.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  if (/cấu trúc tệp epub\/opf không hợp lệ|chỉ cho phép đọc|zip|opf|corrupt|invalid epub|container\.xml|read.?only|not writable/.test(lower)) {
+    return false;
+  }
+  return true;
 }
 
 export async function writeEpubMetadataToSource(

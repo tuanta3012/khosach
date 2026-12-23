@@ -46,6 +46,7 @@ export const ZLIBRARY_RECOMMENDATION_MODES: readonly ZLibraryRecommendationModeO
 ];
 
 export const ZLIBRARY_TASTE_HISTORY_STORAGE_KEY = 'khosach_zlib_taste_history_v1';
+export const ZLIBRARY_TASTE_CHANGED_EVENT = 'khosach:zlib-taste-changed';
 
 const MAX_LOCAL_DOWNLOADS = 80;
 const MAX_LOCAL_CLICKS = 60;
@@ -336,7 +337,10 @@ export function loadZLibraryTasteHistory(): ZLibraryTasteHistory {
   }
 }
 
-export function saveZLibraryTasteHistory(history: ZLibraryTasteHistory): void {
+export function saveZLibraryTasteHistory(
+  history: ZLibraryTasteHistory,
+  options?: { notify?: boolean },
+): void {
   if (!isLocalStorageAvailable()) return;
   try {
     const payload: ZLibraryTasteHistory = {
@@ -346,6 +350,9 @@ export function saveZLibraryTasteHistory(history: ZLibraryTasteHistory): void {
         .slice(0, MAX_DISMISSED_IDS),
     };
     localStorage.setItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY, JSON.stringify(payload));
+    if (options?.notify !== false && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(ZLIBRARY_TASTE_CHANGED_EVENT));
+    }
   } catch (error) {
     log.warn('[ZLibraryTaste] Không thể lưu lịch sử sở thích:', error);
   }
