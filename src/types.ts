@@ -117,6 +117,17 @@ export interface SyncedZLibraryTasteState {
   updatedAt: number;
 }
 
+export interface SyncedRecentEbookEntry {
+  normalizedPath: string;
+  format?: 'epub' | 'pdf';
+  lastOpenedAt: number;
+}
+
+export interface SyncedRecentEbooksState {
+  items: SyncedRecentEbookEntry[];
+  updatedAt: number;
+}
+
 export interface SyncedLibraryCurationState {
   deletedBooks: Record<string, DeletedEbookTombstone>;
   blockedFiles: string[];
@@ -159,6 +170,7 @@ export interface EbookLibraryFile {
   ttsPrefs?: SyncedTtsPrefs;
   zlibraryQuota?: SyncedZLibraryQuotaState;
   zlibraryTaste?: SyncedZLibraryTasteState;
+  recentEbooks?: SyncedRecentEbooksState;
 }
 
 export interface DraftBookItem {

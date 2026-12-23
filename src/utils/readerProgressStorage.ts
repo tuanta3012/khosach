@@ -393,7 +393,7 @@ function isReaderProgress(value: unknown, fileKey: string): value is ReaderProgr
     validAudioPosition;
 }
 
-function notifyReaderRecentUpdated(): void {
+export function notifyReaderRecentUpdated(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(READER_RECENT_UPDATED_EVENT));
   }

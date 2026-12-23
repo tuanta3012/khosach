@@ -9,7 +9,11 @@ import {
 } from '../utils/fuzzyMatcher';
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
+  MAX_SYNCED_RECENT_EBOOKS,
+  applySyncedRecentEbooksToBooks,
   areEbookBookListsEqual,
+  areSyncedRecentEbooksEqual,
+  buildSyncedRecentEbooksFromBooks,
   canSafelyDeleteLegacyLibraryFile,
   getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
@@ -21,8 +25,10 @@ import {
   mergeEbookLibrarySnapshots,
   mergeEbookRecords,
   mergeScannedEbookFiles,
+  mergeSyncedRecentEbooks,
   mergeSyncedZLibraryQuota,
   mergeSyncedZLibraryTaste,
+  normalizeSyncedRecentEbooks,
   normalizeSyncedZLibraryQuota,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
@@ -1361,5 +1367,114 @@ test('mergeEbookLibrarySnapshots merges readerPrefs, ttsPrefs, zlibraryQuota, zl
   assert.equal(boundedTaste.downloads.length, 30);
   assert.equal(boundedTaste.dismissedIds.length, 50);
 });
+
+test('recentEbooks sync helper caps at 50 most recent books, merges monotonically, and respects deletion tombstones', () => {
+  const manyBooks: EbookRecord[] = Array.from({ length: 65 }, (_, index) =>
+    ebook({
+      id: `eb-r-${index}`,
+      title: `Book ${index}`,
+      filePath: `Sub/Book_${index}.epub`,
+      lastOpenedAt: index === 0 ? undefined : 1_000 + index * 10,
+    }),
+  );
+
+  const built = buildSyncedRecentEbooksFromBooks(manyBooks);
+  assert.equal(MAX_SYNCED_RECENT_EBOOKS, 50);
+  assert.equal(built.items.length, 50);
+  assert.equal(built.items[0].normalizedPath, 'sub/book_64.epub');
+  assert.equal(built.items[0].lastOpenedAt, 1_640);
+  assert.equal(built.items[49].normalizedPath, 'sub/book_15.epub');
+  assert.equal(built.items[49].lastOpenedAt, 1_150);
+
+  const remote = normalizeSyncedRecentEbooks({
+    items: [
+      { normalizedPath: 'Sub/Book_10.epub', format: 'epub', lastOpenedAt: 5_000 },
+      { normalizedPath: 'Sub/Book_64.epub', format: 'epub', lastOpenedAt: 1_200 },
+      { normalizedPath: 'Sub/Deleted_Book.epub', format: 'epub', lastOpenedAt: 2_000 },
+    ],
+    updatedAt: 5_000,
+  });
+  const merged = mergeSyncedRecentEbooks(built, remote, {
+    deletedBooks: {
+      'sub/deleted_book.epub': {
+        filePath: 'Sub/Deleted_Book.epub',
+        deletedAt: 3_000,
+      },
+    },
+  });
+  assert.ok(merged);
+  assert.equal(merged.items.length, 50);
+  assert.equal(merged.items[0].normalizedPath, 'sub/book_10.epub');
+  assert.equal(merged.items[0].lastOpenedAt, 5_000);
+  // Existing higher local timestamp (1640) wins over older remote timestamp (1200)
+  assert.equal(merged.items.find((i) => i.normalizedPath === 'sub/book_64.epub')?.lastOpenedAt, 1_640);
+  // Tombstoned book opened before deletion is excluded
+  assert.equal(merged.items.some((i) => i.normalizedPath === 'sub/deleted_book.epub'), false);
+  assert.equal(areSyncedRecentEbooksEqual(merged, merged), true);
+  assert.equal(areSyncedRecentEbooksEqual(merged, built), false);
+
+  const applied = applySyncedRecentEbooksToBooks(manyBooks, merged);
+  assert.equal(applied.patches.get('eb-r-10')?.lastOpenedAt, 5_000);
+  assert.equal(applied.books.find((b) => b.id === 'eb-r-10')?.lastOpenedAt, 5_000);
+  assert.equal(applied.patches.has('eb-r-64'), false);
+});
+
+test('saveEbookLibrary and mergeEbookLibrarySnapshots preserve and synchronize top 50 recentEbooks in Device JSON', async () => {
+  localStorage.clear();
+  const books = Array.from({ length: 55 }, (_, i) =>
+    ebook({
+      id: `eb-json-${i}`,
+      title: `JSON Book ${i}`,
+      filePath: `Folder/Book_${i}.epub`,
+      lastOpenedAt: 10_000 + i * 100,
+    }),
+  );
+  const saved = await saveEbookLibrary('', books);
+  assert.ok(saved.recentEbooks);
+  assert.equal(saved.recentEbooks.items.length, 50);
+  assert.equal(saved.recentEbooks.items[0].normalizedPath, 'folder/book_54.epub');
+
+  const reloaded = await loadEbookLibrary('');
+  assert.ok(reloaded.recentEbooks);
+  assert.equal(reloaded.recentEbooks.items.length, 50);
+  assert.equal(reloaded.recentEbooks.items[0].normalizedPath, 'folder/book_54.epub');
+
+  const devA: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 20_000,
+    books: [
+      ebook({ id: 'a1', filePath: 'A.epub', lastOpenedAt: 20_000 }),
+      ebook({ id: 'a2', filePath: 'B.epub', lastOpenedAt: 10_000 }),
+    ],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
+  const devB: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 25_000,
+    books: [
+      ebook({ id: 'b1', filePath: 'A.epub', lastOpenedAt: 15_000 }),
+      ebook({ id: 'b2', filePath: 'B.epub', lastOpenedAt: 25_000 }),
+    ],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+    recentEbooks: {
+      items: [
+        { normalizedPath: 'b.epub', format: 'epub', lastOpenedAt: 25_000 },
+        { normalizedPath: 'a.epub', format: 'epub', lastOpenedAt: 15_000 },
+      ],
+      updatedAt: 25_000,
+    },
+  };
+  const snapMerged = mergeEbookLibrarySnapshots([
+    { fileName: 'ebook-library_A_a.json', library: devA, isCurrentDevice: true },
+    { fileName: 'ebook-library_B_b.json', library: devB },
+  ]).library;
+  assert.equal(snapMerged.recentEbooks?.items[0].normalizedPath, 'b.epub');
+  assert.equal(snapMerged.recentEbooks?.items[0].lastOpenedAt, 25_000);
+  assert.equal(snapMerged.recentEbooks?.items[1].normalizedPath, 'a.epub');
+  assert.equal(snapMerged.recentEbooks?.items[1].lastOpenedAt, 20_000);
+});
+
 
 

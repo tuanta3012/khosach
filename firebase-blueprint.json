@@ -87,7 +87,7 @@
     },
     "UserSyncPreferences": {
       "title": "UserSyncPreferences",
-      "description": "Tùy chỉnh đọc/TTS, quota Z-Library theo ngày (không chứa email/mật khẩu/token), gu đề xuất và sự kiện dọn kho đồng bộ song song với JSON thiết bị",
+      "description": "Tùy chỉnh đọc/TTS, quota Z-Library theo ngày (không chứa email/mật khẩu/token), gu đề xuất, sự kiện dọn kho và 50 ebook mở gần nhất đồng bộ song song với JSON thiết bị",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128 },
@@ -96,6 +96,7 @@
         "zlibraryQuota": { "type": "object" },
         "zlibraryTaste": { "type": "object" },
         "libraryCuration": { "type": "object" },
+        "recentEbooks": { "type": "object" },
         "deviceId": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }

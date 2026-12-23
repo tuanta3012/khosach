@@ -9,6 +9,8 @@ import {
   type EbookLibraryFile,
   type EbookRecord,
   type SyncedReaderPrefs,
+  type SyncedRecentEbookEntry,
+  type SyncedRecentEbooksState,
   type SyncedTtsPrefs,
   type SyncedZLibraryQuotaState,
   type SyncedZLibraryTasteEntry,
@@ -422,6 +424,202 @@ export function mergeSyncedZLibraryTaste(
   };
 }
 
+export const MAX_SYNCED_RECENT_EBOOKS = 50;
+
+function isDeletedAtTimestamp(
+  normalizedPath: string,
+  lastOpenedAt: number,
+  deletedBooks?: Record<string, DeletedEbookTombstone>,
+): boolean {
+  if (!deletedBooks) return false;
+  const direct = deletedBooks[normalizedPath];
+  if (direct && lastOpenedAt <= direct.deletedAt) return true;
+  for (const [key, tomb] of Object.entries(deletedBooks)) {
+    if (!tomb) continue;
+    if (
+      (normalizePath(key) === normalizedPath || normalizePath(tomb.filePath) === normalizedPath) &&
+      lastOpenedAt <= tomb.deletedAt
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeSyncedRecentEbooks(
+  raw: unknown,
+  options?: {
+    maxItems?: number;
+    deletedBooks?: Record<string, DeletedEbookTombstone>;
+  },
+): SyncedRecentEbooksState | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.items)) return undefined;
+  const maxItems = Math.max(1, Math.min(MAX_SYNCED_RECENT_EBOOKS, options?.maxItems ?? MAX_SYNCED_RECENT_EBOOKS));
+  const byPath = new Map<string, SyncedRecentEbookEntry>();
+  for (const entry of raw.items) {
+    if (!isRecord(entry)) continue;
+    const rawPath = typeof entry.normalizedPath === 'string' ? entry.normalizedPath : '';
+    const normPath = normalizePath(rawPath).slice(0, 512);
+    const lastOpenedAt =
+      typeof entry.lastOpenedAt === 'number' && Number.isFinite(entry.lastOpenedAt) && entry.lastOpenedAt > 0
+        ? Math.floor(entry.lastOpenedAt)
+        : 0;
+    if (!normPath || lastOpenedAt <= 0) continue;
+    if (isDeletedAtTimestamp(normPath, lastOpenedAt, options?.deletedBooks)) continue;
+    const format = entry.format === 'epub' || entry.format === 'pdf' ? entry.format : undefined;
+    const existing = byPath.get(normPath);
+    if (!existing || lastOpenedAt > existing.lastOpenedAt) {
+      byPath.set(normPath, {
+        normalizedPath: normPath,
+        ...(format ? { format } : existing?.format ? { format: existing.format } : {}),
+        lastOpenedAt,
+      });
+    } else if (!existing.format && format) {
+      existing.format = format;
+    }
+  }
+  const items = Array.from(byPath.values())
+    .sort((a, b) => (b.lastOpenedAt - a.lastOpenedAt) || a.normalizedPath.localeCompare(b.normalizedPath))
+    .slice(0, maxItems);
+  const rawUpdatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? Math.floor(raw.updatedAt)
+      : 0;
+  const maxItemTime = items.reduce((max, item) => Math.max(max, item.lastOpenedAt), 0);
+  const updatedAt = Math.max(rawUpdatedAt, maxItemTime);
+  if (items.length === 0 && updatedAt <= 0) return undefined;
+  return { items, updatedAt };
+}
+
+export function buildSyncedRecentEbooksFromBooks(
+  books: readonly EbookRecord[],
+  options?: {
+    existing?: SyncedRecentEbooksState;
+    deletedBooks?: Record<string, DeletedEbookTombstone>;
+    maxItems?: number;
+    updatedAt?: number;
+  },
+): SyncedRecentEbooksState {
+  const maxItems = Math.max(1, Math.min(MAX_SYNCED_RECENT_EBOOKS, options?.maxItems ?? MAX_SYNCED_RECENT_EBOOKS));
+  const byPath = new Map<string, SyncedRecentEbookEntry>();
+
+  if (options?.existing?.items) {
+    for (const entry of options.existing.items) {
+      const normPath = normalizePath(entry.normalizedPath).slice(0, 512);
+      const lastOpenedAt = Number.isFinite(entry.lastOpenedAt) && entry.lastOpenedAt > 0
+        ? Math.floor(entry.lastOpenedAt)
+        : 0;
+      if (!normPath || lastOpenedAt <= 0) continue;
+      if (isDeletedAtTimestamp(normPath, lastOpenedAt, options?.deletedBooks)) continue;
+      const existing = byPath.get(normPath);
+      if (!existing || lastOpenedAt > existing.lastOpenedAt) {
+        byPath.set(normPath, {
+          normalizedPath: normPath,
+          ...(entry.format ? { format: entry.format } : existing?.format ? { format: existing.format } : {}),
+          lastOpenedAt,
+        });
+      }
+    }
+  }
+
+  for (const book of books) {
+    const lastOpenedAt =
+      typeof book.lastOpenedAt === 'number' && Number.isFinite(book.lastOpenedAt) && book.lastOpenedAt > 0
+        ? Math.floor(book.lastOpenedAt)
+        : 0;
+    if (lastOpenedAt <= 0) continue;
+    const normPath = normalizePath(book.filePath).slice(0, 512);
+    if (!normPath) continue;
+    if (isDeletedAtTimestamp(normPath, lastOpenedAt, options?.deletedBooks)) continue;
+    const existing = byPath.get(normPath);
+    if (!existing || lastOpenedAt > existing.lastOpenedAt) {
+      byPath.set(normPath, {
+        normalizedPath: normPath,
+        format: book.format,
+        lastOpenedAt,
+      });
+    } else if (!existing.format) {
+      existing.format = book.format;
+    }
+  }
+
+  const items = Array.from(byPath.values())
+    .sort((a, b) => (b.lastOpenedAt - a.lastOpenedAt) || a.normalizedPath.localeCompare(b.normalizedPath))
+    .slice(0, maxItems);
+  const maxItemTime = items.reduce((max, item) => Math.max(max, item.lastOpenedAt), 0);
+  const updatedAt = Math.max(
+    options?.updatedAt || 0,
+    options?.existing?.updatedAt || 0,
+    maxItemTime,
+  );
+  return { items, updatedAt };
+}
+
+export function mergeSyncedRecentEbooks(
+  left?: SyncedRecentEbooksState,
+  right?: SyncedRecentEbooksState,
+  options?: {
+    deletedBooks?: Record<string, DeletedEbookTombstone>;
+    maxItems?: number;
+  },
+): SyncedRecentEbooksState | undefined {
+  if (!left && !right) return undefined;
+  return normalizeSyncedRecentEbooks(
+    {
+      items: [...(left?.items || []), ...(right?.items || [])],
+      updatedAt: Math.max(left?.updatedAt || 0, right?.updatedAt || 0),
+    },
+    options,
+  );
+}
+
+export function areSyncedRecentEbooksEqual(
+  left?: SyncedRecentEbooksState,
+  right?: SyncedRecentEbooksState,
+): boolean {
+  const lItems = left?.items || [];
+  const rItems = right?.items || [];
+  if (lItems.length !== rItems.length) return false;
+  for (let i = 0; i < lItems.length; i += 1) {
+    if (
+      lItems[i].normalizedPath !== rItems[i].normalizedPath ||
+      lItems[i].lastOpenedAt !== rItems[i].lastOpenedAt ||
+      (lItems[i].format || '') !== (rItems[i].format || '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function applySyncedRecentEbooksToBooks(
+  books: readonly EbookRecord[],
+  recentEbooks?: SyncedRecentEbooksState,
+): {
+  books: EbookRecord[];
+  patches: Map<string, Partial<EbookRecord>>;
+} {
+  const patches = new Map<string, Partial<EbookRecord>>();
+  if (!recentEbooks || recentEbooks.items.length === 0 || books.length === 0) {
+    return { books: [...books], patches };
+  }
+  const byPath = new Map(
+    recentEbooks.items.map((item) => [normalizePath(item.normalizedPath), item.lastOpenedAt]),
+  );
+  const nextBooks = books.map((book) => {
+    const syncedOpenedAt = byPath.get(normalizePath(book.filePath));
+    if (!syncedOpenedAt || syncedOpenedAt <= (book.lastOpenedAt || 0)) {
+      return book;
+    }
+    patches.set(book.id, { lastOpenedAt: syncedOpenedAt });
+    return {
+      ...book,
+      lastOpenedAt: syncedOpenedAt,
+    };
+  });
+  return { books: nextBooks, patches };
+}
+
 function parseLibraryFile(content: string): EbookLibraryFile {
   const parsed: unknown = JSON.parse(content);
   if (!isRecord(parsed) || !Array.isArray(parsed.books)) {
@@ -488,6 +686,9 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   const ttsPrefs = normalizeSyncedTtsPrefs(parsed.ttsPrefs);
   const zlibraryQuota = normalizeSyncedZLibraryQuota(parsed.zlibraryQuota);
   const zlibraryTaste = normalizeSyncedZLibraryTaste(parsed.zlibraryTaste);
+  const recentEbooks = normalizeSyncedRecentEbooks(parsed.recentEbooks, {
+    deletedBooks: Object.keys(deletedBooks).length > 0 ? deletedBooks : undefined,
+  });
 
   return {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
@@ -503,6 +704,7 @@ function parseLibraryFile(content: string): EbookLibraryFile {
     ...(ttsPrefs ? { ttsPrefs } : {}),
     ...(zlibraryQuota ? { zlibraryQuota } : {}),
     ...(zlibraryTaste ? { zlibraryTaste } : {}),
+    ...(recentEbooks ? { recentEbooks } : {}),
   };
 }
 
@@ -781,6 +983,7 @@ export async function saveEbookLibrary(
     ttsPrefs?: SyncedTtsPrefs;
     zlibraryQuota?: SyncedZLibraryQuotaState;
     zlibraryTaste?: SyncedZLibraryTasteState;
+    recentEbooks?: SyncedRecentEbooksState;
   },
 ): Promise<EbookLibraryFile> {
   const needsExistingFields =
@@ -791,7 +994,8 @@ export async function saveEbookLibrary(
     options?.readerPrefs === undefined ||
     options?.ttsPrefs === undefined ||
     options?.zlibraryQuota === undefined ||
-    options?.zlibraryTaste === undefined;
+    options?.zlibraryTaste === undefined ||
+    options?.recentEbooks === undefined;
   const existingLibrary = needsExistingFields
     ? await loadCurrentDeviceEbookLibrary(folderUri)
     : null;
@@ -813,10 +1017,26 @@ export async function saveEbookLibrary(
   const resolvedTtsPrefs = options?.ttsPrefs ?? existingLibrary?.ttsPrefs;
   const resolvedZLibraryQuota = options?.zlibraryQuota ?? existingLibrary?.zlibraryQuota;
   const resolvedZLibraryTaste = options?.zlibraryTaste ?? existingLibrary?.zlibraryTaste;
+  const validBooks = books.filter(
+    (book) => (book.format === 'epub' || book.format === 'pdf') && isSupportedEbookPath(book.filePath),
+  );
+  const mergedSeedRecent = mergeSyncedRecentEbooks(
+    existingLibrary?.recentEbooks,
+    options?.recentEbooks,
+    { deletedBooks: resolvedDeletedBooks },
+  );
+  const derivedRecentEbooks = buildSyncedRecentEbooksFromBooks(validBooks, {
+    existing: mergedSeedRecent,
+    deletedBooks: resolvedDeletedBooks,
+  });
+  const shouldIncludeRecent =
+    derivedRecentEbooks.items.length > 0 ||
+    Boolean(options?.recentEbooks) ||
+    Boolean(existingLibrary?.recentEbooks);
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
-    books: books.filter((book) => (book.format === 'epub' || book.format === 'pdf') && isSupportedEbookPath(book.filePath)),
+    books: validBooks,
     blockedFiles: Array.from(new Set(
       (blockedFiles ?? existingLibrary?.blockedFiles ?? []).map(normalizePath).filter(Boolean),
     )),
@@ -843,6 +1063,7 @@ export async function saveEbookLibrary(
     ...(resolvedTtsPrefs ? { ttsPrefs: resolvedTtsPrefs } : {}),
     ...(resolvedZLibraryQuota ? { zlibraryQuota: resolvedZLibraryQuota } : {}),
     ...(resolvedZLibraryTaste ? { zlibraryTaste: resolvedZLibraryTaste } : {}),
+    ...(shouldIncludeRecent ? { recentEbooks: derivedRecentEbooks } : {}),
   };
   const content = JSON.stringify(library, null, 2);
   if (!folderUri || !Capacitor.isNativePlatform()) {
@@ -1250,6 +1471,7 @@ export function mergeEbookLibrarySnapshots(
   let mergedTtsPrefs: SyncedTtsPrefs | undefined;
   let mergedZLibraryQuota: SyncedZLibraryQuotaState | undefined;
   let mergedZLibraryTaste: SyncedZLibraryTasteState | undefined;
+  let mergedRecentEbooks: SyncedRecentEbooksState | undefined;
 
   for (const snap of snapshots) {
     if (snap.library.readerPrefs) {
@@ -1268,13 +1490,27 @@ export function mergeEbookLibrarySnapshots(
     if (snap.library.zlibraryTaste) {
       mergedZLibraryTaste = mergeSyncedZLibraryTaste(mergedZLibraryTaste, snap.library.zlibraryTaste);
     }
+    if (snap.library.recentEbooks) {
+      mergedRecentEbooks = mergeSyncedRecentEbooks(mergedRecentEbooks, snap.library.recentEbooks, {
+        deletedBooks: allTombstones,
+      });
+    }
   }
+
+  const mergedBooks = applySyncedRecentEbooksToBooks(
+    Array.from(booksByPath.values()),
+    mergedRecentEbooks,
+  ).books;
+  const derivedRecentEbooks = buildSyncedRecentEbooksFromBooks(mergedBooks, {
+    existing: mergedRecentEbooks,
+    deletedBooks: allTombstones,
+  });
 
   return {
     library: {
       schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
       updatedAt: latestUpdatedAt,
-      books: Array.from(booksByPath.values()),
+      books: mergedBooks,
       blockedFiles: Array.from(blockedSet),
       ignoredDuplicatePairs: Array.from(ignoredPairsSet),
       deletedBooks: allTombstones,
@@ -1282,6 +1518,9 @@ export function mergeEbookLibrarySnapshots(
       ...(mergedTtsPrefs ? { ttsPrefs: mergedTtsPrefs } : {}),
       ...(mergedZLibraryQuota ? { zlibraryQuota: mergedZLibraryQuota } : {}),
       ...(mergedZLibraryTaste ? { zlibraryTaste: mergedZLibraryTaste } : {}),
+      ...(derivedRecentEbooks.items.length > 0 || mergedRecentEbooks
+        ? { recentEbooks: derivedRecentEbooks }
+        : {}),
     },
     remoteFilePaths,
     hasConflicts,

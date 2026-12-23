@@ -17,6 +17,7 @@ import type {
   EbookBookmark,
   SyncedLibraryCurationState,
   SyncedReaderPrefs,
+  SyncedRecentEbooksState,
   SyncedTtsPrefs,
   SyncedZLibraryQuotaState,
   SyncedZLibraryTasteState,
@@ -26,10 +27,13 @@ import { log } from '../utils/logger';
 import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { loadAudioBookCompressionMode, normalizeAudioBookCompressionMode } from './audioPackager';
 import {
+  areSyncedRecentEbooksEqual,
   mergeEbookBookmarks,
+  mergeSyncedRecentEbooks,
   normalizeBookmarksList,
   normalizePath,
   normalizeSyncedReaderPrefs,
+  normalizeSyncedRecentEbooks,
   normalizeSyncedTtsPrefs,
   normalizeSyncedZLibraryQuota,
   normalizeSyncedZLibraryTaste,
@@ -65,6 +69,7 @@ export interface RemoteUserSyncStateDoc {
   zlibraryQuota?: SyncedZLibraryQuotaState;
   zlibraryTaste?: SyncedZLibraryTasteState;
   libraryCuration?: SyncedLibraryCurationState;
+  recentEbooks?: SyncedRecentEbooksState;
   deviceId?: string;
 }
 
@@ -83,6 +88,7 @@ interface PendingStatePatch {
   zlibraryQuota?: SyncedZLibraryQuotaState;
   zlibraryTaste?: SyncedZLibraryTasteState;
   libraryCuration?: SyncedLibraryCurationState;
+  recentEbooks?: SyncedRecentEbooksState;
 }
 
 interface PendingBookmarksEntry {
@@ -330,6 +336,9 @@ function loadPersistedQueue(): void {
         ...(parsed.statePatch.libraryCuration
           ? { libraryCuration: normalizeSyncedLibraryCuration(parsed.statePatch.libraryCuration) }
           : {}),
+        ...(parsed.statePatch.recentEbooks
+          ? { recentEbooks: normalizeSyncedRecentEbooks(parsed.statePatch.recentEbooks) }
+          : {}),
       };
     }
     if (parsed.bookmarksByKey && typeof parsed.bookmarksByKey === 'object') {
@@ -378,6 +387,7 @@ function parseRemoteSyncStateDoc(raw: unknown): RemoteUserSyncStateDoc | null {
     ...(item.zlibraryQuota ? { zlibraryQuota: normalizeSyncedZLibraryQuota(item.zlibraryQuota) } : {}),
     ...(item.zlibraryTaste ? { zlibraryTaste: normalizeSyncedZLibraryTaste(item.zlibraryTaste) } : {}),
     ...(item.libraryCuration ? { libraryCuration: normalizeSyncedLibraryCuration(item.libraryCuration) } : {}),
+    ...(item.recentEbooks ? { recentEbooks: normalizeSyncedRecentEbooks(item.recentEbooks) } : {}),
     ...(typeof item.deviceId === 'string' ? { deviceId: item.deviceId } : {}),
   };
 }
@@ -575,10 +585,31 @@ async function flushPendingSyncStateDoc(userId: string, deviceId?: string): Prom
       fieldsToWrite.libraryCuration = normalized;
     }
   }
+  if (patchSnapshot.recentEbooks) {
+    const effectiveDeletedBooks: Record<string, DeletedEbookTombstone> = {
+      ...(existing?.libraryCuration?.deletedBooks || {}),
+      ...((fieldsToWrite.libraryCuration as SyncedLibraryCurationState | undefined)?.deletedBooks || {}),
+    };
+    const normalizedPatch = normalizeSyncedRecentEbooks(patchSnapshot.recentEbooks, {
+      deletedBooks: effectiveDeletedBooks,
+    });
+    const mergedRecent = mergeSyncedRecentEbooks(
+      existing?.recentEbooks,
+      normalizedPatch,
+      { deletedBooks: effectiveDeletedBooks },
+    );
+    if (mergedRecent && !areSyncedRecentEbooksEqual(mergedRecent, existing?.recentEbooks)) {
+      fieldsToWrite.recentEbooks = mergedRecent;
+    }
+  }
 
   if (Object.keys(fieldsToWrite).length === 0) {
     // Clear keys that are already superseded by remote
-    pendingStatePatch = {};
+    (Object.keys(patchSnapshot) as Array<keyof PendingStatePatch>).forEach((key) => {
+      if (pendingStatePatch[key] === patchSnapshot[key]) {
+        delete pendingStatePatch[key];
+      }
+    });
     return;
   }
 
@@ -784,6 +815,27 @@ export function queueUserSyncStatePatch(
     if (normalized) {
       pendingStatePatch = { ...pendingStatePatch, libraryCuration: normalized };
       changed = true;
+    }
+  }
+  if (patch.recentEbooks) {
+    const effectiveDeletedBooks: Record<string, DeletedEbookTombstone> = {
+      ...(knownRemoteSyncState?.libraryCuration?.deletedBooks || {}),
+      ...(pendingStatePatch.libraryCuration?.deletedBooks || {}),
+    };
+    const normalized = normalizeSyncedRecentEbooks(patch.recentEbooks, {
+      deletedBooks: effectiveDeletedBooks,
+    });
+    if (normalized) {
+      const merged = mergeSyncedRecentEbooks(
+        pendingStatePatch.recentEbooks,
+        normalized,
+        { deletedBooks: effectiveDeletedBooks },
+      );
+      const baseline = pendingStatePatch.recentEbooks ?? knownRemoteSyncState?.recentEbooks;
+      if (merged && (!areSyncedRecentEbooksEqual(merged, baseline) || !pendingStatePatch.recentEbooks && !knownRemoteSyncState?.recentEbooks)) {
+        pendingStatePatch = { ...pendingStatePatch, recentEbooks: merged };
+        changed = true;
+      }
     }
   }
   if (!changed) return;
