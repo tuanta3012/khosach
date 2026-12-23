@@ -1,7 +1,13 @@
 import { log } from '../utils/logger';
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
-import { NORMALIZE_FIELD_KEYS, type BookRecord, type EbookLibraryFile, type EbookRecord } from '../types';
+import {
+  NORMALIZE_FIELD_KEYS,
+  type BookRecord,
+  type DeletedEbookTombstone,
+  type EbookLibraryFile,
+  type EbookRecord,
+} from '../types';
 import type { EpubMetadata } from '@khosach/ebook-folder-picker';
 import { areAuthorsCompatible, normalizeForComparison } from '../utils/fuzzyMatcher';
 import {
@@ -16,7 +22,7 @@ import {
 } from '../utils/localEbookStorage';
 
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
-const EBOOK_LIBRARY_SCHEMA_VERSION = 6;
+const EBOOK_LIBRARY_SCHEMA_VERSION = 7;
 const EPUB_METADATA_SIGNATURE_FIELDS = [
   'title',
   'author',
@@ -124,6 +130,22 @@ function normalizeEbookRecord(value: unknown): EbookRecord | null {
     ...(typeof value.metadataWritebackSignature === 'string'
       ? { metadataWritebackSignature: value.metadataWritebackSignature }
       : {}),
+    ...(typeof value.metadataUpdatedAt === 'number' && Number.isFinite(value.metadataUpdatedAt)
+      ? { metadataUpdatedAt: value.metadataUpdatedAt }
+      : {}),
+    ...(typeof value.metadataUpdatedBy === 'string' && value.metadataUpdatedBy.trim()
+      ? { metadataUpdatedBy: value.metadataUpdatedBy.trim() }
+      : {}),
+    ...(typeof value.metadataConflict === 'boolean' ? { metadataConflict: value.metadataConflict } : {}),
+    ...(typeof value.audioBookUpdatedAt === 'number' && Number.isFinite(value.audioBookUpdatedAt)
+      ? { audioBookUpdatedAt: value.audioBookUpdatedAt }
+      : {}),
+    ...(typeof value.audioBookUpdatedBy === 'string' && value.audioBookUpdatedBy.trim()
+      ? { audioBookUpdatedBy: value.audioBookUpdatedBy.trim() }
+      : {}),
+    ...(['ready', 'syncing'].includes(String(value.audioBookLocalStatus))
+      ? { audioBookLocalStatus: value.audioBookLocalStatus as 'ready' | 'syncing' }
+      : {}),
   };
 }
 
@@ -175,6 +197,20 @@ function parseLibraryFile(content: string): EbookLibraryFile {
   if (knownFilePaths === null) {
     throw new Error('File ebook-library.json chứa danh sách file đã đối chiếu không hợp lệ.');
   }
+
+  const deletedBooks: Record<string, DeletedEbookTombstone> = {};
+  if (isRecord(parsed.deletedBooks)) {
+    for (const [key, tomb] of Object.entries(parsed.deletedBooks)) {
+      if (isRecord(tomb) && typeof tomb.deletedAt === 'number') {
+        deletedBooks[key] = {
+          filePath: typeof tomb.filePath === 'string' ? tomb.filePath : key,
+          deletedAt: tomb.deletedAt,
+          ...(typeof tomb.deletedBy === 'string' ? { deletedBy: tomb.deletedBy } : {}),
+        };
+      }
+    }
+  }
+
   return {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
@@ -182,6 +218,9 @@ function parseLibraryFile(content: string): EbookLibraryFile {
     blockedFiles,
     ignoredDuplicatePairs,
     ...(knownFilePaths !== undefined ? { knownFilePaths } : {}),
+    ...(typeof parsed.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
+    ...(typeof parsed.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
+    ...(Object.keys(deletedBooks).length > 0 ? { deletedBooks } : {}),
   };
 }
 
@@ -263,13 +302,21 @@ export async function saveEbookLibrary(
   blockedFiles?: string[],
   ignoredDuplicatePairs?: string[],
   knownFilePaths?: string[],
+  deletedBooks?: Record<string, DeletedEbookTombstone>,
+  options?: {
+    deviceId?: string;
+    deviceName?: string;
+    fileName?: string;
+  },
 ): Promise<EbookLibraryFile> {
   const existingLibrary = blockedFiles === undefined ||
     ignoredDuplicatePairs === undefined ||
-    knownFilePaths === undefined
+    knownFilePaths === undefined ||
+    deletedBooks === undefined
     ? await loadEbookLibrary(folderUri)
     : null;
   const resolvedKnownFilePaths = knownFilePaths ?? existingLibrary?.knownFilePaths;
+  const resolvedDeletedBooks = deletedBooks ?? existingLibrary?.deletedBooks;
   const library: EbookLibraryFile = {
     schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
     updatedAt: Date.now(),
@@ -290,6 +337,15 @@ export async function saveEbookLibrary(
               .map((path) => path.replace(/\\/g, '/')),
           )),
         }
+      : {}),
+    ...(options?.deviceId || existingLibrary?.deviceId
+      ? { deviceId: options?.deviceId || existingLibrary?.deviceId }
+      : {}),
+    ...(options?.deviceName || existingLibrary?.deviceName
+      ? { deviceName: options?.deviceName || existingLibrary?.deviceName }
+      : {}),
+    ...(resolvedDeletedBooks && Object.keys(resolvedDeletedBooks).length > 0
+      ? { deletedBooks: resolvedDeletedBooks }
       : {}),
   };
   const content = JSON.stringify(library, null, 2);
@@ -334,6 +390,10 @@ export function mergeScannedEbookFiles(
   blockedFiles: string[] = [],
   sourceMetadataByPath: Record<string, EpubMetadata> = {},
   modifiedAtByPath: Record<string, number> = {},
+  options?: {
+    pendingRemotePaths?: Set<string>;
+    deletedBooks?: Record<string, DeletedEbookTombstone>;
+  },
 ): EbookRecord[] {
   const blockedPathSet = new Set(blockedFiles.map(normalizePath));
   const relativePaths = new Set(
@@ -357,7 +417,14 @@ export function mergeScannedEbookFiles(
   const next = new Map<string, EbookRecord>();
 
   for (const book of existingBooks) {
-    const scannedPath = scannedByNormalizedPath.get(normalizePath(book.filePath));
+    const bookNormPath = normalizePath(book.filePath);
+    const tombstone = options?.deletedBooks?.[bookNormPath] || options?.deletedBooks?.[book.filePath];
+    const metaTime = book.metadataUpdatedAt ?? book.updated_at ?? book.created_at ?? 0;
+    if (tombstone && metaTime <= tombstone.deletedAt) {
+      continue;
+    }
+
+    const scannedPath = scannedByNormalizedPath.get(bookNormPath);
     if (scannedPath) {
       const pathKey = normalizePath(scannedPath);
       const sourceChanged = Boolean(
@@ -432,14 +499,29 @@ export function mergeScannedEbookFiles(
         }
       }
       next.set(book.id, mergedBook);
+    } else {
+      const isPendingRemote = Boolean(
+        options?.pendingRemotePaths?.has(bookNormPath) ||
+        options?.pendingRemotePaths?.has(book.filePath),
+      );
+      if (isPendingRemote) {
+        next.set(book.id, {
+          ...book,
+          fileAvailable: false,
+        });
+      }
     }
   }
 
   for (const filePath of relativePaths) {
-    if (existingByPath.has(normalizePath(filePath))) continue;
+    const pathKey = normalizePath(filePath);
+    const tombstone = options?.deletedBooks?.[pathKey] || options?.deletedBooks?.[filePath];
+    if (tombstone) {
+      continue;
+    }
+    if (existingByPath.has(pathKey)) continue;
     const now = Date.now();
     const fileName = filePath.split('/').pop() || filePath;
-    const pathKey = normalizePath(filePath);
     const extracted = sourceMetadata.get(pathKey);
     const sourceFields = metadataToBookFields(extracted || {}, filePath);
     const id = createEbookId();
@@ -465,6 +547,214 @@ export function mergeScannedEbookFiles(
     next.set(id, newBook);
   }
   return Array.from(next.values());
+}
+
+export function mergeEbookRecords(left: EbookRecord, right: EbookRecord): EbookRecord {
+  const leftMetaTime = left.metadataUpdatedAt ?? left.updated_at ?? left.created_at ?? 0;
+  const rightMetaTime = right.metadataUpdatedAt ?? right.updated_at ?? right.created_at ?? 0;
+  const metaWinner = rightMetaTime > leftMetaTime ? right : left;
+
+  const bothAi = Boolean(left.is_ai_normalized && right.is_ai_normalized);
+  const differentUpdaters = Boolean(
+    left.metadataUpdatedBy &&
+    right.metadataUpdatedBy &&
+    left.metadataUpdatedBy !== right.metadataUpdatedBy,
+  );
+  const titleDiff = normalizeForComparison(left.title) !== normalizeForComparison(right.title);
+  const hasAiConflict = bothAi && differentUpdaters && titleDiff;
+  const metadataConflict = Boolean(left.metadataConflict || right.metadataConflict || hasAiConflict);
+
+  const leftReaderTime = left.lastReaderUpdatedAt ?? left.lastOpenedAt ?? 0;
+  const rightReaderTime = right.lastReaderUpdatedAt ?? right.lastOpenedAt ?? 0;
+  const readerWinner = rightReaderTime > leftReaderTime ? right : left;
+
+  const leftAudioTime = left.audioBookUpdatedAt ?? 0;
+  const rightAudioTime = right.audioBookUpdatedAt ?? 0;
+  const audioWinner = rightAudioTime > leftAudioTime ? right : left;
+
+  const isCompleted = Boolean(left.isCompleted || right.isCompleted);
+  const completedAt = isCompleted
+    ? Math.max(left.completedAt || 0, right.completedAt || 0) || undefined
+    : undefined;
+
+  return {
+    ...metaWinner,
+    metadataConflict,
+    lastLocator: readerWinner.lastLocator,
+    lastProgress: readerWinner.lastProgress,
+    lastTtsLocator: readerWinner.lastTtsLocator,
+    lastTtsOffset: readerWinner.lastTtsOffset,
+    lastReaderUpdatedAt: readerWinner.lastReaderUpdatedAt,
+    lastOpenedAt: readerWinner.lastOpenedAt,
+    isCompleted,
+    completedAt,
+    hasAudioBook: audioWinner.hasAudioBook,
+    audioBookUpdatedAt: audioWinner.audioBookUpdatedAt,
+    audioBookUpdatedBy: audioWinner.audioBookUpdatedBy,
+    audioBookCleanupScheduledAt: audioWinner.audioBookCleanupScheduledAt,
+    audioBookCleanedAt: audioWinner.audioBookCleanedAt,
+    audioBookLocalStatus: audioWinner.audioBookLocalStatus,
+    lastAudioChunkIndex: audioWinner.lastAudioChunkIndex,
+    lastAudioTimeSec: audioWinner.lastAudioTimeSec,
+    lastAudioDurationSec: audioWinner.lastAudioDurationSec,
+    fileAvailable: Boolean(left.fileAvailable || right.fileAvailable),
+    fileModifiedAt: Math.max(left.fileModifiedAt || 0, right.fileModifiedAt || 0) || undefined,
+  };
+}
+
+export interface MergedEbookLibraryResult {
+  library: EbookLibraryFile;
+  remoteFilePaths: Set<string>;
+  hasConflicts: boolean;
+}
+
+export function mergeEbookLibrarySnapshots(
+  snapshots: Array<{
+    fileName: string;
+    library: EbookLibraryFile;
+    isLegacy?: boolean;
+    isCurrentDevice?: boolean;
+  }>,
+): MergedEbookLibraryResult {
+  const allTombstones: Record<string, DeletedEbookTombstone> = {};
+  const currentDeviceKnown = new Set<string>();
+  const remoteFilePaths = new Set<string>();
+  let hasConflicts = false;
+
+  for (const snap of snapshots) {
+    if (snap.library.deletedBooks) {
+      for (const [path, tomb] of Object.entries(snap.library.deletedBooks)) {
+        const norm = normalizePath(path);
+        const existing = allTombstones[norm];
+        if (!existing || tomb.deletedAt > existing.deletedAt) {
+          allTombstones[norm] = tomb;
+        }
+      }
+    }
+    if (snap.isCurrentDevice) {
+      for (const p of snap.library.knownFilePaths || []) {
+        currentDeviceKnown.add(normalizePath(p));
+      }
+      for (const b of snap.library.books || []) {
+        currentDeviceKnown.add(normalizePath(b.filePath));
+      }
+    }
+  }
+
+  const booksByPath = new Map<string, EbookRecord>();
+
+  for (const snap of snapshots) {
+    for (const book of snap.library.books || []) {
+      const norm = normalizePath(book.filePath);
+      const tombstone = allTombstones[norm];
+      const metaTime = book.metadataUpdatedAt ?? book.updated_at ?? book.created_at ?? 0;
+      if (tombstone && metaTime <= tombstone.deletedAt) {
+        continue;
+      }
+
+      if (!snap.isCurrentDevice && !snap.isLegacy) {
+        if (!currentDeviceKnown.has(norm)) {
+          remoteFilePaths.add(book.filePath);
+        }
+      }
+
+      const existing = booksByPath.get(norm);
+      if (!existing) {
+        booksByPath.set(norm, book);
+      } else {
+        const merged = mergeEbookRecords(existing, book);
+        if (merged.metadataConflict) hasConflicts = true;
+        booksByPath.set(norm, merged);
+      }
+    }
+  }
+
+  const blockedSet = new Set<string>();
+  const ignoredPairsSet = new Set<string>();
+
+  for (const snap of snapshots) {
+    for (const bf of snap.library.blockedFiles || []) {
+      blockedSet.add(bf);
+    }
+    for (const ip of snap.library.ignoredDuplicatePairs || []) {
+      ignoredPairsSet.add(ip);
+    }
+  }
+
+  const latestUpdatedAt = Math.max(
+    ...snapshots.map((s) => s.library.updatedAt || 0),
+    Date.now(),
+  );
+
+  return {
+    library: {
+      schemaVersion: EBOOK_LIBRARY_SCHEMA_VERSION,
+      updatedAt: latestUpdatedAt,
+      books: Array.from(booksByPath.values()),
+      blockedFiles: Array.from(blockedSet),
+      ignoredDuplicatePairs: Array.from(ignoredPairsSet),
+      deletedBooks: allTombstones,
+    },
+    remoteFilePaths,
+    hasConflicts,
+  };
+}
+
+export function getTombstonedLocalFilesToDelete(
+  deletedBooks: Record<string, DeletedEbookTombstone> | undefined,
+  scannedPaths: string[],
+  folderName: string,
+  afterScanBooks: EbookRecord[] = [],
+): string[] {
+  if (!deletedBooks || Object.keys(deletedBooks).length === 0) return [];
+  const scannedRelative = scannedPaths.map((p) =>
+    p.replace(/\\/g, '/').replace(new RegExp(`^${escapeRegExp(folderName)}/`), ''),
+  );
+  const activeNormalizedPaths = new Set(afterScanBooks.map((b) => normalizePath(b.filePath)));
+
+  const result: string[] = [];
+  for (const relPath of scannedRelative) {
+    const norm = normalizePath(relPath);
+    const tombstone = deletedBooks[norm] || deletedBooks[relPath];
+    if (tombstone && !activeNormalizedPaths.has(norm)) {
+      result.push(relPath);
+    }
+  }
+  return result;
+}
+
+export function canSafelyDeleteLegacyLibraryFile(
+  legacyLib: EbookLibraryFile,
+  currentDeviceLib: EbookLibraryFile,
+  readBackLib: EbookLibraryFile,
+): boolean {
+  if (!legacyLib || !readBackLib) return false;
+  const legacyBooks = legacyLib.books || [];
+  const readBackBooks = readBackLib.books || [];
+  const readBackByPath = new Map(readBackBooks.map((b) => [normalizePath(b.filePath), b]));
+  const tombstones = currentDeviceLib?.deletedBooks || readBackLib?.deletedBooks || {};
+
+  for (const legacyBook of legacyBooks) {
+    const norm = normalizePath(legacyBook.filePath);
+    const tombstone = tombstones[norm] || tombstones[legacyBook.filePath];
+    if (tombstone && (legacyBook.metadataUpdatedAt || legacyBook.updated_at || legacyBook.created_at || 0) <= tombstone.deletedAt) {
+      continue;
+    }
+    const readBackBook = readBackByPath.get(norm);
+    if (!readBackBook) return false;
+  }
+
+  const readBackBlocked = new Set((readBackLib.blockedFiles || []).map(normalizePath));
+  for (const blocked of legacyLib.blockedFiles || []) {
+    if (!readBackBlocked.has(normalizePath(blocked))) return false;
+  }
+
+  const readBackPairs = new Set(readBackLib.ignoredDuplicatePairs || []);
+  for (const pair of legacyLib.ignoredDuplicatePairs || []) {
+    if (!readBackPairs.has(pair)) return false;
+  }
+
+  return true;
 }
 
 function metadataToBookFields(

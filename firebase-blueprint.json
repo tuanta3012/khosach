@@ -52,6 +52,33 @@
         "lastCheckedAt": { "type": "number" }
       },
       "required": ["assignedFileId", "adminEmail", "memberEmail", "role", "createdAt", "updatedAt"]
+    },
+    "EbookReadingProgress": {
+      "title": "EbookReadingProgress",
+      "description": "Tiến độ đọc và nghe audiobook của người dùng cho từng cuốn sách",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "bookKey": { "type": "string", "maxLength": 64 },
+        "normalizedPath": { "type": "string", "maxLength": 512 },
+        "title": { "type": "string", "maxLength": 300 },
+        "format": { "type": "string" },
+        "lastLocator": { "type": "string", "maxLength": 1024 },
+        "lastProgress": { "type": "number", "minimum": 0, "maximum": 1 },
+        "lastOpenedAt": { "type": "number" },
+        "lastReaderUpdatedAt": { "type": "number" },
+        "lastTtsLocator": { "type": "string" },
+        "lastTtsOffset": { "type": "number" },
+        "lastAudioChunkIndex": { "type": "number" },
+        "lastAudioTimeSec": { "type": "number" },
+        "lastAudioDurationSec": { "type": "number" },
+        "isCompleted": { "type": "boolean" },
+        "completedAt": { "type": "number" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId", "bookKey", "normalizedPath", "title", "format", "lastLocator", "lastProgress", "lastReaderUpdatedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -70,6 +97,10 @@
     "/assigned_shares/{shareId}": {
       "schema": "AssignedShare",
       "description": "Bản ghi chuyển tiếp tệp gán tự động cho thành viên"
+    },
+    "/users/{userId}/ebook_progress/{bookKey}": {
+      "schema": "EbookReadingProgress",
+      "description": "Tiến độ đọc/nghe cá nhân hóa theo từng tài khoản người dùng"
     }
   }
 }

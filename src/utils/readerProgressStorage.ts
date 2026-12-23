@@ -24,6 +24,71 @@ export interface ReaderProgress {
   completedAt?: number;
 }
 
+export function normalizeProgressRelativePath(path: string, folderHint?: string): string {
+  if (!path) return '';
+  let normalized = path.replace(/\\/g, '/').trim();
+  if (normalized.includes('://')) {
+    try {
+      normalized = decodeURIComponent(normalized.split(';').pop() || normalized);
+    } catch {}
+  }
+  normalized = normalized.replace(/\\/g, '/');
+
+  if (folderHint) {
+    const hint = folderHint.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (hint) {
+      const lowerNorm = normalized.toLowerCase();
+      const lowerHint = hint.toLowerCase();
+      if (lowerNorm.startsWith(lowerHint + '/')) {
+        normalized = normalized.slice(hint.length + 1);
+      } else if (lowerNorm === lowerHint) {
+        normalized = '';
+      }
+    }
+  }
+
+  normalized = normalized.replace(/^\/+|\/+$/g, '').trim().toLowerCase();
+  return normalized;
+}
+
+export function buildCanonicalReaderProgressKey(relativePath: string, folderHint?: string): string {
+  const norm = normalizeProgressRelativePath(relativePath, folderHint);
+  return `rel::${norm}`;
+}
+
+export interface ReaderProgressBinding {
+  relativePath: string;
+  bookTitle?: string;
+  bookId?: string;
+  author?: string;
+  folderUri?: string;
+}
+
+export interface ReaderProgressCloudSyncEvent {
+  fileKey: string;
+  progress: ReaderProgress;
+  immediate?: boolean;
+  relativePath?: string;
+  bookTitle?: string;
+  bookId?: string;
+  folderUri?: string;
+}
+
+export type ReaderProgressCloudSyncHook = (event: ReaderProgressCloudSyncEvent) => void;
+
+const registeredBindingsByKey = new Map<string, ReaderProgressBinding>();
+let cloudSyncHook: ReaderProgressCloudSyncHook | null = null;
+
+export function registerReaderProgressBinding(fileKey: string, binding: ReaderProgressBinding): void {
+  if (fileKey && binding) {
+    registeredBindingsByKey.set(fileKey, binding);
+  }
+}
+
+export function setReaderProgressCloudSyncHook(hook: ReaderProgressCloudSyncHook | null): void {
+  cloudSyncHook = hook;
+}
+
 interface LibraryJsonProgressPatch {
   lastOpenedAt?: number;
   locator?: string;
@@ -270,7 +335,7 @@ function notifyReaderRecentUpdated(): void {
   }
 }
 
-export async function loadReaderProgress(fileKey: string): Promise<ReaderProgress | null> {
+async function loadSingleProgressRecord(fileKey: string): Promise<ReaderProgress | null> {
   const startedAt = Date.now();
   log.debug('[ReaderProgress] load event=start');
   const database = await openDatabase();
@@ -302,6 +367,22 @@ export async function loadReaderProgress(fileKey: string): Promise<ReaderProgres
       reject(error);
     };
   });
+}
+
+export async function loadReaderProgress(fileKey: string, fallbackFileKey?: string): Promise<ReaderProgress | null> {
+  const primary = await loadSingleProgressRecord(fileKey);
+  if (!fallbackFileKey || fallbackFileKey === fileKey) {
+    return primary;
+  }
+  const fallback = await loadSingleProgressRecord(fallbackFileKey);
+  if (!primary && !fallback) return null;
+  if (primary && !fallback) return primary;
+  if (!primary && fallback) return { ...fallback, fileKey };
+
+  const pTime = Math.max(primary!.updatedAt || 0, primary!.lastOpenedAt || 0);
+  const fTime = Math.max(fallback!.updatedAt || 0, fallback!.lastOpenedAt || 0);
+  const chosen = pTime >= fTime ? primary! : fallback!;
+  return { ...chosen, fileKey };
 }
 
 export async function loadReaderProgressRecentTimes(
@@ -469,7 +550,10 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
   });
 }
 
-export async function flushPendingReaderProgressSave(fileKey?: string): Promise<void> {
+export async function flushPendingReaderProgressSave(
+  fileKey?: string,
+  _options?: { immediateCloud?: boolean },
+): Promise<void> {
   const targets = fileKey
     ? [fileKey]
     : [...new Set([
@@ -498,6 +582,18 @@ export async function saveReaderProgress(
   progress: ReaderProgress,
   options?: { immediate?: boolean },
 ): Promise<void> {
+  if (cloudSyncHook) {
+    const binding = registeredBindingsByKey.get(progress.fileKey);
+    cloudSyncHook({
+      fileKey: progress.fileKey,
+      progress,
+      immediate: options?.immediate === true,
+      relativePath: binding?.relativePath,
+      bookTitle: binding?.bookTitle,
+      bookId: binding?.bookId,
+    });
+  }
+
   const fingerprint = buildProgressFingerprint(progress);
   const hasPending = pendingProgressSavesByFileKey.has(progress.fileKey);
   if (!options?.immediate && !hasPending && lastSavedFingerprintByFileKey.get(progress.fileKey) === fingerprint) {
@@ -566,7 +662,7 @@ export function doesLocationsCacheMatchFile(
   return true;
 }
 
-export async function loadEpubLocationsCache(
+async function loadSingleEpubLocationsCache(
   fileKey: string,
 ): Promise<EpubLocationsCacheEntry | null> {
   try {
@@ -602,6 +698,21 @@ export async function loadEpubLocationsCache(
   } catch {
     return null;
   }
+}
+
+export async function loadEpubLocationsCache(
+  fileKey: string,
+  fallbackFileKey?: string,
+): Promise<EpubLocationsCacheEntry | null> {
+  const primary = await loadSingleEpubLocationsCache(fileKey);
+  if (primary || !fallbackFileKey || fallbackFileKey === fileKey) {
+    return primary;
+  }
+  const fallback = await loadSingleEpubLocationsCache(fallbackFileKey);
+  if (fallback) {
+    return { ...fallback, fileKey };
+  }
+  return null;
 }
 
 export async function saveEpubLocationsCache(entry: EpubLocationsCacheEntry): Promise<void> {

@@ -1,5 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { BookOpen, CheckCircle2, FileText, Headphones } from 'lucide-react';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  CloudDownload,
+  FileText,
+  Headphones,
+} from 'lucide-react';
 import { getMetadataDisplayValue } from '../utils/metadataSentinel';
 
 interface BookCoverProps {
@@ -10,6 +18,10 @@ interface BookCoverProps {
   hasPaper?: boolean;
   hasEbook?: boolean;
   hasAudioBook?: boolean;
+  filePendingSync?: boolean;
+  audioBookSyncing?: boolean;
+  metadataWritebackStatus?: 'pending' | 'synced' | 'error';
+  metadataConflict?: boolean;
   isCompleted?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
   className?: string;
@@ -109,6 +121,10 @@ export const BookCover: React.FC<BookCoverProps> = ({
   hasPaper = false,
   hasEbook = false,
   hasAudioBook = false,
+  filePendingSync = false,
+  audioBookSyncing = false,
+  metadataWritebackStatus,
+  metadataConflict = false,
   isCompleted = false,
   size = 'sm',
   className = '',
@@ -152,14 +168,66 @@ export const BookCover: React.FC<BookCoverProps> = ({
           <FileText className="h-3 w-3" />
         </span>
       )}
-      {hasAudioBook && (
-        <span
-          title="Có audiobook hoàn chỉnh"
-          aria-label="Có audiobook hoàn chỉnh"
-          className="absolute right-1 top-1 z-20 rounded-md bg-emerald-600 p-1 text-white shadow-sm flex items-center justify-center"
-        >
-          <Headphones className="h-3 w-3" />
-        </span>
+      {(filePendingSync ||
+        metadataConflict ||
+        metadataWritebackStatus === 'error' ||
+        metadataWritebackStatus === 'pending' ||
+        hasAudioBook) && (
+        <div className="absolute right-1 top-1 z-20 flex items-center gap-0.5">
+          {filePendingSync && (
+            <span
+              title="Đang chờ FolderSync tải tệp sách từ NAS"
+              aria-label="Đang chờ FolderSync tải tệp sách từ NAS"
+              className="rounded-md bg-slate-800/90 p-1 text-amber-300 shadow-sm flex items-center justify-center"
+            >
+              <CloudDownload className="h-3 w-3" />
+            </span>
+          )}
+          {metadataConflict ? (
+            <span
+              title="Có xung đột metadata AI giữa các thiết bị"
+              aria-label="Có xung đột metadata AI giữa các thiết bị"
+              className="rounded-md bg-orange-600 p-1 text-white shadow-sm flex items-center justify-center"
+            >
+              <AlertTriangle className="h-3 w-3" />
+            </span>
+          ) : metadataWritebackStatus === 'error' ? (
+            <span
+              title="Lỗi ghi metadata vào tệp EPUB"
+              aria-label="Lỗi ghi metadata vào tệp EPUB"
+              className="rounded-md bg-rose-600 p-1 text-white shadow-sm flex items-center justify-center"
+            >
+              <AlertTriangle className="h-3 w-3" />
+            </span>
+          ) : metadataWritebackStatus === 'pending' ? (
+            <span
+              title="Đang chờ ghi metadata vào tệp EPUB"
+              aria-label="Đang chờ ghi metadata vào tệp EPUB"
+              className="rounded-md bg-amber-500 p-1 text-white shadow-sm flex items-center justify-center"
+            >
+              <Clock className="h-3 w-3" />
+            </span>
+          ) : null}
+          {hasAudioBook && (
+            <span
+              title={
+                audioBookSyncing
+                  ? 'AudioBook đã tạo trên máy khác, đang chờ FolderSync tải từ NAS'
+                  : 'Có audiobook hoàn chỉnh'
+              }
+              aria-label={
+                audioBookSyncing
+                  ? 'AudioBook đã tạo trên máy khác, đang chờ FolderSync tải từ NAS'
+                  : 'Có audiobook hoàn chỉnh'
+              }
+              className={`rounded-md p-1 text-white shadow-sm flex items-center justify-center ${
+                audioBookSyncing ? 'bg-amber-600' : 'bg-emerald-600'
+              }`}
+            >
+              <Headphones className="h-3 w-3" />
+            </span>
+          )}
+        </div>
       )}
       {isCompleted && (
         <span

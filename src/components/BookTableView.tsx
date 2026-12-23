@@ -20,6 +20,9 @@ import {
   FolderOpen,
   Headphones,
   CheckCircle2,
+  CloudDownload,
+  Clock,
+  AlertTriangle,
 } from "lucide-react";
 import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
@@ -37,6 +40,7 @@ import {
 import { getAudioBookCleanupDaysRemaining } from "../services/audioBookCleanupService";
 import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
 import {
+  buildCanonicalReaderProgressKey,
   loadReaderProgressRecentTimes,
   READER_RECENT_UPDATED_EVENT,
 } from "../utils/readerProgressStorage";
@@ -327,11 +331,22 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       ? book.hasAudioBook === true
       : ebooksByPaperId.get(book.id)?.hasAudioBook === true;
   const getDisplayedBookIndicators = (book: BookRecord) => {
+    const linkedEbook = isEbookRecord(book) ? book : ebooksByPaperId.get(book.id);
+    const syncIndicators = {
+      filePendingSync: Boolean(linkedEbook && linkedEbook.fileAvailable === false),
+      audioBookSyncing: Boolean(
+        linkedEbook?.hasAudioBook && linkedEbook.audioBookLocalStatus === 'syncing',
+      ),
+      metadataWritebackStatus: linkedEbook?.metadataWritebackStatus,
+      metadataWritebackError: linkedEbook?.metadataWritebackError,
+      metadataConflict: Boolean(linkedEbook?.metadataConflict),
+    };
     if (selectedCategory === 'ALL') {
       return {
         hasPaper: false,
         hasEbook: !isEbookRecord(book) && hasEbook(book),
         hasAudioBook: hasAudioBook(book),
+        ...syncIndicators,
       };
     }
     if (isEbookView) {
@@ -339,12 +354,14 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         hasPaper: isEbookRecord(book) && hasPaper(book),
         hasEbook: false,
         hasAudioBook: hasAudioBook(book),
+        ...syncIndicators,
       };
     }
     return {
       hasPaper: hasPaper(book),
       hasEbook: hasEbook(book),
       hasAudioBook: hasAudioBook(book),
+      ...syncIndicators,
     };
   };
 
@@ -386,25 +403,35 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     let isActive = true;
     const refreshEbookRecents = async () => {
       const selection = loadLocalEbookSelection();
-      const readerFileKeys = ebooks.map((ebook) => [
-        ebook.id,
-        JSON.stringify([
+      const readerFileKeys = ebooks.map((ebook) => {
+        const canonicalKey = buildCanonicalReaderProgressKey(ebook.filePath, selection.folderName);
+        const legacyKey = JSON.stringify([
           selection.folderUri || '',
           `${selection.folderName}/${ebook.filePath}`,
-        ]),
-        ebook.lastOpenedAt,
-      ] as const);
+        ]);
+        return {
+          ebookId: ebook.id,
+          canonicalKey,
+          legacyKey,
+          jsonOpenedAt: ebook.lastOpenedAt,
+        };
+      });
       try {
-        const recentTimes = await loadReaderProgressRecentTimes(
-          readerFileKeys.map(([, fileKey]) => fileKey),
+        const allKeys = readerFileKeys.flatMap((item) =>
+          item.canonicalKey && item.canonicalKey !== item.legacyKey
+            ? [item.canonicalKey, item.legacyKey]
+            : [item.canonicalKey || item.legacyKey],
         );
+        const recentTimes = await loadReaderProgressRecentTimes(allKeys);
         if (!isActive) return;
         setEbookLastOpenedAt(Object.fromEntries(
-          readerFileKeys.flatMap(([ebookId, fileKey, jsonOpenedAt]) => {
-            const openedAt = typeof jsonOpenedAt === 'number' && jsonOpenedAt > 0
-              ? jsonOpenedAt
-              : recentTimes.get(fileKey);
-            return openedAt ? [[ebookId, openedAt]] : [];
+          readerFileKeys.flatMap(({ ebookId, canonicalKey, legacyKey, jsonOpenedAt }) => {
+            const best = Math.max(
+              typeof jsonOpenedAt === 'number' && jsonOpenedAt > 0 ? jsonOpenedAt : 0,
+              (canonicalKey ? recentTimes.get(canonicalKey) : 0) || 0,
+              recentTimes.get(legacyKey) || 0,
+            );
+            return best > 0 ? [[ebookId, best]] : [];
           }),
         ));
       } catch (error) {
@@ -1239,6 +1266,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           hasPaper={indicators.hasPaper}
                           hasEbook={indicators.hasEbook}
                           hasAudioBook={indicators.hasAudioBook}
+                          filePendingSync={indicators.filePendingSync}
+                          audioBookSyncing={indicators.audioBookSyncing}
+                          metadataWritebackStatus={indicators.metadataWritebackStatus}
+                          metadataConflict={indicators.metadataConflict}
                           isCompleted={isEbookView && isEbookCompleted(book)}
                           size="grid"
                         />
@@ -1316,11 +1347,68 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           />
                         )}
                         {indicators.hasAudioBook && (
-                          <Headphones
-                            className="inline-block h-3.5 w-3.5 ml-1 text-emerald-700 align-[-2px]"
-                            aria-label="Có audiobook hoàn chỉnh"
-                          />
+                          <span
+                            title={
+                              indicators.audioBookSyncing
+                                ? 'AudioBook đã tạo trên máy khác, đang chờ FolderSync tải từ NAS'
+                                : 'Có audiobook hoàn chỉnh'
+                            }
+                            className="inline-flex items-center ml-1 align-[-2px]"
+                          >
+                            <Headphones
+                              className={`h-3.5 w-3.5 ${
+                                indicators.audioBookSyncing ? 'text-amber-600' : 'text-emerald-700'
+                              }`}
+                              aria-label={
+                                indicators.audioBookSyncing
+                                  ? 'AudioBook đã tạo trên máy khác, đang chờ FolderSync tải từ NAS'
+                                  : 'Có audiobook hoàn chỉnh'
+                              }
+                            />
+                          </span>
                         )}
+                        {indicators.filePendingSync && (
+                          <span
+                            title="Đang chờ FolderSync tải tệp sách từ NAS"
+                            className="inline-flex items-center ml-1 align-[-2px]"
+                          >
+                            <CloudDownload
+                              className="h-3.5 w-3.5 text-amber-600"
+                              aria-label="Đang chờ FolderSync tải tệp sách từ NAS"
+                            />
+                          </span>
+                        )}
+                        {indicators.metadataConflict ? (
+                          <span
+                            title="Có xung đột metadata AI giữa các thiết bị"
+                            className="inline-flex items-center ml-1 align-[-2px]"
+                          >
+                            <AlertTriangle
+                              className="h-3.5 w-3.5 text-orange-600"
+                              aria-label="Có xung đột metadata AI giữa các thiết bị"
+                            />
+                          </span>
+                        ) : indicators.metadataWritebackStatus === 'error' ? (
+                          <span
+                            title={indicators.metadataWritebackError || 'Lỗi ghi metadata vào tệp EPUB'}
+                            className="inline-flex items-center ml-1 align-[-2px]"
+                          >
+                            <AlertTriangle
+                              className="h-3.5 w-3.5 text-rose-600"
+                              aria-label="Lỗi ghi metadata vào tệp EPUB"
+                            />
+                          </span>
+                        ) : indicators.metadataWritebackStatus === 'pending' ? (
+                          <span
+                            title="Đang chờ ghi metadata vào tệp EPUB"
+                            className="inline-flex items-center ml-1 align-[-2px]"
+                          >
+                            <Clock
+                              className="h-3.5 w-3.5 text-amber-600"
+                              aria-label="Đang chờ ghi metadata vào tệp EPUB"
+                            />
+                          </span>
+                        ) : null}
                         {isEbookView && isEbookCompleted(book) && (() => {
                           const cleanupDaysLeft = isEbookRecord(book)
                             ? getAudioBookCleanupDaysRemaining(book)

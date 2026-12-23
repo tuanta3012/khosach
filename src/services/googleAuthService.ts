@@ -757,4 +757,14 @@ export async function handleTokenErrorAndReauthorize(): Promise<string | null> {
   return ongoingReauthPromise;
 }
 
+export async function ensureFirebaseAuthUser(): Promise<User | null> {
+  if (auth?.currentUser) return auth.currentUser;
+  try {
+    const runtime = await loadFirebaseAuthRuntime();
+    return runtime.auth.currentUser;
+  } catch {
+    return null;
+  }
+}
+
 

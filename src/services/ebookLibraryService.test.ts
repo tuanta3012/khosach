@@ -10,16 +10,21 @@ import {
 import { parseEbookFilenameMetadata } from '../utils/ebookMatcher';
 import {
   areEbookBookListsEqual,
+  canSafelyDeleteLegacyLibraryFile,
   getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
+  getTombstonedLocalFilesToDelete,
   isEpubMetadataComplete,
   loadCachedEbookLibrary,
   loadEbookLibrary,
+  mergeEbookLibrarySnapshots,
+  mergeEbookRecords,
   mergeScannedEbookFiles,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
   saveEbookLibrary,
 } from './ebookLibraryService';
+import type { EbookLibraryFile } from '../types';
 
 function paper(overrides: Partial<BookRecord> = {}): BookRecord {
   return {
@@ -592,6 +597,156 @@ test('ebook metadata and duplicate exclusions persist in the library JSON and mi
     }
   }
 });
+
+test('mergeEbookRecords splits metadata, reader progress, and audio fields independently and flags two-device AI conflicts', () => {
+  const phoneBook = ebook({
+    id: 'phone-id',
+    title: 'Tiêu Đề Trên Phone',
+    author: 'Tác giả A',
+    is_ai_normalized: true,
+    metadataUpdatedAt: 2000,
+    metadataUpdatedBy: 'phone01',
+    lastLocator: 'epubcfi(/6/4!/2)',
+    lastProgress: 0.4,
+    lastReaderUpdatedAt: 9000,
+    lastOpenedAt: 9100,
+    hasAudioBook: false,
+    audioBookUpdatedAt: 1000,
+    audioBookUpdatedBy: 'phone01',
+    fileAvailable: true,
+  });
+
+  const tabletBook = ebook({
+    id: 'tablet-id',
+    title: 'Tiêu Đề Trên Tablet',
+    author: 'Tác giả A',
+    is_ai_normalized: true,
+    metadataUpdatedAt: 5000,
+    metadataUpdatedBy: 'tablet01',
+    lastLocator: 'epubcfi(/6/2!/2)',
+    lastProgress: 0.1,
+    lastReaderUpdatedAt: 3000,
+    lastOpenedAt: 3000,
+    hasAudioBook: true,
+    audioBookUpdatedAt: 7000,
+    audioBookUpdatedBy: 'tablet01',
+    isCompleted: true,
+    completedAt: 8500,
+    fileAvailable: true,
+  });
+
+  const merged = mergeEbookRecords(phoneBook, tabletBook);
+  // Metadata comes from tablet (5000 > 2000), flagged as conflict since both AI-normalized differently on two devices
+  assert.equal(merged.title, 'Tiêu Đề Trên Tablet');
+  assert.equal(merged.metadataConflict, true);
+  // Reader position comes from phone (9000 > 3000), completion remains monotonic
+  assert.equal(merged.lastLocator, 'epubcfi(/6/4!/2)');
+  assert.equal(merged.lastProgress, 0.4);
+  assert.equal(merged.isCompleted, true);
+  assert.equal(merged.completedAt, 8500);
+  // Audio comes from tablet (7000 > 1000)
+  assert.equal(merged.hasAudioBook, true);
+  assert.equal(merged.audioBookUpdatedBy, 'tablet01');
+});
+
+test('mergeEbookLibrarySnapshots merges Phone, Tablet, and Legacy safely, respects tombstones, and verifies legacy cleanup', () => {
+  const legacyLib: EbookLibraryFile = {
+    schemaVersion: 6,
+    updatedAt: 999999,
+    books: [
+      ebook({ id: 'leg-1', title: 'Sách Cổ 1', filePath: 'sach1.epub', created_at: 1000, updated_at: 1000 }),
+      ebook({ id: 'leg-2', title: 'Sách Bị Xóa', filePath: 'deleted.epub', created_at: 1000, updated_at: 1000 }),
+    ],
+    blockedFiles: ['bad.epub'],
+    ignoredDuplicatePairs: ['id1::id2'],
+  };
+
+  const tabletLib: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 5000,
+    deviceId: 'tablet01',
+    deviceName: 'Galaxy Tab',
+    books: [
+      ebook({ id: 'tab-1', title: 'Sách Cổ 1', filePath: 'sach1.epub', created_at: 1000, metadataUpdatedAt: 1000 }),
+      ebook({ id: 'tab-3', title: 'Sách Mới Chưa Sync', filePath: 'remote_only.epub', created_at: 4000, metadataUpdatedAt: 4000 }),
+    ],
+    blockedFiles: ['bad.epub'],
+    ignoredDuplicatePairs: ['id1::id2'],
+    deletedBooks: {
+      'deleted.epub': { filePath: 'deleted.epub', deletedAt: 2000, deletedBy: 'tablet01' },
+    },
+  };
+
+  const phoneLib: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 4500,
+    deviceId: 'phone01',
+    deviceName: 'Pixel Phone',
+    books: [
+      ebook({ id: 'ph-1', title: 'Sách Cổ 1', filePath: 'sach1.epub', created_at: 1000, metadataUpdatedAt: 1000 }),
+    ],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+    knownFilePaths: ['sach1.epub'],
+  };
+
+  const mergedResult = mergeEbookLibrarySnapshots([
+    { fileName: 'ebook-library.json', library: legacyLib, isLegacy: true },
+    { fileName: 'ebook-library_Galaxy_Tab_tablet01.json', library: tabletLib, isCurrentDevice: false },
+    { fileName: 'ebook-library_Pixel_Phone_phone01.json', library: phoneLib, isCurrentDevice: true },
+  ]);
+
+  assert.equal(mergedResult.library.books.length, 2);
+  assert.ok(mergedResult.library.books.some((b: EbookRecord) => b.filePath === 'sach1.epub'));
+  assert.ok(mergedResult.library.books.some((b: EbookRecord) => b.filePath === 'remote_only.epub'));
+  assert.equal(mergedResult.remoteFilePaths.has('remote_only.epub'), true);
+
+  // When scanning phone folder without remote_only.epub, pendingRemotePaths retains it with fileAvailable: false
+  const afterScan = mergeScannedEbookFiles(
+    mergedResult.library.books,
+    ['KhoSach/sach1.epub', 'KhoSach/deleted.epub'],
+    'KhoSach',
+    mergedResult.library.blockedFiles,
+    {},
+    {},
+    {
+      pendingRemotePaths: mergedResult.remoteFilePaths,
+      deletedBooks: mergedResult.library.deletedBooks,
+    },
+  );
+  const pendingBook = afterScan.find((b) => b.filePath === 'remote_only.epub');
+  assert.ok(pendingBook);
+  assert.equal(pendingBook.fileAvailable, false);
+  // Tombstoned deleted.epub is NOT re-added on scan, and getTombstonedLocalFilesToDelete schedules local deletion
+  assert.equal(afterScan.some((b) => b.filePath === 'deleted.epub'), false);
+  assert.deepEqual(
+    getTombstonedLocalFilesToDelete(
+      mergedResult.library.deletedBooks,
+      ['KhoSach/sach1.epub', 'KhoSach/deleted.epub'],
+      'KhoSach',
+      afterScan,
+    ),
+    ['deleted.epub'],
+  );
+
+  // Legacy deletion check: passes only when readBack has all non-tombstoned metadata, blockedFiles, and ignoredPairs
+  const safeDeviceLib: EbookLibraryFile = {
+    schemaVersion: 7,
+    updatedAt: 6000,
+    books: afterScan,
+    blockedFiles: mergedResult.library.blockedFiles,
+    ignoredDuplicatePairs: mergedResult.library.ignoredDuplicatePairs,
+    deletedBooks: mergedResult.library.deletedBooks,
+  };
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, safeDeviceLib, safeDeviceLib), true);
+
+  const incompleteReadBack: EbookLibraryFile = {
+    ...safeDeviceLib,
+    blockedFiles: [],
+  };
+  assert.equal(canSafelyDeleteLegacyLibraryFile(legacyLib, safeDeviceLib, incompleteReadBack), false);
+});
+
 
 test('reconcileEbookPairs preserves exact object references and metadataWritebackStatus on repeat scans', () => {
   const bothAiPaper = paper({

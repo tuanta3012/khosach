@@ -41,6 +41,18 @@ export interface EbookRecord extends BookRecord {
   metadataWritebackStatus?: 'pending' | 'synced' | 'error';
   metadataWritebackError?: string;
   metadataWritebackSignature?: string;
+  metadataUpdatedAt?: number;
+  metadataUpdatedBy?: string;
+  metadataConflict?: boolean;
+  audioBookUpdatedAt?: number;
+  audioBookUpdatedBy?: string;
+  audioBookLocalStatus?: 'ready' | 'syncing';
+}
+
+export interface DeletedEbookTombstone {
+  filePath: string;
+  deletedAt: number;
+  deletedBy?: string;
 }
 
 export interface BookDeleteFailure {
@@ -65,6 +77,9 @@ export interface EbookLibraryFile {
   blockedFiles: string[];
   ignoredDuplicatePairs: string[];
   knownFilePaths?: string[];
+  deviceId?: string;
+  deviceName?: string;
+  deletedBooks?: Record<string, DeletedEbookTombstone>;
 }
 
 export interface DraftBookItem {

@@ -621,9 +621,12 @@ export async function reconcileEbookAudioBookStatus(
   books: EbookRecord[],
   folderUri: string | undefined,
   storage: AudioBookStorageBackend = defaultAudioBookStorage,
+  currentDeviceId?: string,
 ): Promise<EbookRecord[]> {
   if (books.length === 0) return books;
   const bookDirs = books.map((book) => sanitizeAudioBookFolderName(book.title, book.id));
+
+  let checkComplete: (idx: number) => boolean;
 
   if (typeof storage.scanAllPackages === 'function') {
     const allScanned = await storage.scanAllPackages(folderUri);
@@ -631,23 +634,48 @@ export async function reconcileEbookAudioBookStatus(
       .map(parseScannedAudioBook)
       .filter((item): item is ParsedScannedAudioBook => item !== null);
     const index = buildParsedPackageIndex(parsedPackages);
-    return books.map((book, idx) => {
+    checkComplete = (idx: number) => {
+      const book = books[idx];
       const matched = pickBestMatchingPackage(index, {
         bookId: book.id,
         bookTitle: book.title,
         filePath: book.filePath,
         expectedBookDir: bookDirs[idx],
       });
-      const hasAudioBook = Boolean(matched?.isComplete);
-      return book.hasAudioBook === hasAudioBook ? book : { ...book, hasAudioBook };
-    });
+      return Boolean(matched?.isComplete);
+    };
+  } else {
+    const scannedPackages = await storage.scanPackages(folderUri, bookDirs);
+    const packagesByDir = new Map(scannedPackages.map((packageScan) => [packageScan.bookDir, packageScan]));
+    checkComplete = (idx: number) => {
+      return isAudioBookPackageComplete(packagesByDir.get(bookDirs[idx]), books[idx].id);
+    };
   }
 
-  const scannedPackages = await storage.scanPackages(folderUri, bookDirs);
-  const packagesByDir = new Map(scannedPackages.map((packageScan) => [packageScan.bookDir, packageScan]));
   return books.map((book, idx) => {
-    const hasAudioBook = isAudioBookPackageComplete(packagesByDir.get(bookDirs[idx]), book.id);
-    return book.hasAudioBook === hasAudioBook ? book : { ...book, hasAudioBook };
+    const isComplete = checkComplete(idx);
+    if (isComplete) {
+      if (book.hasAudioBook && book.audioBookLocalStatus === 'ready') return book;
+      return { ...book, hasAudioBook: true, audioBookLocalStatus: 'ready' as const };
+    }
+
+    if (book.hasAudioBook) {
+      if (book.audioBookCleanedAt) {
+        return { ...book, hasAudioBook: false, audioBookLocalStatus: undefined };
+      }
+      if (book.audioBookUpdatedBy && currentDeviceId && book.audioBookUpdatedBy !== currentDeviceId) {
+        if (book.audioBookLocalStatus === 'syncing') return book;
+        return { ...book, hasAudioBook: true, audioBookLocalStatus: 'syncing' as const };
+      }
+      return { ...book, hasAudioBook: false, audioBookLocalStatus: undefined };
+    }
+
+    if (book.audioBookLocalStatus !== undefined) {
+      const copy = { ...book };
+      delete copy.audioBookLocalStatus;
+      return copy;
+    }
+    return book;
   });
 }
 

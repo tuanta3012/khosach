@@ -10,12 +10,76 @@ service cloud.firestore {
       return request.auth != null && request.auth.token.email != null;
     }
 
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
     function isCommunityRulesAdmin() {
       return isSignedIn() && request.auth.token.admin == true;
     }
 
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBookKey(bookKey) {
+      return bookKey is string && bookKey.size() == 64 && bookKey.matches('^[a-f0-9]{64}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidEbookProgress(data) {
+      return data.keys().hasAll(['userId', 'bookKey', 'normalizedPath', 'title', 'format', 'lastLocator', 'lastProgress', 'lastReaderUpdatedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'bookKey',
+          'normalizedPath',
+          'title',
+          'format',
+          'lastLocator',
+          'lastProgress',
+          'lastOpenedAt',
+          'lastReaderUpdatedAt',
+          'lastTtsLocator',
+          'lastTtsOffset',
+          'lastAudioChunkIndex',
+          'lastAudioTimeSec',
+          'lastAudioDurationSec',
+          'isCompleted',
+          'completedAt',
+          'deviceId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() <= 128
+        && data.bookKey is string && isValidBookKey(data.bookKey)
+        && data.normalizedPath is string && data.normalizedPath.size() <= 512
+        && data.title is string && data.title.size() <= 300
+        && data.format is string && data.format in ['epub', 'pdf']
+        && data.lastLocator is string && data.lastLocator.size() <= 1024
+        && data.lastProgress is number && data.lastProgress >= 0 && data.lastProgress <= 1
+        && data.lastReaderUpdatedAt is number
+        && (!('lastOpenedAt' in data) || data.lastOpenedAt is number)
+        && (!('lastTtsLocator' in data) || data.lastTtsLocator is string)
+        && (!('lastTtsOffset' in data) || data.lastTtsOffset is number)
+        && (!('lastAudioChunkIndex' in data) || data.lastAudioChunkIndex is number)
+        && (!('lastAudioTimeSec' in data) || data.lastAudioTimeSec is number)
+        && (!('lastAudioDurationSec' in data) || data.lastAudioDurationSec is number)
+        && (!('isCompleted' in data) || data.isCompleted is bool)
+        && (!('completedAt' in data) || data.completedAt is number)
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidAssignedShare(data) {
@@ -93,6 +157,36 @@ service cloud.firestore {
         && docId == 'consensus_rules_v1'
         && isValidConsensusRegistry(request.resource.data);
       allow delete: if false;
+    }
+
+    // Đồng bộ tiến độ đọc/nghe cá nhân hóa: chỉ chính chủ request.auth.uid == userId
+    match /users/{userId}/ebook_progress/{bookKey} {
+      allow list: if isOwner(userId) && isValidId(userId) && resource.data.userId == request.auth.uid;
+      allow get: if isOwner(userId) && isValidId(userId) && isValidBookKey(bookKey);
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey)
+        && incoming().userId == userId
+        && incoming().bookKey == bookKey
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidEbookProgress(incoming());
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey)
+        && incoming().userId == existing().userId
+        && incoming().bookKey == existing().bookKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!('isCompleted' in existing()) || existing().isCompleted == false || incoming().isCompleted == true)
+        && (!('completedAt' in existing()) || incoming().completedAt == existing().completedAt)
+        && isValidEbookProgress(incoming());
+      allow delete: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidBookKey(bookKey);
     }
   }
 }
