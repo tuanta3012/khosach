@@ -1532,10 +1532,10 @@ class EpubReaderEngine implements BookReaderEngine {
   async getAdjacentTextUnit(
     sourceId: string,
     direction: -1 | 1,
+    options?: ReaderTextUnitOptions,
   ): Promise<ReaderTextUnit | null> {
     const book = this.book;
     if (!book) return null;
-    const callGeneration = this.navigationGeneration;
     const prefix = 'epub:';
     const currentIndex = sourceId.startsWith(prefix)
       ? Number(sourceId.slice(prefix.length))
@@ -1543,7 +1543,7 @@ class EpubReaderEngine implements BookReaderEngine {
     if (!Number.isInteger(currentIndex)) return null;
 
     let pendingPartLabel: string | null = null;
-    const maxScanSteps = Math.min(this.spineCount, 60);
+    const maxScanSteps = this.spineCount;
     let scannedSteps = 0;
 
     for (
@@ -1551,7 +1551,7 @@ class EpubReaderEngine implements BookReaderEngine {
       candidateIndex >= 0 && candidateIndex < this.spineCount && scannedSteps < maxScanSteps;
       candidateIndex += direction
     ) {
-      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+      if (this.destroyed || options?.signal?.aborted) return null;
       scannedSteps += 1;
       const section = book.spine.get(candidateIndex);
       if (!section) continue;
@@ -1582,7 +1582,7 @@ class EpubReaderEngine implements BookReaderEngine {
       if (!root) continue;
 
       try {
-        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        if (this.destroyed || options?.signal?.aborted) return null;
         const range = doc.createRange();
         range.selectNodeContents(root);
         range.collapse(true);
@@ -1607,7 +1607,7 @@ class EpubReaderEngine implements BookReaderEngine {
           return unit;
         }
       } catch (error) {
-        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        if (this.destroyed || options?.signal?.aborted) return null;
         log.warn('[Reader] Bỏ qua spine section lỗi khi chuyển chương đọc:', {
           sectionIndex: candidateIndex,
           error,

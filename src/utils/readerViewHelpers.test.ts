@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
+  findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
   getNativePlaybackSnapshotOutcome,
@@ -12,6 +13,7 @@ import {
   isTransientOnlineTtsPlaybackError,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
+  resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
@@ -283,4 +285,105 @@ test('resolveOnlineSyncAction keeps current playlist for same chunk/gap and jump
     { action: 'keep', reason: 'within-active-chunk' },
   );
 });
+
+test('resolveNativeActivePlaybackSnapshot ignores stale snapshots while dispatching new chunk audio', () => {
+  // Before native playAudio takes over from a finished chunk, state can still read idle or loading
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'idle', playbackId: '' },
+      { activePlaybackId: 'chunk-3', sawPlaying: false, isDispatching: true },
+    ),
+    'ignore',
+  );
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'loading', playbackId: 'chunk-2' },
+      { activePlaybackId: 'chunk-3', sawPlaying: false, isDispatching: true },
+    ),
+    'ignore',
+  );
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'loading', playbackId: 'chunk-3' },
+      { activePlaybackId: 'chunk-3', sawPlaying: false, isDispatching: true },
+    ),
+    'ignore',
+  );
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'playing', playbackId: 'pre-3' },
+      {
+        activePlaybackId: 'fallback-3',
+        sawPlaying: false,
+        isDispatching: true,
+        fallbackFromPlaybackId: 'pre-3',
+      },
+    ),
+    'ignore',
+  );
+
+  // Once dispatch finishes, normal end/transition rules apply
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'playing', playbackId: 'chunk-3' },
+      { activePlaybackId: 'chunk-3', sawPlaying: false, isDispatching: true },
+    ),
+    'sync',
+  );
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'idle', playbackId: 'chunk-3', endedPlaybackId: 'chunk-3' },
+      { activePlaybackId: 'chunk-3', sawPlaying: true, isDispatching: false },
+    ),
+    'ended',
+  );
+  assert.equal(
+    resolveNativeActivePlaybackSnapshot(
+      { state: 'loading', playbackId: 'chunk-3' },
+      {
+        activePlaybackId: 'chunk-3',
+        sawPlaying: true,
+        isDispatching: false,
+        treatLoadingAfterPlayingAsEnded: true,
+      },
+    ),
+    'ended',
+  );
+});
+
+test('findNextNonEmptyPreparedUnit skips punctuation-only adjacent units instead of stopping at end-of-book', async () => {
+  const sources: Record<string, { id: string; text: string }> = {
+    'epub:9': { id: 'epub:10', text: '***' },
+    'epub:10': { id: 'epub:11', text: '---' },
+    'epub:11': { id: 'epub:12', text: 'Chương tiếp theo bắt đầu từ đây.' },
+  };
+  const skippedIds: string[] = [];
+
+  const result = await findNextNonEmptyPreparedUnit({
+    initialCursorSourceId: 'epub:9',
+    direction: 1,
+    getAdjacentSource: async (sourceId) => sources[sourceId] ?? null,
+    prepareUnit: async (source) => ({
+      source,
+      lastSourceId: source.id,
+      chunks: source.id === 'epub:12' ? [{ text: source.text }] : [],
+    }),
+    onEmptyUnit: (source) => {
+      skippedIds.push(source.id);
+    },
+  });
+
+  assert.deepEqual(skippedIds, ['epub:10', 'epub:11']);
+  assert.equal(result?.source.id, 'epub:12');
+  assert.equal(result?.chunks.length, 1);
+
+  const exhausted = await findNextNonEmptyPreparedUnit({
+    initialCursorSourceId: 'epub:99',
+    direction: 1,
+    getAdjacentSource: async () => null,
+    prepareUnit: async (source) => ({ source, chunks: [] }),
+  });
+  assert.equal(exhausted, null);
+});
+
 

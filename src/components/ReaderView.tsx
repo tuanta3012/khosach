@@ -132,6 +132,7 @@ import {
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
   createChunkNavigationCoordinator,
+  findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
   getNativePlaybackSnapshotOutcome,
@@ -139,6 +140,7 @@ import {
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   isTransientOnlineTtsPlaybackError,
+  resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
   type OnlineChunkSourceSpan,
 } from '../utils/readerViewHelpers';
@@ -344,6 +346,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const activeNativePlaybackRef = useRef<{
     playbackId: string;
     sawPlaying: boolean;
+    isDispatching?: boolean;
     resolveEnded: () => void;
     preQueuedNextId?: string;
   } | null>(null);
@@ -2319,32 +2322,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (units[unitIndex + 1]) return { unit: units[unitIndex + 1], index: unitIndex + 1 };
       const current = units[unitIndex];
       if (!current || unitIndex !== units.length - 1) return null;
-      const source = await engineRef.current?.getAdjacentTextUnit(current.lastSourceId, 1, {
-        signal: speechAbortRef.current?.signal,
-        onStatus: (message) => {
-          if (
-            speechAbortRef.current &&
-            !speechAbortRef.current.signal.aborted &&
-            ttsPlayerStatusRef.current === 'loading'
-          ) {
-            updateTtsPlayerState('loading', message);
-          }
+      const next = await findNextNonEmptyPreparedUnit({
+        initialCursorSourceId: current.lastSourceId,
+        direction: 1,
+        getAdjacentSource: async (sourceId) =>
+          (await engineRef.current?.getAdjacentTextUnit(sourceId, 1, {
+            signal: speechAbortRef.current?.signal,
+            onStatus: (message) => {
+              if (
+                speechAbortRef.current &&
+                !speechAbortRef.current.signal.aborted &&
+                ttsPlayerStatusRef.current === 'loading'
+              ) {
+                updateTtsPlayerState('loading', message);
+              }
+            },
+          })) ?? null,
+        prepareUnit: (source) => prepareReaderUnit(source),
+        onEmptyUnit: (source) => {
+          log.tts('playlist.adjacent-unit.empty', {
+            direction: 1,
+            unitIndex,
+            sourceId: source.id,
+          });
         },
       });
-      if (!source) {
+      if (!next) {
         log.tts('playlist.adjacent-unit.none', {
           direction: 1,
           unitIndex,
           sourceId: current.lastSourceId,
-        });
-        return null;
-      }
-      const next = await prepareReaderUnit(source);
-      if (!next.chunks.length) {
-        log.tts('playlist.adjacent-unit.empty', {
-          direction: 1,
-          unitIndex,
-          sourceId: source.id,
         });
         return null;
       }
@@ -2357,12 +2364,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
     const current = units[unitIndex];
     if (!current || unitIndex !== 0) return null;
-    const source = await engineRef.current?.getAdjacentTextUnit(current.source.id, -1, {
-      signal: speechAbortRef.current?.signal,
+    const previous = await findNextNonEmptyPreparedUnit({
+      initialCursorSourceId: current.source.id,
+      direction: -1,
+      getAdjacentSource: async (sourceId) =>
+        (await engineRef.current?.getAdjacentTextUnit(sourceId, -1, {
+          signal: speechAbortRef.current?.signal,
+        })) ?? null,
+      prepareUnit: (source) => prepareReaderUnit(source, source.startOffset, false, -1),
     });
-    if (!source) return null;
-    const previous = await prepareReaderUnit(source, source.startOffset, false, -1);
-    if (!previous.chunks.length) return null;
+    if (!previous) return null;
     units.unshift(previous);
     ttsCursorRef.current = {
       ...ttsCursorRef.current,
@@ -2789,6 +2800,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       let usedPreAssignedFallback = !context?.isPreQueued;
       let fallbackFromPlaybackId: string | null = null;
       let fallbackDispatching = false;
+      let directPlayDispatching = false;
       let cachedBase64 = context?.base64 || '';
       nativePlaybackIdRef.current = activePlaybackId;
       context?.onPlaybackIdAssigned?.(activePlaybackId);
@@ -2851,6 +2863,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           context?.onPlaybackIdAssigned?.(nextId);
           if (activeNativePlaybackRef.current?.playbackId === previousId) {
             activeNativePlaybackRef.current.playbackId = nextId;
+            activeNativePlaybackRef.current.isDispatching = true;
           }
           return { previousId, nextId };
         };
@@ -2860,20 +2873,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             handleAbort();
             return;
           }
-          const base64ToPlay = cachedBase64 || await blobToBase64(audioBlob);
-          cachedBase64 = base64ToPlay;
-          if (settled) return;
-          if (signal.aborted) {
-            handleAbort();
-            return;
+          directPlayDispatching = true;
+          if (activeNativePlaybackRef.current?.playbackId === activePlaybackId) {
+            activeNativePlaybackRef.current.isDispatching = true;
           }
-          log.tts('audio.playback.start', {
-            format,
-            audioBytes: audioBlob.size,
-            mimeType: audioBlob.type,
-            native: true,
-          });
           try {
+            const base64ToPlay = cachedBase64 || await blobToBase64(audioBlob);
+            cachedBase64 = base64ToPlay;
+            if (settled) return;
+            if (signal.aborted) {
+              handleAbort();
+              return;
+            }
+            log.tts('audio.playback.start', {
+              format,
+              audioBytes: audioBlob.size,
+              mimeType: audioBlob.type,
+              native: true,
+            });
             await BackgroundReaderAudio.playAudio({
               playbackId: activePlaybackId,
               base64: base64ToPlay,
@@ -2886,8 +2903,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
             context?.onNativePlaybackStarted?.(activePlaybackId);
           } finally {
+            directPlayDispatching = false;
             fallbackDispatching = false;
             fallbackFromPlaybackId = null;
+            if (activeNativePlaybackRef.current?.playbackId === activePlaybackId) {
+              activeNativePlaybackRef.current.isDispatching = false;
+            }
           }
           if (settled) return;
           if (signal.aborted) {
@@ -2899,6 +2920,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         activeNativePlaybackRef.current = {
           playbackId: activePlaybackId,
           sawPlaying: false,
+          isDispatching: !context?.isPreQueued,
           resolveEnded: finishResolve,
         };
 
@@ -2907,32 +2929,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           void BackgroundReaderAudio.getPlaybackState()
             .then((liveState) => {
               if (settled || signal.aborted || !liveState) return;
-              if (
-                fallbackDispatching &&
-                fallbackFromPlaybackId &&
-                liveState.playbackId === fallbackFromPlaybackId
-              ) {
-                return;
-              }
-              if (!liveState.playbackId) {
-                if (getNativePlaybackSnapshotOutcome(liveState.state) === 'ended') {
-                  finishResolve();
+              const decision = resolveNativeActivePlaybackSnapshot(liveState, {
+                activePlaybackId,
+                sawPlaying: Boolean(activeNativePlaybackRef.current?.sawPlaying),
+                isDispatching: directPlayDispatching || fallbackDispatching,
+                fallbackFromPlaybackId: fallbackDispatching ? fallbackFromPlaybackId : null,
+              });
+              if (decision === 'ignore') return;
+              if (decision === 'ended') {
+                if (liveState.playbackId && liveState.playbackId !== activePlaybackId) {
+                  log.tts('audio.native-state.playback-id-changed', {
+                    format,
+                    expectedPlaybackId: activePlaybackId,
+                    livePlaybackId: liveState.playbackId,
+                  });
                 }
-                return;
-              }
-              if (liveState.playbackId !== activePlaybackId) {
-                log.tts('audio.native-state.playback-id-changed', {
-                  format,
-                  expectedPlaybackId: activePlaybackId,
-                  livePlaybackId: liveState.playbackId,
-                });
-                finishResolve();
-                return;
-              }
-              if (
-                getNativePlaybackSnapshotOutcome(liveState.state) === 'ended' ||
-                liveState.endedPlaybackId === activePlaybackId
-              ) {
                 finishResolve();
                 return;
               }
@@ -5989,22 +6000,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         const activeSingle = activeNativePlaybackRef.current;
         if (activeSingle) {
-          if (
-            (snapshot.state === 'idle' &&
-              (!snapshot.playbackId || snapshot.playbackId === activeSingle.playbackId)) ||
-            snapshot.endedPlaybackId === activeSingle.playbackId
-          ) {
+          const decision = resolveNativeActivePlaybackSnapshot(snapshot, {
+            activePlaybackId: activeSingle.playbackId,
+            sawPlaying: activeSingle.sawPlaying,
+            isDispatching: Boolean(activeSingle.isDispatching),
+            treatLoadingAfterPlayingAsEnded: true,
+          });
+          if (decision === 'ended') {
             activeSingle.resolveEnded();
             return;
           }
-          if (
-            (snapshot.playbackId && snapshot.playbackId !== activeSingle.playbackId) ||
-            (snapshot.state === 'loading' && activeSingle.sawPlaying && snapshot.playbackId === activeSingle.playbackId)
-          ) {
-            activeSingle.resolveEnded();
-            return;
-          }
-          if (snapshot.playbackId === activeSingle.playbackId && (snapshot.state === 'playing' || snapshot.state === 'paused')) {
+          if (decision === 'sync' && (snapshot.state === 'playing' || snapshot.state === 'paused')) {
             if (snapshot.state === 'playing') {
               activeSingle.sawPlaying = true;
             }

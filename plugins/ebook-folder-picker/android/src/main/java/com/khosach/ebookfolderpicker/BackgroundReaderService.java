@@ -139,6 +139,7 @@ public class BackgroundReaderService extends Service {
         );
         void onQueueFinished(String queueSessionId, int lastChunkIndex);
         void onQueuedAudioStarted(String playbackId, String afterPlaybackId, String subtitle);
+        void onPlaybackStateChanged(String state);
     }
 
     private static volatile BackgroundReaderService instance;
@@ -185,6 +186,7 @@ public class BackgroundReaderService extends Service {
     private boolean stoppedByUserFlag = false;
     private String lastPlaybackErrorMessage = "";
     private String lastEndedPlaybackId = "";
+    private String lastNotifiedState = "idle";
     private static final long WAITING_NEXT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000L;
     private final Runnable waitingNextChunkWatchdog = new Runnable() {
         @Override
@@ -502,6 +504,15 @@ public class BackgroundReaderService extends Service {
         return instance;
     }
 
+    public boolean isBackgroundPlaybackActive() {
+        return "playing".equals(currentState) || "loading".equals(currentState);
+    }
+
+    public static boolean isAnyBackgroundPlaybackActive() {
+        BackgroundReaderService service = instance;
+        return service != null && service.isBackgroundPlaybackActive();
+    }
+
     public static PlaybackSnapshot readLatestPlaybackSnapshot() {
         BackgroundReaderService service = instance;
         if (service != null) {
@@ -644,6 +655,14 @@ public class BackgroundReaderService extends Service {
             lastPlaybackErrorMessage,
             lastEndedPlaybackId
         );
+        String nextNotified = currentState != null ? currentState : "idle";
+        if (!nextNotified.equals(lastNotifiedState)) {
+            lastNotifiedState = nextNotified;
+            Listener activeListener = listener;
+            if (activeListener != null) {
+                activeListener.onPlaybackStateChanged(nextNotified);
+            }
+        }
     }
 
     public void updateSessionState(String title, String subtitle, String state) {

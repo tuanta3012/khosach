@@ -40,6 +40,94 @@ export function getNativePlaybackSnapshotOutcome(
   return 'waiting';
 }
 
+export type NativeActiveSnapshotDecision = 'ignore' | 'ended' | 'sync';
+
+export function resolveNativeActivePlaybackSnapshot(
+  snapshot: {
+    state: 'idle' | 'loading' | 'playing' | 'paused';
+    playbackId: string;
+    endedPlaybackId?: string;
+  },
+  context: {
+    activePlaybackId: string;
+    sawPlaying: boolean;
+    isDispatching: boolean;
+    fallbackFromPlaybackId?: string | null;
+    treatLoadingAfterPlayingAsEnded?: boolean;
+  },
+): NativeActiveSnapshotDecision {
+  if (context.isDispatching) {
+    if (
+      context.fallbackFromPlaybackId &&
+      snapshot.playbackId === context.fallbackFromPlaybackId
+    ) {
+      return 'ignore';
+    }
+    if (!snapshot.playbackId || snapshot.playbackId !== context.activePlaybackId) {
+      return 'ignore';
+    }
+    if (snapshot.state === 'idle' || snapshot.state === 'loading') {
+      return 'ignore';
+    }
+  }
+
+  if (!snapshot.playbackId) {
+    return getNativePlaybackSnapshotOutcome(snapshot.state) === 'ended' ? 'ended' : 'ignore';
+  }
+  if (snapshot.playbackId !== context.activePlaybackId) {
+    return 'ended';
+  }
+  if (
+    getNativePlaybackSnapshotOutcome(snapshot.state) === 'ended' ||
+    snapshot.endedPlaybackId === context.activePlaybackId
+  ) {
+    return 'ended';
+  }
+  if (
+    context.treatLoadingAfterPlayingAsEnded &&
+    snapshot.state === 'loading' &&
+    context.sawPlaying
+  ) {
+    return 'ended';
+  }
+  if (snapshot.state === 'playing' || snapshot.state === 'paused') {
+    return 'sync';
+  }
+  return 'ignore';
+}
+
+export async function findNextNonEmptyPreparedUnit<
+  TSource extends { id: string },
+  TUnit extends { chunks: unknown[]; source: TSource; lastSourceId?: string },
+>(options: {
+  initialCursorSourceId: string;
+  direction: -1 | 1;
+  maxAttempts?: number;
+  getAdjacentSource: (sourceId: string) => Promise<TSource | null>;
+  prepareUnit: (source: TSource) => Promise<TUnit>;
+  onEmptyUnit?: (source: TSource) => void;
+}): Promise<TUnit | null> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 20);
+  let cursorSourceId = options.initialCursorSourceId;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const source = await options.getAdjacentSource(cursorSourceId);
+    if (!source) return null;
+    const prepared = await options.prepareUnit(source);
+    if (prepared.chunks.length > 0) {
+      return prepared;
+    }
+    options.onEmptyUnit?.(source);
+    const nextCursorId = options.direction > 0
+      ? (prepared.lastSourceId ?? source.id)
+      : source.id;
+    if (nextCursorId === cursorSourceId) {
+      return null;
+    }
+    cursorSourceId = nextCursorId;
+  }
+  return null;
+}
+
 export const READER_SCROLL_DRAG_THRESHOLD_PX = 8;
 export const READER_TAP_JITTER_THRESHOLD_PX = 18;
 
