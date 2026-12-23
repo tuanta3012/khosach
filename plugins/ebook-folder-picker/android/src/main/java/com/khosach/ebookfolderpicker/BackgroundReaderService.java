@@ -13,7 +13,9 @@ import android.database.Cursor;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.session.MediaSession;
@@ -26,12 +28,20 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.DocumentsContract;
+import android.util.Base64;
 import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.documentfile.provider.DocumentFile;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -159,8 +169,123 @@ public class BackgroundReaderService extends Service {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService streamNetExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService streamPlayExecutor = Executors.newSingleThreadExecutor();
     private final AtomicLong queueEpoch = new AtomicLong(0);
     private final Object safMapLock = new Object();
+
+    private static final int STREAM_SAMPLE_RATE = 24_000;
+    private static final int STREAM_BYTES_PER_SEC = STREAM_SAMPLE_RATE * 2; // 16-bit mono PCM
+
+    public static final class StreamStartOutcome {
+        public final boolean started;
+        public final boolean aborted;
+        public final int httpStatus;
+        public final String retryAfterHeader;
+        public final String errorResponseBody;
+        public final String errorMessage;
+
+        public StreamStartOutcome(
+            boolean started,
+            boolean aborted,
+            int httpStatus,
+            String retryAfterHeader,
+            String errorResponseBody,
+            String errorMessage
+        ) {
+            this.started = started;
+            this.aborted = aborted;
+            this.httpStatus = httpStatus;
+            this.retryAfterHeader = retryAfterHeader != null ? retryAfterHeader : "";
+            this.errorResponseBody = errorResponseBody != null ? errorResponseBody : "";
+            this.errorMessage = errorMessage != null ? errorMessage : "";
+        }
+    }
+
+    private static final class PcmStreamSession {
+        final String playbackId;
+        final String afterPlaybackId;
+        final String title;
+        final String subtitle;
+        final String url;
+        final Map<String, String> headers;
+        final String bodyJson;
+        final int initialSeekMs;
+        final Object lock = new Object();
+        final List<byte[]> blocks = new ArrayList<>();
+        final CountDownLatch firstAudioOrErrorLatch = new CountDownLatch(1);
+        long totalReceivedBytes = 0L;
+        volatile long playedCursorBytes = 0L;
+        volatile long pendingSeekBytes = -1L;
+        volatile boolean paused = false;
+        volatile boolean cancelled = false;
+        volatile boolean networkCompleted = false;
+        volatile boolean firstAudioReceived = false;
+        volatile int httpStatus = 0;
+        volatile String retryAfterHeader = "";
+        volatile String errorResponseBody = "";
+        volatile String errorMessage = "";
+        volatile float volume = 1.0f;
+        volatile HttpURLConnection activeConnection = null;
+        volatile AudioTrack activeAudioTrack = null;
+
+        PcmStreamSession(
+            String playbackId,
+            String afterPlaybackId,
+            String title,
+            String subtitle,
+            String url,
+            Map<String, String> headers,
+            String bodyJson,
+            int initialSeekMs
+        ) {
+            this.playbackId = playbackId;
+            this.afterPlaybackId = afterPlaybackId != null ? afterPlaybackId : "";
+            this.title = title;
+            this.subtitle = subtitle;
+            this.url = url;
+            this.headers = headers;
+            this.bodyJson = bodyJson;
+            this.initialSeekMs = Math.max(0, initialSeekMs);
+            if (this.initialSeekMs > 0) {
+                this.pendingSeekBytes = ((long) this.initialSeekMs * 48L) & ~1L;
+            }
+        }
+
+        long getCurrentPositionMs() {
+            return Math.max(0L, playedCursorBytes / 48L);
+        }
+
+        long getDurationMs() {
+            long totalBytes;
+            synchronized (lock) {
+                totalBytes = totalReceivedBytes;
+            }
+            return Math.max(getCurrentPositionMs(), totalBytes / 48L);
+        }
+
+        void cancelAndRelease(ExecutorService netCleanupExecutor) {
+            cancelled = true;
+            HttpURLConnection conn = activeConnection;
+            activeConnection = null;
+            if (conn != null && netCleanupExecutor != null && !netCleanupExecutor.isShutdown()) {
+                netCleanupExecutor.execute(() -> {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+            synchronized (lock) {
+                blocks.clear();
+                lock.notifyAll();
+            }
+            firstAudioOrErrorLatch.countDown();
+        }
+    }
+
+    private volatile PcmStreamSession activeStreamSession = null;
+    private volatile PcmStreamSession queuedStreamSession = null;
 
     private MediaPlayer mediaPlayer;
     private boolean mediaPlayerPrepared = false;
@@ -248,11 +373,33 @@ public class BackgroundReaderService extends Service {
                 } catch (Exception ignored) {
                 }
             }
+            PcmStreamSession stream = activeStreamSession;
+            if (stream != null) {
+                stream.volume = 0.35f;
+                AudioTrack track = stream.activeAudioTrack;
+                if (track != null) {
+                    try {
+                        track.setVolume(0.35f);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
         } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
             if (mediaPlayer != null) {
                 try {
                     mediaPlayer.setVolume(1.0f, 1.0f);
                 } catch (Exception ignored) {
+                }
+            }
+            PcmStreamSession stream = activeStreamSession;
+            if (stream != null) {
+                stream.volume = 1.0f;
+                AudioTrack track = stream.activeAudioTrack;
+                if (track != null) {
+                    try {
+                        track.setVolume(1.0f);
+                    } catch (Exception ignored) {
+                    }
                 }
             }
             if (pausedByTransientAudioFocus && "paused".equals(currentState)) {
@@ -263,6 +410,10 @@ public class BackgroundReaderService extends Service {
     };
 
     private boolean isMediaPlayerPlaying() {
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled && stream.firstAudioReceived && "playing".equals(currentState)) {
+            return true;
+        }
         MediaPlayer player = mediaPlayer;
         if (player == null || !mediaPlayerPrepared) return false;
         try {
@@ -289,6 +440,24 @@ public class BackgroundReaderService extends Service {
     private final Runnable progressRunnable = new Runnable() {
         @Override
         public void run() {
+            PcmStreamSession stream = activeStreamSession;
+            if (stream != null && !stream.cancelled) {
+                if ("playing".equals(currentState)) {
+                    long posMs = stream.getCurrentPositionMs();
+                    long durMs = stream.getDurationMs();
+                    lastKnownQueuePosMs = posMs;
+                    if (durMs > 0) {
+                        lastDurationMs = durMs;
+                    }
+                    if (System.currentTimeMillis() - lastWakeLockRenewAtMs >= 10 * 60 * 1000L) {
+                        acquireWakeLocks();
+                    }
+                    publishSnapshotOnMain();
+                    emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs);
+                    mainHandler.postDelayed(this, 900);
+                }
+                return;
+            }
             MediaPlayer player = mediaPlayer;
             if (player == null) {
                 return;
@@ -576,9 +745,12 @@ public class BackgroundReaderService extends Service {
         queueEpoch.incrementAndGet();
         mainHandler.removeCallbacks(progressRunnable);
         mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+        clearStreamSessions();
         releasePlayerAndTempFile();
         clearSingleQueuedFile();
         clearStagedQueueFile();
+        streamNetExecutor.shutdownNow();
+        streamPlayExecutor.shutdownNow();
         ioExecutor.shutdownNow();
         abandonAudioFocus();
         releaseWakeLocks();
@@ -623,8 +795,15 @@ public class BackgroundReaderService extends Service {
 
     private void publishSnapshotOnMain() {
         long posMs = 0L;
+        PcmStreamSession stream = activeStreamSession;
         MediaPlayer player = mediaPlayer;
-        if (player != null) {
+        if (stream != null && !stream.cancelled) {
+            posMs = stream.getCurrentPositionMs();
+            long streamDurMs = stream.getDurationMs();
+            if (streamDurMs > 0) {
+                lastDurationMs = streamDurMs;
+            }
+        } else if (player != null) {
             if (mediaPlayerPrepared) {
                 try {
                     if (player.isPlaying() && "loading".equals(currentState)) {
@@ -715,6 +894,682 @@ public class BackgroundReaderService extends Service {
         });
     }
 
+    public StreamStartOutcome startTtsStreamSync(
+        String playbackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String title,
+        String subtitle,
+        int startTimeMs
+    ) {
+        final PcmStreamSession session = new PcmStreamSession(
+            playbackId,
+            "",
+            title,
+            subtitle,
+            url,
+            headers,
+            bodyJson,
+            startTimeMs
+        );
+        mainHandler.post(() -> {
+            clearOfflineQueueState();
+            clearSingleQueuedFile();
+            clearStreamSessions();
+            releasePlayerAndTempFile();
+            pausedByTransientAudioFocus = false;
+            stoppedByUserFlag = false;
+            queueFinishedFlag = false;
+            lastPlaybackErrorMessage = "";
+            lastEndedPlaybackId = "";
+            lastDurationMs = 0L;
+            lastKnownQueuePosMs = 0L;
+            mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+            if (title != null && !title.trim().isEmpty()) {
+                currentTitle = title.trim();
+            }
+            if (subtitle != null && !subtitle.trim().isEmpty()) {
+                currentSubtitle = subtitle.trim();
+            }
+            currentPlaybackId = playbackId;
+            currentFilePath = "";
+            currentState = "loading";
+            activeStreamSession = session;
+            ensureForeground();
+            acquireWakeLocks();
+            requestAudioFocus();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+        });
+
+        startStreamNetworkReader(session);
+        startStreamAudioTrackPlayer(session);
+
+        try {
+            session.firstAudioOrErrorLatch.await(95, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+            session.cancelAndRelease(streamNetExecutor);
+            return new StreamStartOutcome(false, true, 0, "", "", "Interrupted");
+        }
+
+        if (session.cancelled) {
+            return new StreamStartOutcome(false, true, session.httpStatus, session.retryAfterHeader, session.errorResponseBody, session.errorMessage);
+        }
+        if (session.firstAudioReceived) {
+            return new StreamStartOutcome(true, false, 200, "", "", "");
+        }
+        mainHandler.post(() -> {
+            if (activeStreamSession == session) {
+                activeStreamSession = null;
+                session.cancelAndRelease(streamNetExecutor);
+                if ("loading".equals(currentState) && playbackId.equals(currentPlaybackId)) {
+                    currentState = "idle";
+                    releaseWakeLocks();
+                    updateMediaSessionMetadataAndState();
+                    updateNotification();
+                    publishSnapshotOnMain();
+                }
+            }
+        });
+        return new StreamStartOutcome(
+            false,
+            false,
+            session.httpStatus,
+            session.retryAfterHeader,
+            session.errorResponseBody,
+            session.errorMessage
+        );
+    }
+
+    public StreamStartOutcome queueNextTtsStreamSync(
+        String playbackId,
+        String afterPlaybackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String title,
+        String subtitle
+    ) {
+        if (playbackId == null || playbackId.isEmpty() || afterPlaybackId == null || afterPlaybackId.isEmpty()) {
+            return new StreamStartOutcome(false, true, 0, "", "", "Missing playbackId");
+        }
+        final PcmStreamSession session = new PcmStreamSession(
+            playbackId,
+            afterPlaybackId,
+            title,
+            subtitle,
+            url,
+            headers,
+            bodyJson,
+            0
+        );
+        final AtomicReference<Boolean> acceptedRef = new AtomicReference<>(false);
+        final CountDownLatch acceptLatch = new CountDownLatch(1);
+        Runnable registerTask = () -> {
+            try {
+                if (
+                    !isOfflineQueueActive() &&
+                    afterPlaybackId.equals(currentPlaybackId) &&
+                    ("playing".equals(currentState) || "paused".equals(currentState) || "loading".equals(currentState))
+                ) {
+                    if (queuedStreamSession != null) {
+                        queuedStreamSession.cancelAndRelease(streamNetExecutor);
+                    }
+                    queuedStreamSession = session;
+                    acceptedRef.set(true);
+                }
+            } finally {
+                acceptLatch.countDown();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            registerTask.run();
+        } else {
+            mainHandler.post(registerTask);
+            try {
+                acceptLatch.await(450, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return new StreamStartOutcome(false, true, 0, "", "", "Interrupted");
+            }
+        }
+        if (!Boolean.TRUE.equals(acceptedRef.get())) {
+            return new StreamStartOutcome(false, true, 0, "", "", "Target stream no longer active");
+        }
+
+        startStreamNetworkReader(session);
+        try {
+            session.firstAudioOrErrorLatch.await(95, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+            cancelStreamById(playbackId);
+            return new StreamStartOutcome(false, true, 0, "", "", "Interrupted");
+        }
+        if (session.cancelled) {
+            return new StreamStartOutcome(false, true, session.httpStatus, session.retryAfterHeader, session.errorResponseBody, session.errorMessage);
+        }
+        if (session.firstAudioReceived) {
+            return new StreamStartOutcome(true, false, 200, "", "", "");
+        }
+        cancelStreamById(playbackId);
+        return new StreamStartOutcome(
+            false,
+            false,
+            session.httpStatus,
+            session.retryAfterHeader,
+            session.errorResponseBody,
+            session.errorMessage
+        );
+    }
+
+    public void cancelStreamById(@Nullable String playbackId) {
+        if (playbackId == null || playbackId.isEmpty()) return;
+        Runnable task = () -> {
+            PcmStreamSession active = activeStreamSession;
+            if (active != null && playbackId.equals(active.playbackId)) {
+                activeStreamSession = null;
+                active.cancelAndRelease(streamNetExecutor);
+            }
+            PcmStreamSession queued = queuedStreamSession;
+            if (queued != null && playbackId.equals(queued.playbackId)) {
+                queuedStreamSession = null;
+                queued.cancelAndRelease(streamNetExecutor);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            mainHandler.post(task);
+        }
+    }
+
+    private void clearStreamSessions() {
+        PcmStreamSession active = activeStreamSession;
+        activeStreamSession = null;
+        if (active != null) {
+            active.cancelAndRelease(streamNetExecutor);
+        }
+        PcmStreamSession queued = queuedStreamSession;
+        queuedStreamSession = null;
+        if (queued != null) {
+            queued.cancelAndRelease(streamNetExecutor);
+        }
+    }
+
+    private void startStreamNetworkReader(PcmStreamSession session) {
+        streamNetExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL endpoint = new URL(session.url);
+                conn = (HttpURLConnection) endpoint.openConnection();
+                session.activeConnection = conn;
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(18_000);
+                conn.setReadTimeout(90_000);
+                conn.setRequestProperty("Accept", "text/event-stream");
+                conn.setRequestProperty("Content-Type", "application/json");
+                if (session.headers != null) {
+                    for (Map.Entry<String, String> entry : session.headers.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            conn.setRequestProperty(entry.getKey(), entry.getValue());
+                        }
+                    }
+                }
+                byte[] bodyBytes = session.bodyJson.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bodyBytes.length);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(bodyBytes);
+                    out.flush();
+                }
+
+                if (session.cancelled) return;
+                int status = conn.getResponseCode();
+                session.httpStatus = status;
+                if (status < 200 || status >= 300) {
+                    String retryAfter = conn.getHeaderField("Retry-After");
+                    if (retryAfter != null) {
+                        session.retryAfterHeader = retryAfter.trim();
+                    }
+                    String errBody = readBoundedStream(conn.getErrorStream(), 64 * 1024);
+                    session.errorResponseBody = errBody;
+                    session.errorMessage = "Gemini TTS trả về HTTP " + status + ".";
+                    return;
+                }
+
+                try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8),
+                    8192
+                )) {
+                    StringBuilder eventData = new StringBuilder();
+                    String line;
+                    while (!session.cancelled && (line = reader.readLine()) != null) {
+                        if (line.isEmpty()) {
+                            if (eventData.length() > 0) {
+                                boolean shouldStop = processStreamSsePayload(session, eventData.toString().trim());
+                                eventData.setLength(0);
+                                if (shouldStop) break;
+                            }
+                            continue;
+                        }
+                        if (line.startsWith(":")) continue;
+                        if (line.startsWith("data:")) {
+                            if (eventData.length() > 0) eventData.append('\n');
+                            eventData.append(line.substring(5).trim());
+                        }
+                    }
+                    if (!session.cancelled && eventData.length() > 0) {
+                        processStreamSsePayload(session, eventData.toString().trim());
+                    }
+                }
+                if (!session.cancelled && session.errorMessage.isEmpty()) {
+                    if (session.firstAudioReceived) {
+                        session.networkCompleted = true;
+                    } else {
+                        session.errorMessage = "Gemini TTS stream kết thúc nhưng không có dữ liệu âm thanh.";
+                    }
+                }
+            } catch (Exception error) {
+                if (!session.cancelled && session.errorMessage.isEmpty()) {
+                    session.errorMessage = error.getMessage() != null
+                        ? error.getMessage()
+                        : "Không thể kết nối luồng âm thanh Gemini TTS.";
+                }
+            } finally {
+                session.activeConnection = null;
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+                synchronized (session.lock) {
+                    session.lock.notifyAll();
+                }
+                session.firstAudioOrErrorLatch.countDown();
+            }
+        });
+    }
+
+    private boolean processStreamSsePayload(PcmStreamSession session, String rawPayload) {
+        if (rawPayload == null || rawPayload.isEmpty()) return false;
+        if ("[DONE]".equals(rawPayload)) {
+            session.networkCompleted = true;
+            synchronized (session.lock) {
+                session.lock.notifyAll();
+            }
+            return true;
+        }
+        try {
+            JSONObject json = new JSONObject(rawPayload);
+            JSONObject errorObj = json.optJSONObject("error");
+            String eventType = json.optString("event_type", "");
+            if (errorObj != null || "error".equals(eventType)) {
+                int errStatus = json.optInt("status", errorObj != null ? errorObj.optInt("code", 500) : 500);
+                session.httpStatus = errStatus > 0 ? errStatus : 500;
+                session.errorResponseBody = rawPayload;
+                session.errorMessage = errorObj != null
+                    ? errorObj.optString("message", "Lỗi luồng âm thanh Gemini TTS.")
+                    : json.optString("message", "Lỗi luồng âm thanh Gemini TTS.");
+                return true;
+            }
+            String audioB64 = "";
+            JSONObject delta = json.optJSONObject("delta");
+            if (delta != null) {
+                if ("audio".equals(delta.optString("type"))) {
+                    audioB64 = delta.optString("data", "");
+                }
+                if (audioB64.isEmpty()) {
+                    JSONObject deltaInline = delta.optJSONObject("inline_data");
+                    if (deltaInline == null) deltaInline = delta.optJSONObject("inlineData");
+                    if (deltaInline != null) {
+                        audioB64 = deltaInline.optString("data", "");
+                    }
+                }
+            }
+            if (audioB64.isEmpty()) {
+                audioB64 = json.optString("audioData", "");
+            }
+            if (audioB64.isEmpty()) {
+                JSONObject outAudio = json.optJSONObject("output_audio");
+                if (outAudio != null) {
+                    audioB64 = outAudio.optString("data", "");
+                }
+            }
+            if (!audioB64.isEmpty()) {
+                byte[] pcm = Base64.decode(audioB64, Base64.DEFAULT);
+                if (pcm != null && pcm.length > 0) {
+                    if (
+                        !session.firstAudioReceived &&
+                        pcm.length > 44 &&
+                        pcm[0] == 'R' && pcm[1] == 'I' && pcm[2] == 'F' && pcm[3] == 'F' &&
+                        pcm[8] == 'W' && pcm[9] == 'A' && pcm[10] == 'V' && pcm[11] == 'E'
+                    ) {
+                        int dataOffset = 44;
+                        int pos = 12;
+                        while (pos + 8 <= pcm.length) {
+                            boolean isData = pcm[pos] == 'd' && pcm[pos + 1] == 'a' && pcm[pos + 2] == 't' && pcm[pos + 3] == 'a';
+                            int chunkLen = (pcm[pos + 4] & 0xFF)
+                                | ((pcm[pos + 5] & 0xFF) << 8)
+                                | ((pcm[pos + 6] & 0xFF) << 16)
+                                | ((pcm[pos + 7] & 0xFF) << 24);
+                            if (isData) {
+                                dataOffset = pos + 8;
+                                break;
+                            }
+                            if (chunkLen < 0) break;
+                            pos += 8 + chunkLen + (chunkLen % 2);
+                        }
+                        if (dataOffset < pcm.length) {
+                            byte[] trimmed = new byte[pcm.length - dataOffset];
+                            System.arraycopy(pcm, dataOffset, trimmed, 0, trimmed.length);
+                            pcm = trimmed;
+                        }
+                    }
+                    if (pcm.length > 0) {
+                        boolean isFirst;
+                        synchronized (session.lock) {
+                            session.blocks.add(pcm);
+                            session.totalReceivedBytes += pcm.length;
+                            isFirst = !session.firstAudioReceived;
+                            if (isFirst) {
+                                session.firstAudioReceived = true;
+                            }
+                            session.lock.notifyAll();
+                        }
+                        if (isFirst) {
+                            session.firstAudioOrErrorLatch.countDown();
+                            mainHandler.post(() -> onStreamFirstAudioOnMain(session));
+                        }
+                    }
+                }
+            }
+            if ("interaction.completed".equals(eventType) || json.optBoolean("done", false)) {
+                session.networkCompleted = true;
+                synchronized (session.lock) {
+                    session.lock.notifyAll();
+                }
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void onStreamFirstAudioOnMain(PcmStreamSession session) {
+        if (session.cancelled || activeStreamSession != session) {
+            return;
+        }
+        if (session.paused) {
+            return;
+        }
+        currentState = "playing";
+        lastPlaybackErrorMessage = "";
+        acquireWakeLocks();
+        updateMediaSessionMetadataAndState();
+        updateNotification();
+        publishSnapshotOnMain();
+        emitLiveProgress(session.getCurrentPositionMs(), session.getDurationMs());
+        mainHandler.removeCallbacks(progressRunnable);
+        mainHandler.post(progressRunnable);
+    }
+
+    private void startStreamAudioTrackPlayer(PcmStreamSession session) {
+        streamPlayExecutor.execute(() -> {
+            AudioTrack track = null;
+            try {
+                session.firstAudioOrErrorLatch.await(95, TimeUnit.SECONDS);
+                if (session.cancelled || !session.firstAudioReceived || activeStreamSession != session) {
+                    return;
+                }
+                int minBuf = AudioTrack.getMinBufferSize(
+                    STREAM_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufferBytes = Math.max(minBuf * 2, 16 * 1024);
+                track = new AudioTrack.Builder()
+                    .setAudioAttributes(
+                        new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(STREAM_SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+                session.activeAudioTrack = track;
+                track.setVolume(session.volume);
+                if (!session.paused) {
+                    track.play();
+                }
+
+                long readCursor = 0L;
+                int blockIndex = 0;
+                long blockBaseOffset = 0L;
+
+                while (!session.cancelled && activeStreamSession == session) {
+                    byte[] nextSlice = null;
+                    int sliceStart = 0;
+                    int sliceLen = 0;
+                    boolean donePlayback = false;
+                    String midStreamError = null;
+
+                    synchronized (session.lock) {
+                        if (session.pendingSeekBytes >= 0) {
+                            long targetBytes = session.pendingSeekBytes & ~1L;
+                            if (targetBytes > session.totalReceivedBytes && !session.networkCompleted) {
+                                readCursor = session.totalReceivedBytes;
+                                session.playedCursorBytes = readCursor;
+                                blockIndex = session.blocks.size();
+                                blockBaseOffset = session.totalReceivedBytes;
+                                session.lock.wait(120L);
+                                continue;
+                            }
+                            long clamped = Math.max(0L, Math.min(targetBytes, session.totalReceivedBytes)) & ~1L;
+                            session.pendingSeekBytes = -1L;
+                            readCursor = clamped;
+                            session.playedCursorBytes = clamped;
+                            blockIndex = 0;
+                            blockBaseOffset = 0L;
+                            while (blockIndex < session.blocks.size()) {
+                                int len = session.blocks.get(blockIndex).length;
+                                if (blockBaseOffset + len > readCursor) break;
+                                blockBaseOffset += len;
+                                blockIndex += 1;
+                            }
+                            try {
+                                track.pause();
+                                track.flush();
+                                if (!session.paused) {
+                                    track.play();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                            continue;
+                        }
+                        if (session.paused) {
+                            try {
+                                if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                            session.lock.wait(300L);
+                            continue;
+                        }
+                        try {
+                            if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                                track.play();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        if (readCursor < session.totalReceivedBytes && blockIndex < session.blocks.size()) {
+                            byte[] currentBlock = session.blocks.get(blockIndex);
+                            int offsetInBlock = (int) (readCursor - blockBaseOffset);
+                            if (offsetInBlock >= currentBlock.length) {
+                                blockBaseOffset += currentBlock.length;
+                                blockIndex += 1;
+                                continue;
+                            }
+                            nextSlice = currentBlock;
+                            sliceStart = offsetInBlock;
+                            sliceLen = Math.min(4096, currentBlock.length - offsetInBlock);
+                        } else if (session.networkCompleted) {
+                            donePlayback = true;
+                        } else if (!session.errorMessage.isEmpty()) {
+                            midStreamError = session.errorMessage;
+                        } else {
+                            session.lock.wait(250L);
+                        }
+                    }
+
+                    if (donePlayback) {
+                        try {
+                            track.stop();
+                        } catch (Exception ignored) {
+                        }
+                        mainHandler.post(() -> handleStreamPlaybackCompletedOnMain(session));
+                        break;
+                    }
+                    if (midStreamError != null) {
+                        final String errMsg = midStreamError;
+                        mainHandler.post(() -> handleStreamPlaybackErrorOnMain(session, errMsg));
+                        break;
+                    }
+                    if (nextSlice != null && sliceLen > 0) {
+                        int written = track.write(nextSlice, sliceStart, sliceLen);
+                        if (written > 0) {
+                            readCursor += written;
+                            session.playedCursorBytes = readCursor;
+                        } else if (written < 0) {
+                            mainHandler.post(() -> handleStreamPlaybackErrorOnMain(session, "Lỗi ghi AudioTrack (" + written + ")."));
+                            break;
+                        }
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                if (!session.cancelled && activeStreamSession == session) {
+                    String errMsg = error.getMessage() != null ? error.getMessage() : "Không thể phát luồng âm thanh nền.";
+                    mainHandler.post(() -> handleStreamPlaybackErrorOnMain(session, errMsg));
+                }
+            } finally {
+                session.activeAudioTrack = null;
+                if (track != null) {
+                    try {
+                        track.pause();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        track.flush();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        track.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (activeStreamSession != session && queuedStreamSession != session) {
+                    session.cancelAndRelease(streamNetExecutor);
+                }
+            }
+        });
+    }
+
+    private void handleStreamPlaybackCompletedOnMain(PcmStreamSession finishedSession) {
+        if (finishedSession.cancelled || activeStreamSession != finishedSession) {
+            return;
+        }
+        mainHandler.removeCallbacks(progressRunnable);
+        String finishedId = finishedSession.playbackId;
+        activeStreamSession = null;
+        finishedSession.cancelAndRelease(streamNetExecutor);
+
+        PcmStreamSession nextStream = queuedStreamSession;
+        if (
+            nextStream != null &&
+            !nextStream.cancelled &&
+            (nextStream.afterPlaybackId.isEmpty() || nextStream.afterPlaybackId.equals(finishedId))
+        ) {
+            queuedStreamSession = null;
+            if (!nextStream.title.isEmpty()) currentTitle = nextStream.title;
+            if (!nextStream.subtitle.isEmpty()) currentSubtitle = nextStream.subtitle;
+            currentPlaybackId = nextStream.playbackId;
+            lastDurationMs = nextStream.getDurationMs();
+            lastKnownQueuePosMs = 0L;
+            lastEndedPlaybackId = "";
+            mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+            currentState = nextStream.firstAudioReceived ? "playing" : "loading";
+            activeStreamSession = nextStream;
+            acquireWakeLocks();
+            ensureForeground();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+            startStreamAudioTrackPlayer(nextStream);
+            if ("playing".equals(currentState)) {
+                mainHandler.post(progressRunnable);
+            }
+            Listener activeListener = listener;
+            if (activeListener != null && !finishedId.isEmpty()) {
+                activeListener.onPlaybackEnded(finishedId);
+                activeListener.onQueuedAudioStarted(nextStream.playbackId, finishedId, nextStream.subtitle);
+            }
+            return;
+        }
+
+        handlePlaybackCompletedOnMain(finishedId);
+    }
+
+    private void handleStreamPlaybackErrorOnMain(PcmStreamSession failedSession, String errMessage) {
+        if (failedSession.cancelled || activeStreamSession != failedSession) {
+            return;
+        }
+        mainHandler.removeCallbacks(progressRunnable);
+        String failedId = failedSession.playbackId;
+        activeStreamSession = null;
+        failedSession.cancelAndRelease(streamNetExecutor);
+        lastPlaybackErrorMessage = errMessage != null ? errMessage : "Lỗi luồng phát âm thanh.";
+        currentState = "idle";
+        releaseWakeLocks();
+        updateMediaSessionMetadataAndState();
+        updateNotification();
+        publishSnapshotOnMain();
+        Listener activeListener = listener;
+        if (activeListener != null && !failedId.isEmpty()) {
+            activeListener.onPlaybackError(failedId, lastPlaybackErrorMessage);
+        }
+    }
+
+    private static String readBoundedStream(@Nullable InputStream stream, int maxBytes) {
+        if (stream == null) return "";
+        try (InputStream in = stream) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int total = 0;
+            int read;
+            while (total < maxBytes && (read = in.read(chunk, 0, Math.min(chunk.length, maxBytes - total))) != -1) {
+                buffer.write(chunk, 0, read);
+                total += read;
+            }
+            return buffer.toString(StandardCharsets.UTF_8.name());
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     public void playFile(String playbackId, String filePath, String title, String subtitle) {
         playFile(playbackId, filePath, title, subtitle, 0);
     }
@@ -726,7 +1581,7 @@ public class BackgroundReaderService extends Service {
                 !playbackId.isEmpty() &&
                 playbackId.equals(currentPlaybackId) &&
                 ("playing".equals(currentState) || "loading".equals(currentState)) &&
-                mediaPlayer != null
+                (mediaPlayer != null || activeStreamSession != null)
             ) {
                 if (title != null && !title.trim().isEmpty()) {
                     currentTitle = title.trim();
@@ -742,6 +1597,7 @@ public class BackgroundReaderService extends Service {
             }
             clearOfflineQueueState();
             clearSingleQueuedFile();
+            clearStreamSessions();
             playFileInternal(playbackId, filePath, title, subtitle, startTimeMs, 0L);
         });
     }
@@ -1506,6 +2362,27 @@ public class BackgroundReaderService extends Service {
 
     public void seekPlayback(@Nullable String playbackId, int timeMs) {
         mainHandler.post(() -> {
+            PcmStreamSession stream = activeStreamSession;
+            if (stream != null && !stream.cancelled) {
+                if (playbackId != null && !playbackId.isEmpty() && !playbackId.equals(stream.playbackId)) {
+                    return;
+                }
+                long clampedMs = Math.max(0L, timeMs);
+                synchronized (stream.lock) {
+                    long maxMs = Math.max(0L, stream.totalReceivedBytes / 48L);
+                    if (maxMs > 250L) {
+                        clampedMs = Math.min(clampedMs, maxMs - 200L);
+                    }
+                    stream.pendingSeekBytes = (clampedMs * 48L) & ~1L;
+                    stream.playedCursorBytes = stream.pendingSeekBytes;
+                    stream.lock.notifyAll();
+                }
+                lastKnownQueuePosMs = clampedMs;
+                updateMediaSessionMetadataAndState();
+                publishSnapshotOnMain();
+                emitLiveProgress(clampedMs, stream.getDurationMs());
+                return;
+            }
             MediaPlayer player = mediaPlayer;
             if (player == null) return;
             if (playbackId != null && !playbackId.isEmpty() && !playbackId.equals(currentPlaybackId)) {
@@ -1554,6 +2431,7 @@ public class BackgroundReaderService extends Service {
             clearOfflineQueueState();
             clearSingleQueuedFile();
             clearStagedQueueFile();
+            clearStreamSessions();
             currentState = "idle";
             currentPlaybackId = "";
             lastEndedPlaybackId = "";
@@ -1586,6 +2464,10 @@ public class BackgroundReaderService extends Service {
     }
 
     private void handleNativePlayAction() {
+        if (activeStreamSession != null && !activeStreamSession.cancelled && "paused".equals(currentState)) {
+            resumeInternal(true);
+            return;
+        }
         if (mediaPlayer != null && "paused".equals(currentState)) {
             resumeInternal(true);
             return;
@@ -1628,7 +2510,18 @@ public class BackgroundReaderService extends Service {
         mainHandler.removeCallbacks(progressRunnable);
         long posMs = Math.max(0L, lastKnownQueuePosMs);
         long durMs = lastDurationMs;
-        if (mediaPlayer != null && !mediaPlayerPrepared) {
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled) {
+            stream.paused = true;
+            synchronized (stream.lock) {
+                stream.lock.notifyAll();
+            }
+            posMs = stream.getCurrentPositionMs();
+            durMs = stream.getDurationMs();
+            if (durMs > 0) {
+                lastDurationMs = durMs;
+            }
+        } else if (mediaPlayer != null && !mediaPlayerPrepared) {
             pauseRequestedBeforePrepared = true;
             posMs = Math.max(posMs, pendingPrepareStartTimeMs);
         } else if (mediaPlayer != null && mediaPlayerPrepared) {
@@ -1663,6 +2556,28 @@ public class BackgroundReaderService extends Service {
     private boolean resumeInternal(boolean notifyJs) {
         pausedByTransientAudioFocus = false;
         boolean resumed = false;
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled) {
+            stream.paused = false;
+            synchronized (stream.lock) {
+                stream.lock.notifyAll();
+            }
+            requestAudioFocus();
+            acquireWakeLocks();
+            lastPlaybackErrorMessage = "";
+            currentState = stream.firstAudioReceived ? "playing" : "loading";
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+            publishSnapshotOnMain();
+            if ("playing".equals(currentState)) {
+                mainHandler.removeCallbacks(progressRunnable);
+                mainHandler.post(progressRunnable);
+            }
+            if (notifyJs) {
+                notifyMediaAction("play");
+            }
+            return true;
+        }
         if (mediaPlayer != null && !mediaPlayerPrepared) {
             pauseRequestedBeforePrepared = false;
             requestAudioFocus();
@@ -1989,7 +2904,10 @@ public class BackgroundReaderService extends Service {
     private void updateMediaSessionMetadataAndState() {
         if (mediaSession == null) return;
         long posMs = Math.max(0L, pendingPrepareStartTimeMs > 0 ? pendingPrepareStartTimeMs : lastKnownQueuePosMs);
-        if (mediaPlayer != null && mediaPlayerPrepared) {
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled) {
+            posMs = stream.getCurrentPositionMs();
+        } else if (mediaPlayer != null && mediaPlayerPrepared) {
             try {
                 posMs = Math.max(0, mediaPlayer.getCurrentPosition());
             } catch (Exception ignored) {

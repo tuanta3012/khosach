@@ -1035,7 +1035,7 @@ export class TtsApiCoordinator {
           model,
         );
         const nextDispatchAt = hasPreviousDispatch ? lastDispatchAt + jitterMs : now;
-        if (nextDispatchAt > now) {
+        if (priority !== 'playback' && nextDispatchAt > now) {
           this.onEvent?.('dispatch.waiting-for-jitter', {
             requestId,
             model,

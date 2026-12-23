@@ -21,7 +21,10 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,6 +42,7 @@ import org.json.JSONObject;
 )
 public class BackgroundReaderAudioPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
     private final AtomicLong playbackGeneration = new AtomicLong(0);
     private volatile boolean notificationPromptAttempted = false;
     private volatile boolean isUiPaused = false;
@@ -336,6 +340,173 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 call.resolve(res);
             }
         });
+    }
+
+    @PluginMethod
+    public void startTtsStream(PluginCall call) {
+        String requestedPlaybackId = call.getString("playbackId");
+        String url = call.getString("url");
+        String body = call.getString("body");
+        JSObject rawHeaders = call.getObject("headers");
+        String title = call.getString("title", "Kho sách");
+        String subtitle = call.getString("subtitle", "Đang phát");
+        Double startTimeSecObj = call.getDouble("startTimeSec", 0.0);
+        int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
+            ? (int) Math.round(startTimeSecObj * 1000.0)
+            : 0;
+
+        if (url == null || url.trim().isEmpty() || body == null || body.isEmpty()) {
+            call.reject("Thiếu thông tin kết nối luồng âm thanh.");
+            return;
+        }
+
+        requestNotificationPermissionIfNeeded();
+        ensureServiceStarted();
+        final long requestGen = playbackGeneration.incrementAndGet();
+        final String playbackId = requestedPlaybackId != null && !requestedPlaybackId.trim().isEmpty()
+            ? requestedPlaybackId.trim()
+            : UUID.randomUUID().toString();
+        final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
+        final String cleanUrl = url.trim();
+
+        streamExecutor.execute(() -> {
+            try {
+                if (playbackGeneration.get() != requestGen) {
+                    call.resolve(buildStreamOutcomeResult(playbackId, false, true, 0, "", "", "Đã hủy yêu cầu cũ."));
+                    return;
+                }
+                BackgroundReaderService service = waitForServiceInstance();
+                if (service == null) {
+                    call.reject("Không thể khởi động trình phát nền.");
+                    return;
+                }
+                if (playbackGeneration.get() != requestGen) {
+                    call.resolve(buildStreamOutcomeResult(playbackId, false, true, 0, "", "", "Đã hủy yêu cầu cũ."));
+                    return;
+                }
+                BackgroundReaderService.StreamStartOutcome outcome = service.startTtsStreamSync(
+                    playbackId,
+                    cleanUrl,
+                    headersMap,
+                    body,
+                    title,
+                    subtitle,
+                    startTimeMs
+                );
+                call.resolve(buildStreamOutcomeResult(
+                    playbackId,
+                    outcome.started,
+                    outcome.aborted,
+                    outcome.httpStatus,
+                    outcome.retryAfterHeader,
+                    outcome.errorResponseBody,
+                    outcome.errorMessage
+                ));
+            } catch (Exception error) {
+                call.reject("Không thể phát luồng âm thanh nền.", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void queueNextTtsStream(PluginCall call) {
+        String playbackId = call.getString("playbackId");
+        String afterPlaybackId = call.getString("afterPlaybackId");
+        String url = call.getString("url");
+        String body = call.getString("body");
+        JSObject rawHeaders = call.getObject("headers");
+        String title = call.getString("title", "Kho sách");
+        String subtitle = call.getString("subtitle", "Đang phát");
+
+        if (
+            playbackId == null ||
+            playbackId.trim().isEmpty() ||
+            afterPlaybackId == null ||
+            afterPlaybackId.trim().isEmpty() ||
+            url == null ||
+            url.trim().isEmpty() ||
+            body == null ||
+            body.isEmpty()
+        ) {
+            JSObject res = buildStreamOutcomeResult(
+                playbackId != null ? playbackId.trim() : "",
+                false,
+                true,
+                0,
+                "",
+                "",
+                "Thiếu tham số hàng đợi stream."
+            );
+            res.put("queued", false);
+            call.resolve(res);
+            return;
+        }
+
+        final long expectedGen = playbackGeneration.get();
+        final String cleanPlaybackId = playbackId.trim();
+        final String cleanAfterId = afterPlaybackId.trim();
+        final String cleanUrl = url.trim();
+        final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
+
+        streamExecutor.execute(() -> {
+            try {
+                if (playbackGeneration.get() != expectedGen) {
+                    JSObject res = buildStreamOutcomeResult(cleanPlaybackId, false, true, 0, "", "", "Đã hủy hàng đợi cũ.");
+                    res.put("queued", false);
+                    call.resolve(res);
+                    return;
+                }
+                BackgroundReaderService service = BackgroundReaderService.getInstance();
+                if (service == null) {
+                    JSObject res = buildStreamOutcomeResult(cleanPlaybackId, false, true, 0, "", "", "Trình phát nền chưa sẵn sàng.");
+                    res.put("queued", false);
+                    call.resolve(res);
+                    return;
+                }
+                BackgroundReaderService.StreamStartOutcome outcome = service.queueNextTtsStreamSync(
+                    cleanPlaybackId,
+                    cleanAfterId,
+                    cleanUrl,
+                    headersMap,
+                    body,
+                    title,
+                    subtitle
+                );
+                JSObject res = buildStreamOutcomeResult(
+                    cleanPlaybackId,
+                    outcome.started,
+                    outcome.aborted,
+                    outcome.httpStatus,
+                    outcome.retryAfterHeader,
+                    outcome.errorResponseBody,
+                    outcome.errorMessage
+                );
+                res.put("queued", outcome.started);
+                call.resolve(res);
+            } catch (Exception error) {
+                JSObject res = buildStreamOutcomeResult(
+                    cleanPlaybackId,
+                    false,
+                    false,
+                    0,
+                    "",
+                    "",
+                    error.getMessage() != null ? error.getMessage() : "Không thể nạp trước luồng âm thanh."
+                );
+                res.put("queued", false);
+                call.resolve(res);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void cancelTtsStream(PluginCall call) {
+        String playbackId = call.getString("playbackId");
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null && playbackId != null && !playbackId.trim().isEmpty()) {
+            service.cancelStreamById(playbackId.trim());
+        }
+        call.resolve();
     }
 
     @PluginMethod
@@ -707,6 +878,49 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         return ".wav";
     }
 
+    private static Map<String, String> parseStringHeaders(@androidx.annotation.Nullable JSObject rawHeaders) {
+        Map<String, String> headers = new HashMap<>();
+        if (rawHeaders == null) return headers;
+        Iterator<String> keys = rawHeaders.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (key == null || key.trim().isEmpty()) continue;
+            String value = rawHeaders.optString(key, "");
+            if (!value.isEmpty()) {
+                headers.put(key.trim(), value);
+            }
+        }
+        return headers;
+    }
+
+    private static JSObject buildStreamOutcomeResult(
+        String playbackId,
+        boolean started,
+        boolean aborted,
+        int status,
+        String retryAfterHeader,
+        String responseBody,
+        String errorMessage
+    ) {
+        JSObject res = new JSObject();
+        res.put("playbackId", playbackId);
+        res.put("started", started);
+        res.put("aborted", aborted);
+        if (status > 0) {
+            res.put("status", status);
+        }
+        if (retryAfterHeader != null && !retryAfterHeader.isEmpty()) {
+            res.put("retryAfterHeader", retryAfterHeader);
+        }
+        if (responseBody != null && !responseBody.isEmpty()) {
+            res.put("responseBody", responseBody);
+        }
+        if (errorMessage != null && !errorMessage.isEmpty()) {
+            res.put("errorMessage", errorMessage);
+        }
+        return res;
+    }
+
     private void syncWebViewBackgroundKeepAlive(boolean forceResumeIfActive) {
         boolean active = BackgroundReaderService.isAnyBackgroundPlaybackActive();
         if (!active && !webViewBackgroundKeepAliveActive) {
@@ -789,6 +1003,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             service.stopPlaybackAndService();
         }
         executor.shutdownNow();
+        streamExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 }

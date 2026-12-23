@@ -1334,9 +1334,44 @@ test('getOrderedTtsModels honors preferred fallback model toggle and explicit mo
   }
 });
 
+test('skips DISPATCH_JITTER sleep for priority playback while enforcing it for prefetch', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const sleepCalls: number[] = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      sleepCalls.push(ms);
+      now += ms;
+    },
+    random: () => 0.5,
+  });
 
+  // Two immediate playback requests on distinct keys -> zero dispatch jitter sleeps
+  await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL],
+    estimatedTokens: 500,
+    priority: 'playback',
+    execute: async () => 'p1',
+  });
+  await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL],
+    estimatedTokens: 500,
+    priority: 'playback',
+    execute: async () => 'p2',
+  });
+  assert.equal(sleepCalls.length, 0);
 
-
-
-
-
+  // Subsequent immediate prefetch request -> waits for dispatch jitter
+  await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL],
+    estimatedTokens: 500,
+    priority: 'prefetch',
+    execute: async () => 'prefetch-1',
+  });
+  assert.equal(sleepCalls.length, 1);
+  assert.ok(sleepCalls[0] >= DISPATCH_JITTER_MIN_MS && sleepCalls[0] <= DISPATCH_JITTER_MAX_MS);
+});

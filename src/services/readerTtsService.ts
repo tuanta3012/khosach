@@ -1,5 +1,16 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import {
+  BackgroundReaderAudio,
+  type BackgroundReaderTtsQueueStreamOptions,
+  type BackgroundReaderTtsStreamOptions,
+  type BackgroundReaderTtsStreamResult,
+} from '@khosach/ebook-folder-picker';
 import { getEffectiveGeminiKeys, getGeminiApiBaseUrl, isServerKeyToken } from './geminiService';
+import {
+  openWebPcmStream,
+  type OpenWebPcmStreamOptions,
+  type WebPcmStreamHandle,
+} from './webPcmStreamPlayer';
 import { chunkReaderText } from './readerTextChunker';
 import {
   DIALOGUE_MODEL,
@@ -995,6 +1006,11 @@ export interface ReaderTtsRuntimeDeps {
     bookId?: string,
     cachePurpose?: ReaderAudioCachePurpose,
   ) => Promise<boolean>;
+  isNativePlatform?: boolean;
+  startNativeStream?: (options: BackgroundReaderTtsStreamOptions) => Promise<BackgroundReaderTtsStreamResult>;
+  queueNextNativeStream?: (options: BackgroundReaderTtsQueueStreamOptions) => Promise<BackgroundReaderTtsStreamResult>;
+  cancelNativeStream?: (options: { playbackId?: string }) => Promise<void>;
+  openWebStream?: (options: OpenWebPcmStreamOptions) => WebPcmStreamHandle;
 }
 
 export interface RewriteGuardrailResult {
@@ -1489,8 +1505,12 @@ export async function segmentReaderDialogue(
   parentRequestId?: string,
   priority: GeminiRequestPriority = 'playback',
   chunkIndex?: number,
+  deps?: ReaderTtsRuntimeDeps,
 ): Promise<ReaderDialogueSegment[]> {
-  const keys = getEffectiveGeminiKeys();
+  const coordinator = deps?.coordinator || ttsCoordinator;
+  const resolveKeys = deps?.getKeys || getEffectiveGeminiKeys;
+  const postApi = deps?.postApi || postReaderApi;
+  const keys = resolveKeys();
   if (!keys.length) {
     log.tts('dialogue.segment.failure', { reason: 'no-api-keys', model: DIALOGUE_MODEL });
     throw new Error('Chưa cấu hình Gemini API Key.');
@@ -1521,8 +1541,8 @@ export async function segmentReaderDialogue(
   ].join('\n\n');
 
   try {
-    const { result } = await ttsCoordinator.executeAcrossModels({
-      keys: getEffectiveGeminiKeys,
+    const { result } = await coordinator.executeAcrossModels({
+      keys: resolveKeys,
       models: [DIALOGUE_MODEL],
       estimatedTokens: estimateTokens(prompt, systemInstruction),
       signal,
@@ -1536,7 +1556,7 @@ export async function segmentReaderDialogue(
           keyHash,
         });
         try {
-          const response = await postReaderApi('/api/gemini/tts/segment', {
+          const response = await postApi('/api/gemini/tts/segment', {
             model,
             prompt,
             systemInstruction,
@@ -2518,6 +2538,535 @@ export async function generateReaderTtsAudio(
       isCopyrightRewrite: true,
       ...(avgRatio ? { rewriteTextLengthRatio: avgRatio } : {}),
     };
+  }
+}
+
+export interface TtsStreamRequestSpec {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export function buildTtsStreamRequestSpec(params: {
+  model: string;
+  content: Array<Record<string, unknown>>;
+  speechConfig: Array<Record<string, string>> | Record<string, unknown>;
+  apiKey: string;
+  isNative?: boolean;
+  apiBase?: string;
+}): TtsStreamRequestSpec {
+  const isNative = params.isNative ?? Capacitor.isNativePlatform();
+  const apiBase = params.apiBase ?? getGeminiApiBaseUrl();
+  const serverKey = isServerKeyToken(params.apiKey);
+
+  if (isNative && !serverKey && !apiBase) {
+    return {
+      url: 'https://generativelanguage.googleapis.com/v1beta/interactions',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'x-goog-api-key': params.apiKey,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        input: [{ type: 'user_input', content: params.content }],
+        response_format: { type: 'audio' },
+        generation_config: { speech_config: params.speechConfig },
+        stream: true,
+        store: false,
+      }),
+    };
+  }
+
+  if (isNative && !apiBase) {
+    throw new Error('Không thể dùng Gemini Key máy chủ trên Android khi chưa cấu hình VITE_API_BASE_URL.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  const requestBody: Record<string, unknown> = {
+    model: params.model,
+    content: params.content,
+    speechConfig: params.speechConfig,
+  };
+  if (serverKey) {
+    requestBody.keySlotIndex = resolveServerKeySlot(params.apiKey);
+  } else if (params.apiKey.trim()) {
+    headers['x-gemini-api-key'] = params.apiKey.trim();
+  }
+  return {
+    url: `${apiBase}/api/gemini/tts/stream`,
+    headers,
+    body: JSON.stringify(requestBody),
+  };
+}
+
+export type OnlineTtsStreamResult =
+  | {
+      kind: 'native-stream';
+      playbackId: string;
+      queued: boolean;
+      targetNotActive?: boolean;
+      model: string;
+      isCopyrightRewrite?: boolean;
+      rewriteTextLengthRatio?: number;
+      prepareSecondHalf?: (afterPlaybackId?: string) => Promise<{
+        playbackId: string;
+        queued: boolean;
+        targetNotActive?: boolean;
+      }>;
+    }
+  | {
+      kind: 'web-stream';
+      handle: WebPcmStreamHandle;
+      model: string;
+      isCopyrightRewrite?: boolean;
+      rewriteTextLengthRatio?: number;
+      openSecondHalf?: () => Promise<WebPcmStreamHandle>;
+    };
+
+export interface StreamOnlineReaderTtsOptions {
+  priority?: GeminiRequestPriority;
+  playbackId?: string;
+  afterPlaybackId?: string;
+  title?: string;
+  subtitle?: string;
+  startTimeSec?: number;
+  chunkIndex?: number;
+  getChunkIndex?: () => number;
+  getTotalChunks?: () => number;
+  onModelSelected?: (model: string) => void;
+  enableCopyrightSplitFallback?: boolean;
+  speechOptions?: SpeechNormalizeOptions;
+  preferredModels?: string[];
+  deps?: ReaderTtsRuntimeDeps;
+}
+
+function createOnlineStreamId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function streamOnlineReaderTts(
+  rawText: string,
+  settings: ReaderTtsSettings,
+  signal?: AbortSignal,
+  options: StreamOnlineReaderTtsOptions = {},
+): Promise<OnlineTtsStreamResult> {
+  const priority = options.priority || 'playback';
+  const text = normalizeForSpeech(rawText, options.speechOptions ?? { stripChapterHeaders: true });
+  const requestId = createRequestId();
+  const coordinator = options.deps?.coordinator || ttsCoordinator;
+  const resolveKeys = options.deps?.getKeys || getEffectiveGeminiKeys;
+  const isNative = options.deps?.isNativePlatform ?? Capacitor.isNativePlatform();
+  const startNativeStream =
+    options.deps?.startNativeStream || ((opts) => BackgroundReaderAudio.startTtsStream(opts));
+  const queueNextNativeStream =
+    options.deps?.queueNextNativeStream || ((opts) => BackgroundReaderAudio.queueNextTtsStream(opts));
+  const cancelNativeStream =
+    options.deps?.cancelNativeStream || ((opts) => BackgroundReaderAudio.cancelTtsStream(opts));
+  const openWebStream = options.deps?.openWebStream || openWebPcmStream;
+
+  if (signal?.aborted) {
+    throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+  }
+  if (!hasSpeakableCharacters(text)) {
+    throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
+  }
+
+  const keys = resolveKeys();
+  if (!keys.length) {
+    throw new Error('Chưa cấu hình Gemini API Key.');
+  }
+
+  const models = getOrderedTtsModels(options.preferredModels);
+  const title = options.title || 'Kho sách';
+  const subtitle = options.subtitle || 'Đang phát đọc sách';
+  const liveChunkIdx = options.getChunkIndex?.() ?? options.chunkIndex;
+
+  log.tts('stream.request.start', {
+    requestId,
+    textCharacters: text.length,
+    mode: settings.mode,
+    native: isNative,
+    queued: Boolean(options.afterPlaybackId),
+    ...(liveChunkIdx !== undefined ? { chunkIndex: liveChunkIdx } : {}),
+  });
+
+  const rewriteTextOrDialogue = async (
+    partText: string,
+    targetSettings: ReaderTtsSettings,
+  ): Promise<{
+    segments: ReaderDialogueSegment[];
+    settings: ReaderTtsSettings;
+    synthText: string;
+    ratio?: number;
+  }> => {
+    let rewrittenSegments: ReaderDialogueSegment[];
+    let rewrittenSettings = targetSettings;
+    let synthText: string;
+
+    if (targetSettings.mode === 'dialogue') {
+      try {
+        rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(partText, targetSettings, signal, {
+          requestId,
+          chunkIndex: options.chunkIndex,
+          priority,
+          deps: options.deps,
+        });
+        synthText = rewrittenSegments.map((s) => s.text).join('\n');
+      } catch (dialogueRewriteError) {
+        if (
+          signal?.aborted ||
+          !(dialogueRewriteError instanceof CopyrightRetryFailedError) ||
+          dialogueRewriteError.reason !== 'rewrite_guardrail_failed'
+        ) {
+          throw dialogueRewriteError;
+        }
+        rewrittenSettings = {
+          ...targetSettings,
+          mode: 'single',
+          singleVoice: targetSettings.narratorVoice || targetSettings.singleVoice,
+        };
+        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(partText, signal, {
+          requestId,
+          chunkIndex: options.chunkIndex,
+          priority,
+          languageCode: targetSettings.languageCode,
+          deps: options.deps,
+        });
+        rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
+        synthText = rewrittenText;
+      }
+    } else {
+      const rewrittenText = await rewriteChunkForTtsCopyrightRetry(partText, signal, {
+        requestId,
+        chunkIndex: options.chunkIndex,
+        priority,
+        languageCode: targetSettings.languageCode,
+        deps: options.deps,
+      });
+      rewrittenSegments = [{ speaker: 'Narrator', text: rewrittenText }];
+      synthText = rewrittenText;
+    }
+
+    return {
+      segments: rewrittenSegments,
+      settings: rewrittenSettings,
+      synthText,
+      ratio: partText.length > 0 ? synthText.length / partText.length : undefined,
+    };
+  };
+
+  const dispatchStreamModels = async (
+    targetSegments: ReaderDialogueSegment[],
+    targetSettings: ReaderTtsSettings,
+    targetModels: string[],
+    targetSourceText: string,
+    segOptions: {
+      playbackId?: string;
+      afterPlaybackId?: string;
+      startTimeSec?: number;
+      subtitle: string;
+    },
+  ): Promise<OnlineTtsStreamResult> => {
+    const resolvedDialogue = resolveReaderTtsDialogue(targetSegments, targetSettings, targetSourceText);
+    const payload = buildTtsPayload(resolvedDialogue.segments, resolvedDialogue.settings);
+    const effectiveStyle = buildEffectiveTtsStyle(resolvedDialogue.settings);
+    const estimatedTokens = estimateTokens(targetSourceText, effectiveStyle, resolvedDialogue.segments.length);
+    const targetPlaybackId = segOptions.playbackId || createOnlineStreamId();
+
+    const { result, model } = await coordinator.executeAcrossModels({
+      keys: resolveKeys,
+      models: targetModels,
+      estimatedTokens,
+      signal,
+      requestId,
+      priority,
+      isFallbackModel: targetModels[0] !== PRIMARY_TTS_MODEL,
+      onKeySelected: (_key, selectedModel) => {
+        options.onModelSelected?.(selectedModel);
+      },
+      execute: async (key, selectedModel, attempt) => {
+        const spec = buildTtsStreamRequestSpec({
+          model: selectedModel,
+          content: payload.content,
+          speechConfig: payload.speechConfig,
+          apiKey: key,
+          isNative,
+        });
+        const keyHash = fingerprintKey(key);
+        const attemptStartAt = Date.now();
+        log.tts('stream.api.start', {
+          requestId,
+          model: selectedModel,
+          keyHash,
+          attempt,
+          native: isNative,
+          queued: Boolean(segOptions.afterPlaybackId),
+          ...(liveChunkIdx !== undefined ? { chunkIndex: liveChunkIdx } : {}),
+        });
+
+        if (isNative) {
+          const onAbortNative = () => {
+            void cancelNativeStream({ playbackId: targetPlaybackId }).catch(() => undefined);
+          };
+          signal?.addEventListener('abort', onAbortNative, { once: true });
+          try {
+            const res = segOptions.afterPlaybackId
+              ? await queueNextNativeStream({
+                  playbackId: targetPlaybackId,
+                  afterPlaybackId: segOptions.afterPlaybackId,
+                  url: spec.url,
+                  headers: spec.headers,
+                  body: spec.body,
+                  title,
+                  subtitle: segOptions.subtitle,
+                })
+              : await startNativeStream({
+                  playbackId: targetPlaybackId,
+                  url: spec.url,
+                  headers: spec.headers,
+                  body: spec.body,
+                  title,
+                  subtitle: segOptions.subtitle,
+                  ...(segOptions.startTimeSec && segOptions.startTimeSec > 0.05
+                    ? { startTimeSec: segOptions.startTimeSec }
+                    : {}),
+                });
+
+            if (signal?.aborted) {
+              throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+            }
+            if (
+              !res.started &&
+              res.aborted &&
+              segOptions.afterPlaybackId &&
+              !res.status
+            ) {
+              // Target playback finished cleanly before queueNext registered; do not penalize API key.
+              return {
+                kind: 'native-stream' as const,
+                playbackId: targetPlaybackId,
+                queued: false,
+                targetNotActive: true,
+              };
+            }
+            if (res.aborted) {
+              throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+            }
+            if (!res.started) {
+              const parsedErrBody = res.responseBody
+                ? parseJson(res.responseBody) || { error: { message: res.responseBody } }
+                : { error: { message: res.errorMessage || 'Không thể mở luồng âm thanh Gemini TTS.' } };
+              const errStatus = res.status || 502;
+              const errHeaders = res.retryAfterHeader
+                ? { 'retry-after': res.retryAfterHeader }
+                : undefined;
+              throw classifyTtsApiError(errStatus, parsedErrBody, errHeaders);
+            }
+            log.tts('stream.api.first-audio', {
+              requestId,
+              model: selectedModel,
+              keyHash,
+              native: true,
+              queued: Boolean(segOptions.afterPlaybackId),
+              durationMs: Date.now() - attemptStartAt,
+            });
+            return {
+              kind: 'native-stream' as const,
+              playbackId: res.playbackId || targetPlaybackId,
+              queued: Boolean(segOptions.afterPlaybackId && (res.queued ?? true)),
+            };
+          } finally {
+            signal?.removeEventListener('abort', onAbortNative);
+          }
+        }
+
+        const handle = openWebStream({
+          url: spec.url,
+          headers: spec.headers,
+          body: spec.body,
+          signal,
+        });
+        try {
+          await handle.waitForFirstAudio();
+          log.tts('stream.api.first-audio', {
+            requestId,
+            model: selectedModel,
+            keyHash,
+            native: false,
+            durationMs: Date.now() - attemptStartAt,
+          });
+          return {
+            kind: 'web-stream' as const,
+            handle,
+          };
+        } catch (error) {
+          handle.abort();
+          throw error;
+        }
+      },
+    });
+
+    if (result.kind === 'native-stream') {
+      return {
+        kind: 'native-stream',
+        playbackId: result.playbackId,
+        queued: result.queued,
+        ...(result.targetNotActive ? { targetNotActive: true } : {}),
+        model,
+      };
+    }
+    return {
+      kind: 'web-stream',
+      handle: result.handle,
+      model,
+    };
+  };
+
+  try {
+    let initialSegments: ReaderDialogueSegment[];
+    let effectiveSettings = settings;
+    if (settings.mode === 'dialogue') {
+      initialSegments = await segmentReaderDialogue(
+        text,
+        settings,
+        signal,
+        requestId,
+        priority,
+        options.chunkIndex,
+        options.deps,
+      );
+    } else {
+      initialSegments = [{ speaker: 'Narrator', text }];
+    }
+
+    return await dispatchStreamModels(initialSegments, effectiveSettings, models, text, {
+      playbackId: options.playbackId,
+      afterPlaybackId: options.afterPlaybackId,
+      startTimeSec: options.startTimeSec,
+      subtitle,
+    });
+  } catch (initialError) {
+    if (signal?.aborted || !isCopyrightRecitationError(initialError)) {
+      throw initialError;
+    }
+
+    // Attempt full-chunk copyright rewrite -> fallback model stream
+    try {
+      const rewritten = await rewriteTextOrDialogue(text, settings);
+      const streamed = await dispatchStreamModels(
+        rewritten.segments,
+        rewritten.settings,
+        [FALLBACK_TTS_MODEL],
+        rewritten.synthText,
+        {
+          playbackId: options.playbackId,
+          afterPlaybackId: options.afterPlaybackId,
+          startTimeSec: options.startTimeSec,
+          subtitle,
+        },
+      );
+      return {
+        ...streamed,
+        isCopyrightRewrite: true,
+        ...(rewritten.ratio ? { rewriteTextLengthRatio: rewritten.ratio } : {}),
+      };
+    } catch (rewriteOrPostError) {
+      if (
+        signal?.aborted ||
+        !options.enableCopyrightSplitFallback ||
+        !(rewriteOrPostError instanceof CopyrightRetryFailedError || isCopyrightRecitationError(rewriteOrPostError))
+      ) {
+        throw rewriteOrPostError;
+      }
+
+      const halves = splitTextIntoBalancedHalves(text);
+      if (!halves) {
+        throw rewriteOrPostError;
+      }
+      log.tts('tts.copyright_split.stream_created', {
+        requestId,
+        chunkIndex: options.chunkIndex,
+        leftLength: halves[0].length,
+        rightLength: halves[1].length,
+      });
+      const [leftRw, rightRw] = await Promise.all([
+        rewriteTextOrDialogue(halves[0], settings),
+        rewriteTextOrDialogue(halves[1], settings),
+      ]);
+      const avgRatio =
+        leftRw.ratio && rightRw.ratio ? (leftRw.ratio + rightRw.ratio) / 2 : leftRw.ratio || rightRw.ratio;
+
+      const leftStream = await dispatchStreamModels(
+        leftRw.segments,
+        leftRw.settings,
+        [FALLBACK_TTS_MODEL],
+        leftRw.synthText,
+        {
+          playbackId: options.playbackId,
+          afterPlaybackId: options.afterPlaybackId,
+          startTimeSec: options.startTimeSec,
+          subtitle,
+        },
+      );
+
+      if (leftStream.kind === 'native-stream') {
+        return {
+          ...leftStream,
+          isCopyrightRewrite: true,
+          ...(avgRatio ? { rewriteTextLengthRatio: avgRatio } : {}),
+          prepareSecondHalf: async (afterPlaybackId?: string) => {
+            const secondId = createOnlineStreamId();
+            const secondStream = await dispatchStreamModels(
+              rightRw.segments,
+              rightRw.settings,
+              [FALLBACK_TTS_MODEL],
+              rightRw.synthText,
+              {
+                playbackId: secondId,
+                ...(afterPlaybackId ? { afterPlaybackId } : {}),
+                subtitle,
+              },
+            );
+            if (secondStream.kind !== 'native-stream') {
+              throw new Error('Không thể nối luồng âm thanh thứ hai trên Android.');
+            }
+            return {
+              playbackId: secondStream.playbackId,
+              queued: secondStream.queued,
+              ...(secondStream.targetNotActive ? { targetNotActive: true } : {}),
+            };
+          },
+        };
+      }
+
+      return {
+        ...leftStream,
+        isCopyrightRewrite: true,
+        ...(avgRatio ? { rewriteTextLengthRatio: avgRatio } : {}),
+        openSecondHalf: async () => {
+          const secondStream = await dispatchStreamModels(
+            rightRw.segments,
+            rightRw.settings,
+            [FALLBACK_TTS_MODEL],
+            rightRw.synthText,
+            {
+              subtitle,
+            },
+          );
+          if (secondStream.kind !== 'web-stream') {
+            throw new Error('Không thể mở luồng âm thanh thứ hai.');
+          }
+          return secondStream.handle;
+        },
+      };
+    }
   }
 }
 

@@ -512,13 +512,20 @@ async function startServer() {
     }
   });
 
-  app.post('/api/gemini/tts', async (req: Request, res: Response) => {
+  type ValidatedTtsRequest = {
+    model: string;
+    content: unknown[];
+    speechConfig: unknown;
+    apiKey: string;
+  };
+
+  function validateAndExtractTtsRequest(req: Request, res: Response): ValidatedTtsRequest | null {
     const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
     const content = req.body?.content;
     const speechConfig = req.body?.speechConfig;
     if (!ALLOWED_TTS_MODELS.has(model) || !Array.isArray(content) || content.length === 0) {
       res.status(400).json({ error: 'Model hoặc nội dung Gemini TTS không hợp lệ.' });
-      return;
+      return null;
     }
 
     const totalCharacters = content.reduce((total: number, item: unknown) => {
@@ -529,22 +536,22 @@ async function startServer() {
     const validContent = content.length <= 160 &&
       totalCharacters <= 8000 &&
       content.every((item: unknown) => {
-      if (!item || typeof item !== 'object') return false;
-      const segment = item as { type?: unknown; text?: unknown; annotations?: unknown };
-      if (segment.type !== 'text' || typeof segment.text !== 'string' || segment.text.length > 8000) {
-        return false;
-      }
-      if (!Array.isArray(segment.annotations) || segment.annotations.length !== 1) return false;
-      const annotation = segment.annotations[0] as {
-        type?: unknown;
-        style?: unknown;
-        speaker?: unknown;
-      };
-      return annotation.type === 'speech_metadata' &&
-        typeof annotation.style === 'string' &&
-        annotation.style.length <= 500 &&
-        (annotation.speaker === undefined ||
-          ['Narrator', 'Character 1', 'Character 2'].includes(String(annotation.speaker)));
+        if (!item || typeof item !== 'object') return false;
+        const segment = item as { type?: unknown; text?: unknown; annotations?: unknown };
+        if (segment.type !== 'text' || typeof segment.text !== 'string' || segment.text.length > 8000) {
+          return false;
+        }
+        if (!Array.isArray(segment.annotations) || segment.annotations.length !== 1) return false;
+        const annotation = segment.annotations[0] as {
+          type?: unknown;
+          style?: unknown;
+          speaker?: unknown;
+        };
+        return annotation.type === 'speech_metadata' &&
+          typeof annotation.style === 'string' &&
+          annotation.style.length <= 500 &&
+          (annotation.speaker === undefined ||
+            ['Narrator', 'Character 1', 'Character 2'].includes(String(annotation.speaker)));
       });
     const validSpeechConfig = Array.isArray(speechConfig)
       ? speechConfig.length === 1 &&
@@ -569,14 +576,56 @@ async function startServer() {
         );
     if (!validContent || !validSpeechConfig) {
       res.status(400).json({ error: 'Cấu hình giọng đọc Gemini TTS không hợp lệ.' });
-      return;
+      return null;
     }
 
     const apiKey = resolveRequestApiKey(req, req.body?.keySlotIndex);
     if (!apiKey) {
       res.status(503).json({ error: 'Chưa có Gemini API Key trong Cài đặt.' });
-      return;
+      return null;
     }
+
+    return { model, content, speechConfig, apiKey };
+  }
+
+  function buildUpstreamTtsHttpError(status: number, responseData: unknown, headers: Headers): Error & {
+    status: number;
+    failureKind: FailureKind;
+    retryAfterMs: number;
+    response: unknown;
+  } {
+    const apiError = responseData && typeof responseData === 'object'
+      ? (responseData as { error?: { message?: string } }).error
+      : undefined;
+    const errorMessage = apiError?.message || `Gemini TTS trả về HTTP ${status}.`;
+    const failureKind = classifyGeminiError({
+      message: errorMessage,
+      status,
+      response: responseData,
+    });
+    const retryAfterHeader = headers.get('retry-after');
+    const retryAfterMs = retryAfterHeader
+      ? Number.isFinite(Number(retryAfterHeader))
+        ? Number(retryAfterHeader) * 1_000
+        : Math.max(0, Date.parse(retryAfterHeader) - Date.now())
+      : extractRetryDelayMs(apiError?.message || '');
+    const error = new Error(errorMessage) as Error & {
+      status: number;
+      failureKind: FailureKind;
+      retryAfterMs: number;
+      response: unknown;
+    };
+    error.status = status;
+    error.failureKind = failureKind;
+    error.retryAfterMs = retryAfterMs;
+    error.response = responseData;
+    return error;
+  }
+
+  app.post('/api/gemini/tts', async (req: Request, res: Response) => {
+    const validated = validateAndExtractTtsRequest(req, res);
+    if (!validated) return;
+    const { model, content, speechConfig, apiKey } = validated;
 
     const upstreamController = new AbortController();
     const upstreamTimeout = setTimeout(() => upstreamController.abort(), 230_000);
@@ -610,32 +659,7 @@ async function startServer() {
           });
           const responseData: unknown = await response.json().catch(() => ({}));
           if (!response.ok) {
-            const apiError = responseData && typeof responseData === 'object'
-              ? (responseData as { error?: { message?: string } }).error
-              : undefined;
-            const errorMessage = apiError?.message || `Gemini TTS trả về HTTP ${response.status}.`;
-            const failureKind = classifyGeminiError({
-              message: errorMessage,
-              status: response.status,
-              response: responseData,
-            });
-            const retryAfterHeader = response.headers.get('retry-after');
-            const retryAfterMs = retryAfterHeader
-              ? Number.isFinite(Number(retryAfterHeader))
-                ? Number(retryAfterHeader) * 1_000
-                : Math.max(0, Date.parse(retryAfterHeader) - Date.now())
-              : extractRetryDelayMs(apiError?.message || '');
-            const error = new Error(errorMessage) as Error & {
-              status: number;
-              failureKind: FailureKind;
-              retryAfterMs: number;
-              response: unknown;
-            };
-            error.status = response.status;
-            error.failureKind = failureKind;
-            error.retryAfterMs = retryAfterMs;
-            error.response = responseData;
-            throw error;
+            throw buildUpstreamTtsHttpError(response.status, responseData, response.headers);
           }
           return responseData;
         },
@@ -692,6 +716,126 @@ async function startServer() {
         failureKind: kind,
         ...(copyrightRecitation ? { copyrightRecitation: true } : {}),
       });
+    } finally {
+      clearTimeout(upstreamTimeout);
+      res.off('close', abortWhenClientDisconnects);
+    }
+  });
+
+  app.post('/api/gemini/tts/stream', async (req: Request, res: Response) => {
+    const validated = validateAndExtractTtsRequest(req, res);
+    if (!validated) return;
+    const { model, content, speechConfig, apiKey } = validated;
+
+    const upstreamController = new AbortController();
+    const upstreamTimeout = setTimeout(() => upstreamController.abort(), 230_000);
+    const abortWhenClientDisconnects = () => {
+      if (!res.writableEnded) upstreamController.abort();
+    };
+    res.on('close', abortWhenClientDisconnects);
+    let sseHeadersSent = false;
+    try {
+      const estimatedTokens = estimateServerInputTokens(content);
+      await serverGeminiCoordinator.executeOnKey({
+        key: apiKey,
+        model,
+        estimatedTokens,
+        signal: upstreamController.signal,
+        requestId: 'server:tts:stream',
+        paceDispatches: false,
+        execute: async () => {
+          const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'text/event-stream',
+              'x-goog-api-key': apiKey,
+            },
+            signal: upstreamController.signal,
+            body: JSON.stringify({
+              model,
+              input: [{ type: 'user_input', content }],
+              response_format: { type: 'audio' },
+              generation_config: { speech_config: speechConfig },
+              stream: true,
+              store: false,
+            }),
+          });
+          if (!response.ok || !response.body) {
+            const responseData: unknown = await response.json().catch(() => ({}));
+            throw buildUpstreamTtsHttpError(response.status, responseData, response.headers);
+          }
+
+          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
+          res.setHeader('Connection', 'keep-alive');
+          res.flushHeaders?.();
+          sseHeadersSent = true;
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          try {
+            while (!upstreamController.signal.aborted && !res.writableEnded) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0) {
+                const textChunk = decoder.decode(value, { stream: true });
+                if (textChunk) {
+                  res.write(textChunk);
+                }
+              }
+            }
+            const tail = decoder.decode();
+            if (tail && !res.writableEnded) {
+              res.write(tail);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          if (!upstreamController.signal.aborted && !res.writableEnded) {
+            res.end();
+          }
+          return undefined;
+        },
+      });
+    } catch (error: unknown) {
+      if (upstreamController.signal.aborted) return;
+      const kind = classifyGeminiError(error);
+      const status =
+        kind === 'AUTH'
+          ? 401
+          : kind === 'RPM' || kind === 'TPM' || kind === 'RPD'
+            ? 429
+            : kind === 'NON_RETRYABLE'
+              ? 400
+              : 502;
+      const copyrightRecitation = status === 400 && isServerCopyrightRecitationError(error);
+      if (!sseHeadersSent && !res.headersSent) {
+        if (status === 429 && (kind === 'RPM' || kind === 'TPM')) {
+          const retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs ||
+            extractRetryDelayMs(error instanceof Error ? error.message : '');
+          res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+        }
+        res.status(status).json({
+          error: error instanceof Error ? error.message : 'Không thể phát luồng giọng đọc Gemini TTS.',
+          failureKind: kind,
+          ...(copyrightRecitation ? { copyrightRecitation: true } : {}),
+        });
+      } else if (!res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({
+            event_type: 'error',
+            status,
+            error: {
+              code: status,
+              message: error instanceof Error ? error.message : 'Lỗi luồng Gemini TTS.',
+              failureKind: kind,
+              ...(copyrightRecitation ? { copyrightRecitation: true } : {}),
+            },
+          })}\n\n`,
+        );
+        res.end();
+      }
     } finally {
       clearTimeout(upstreamTimeout);
       res.off('close', abortWhenClientDisconnects);

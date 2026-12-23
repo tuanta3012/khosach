@@ -280,6 +280,37 @@ export interface AudioBookDownloadNotificationProgress {
   currentChunkPercent: number;
 }
 
+export interface BackgroundReaderTtsStreamOptions {
+  playbackId?: string;
+  url: string;
+  headers?: Record<string, string>;
+  body: string;
+  title: string;
+  subtitle: string;
+  startTimeSec?: number;
+}
+
+export interface BackgroundReaderTtsQueueStreamOptions {
+  playbackId: string;
+  afterPlaybackId: string;
+  url: string;
+  headers?: Record<string, string>;
+  body: string;
+  title: string;
+  subtitle: string;
+}
+
+export interface BackgroundReaderTtsStreamResult {
+  playbackId: string;
+  started: boolean;
+  aborted?: boolean;
+  queued?: boolean;
+  status?: number;
+  retryAfterHeader?: string;
+  responseBody?: string;
+  errorMessage?: string;
+}
+
 export interface BackgroundReaderAudioPlugin {
   startSession(options: { title: string; subtitle: string; state?: string }): Promise<void>;
   updateMetadata(options: { title?: string; subtitle?: string; state?: string }): Promise<void>;
@@ -299,6 +330,9 @@ export interface BackgroundReaderAudioPlugin {
     title: string;
     subtitle: string;
   }): Promise<{ queued: boolean }>;
+  startTtsStream(options: BackgroundReaderTtsStreamOptions): Promise<BackgroundReaderTtsStreamResult>;
+  queueNextTtsStream(options: BackgroundReaderTtsQueueStreamOptions): Promise<BackgroundReaderTtsStreamResult>;
+  cancelTtsStream(options: { playbackId?: string }): Promise<void>;
   playOfflineQueue(options: {
     queueSessionId: string;
     initialPlaybackId?: string;

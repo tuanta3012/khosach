@@ -6,6 +6,7 @@ import {
   buildDialogueCopyrightRewriteSystemInstruction,
   buildEffectiveTtsStyle,
   buildReaderDialogueSystemInstruction,
+  buildTtsStreamRequestSpec,
   computeChunkTextHash,
   COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO,
   COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO,
@@ -29,10 +30,16 @@ import {
   resolveReaderTtsDialogue,
   rewriteChunkForTtsCopyrightRetry,
   splitTextIntoBalancedHalves,
+  streamOnlineReaderTts,
   validateRewrittenChunkText,
   validateRewrittenDialogueSegments,
   type ReaderTtsSettings,
 } from './readerTtsService';
+import {
+  decodePcm16LeBase64ToFloat32,
+  extractSseAudioBase64AndError,
+  type WebPcmStreamHandle,
+} from './webPcmStreamPlayer';
 import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
@@ -1135,5 +1142,240 @@ test('online mode enforces strict maxSplitDepth = 1 and never recurses to depth 
   assert.equal(splitTtsAttempts, 2);
 });
 
+test('buildTtsStreamRequestSpec selects direct Gemini SSE on native APK and proxy SSE on Web', () => {
+  const nativeSpec = buildTtsStreamRequestSpec({
+    model: PRIMARY_TTS_MODEL,
+    content: [{ type: 'text', text: 'Xin chào.' }],
+    speechConfig: [{ voice: 'Charon' }],
+    apiKey: 'AIza-user-key',
+    isNative: true,
+    apiBase: '',
+  });
+  assert.equal(nativeSpec.url, 'https://generativelanguage.googleapis.com/v1beta/interactions');
+  assert.equal(nativeSpec.headers['x-goog-api-key'], 'AIza-user-key');
+  assert.equal(nativeSpec.headers.Accept, 'text/event-stream');
+  const nativeBody = JSON.parse(nativeSpec.body) as { stream: boolean; store: boolean; model: string };
+  assert.equal(nativeBody.stream, true);
+  assert.equal(nativeBody.store, false);
+  assert.equal(nativeBody.model, PRIMARY_TTS_MODEL);
 
+  const webUserKeySpec = buildTtsStreamRequestSpec({
+    model: PRIMARY_TTS_MODEL,
+    content: [{ type: 'text', text: 'Xin chào.' }],
+    speechConfig: [{ voice: 'Charon' }],
+    apiKey: 'AIza-web-key',
+    isNative: false,
+    apiBase: '',
+  });
+  assert.equal(webUserKeySpec.url, '/api/gemini/tts/stream');
+  assert.equal(webUserKeySpec.headers['x-gemini-api-key'], 'AIza-web-key');
+
+  const webServerSlotSpec = buildTtsStreamRequestSpec({
+    model: FALLBACK_TTS_MODEL,
+    content: [{ type: 'text', text: 'Xin chào.' }],
+    speechConfig: [{ voice: 'Charon' }],
+    apiKey: '__SERVER_KEY_2__',
+    isNative: false,
+    apiBase: 'https://proxy.example.com',
+  });
+  assert.equal(webServerSlotSpec.url, 'https://proxy.example.com/api/gemini/tts/stream');
+  assert.equal((JSON.parse(webServerSlotSpec.body) as { keySlotIndex: number }).keySlotIndex, 2);
+});
+
+test('extractSseAudioBase64AndError and decodePcm16LeBase64ToFloat32 parse stream events and strip WAV headers', () => {
+  const deltaAudio = extractSseAudioBase64AndError(JSON.stringify({
+    event_type: 'content.delta',
+    delta: { type: 'audio', data: 'AAAA' },
+  }));
+  assert.equal(deltaAudio.audioBase64, 'AAAA');
+  assert.equal(deltaAudio.done, undefined);
+
+  const stepDeltaInline = extractSseAudioBase64AndError(JSON.stringify({
+    event_type: 'step.delta',
+    delta: { inline_data: { mime_type: 'audio/pcm', data: 'AQID' } },
+  }));
+  assert.equal(stepDeltaInline.audioBase64, 'AQID');
+
+  const completed = extractSseAudioBase64AndError(JSON.stringify({
+    event_type: 'interaction.completed',
+  }));
+  assert.equal(completed.done, true);
+  assert.equal(extractSseAudioBase64AndError('[DONE]').done, true);
+
+  const errEvent = extractSseAudioBase64AndError(JSON.stringify({
+    event_type: 'error',
+    status: 429,
+    error: { code: 429, message: 'Rate limit exceeded' },
+  }));
+  assert.equal(errEvent.error?.status, 429);
+
+  // Strip 44-byte RIFF/WAVE header on first frame, keep exact PCM samples afterward
+  const wavBuf = makeValidPcmWavBytes(4);
+  wavBuf.writeInt16LE(16384, 44);
+  wavBuf.writeInt16LE(-16384, 46);
+  const decoded = decodePcm16LeBase64ToFloat32(wavBuf.toString('base64'), { stripWavHeader: true });
+  assert.equal(decoded.length, 4);
+  assert.ok(Math.abs(decoded[0] - 0.5) < 1e-4);
+  assert.ok(Math.abs(decoded[1] + 0.5) < 1e-4);
+});
+
+test('streamOnlineReaderTts skips cache/compression, rotates keys on 429, and recovers 400 copyright via fallback stream', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryCoordinatorStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+  });
+  let cacheTouched = 0;
+  const nativeCalls: Array<{ method: string; playbackId: string; apiKey: string; model: string }> = [];
+  const sourceText = makeSourceVietnameseChunk(20);
+  const rewrittenText = makeSourceVietnameseChunk(19);
+
+  const res = await streamOnlineReaderTts(sourceText, singleSettings, undefined, {
+    playbackId: 'stream-1',
+    title: 'Sách thử',
+    subtitle: 'Đoạn 1/5',
+    deps: {
+      coordinator,
+      getKeys: () => ['k1', 'k2'],
+      isNativePlatform: true,
+      readCache: async () => {
+        cacheTouched += 1;
+        return null;
+      },
+      writeCache: async () => {
+        cacheTouched += 1;
+        return true;
+      },
+      compressBlob: async (blob) => {
+        cacheTouched += 1;
+        return { blob, compressionAttempted: false };
+      },
+      postApi: async (path) => {
+        if (path === '/api/gemini/generate') {
+          return { ok: true, status: 200, data: { text: rewrittenText } };
+        }
+        throw new Error(`Unexpected postApi path ${path}`);
+      },
+      startNativeStream: async (opts) => {
+        const body = JSON.parse(opts.body) as { model: string; input: Array<{ content: Array<{ text: string }> }> };
+        const sentText = body.input?.[0]?.content?.[0]?.text || '';
+        const apiKey = opts.headers?.['x-goog-api-key'] || '';
+        const playbackId = opts.playbackId || 'stream-1';
+        nativeCalls.push({ method: 'start', playbackId, apiKey, model: body.model });
+        if (apiKey === 'k1' && body.model === PRIMARY_TTS_MODEL) {
+          return {
+            playbackId,
+            started: false,
+            aborted: false,
+            status: 429,
+            retryAfterHeader: '10',
+            errorMessage: 'Rate limit exceeded',
+          };
+        }
+        if (sentText === sourceText) {
+          return {
+            playbackId,
+            started: false,
+            aborted: false,
+            status: 400,
+            responseBody: JSON.stringify({ error: { message: 'Copyright material recitation' } }),
+            errorMessage: 'RECITATION',
+          };
+        }
+        return { playbackId, started: true, aborted: false };
+      },
+      queueNextNativeStream: async (opts) => ({ playbackId: opts.playbackId, started: false, aborted: true }),
+      cancelNativeStream: async () => undefined,
+    },
+  });
+
+  assert.equal(cacheTouched, 0);
+  assert.equal(res.kind, 'native-stream');
+  assert.equal(res.model, FALLBACK_TTS_MODEL);
+  assert.equal(res.isCopyrightRewrite, true);
+  assert.deepEqual(
+    nativeCalls.map((c) => `${c.apiKey}:${c.model}`),
+    [
+      `k1:${PRIMARY_TTS_MODEL}`,
+      `k2:${PRIMARY_TTS_MODEL}`,
+      `k1:${FALLBACK_TTS_MODEL}`,
+    ],
+  );
+  // 400 copyright must not penalize k2
+  assert.equal(coordinator.getChannelState('k2', PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
+});
+
+test('streamOnlineReaderTts returns targetNotActive without error or key penalty when queued chunk misses previous playback', async () => {
+  const now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryCoordinatorStorage(),
+    now: () => now,
+  });
+
+  const queuedResult = await streamOnlineReaderTts('Đoạn văn thứ hai.', singleSettings, undefined, {
+    priority: 'prefetch',
+    playbackId: 'stream-next',
+    afterPlaybackId: 'stream-finished',
+    deps: {
+      coordinator,
+      getKeys: () => ['k-queue'],
+      isNativePlatform: true,
+      startNativeStream: async () => {
+        throw new Error('Should call queueNextNativeStream when afterPlaybackId is provided');
+      },
+      queueNextNativeStream: async (opts) => ({
+        playbackId: opts.playbackId,
+        started: false,
+        aborted: true,
+      }),
+      cancelNativeStream: async () => undefined,
+    },
+  });
+
+  assert.equal(queuedResult.kind, 'native-stream');
+  if (queuedResult.kind === 'native-stream') {
+    assert.equal(queuedResult.queued, false);
+    assert.equal(queuedResult.targetNotActive, true);
+  }
+  assert.equal(coordinator.getChannelState('k-queue', PRIMARY_TTS_MODEL, now).cooldownUntil, 0);
+});
+
+test('streamOnlineReaderTts opens progressive Web PCM stream on non-native runtime', async () => {
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryCoordinatorStorage(),
+    sleep: async () => undefined,
+  });
+  let openedUrl = '';
+  const fakeHandle: WebPcmStreamHandle = {
+    waitForFirstAudio: async () => undefined,
+    waitForNetworkComplete: async () => undefined,
+    play: async () => undefined,
+    pause: () => undefined,
+    resume: async () => undefined,
+    seek: () => undefined,
+    abort: () => undefined,
+    getCurrentTimeSec: () => 0,
+    getDurationSec: () => 2,
+    getStatus: () => 'loading',
+  };
+
+  const result = await streamOnlineReaderTts('Đọc trực tiếp trên trình duyệt.', singleSettings, undefined, {
+    deps: {
+      coordinator,
+      getKeys: () => ['web-key'],
+      isNativePlatform: false,
+      openWebStream: (opts) => {
+        openedUrl = opts.url;
+        return fakeHandle;
+      },
+    },
+  });
+
+  assert.equal(openedUrl, '/api/gemini/tts/stream');
+  assert.equal(result.kind, 'web-stream');
+  if (result.kind === 'web-stream') {
+    assert.equal(result.handle, fakeHandle);
+  }
+});
 
