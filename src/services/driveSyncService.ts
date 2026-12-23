@@ -2670,13 +2670,32 @@ export async function syncZLibraryConfigWithSheetConfig(
       return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
     }
 
-    // Remote mới hơn -> kéo về local (giữ quota cục bộ)
+    const localAccountsCount = localShared.accounts?.length ?? (localHasSession ? 1 : 0);
+    const remoteAccountsCount = remoteShared?.accounts?.length ?? (remoteHasSession ? 1 : 0);
+
+    // Remote mới hơn -> kéo về local (giữ quota cục bộ theo từng tài khoản)
     const shouldPullRemote =
       remoteUpdatedAt > localUpdatedAt ||
       (remoteUpdatedAt === localUpdatedAt && !localHasSession && remoteHasSession) ||
+      (remoteUpdatedAt === localUpdatedAt && remoteAccountsCount > localAccountsCount) ||
       (remoteUpdatedAt === localUpdatedAt && !localShared.enabled && remoteShared.enabled);
 
     if (shouldPullRemote) {
+      const localQuotaById = new Map(
+        (localCurrent.accounts || []).map((acc) => [acc.remixUserId, acc]),
+      );
+      const mergedAccounts = remoteShared.accounts?.map((acc) => {
+        const localAcc = localQuotaById.get(acc.remixUserId);
+        return {
+          ...acc,
+          quotaUsed: localAcc?.quotaUsed ?? (acc.remixUserId === localCurrent.remixUserId ? localCurrent.quotaUsed ?? null : null),
+          quotaLimit: localAcc?.quotaLimit ?? (acc.remixUserId === localCurrent.remixUserId ? localCurrent.quotaLimit ?? null : null),
+          quotaRemaining: localAcc?.quotaRemaining ?? (acc.remixUserId === localCurrent.remixUserId ? localCurrent.quotaRemaining ?? null : null),
+          quotaCheckedAt: localAcc?.quotaCheckedAt ?? (acc.remixUserId === localCurrent.remixUserId ? localCurrent.quotaCheckedAt : undefined),
+          ...(localAcc?.quotaExhaustedDate ? { quotaExhaustedDate: localAcc.quotaExhaustedDate } : {}),
+        };
+      });
+      const localActiveQuota = localQuotaById.get(remoteShared.remixUserId);
       const mergedLocal = saveZLibraryConfig({
         ...localCurrent,
         enabled: remoteShared.enabled,
@@ -2686,6 +2705,21 @@ export async function syncZLibraryConfigWithSheetConfig(
         email: remoteShared.email,
         preferVietnamese: remoteShared.preferVietnamese !== false,
         updatedAt: remoteUpdatedAt,
+        quotaUsed: localActiveQuota?.quotaUsed ?? (remoteShared.remixUserId === localCurrent.remixUserId ? localCurrent.quotaUsed ?? null : null),
+        quotaLimit: localActiveQuota?.quotaLimit ?? (remoteShared.remixUserId === localCurrent.remixUserId ? localCurrent.quotaLimit ?? null : null),
+        quotaRemaining: localActiveQuota?.quotaRemaining ?? (remoteShared.remixUserId === localCurrent.remixUserId ? localCurrent.quotaRemaining ?? null : null),
+        quotaCheckedAt: localActiveQuota?.quotaCheckedAt ?? (remoteShared.remixUserId === localCurrent.remixUserId ? localCurrent.quotaCheckedAt : undefined),
+        accounts: mergedAccounts ?? (remoteHasSession ? [{
+          id: remoteShared.remixUserId,
+          remixUserId: remoteShared.remixUserId,
+          remixUserKey: remoteShared.remixUserKey,
+          email: remoteShared.email,
+          quotaUsed: localActiveQuota?.quotaUsed ?? null,
+          quotaLimit: localActiveQuota?.quotaLimit ?? null,
+          quotaRemaining: localActiveQuota?.quotaRemaining ?? null,
+          quotaCheckedAt: localActiveQuota?.quotaCheckedAt,
+          ...(localActiveQuota?.quotaExhaustedDate ? { quotaExhaustedDate: localActiveQuota.quotaExhaustedDate } : {}),
+        }] : []),
       });
       return {
         syncedConfig: toSharedZLibraryConfig(mergedLocal),
@@ -2694,11 +2728,12 @@ export async function syncZLibraryConfigWithSheetConfig(
       };
     }
 
-    // Local mới hơn (hoặc local có session mà remote chưa có) -> đẩy lên Sheet nếu có quyền ghi
+    // Local mới hơn (hoặc local có session/nhiều tài khoản hơn remote) -> đẩy lên Sheet nếu có quyền ghi
     const shouldPushLocal =
       canWrite &&
       (localUpdatedAt > remoteUpdatedAt ||
-        (localUpdatedAt === remoteUpdatedAt && localHasSession && !remoteHasSession));
+        (localUpdatedAt === remoteUpdatedAt && localHasSession && !remoteHasSession) ||
+        (localUpdatedAt === remoteUpdatedAt && localAccountsCount > remoteAccountsCount));
 
     if (shouldPushLocal) {
       const payload: SharedZLibraryConfig = {

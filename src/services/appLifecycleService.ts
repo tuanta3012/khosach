@@ -6,6 +6,7 @@ import { isGoogleTokenValid, trySilentRefresh } from './googleAuthService';
 export interface AppResumeCallback {
   onTokenRefreshed?: (newToken: string) => void;
   onForeground?: () => void;
+  onBackground?: () => void;
 }
 
 /**
@@ -70,6 +71,7 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
       const listenerPromise = CapApp.addListener('appStateChange', (state) => {
         if (!state.isActive) {
           wasBackgrounded = true;
+          callbacks.onBackground?.();
         } else {
           void handleAppResumed(true);
         }
@@ -96,6 +98,7 @@ export function setupAppLifecycleListener(callbacks: AppResumeCallback): () => v
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       wasBackgrounded = true;
+      callbacks.onBackground?.();
     } else if (document.visibilityState === 'visible') {
       void handleAppResumed(true);
     }

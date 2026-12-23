@@ -1,5 +1,9 @@
 import { log } from './logger';
-import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
+import {
+  loadCurrentDeviceEbookLibrary,
+  normalizePath,
+  saveEbookLibrary,
+} from '../services/ebookLibraryService';
 
 export interface ReaderAudioResumePosition {
   chunkIndex: number;
@@ -117,10 +121,14 @@ function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
       pendingLibraryProgressByFolder.delete(folderUri);
     }
 
-    const library = await loadEbookLibrary(folderUri);
+    const library = await loadCurrentDeviceEbookLibrary(folderUri);
     let dirty = false;
     for (const [filePath, updates] of batch.entries()) {
-      const bookIndex = library.books.findIndex((b) => b.filePath === filePath);
+      const targetNorm = normalizePath(filePath);
+      const bookIndex = library.books.findIndex((b) => {
+        const bookNorm = normalizePath(b.filePath);
+        return bookNorm === targetNorm || targetNorm.endsWith(`/${bookNorm}`);
+      });
       if (bookIndex < 0) continue;
       const book = library.books[bookIndex];
       library.books[bookIndex] = {
@@ -171,9 +179,18 @@ function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
       dirty = true;
     }
     if (dirty) {
-      await saveEbookLibrary(folderUri, library.books, library.blockedFiles, library.ignoredDuplicatePairs);
+      await saveEbookLibrary(
+        folderUri,
+        library.books,
+        library.blockedFiles,
+        library.ignoredDuplicatePairs,
+        library.knownFilePaths,
+        library.deletedBooks,
+      );
     }
-  }).catch(() => undefined);
+  }).catch((error) => {
+    log.warn('[ReaderProgress] Không thể lưu tiến độ đọc vào device JSON:', error);
+  });
   libraryProgressQueueByFolder.set(folderUri, nextTask);
   return nextTask;
 }
@@ -195,34 +212,49 @@ export async function flushPendingLibraryJsonProgressSync(folderUri?: string): P
   }));
 }
 
-function updateLibraryJsonProgress(fileKey: string, updates: LibraryJsonProgressPatch): void {
+function resolveLibraryJsonTarget(fileKey: string): { folderUri: string; filePath: string } | null {
+  const binding = registeredBindingsByKey.get(fileKey);
+  if (binding?.folderUri && binding?.relativePath) {
+    return { folderUri: binding.folderUri, filePath: binding.relativePath };
+  }
   try {
     const parsedKey = JSON.parse(fileKey);
-    if (!Array.isArray(parsedKey) || parsedKey.length !== 2) return;
+    if (!Array.isArray(parsedKey) || parsedKey.length !== 2) return null;
     const [folderUri, filePath] = parsedKey;
-    if (typeof folderUri !== 'string' || typeof filePath !== 'string' || !folderUri || !filePath) return;
-
-    let folderMap = pendingLibraryProgressByFolder.get(folderUri);
-    if (!folderMap) {
-      folderMap = new Map<string, LibraryJsonProgressPatch>();
-      pendingLibraryProgressByFolder.set(folderUri, folderMap);
+    if (typeof folderUri !== 'string' || typeof filePath !== 'string' || !folderUri || !filePath) {
+      return null;
     }
-    const prevPatch = folderMap.get(filePath) || {};
-    folderMap.set(filePath, {
-      ...prevPatch,
-      ...updates,
-    });
+    return { folderUri, filePath };
+  } catch {
+    return null;
+  }
+}
 
-    const prevTimer = libraryProgressTimersByFolder.get(folderUri);
-    if (prevTimer !== undefined) {
-      clearTimeout(prevTimer);
-    }
-    const timer = setTimeout(() => {
-      libraryProgressTimersByFolder.delete(folderUri);
-      void enqueueFolderLibraryProgressFlush(folderUri);
-    }, LIBRARY_PROGRESS_SYNC_DEBOUNCE_MS);
-    libraryProgressTimersByFolder.set(folderUri, timer);
-  } catch {}
+function updateLibraryJsonProgress(fileKey: string, updates: LibraryJsonProgressPatch): void {
+  const target = resolveLibraryJsonTarget(fileKey);
+  if (!target) return;
+  const { folderUri, filePath } = target;
+
+  let folderMap = pendingLibraryProgressByFolder.get(folderUri);
+  if (!folderMap) {
+    folderMap = new Map<string, LibraryJsonProgressPatch>();
+    pendingLibraryProgressByFolder.set(folderUri, folderMap);
+  }
+  const prevPatch = folderMap.get(filePath) || {};
+  folderMap.set(filePath, {
+    ...prevPatch,
+    ...updates,
+  });
+
+  const prevTimer = libraryProgressTimersByFolder.get(folderUri);
+  if (prevTimer !== undefined) {
+    clearTimeout(prevTimer);
+  }
+  const timer = setTimeout(() => {
+    libraryProgressTimersByFolder.delete(folderUri);
+    void enqueueFolderLibraryProgressFlush(folderUri);
+  }, LIBRARY_PROGRESS_SYNC_DEBOUNCE_MS);
+  libraryProgressTimersByFolder.set(folderUri, timer);
 }
 
 const DATABASE_NAME = 'khosach-reader';
@@ -552,7 +584,7 @@ async function persistReaderProgressImmediate(progress: ReaderProgress, fingerpr
 
 export async function flushPendingReaderProgressSave(
   fileKey?: string,
-  _options?: { immediateCloud?: boolean },
+  options?: { immediateCloud?: boolean },
 ): Promise<void> {
   const targets = fileKey
     ? [fileKey]
@@ -569,6 +601,18 @@ export async function flushPendingReaderProgressSave(
     const pending = pendingProgressSavesByFileKey.get(key);
     if (!pending) return;
     pendingProgressSavesByFileKey.delete(key);
+    if (options?.immediateCloud && cloudSyncHook) {
+      const binding = registeredBindingsByKey.get(key);
+      cloudSyncHook({
+        fileKey: key,
+        progress: pending.progress,
+        immediate: true,
+        relativePath: binding?.relativePath,
+        bookTitle: binding?.bookTitle,
+        bookId: binding?.bookId,
+        folderUri: binding?.folderUri,
+      });
+    }
     try {
       await persistReaderProgressImmediate(pending.progress, pending.fingerprint);
       for (const resolve of pending.resolvers) resolve();
@@ -591,6 +635,7 @@ export async function saveReaderProgress(
       relativePath: binding?.relativePath,
       bookTitle: binding?.bookTitle,
       bookId: binding?.bookId,
+      folderUri: binding?.folderUri,
     });
   }
 

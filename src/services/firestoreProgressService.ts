@@ -599,16 +599,20 @@ async function writePendingProgressEntry(
       ? clampNonNegativeNumber(entry.audio.durationSec, MAX_AUDIO_TIME_SEC)
       : undefined;
 
+  const requiredTitle = cleanTitle ?? clampString(cleanPath.split('/').pop(), TITLE_MAX_LEN) ?? 'Ebook';
+  const requiredLocator = cleanLocator ?? '';
+  const requiredProgress = cleanProgress ?? 0;
+
   if (!existingRemote) {
     const createPayload: Record<string, unknown> = {
       userId,
       bookKey: entry.bookKey,
       normalizedPath: cleanPath,
+      title: requiredTitle,
       format: entry.format,
-      ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+      lastLocator: requiredLocator,
+      lastProgress: requiredProgress,
       ...(cleanOpenedAt !== undefined ? { lastOpenedAt: cleanOpenedAt } : {}),
-      ...(cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
-      ...(cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
       ...(cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
       ...(cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
       ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
@@ -628,11 +632,11 @@ async function writePendingProgressEntry(
         userId,
         bookKey: entry.bookKey,
         normalizedPath: cleanPath,
+        title: requiredTitle,
         format: entry.format,
-        ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+        lastLocator: requiredLocator,
+        lastProgress: requiredProgress,
         ...(cleanOpenedAt !== undefined ? { lastOpenedAt: cleanOpenedAt } : {}),
-        ...(cleanLocator !== undefined ? { lastLocator: cleanLocator } : {}),
-        ...(cleanProgress !== undefined ? { lastProgress: cleanProgress } : {}),
         ...(cleanTtsLocator !== undefined ? { lastTtsLocator: cleanTtsLocator } : {}),
         ...(cleanTtsOffset !== undefined ? { lastTtsOffset: cleanTtsOffset } : {}),
         ...(cleanAudioChunk !== undefined ? { lastAudioChunkIndex: cleanAudioChunk } : {}),
@@ -784,7 +788,7 @@ export async function flushPendingFirestoreProgressSync(): Promise<void> {
 
   const run = (async () => {
     const user = await ensureFirebaseAuthUser();
-    if (!user?.uid || user.emailVerified === false) {
+    if (!user?.uid || !user.email) {
       return;
     }
     const deviceIdentity = await getOrResolveDeviceIdentity().catch(() => null);
@@ -880,7 +884,7 @@ export async function deleteEbookProgressFromFirestore(rawRelativePath: string):
 
   if (isDeviceOffline()) return;
   const user = await ensureFirebaseAuthUser();
-  if (!user?.uid || user.emailVerified === false) return;
+  if (!user?.uid || !user.email) return;
 
   const docPath = `users/${user.uid}/ebook_progress/${bookKey}`;
   try {
@@ -1021,6 +1025,80 @@ export function pickLatestReaderProgress(params: {
   };
 }
 
+export async function seedRecentEbookProgressToFirestore(
+  books: EbookRecord[],
+  now = Date.now(),
+): Promise<number> {
+  if (isDeviceOffline() || books.length === 0) return 0;
+  const user = await ensureFirebaseAuthUser();
+  if (!user?.uid || !user.email) return 0;
+
+  const cutoff = now - COMPLETED_DOC_PRUNE_AGE_MS;
+  const candidates = books
+    .filter((book) => {
+      if (!hasMeaningfulReadingProgress(book)) return false;
+      const activityAt = Math.max(book.lastReaderUpdatedAt || 0, book.lastOpenedAt || 0, book.completedAt || 0);
+      return activityAt >= cutoff;
+    })
+    .sort((left, right) => {
+      const rTime = Math.max(right.lastReaderUpdatedAt || 0, right.lastOpenedAt || 0);
+      const lTime = Math.max(left.lastReaderUpdatedAt || 0, left.lastOpenedAt || 0);
+      return rTime - lTime;
+    })
+    .slice(0, ACTIVE_PROGRESS_WINDOW_LIMIT);
+
+  if (candidates.length === 0) return 0;
+
+  let queued = 0;
+  for (const book of candidates) {
+    const normalizedPath = normalizePath(book.filePath) || normalizeProgressRelativePath(book.filePath);
+    if (!normalizedPath) continue;
+    const bookKey = await computeProgressBookKey(normalizedPath);
+    if (!bookKey) continue;
+
+    const existingRemote = knownRemoteDocsByBookKey.get(bookKey);
+    const localUpdatedAt = Math.max(book.lastReaderUpdatedAt || 0, book.lastOpenedAt || 0, 1);
+    if (existingRemote && existingRemote.lastReaderUpdatedAt >= localUpdatedAt) {
+      continue;
+    }
+
+    const audio: ReaderAudioResumePosition | undefined =
+      typeof book.lastAudioChunkIndex === 'number' && typeof book.lastAudioTimeSec === 'number'
+        ? {
+            chunkIndex: book.lastAudioChunkIndex,
+            timeSec: book.lastAudioTimeSec,
+            ...(book.lastAudioDurationSec !== undefined
+              ? { durationSec: book.lastAudioDurationSec }
+              : {}),
+            updatedAt: localUpdatedAt,
+          }
+        : undefined;
+
+    pendingQueueByBookKey.set(bookKey, {
+      normalizedPath,
+      bookKey,
+      format: book.format,
+      title: book.title,
+      ...(book.lastOpenedAt ? { lastOpenedAt: book.lastOpenedAt } : {}),
+      ...(book.lastLocator ? { lastLocator: book.lastLocator } : {}),
+      ...(book.lastProgress !== undefined ? { lastProgress: book.lastProgress } : {}),
+      ...(book.lastTtsLocator ? { lastTtsLocator: book.lastTtsLocator } : {}),
+      ...(book.lastTtsOffset !== undefined ? { lastTtsOffset: book.lastTtsOffset } : {}),
+      ...(audio ? { audio } : {}),
+      lastReaderUpdatedAt: localUpdatedAt,
+      ...(book.isCompleted ? { isCompleted: true } : {}),
+      ...(book.completedAt ? { completedAt: book.completedAt } : {}),
+    });
+    queued += 1;
+  }
+
+  if (queued > 0) {
+    savePersistedPendingQueue();
+    await flushPendingFirestoreProgressSync();
+  }
+  return queued;
+}
+
 export function resetFirestoreProgressMemoryForTest(): void {
   if (syncDebounceTimer !== null) {
     clearTimeout(syncDebounceTimer);
@@ -1034,3 +1112,4 @@ export function resetFirestoreProgressMemoryForTest(): void {
     localStorage.removeItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY);
   }
 }
+

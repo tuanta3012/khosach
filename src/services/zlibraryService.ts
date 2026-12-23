@@ -34,6 +34,21 @@ export const ZLIBRARY_CONFIG_STORAGE_KEY = 'khosach_zlibrary_config_v1';
 export const ZLIBRARY_CONFIG_CHANGED_EVENT = 'khosach:zlib-config-changed';
 export const DEFAULT_ZLIBRARY_MIRROR_URL = 'https://z-lib.sk';
 
+export interface SharedZLibraryAccount {
+  id: string;
+  remixUserId: string;
+  remixUserKey: string;
+  email: string;
+}
+
+export interface ZLibraryAccount extends SharedZLibraryAccount {
+  quotaUsed?: number | null;
+  quotaLimit?: number | null;
+  quotaRemaining?: number | null;
+  quotaCheckedAt?: number;
+  quotaExhaustedDate?: string;
+}
+
 export interface SharedZLibraryConfig {
   enabled: boolean;
   mirrorUrl: string;
@@ -42,13 +57,21 @@ export interface SharedZLibraryConfig {
   email: string;
   preferVietnamese?: boolean;
   updatedAt?: number;
+  accounts?: SharedZLibraryAccount[];
 }
 
-export interface ZLibraryConfig extends SharedZLibraryConfig {
+export interface ZLibraryConfig extends Omit<SharedZLibraryConfig, 'accounts'> {
   quotaUsed?: number | null;
   quotaLimit?: number | null;
   quotaRemaining?: number | null;
   quotaCheckedAt?: number;
+  accounts?: ZLibraryAccount[];
+}
+
+export interface ZLibraryDownloadResult extends DownloadEbookToFolderResult {
+  usedAccountId?: string;
+  usedAccountEmail?: string;
+  switchedAccount?: boolean;
 }
 
 export interface ZLibraryQuota {
@@ -342,6 +365,124 @@ export function formatFileSizeLabel(bytes?: number, fallbackLabel?: string): str
   return clean ? clean : undefined;
 }
 
+function getLocalDateKey(timestamp = Date.now()): string {
+  const date = new Date(timestamp);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function toFiniteNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function toPositiveNumberOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function normalizeSharedAccountsList(
+  rawAccounts: unknown,
+  fallbackPrimary?: Pick<SharedZLibraryConfig, 'remixUserId' | 'remixUserKey' | 'email'>,
+): SharedZLibraryAccount[] {
+  const seen = new Set<string>();
+  const normalized: SharedZLibraryAccount[] = [];
+  const pushAccount = (entry: unknown) => {
+    if (!isRecord(entry)) return;
+    const remixUserId = typeof entry.remixUserId === 'string' ? entry.remixUserId.trim() : '';
+    const remixUserKey = typeof entry.remixUserKey === 'string' ? entry.remixUserKey.trim() : '';
+    if (!remixUserId || !remixUserKey || seen.has(remixUserId)) return;
+    seen.add(remixUserId);
+    normalized.push({
+      id: remixUserId,
+      remixUserId,
+      remixUserKey,
+      email: typeof entry.email === 'string' ? entry.email.trim() : '',
+    });
+  };
+  if (Array.isArray(rawAccounts)) {
+    for (const item of rawAccounts) pushAccount(item);
+  }
+  if (fallbackPrimary) {
+    pushAccount(fallbackPrimary);
+  }
+  return normalized;
+}
+
+function normalizeAccountsList(
+  rawAccounts: unknown,
+  fallbackPrimary?: Pick<
+    ZLibraryConfig,
+    'remixUserId' | 'remixUserKey' | 'email' | 'quotaUsed' | 'quotaLimit' | 'quotaRemaining' | 'quotaCheckedAt'
+  >,
+): ZLibraryAccount[] {
+  const seen = new Set<string>();
+  const normalized: ZLibraryAccount[] = [];
+  const pushAccount = (entry: unknown) => {
+    if (!isRecord(entry)) return;
+    const remixUserId = typeof entry.remixUserId === 'string' ? entry.remixUserId.trim() : '';
+    const remixUserKey = typeof entry.remixUserKey === 'string' ? entry.remixUserKey.trim() : '';
+    if (!remixUserId || !remixUserKey || seen.has(remixUserId)) return;
+    seen.add(remixUserId);
+    const exhaustedDate = typeof entry.quotaExhaustedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.quotaExhaustedDate.trim())
+      ? entry.quotaExhaustedDate.trim()
+      : undefined;
+    normalized.push({
+      id: remixUserId,
+      remixUserId,
+      remixUserKey,
+      email: typeof entry.email === 'string' ? entry.email.trim() : '',
+      quotaUsed: toFiniteNumberOrNull(entry.quotaUsed),
+      quotaLimit: toFiniteNumberOrNull(entry.quotaLimit),
+      quotaRemaining: toFiniteNumberOrNull(entry.quotaRemaining),
+      quotaCheckedAt: toPositiveNumberOrUndefined(entry.quotaCheckedAt),
+      ...(exhaustedDate ? { quotaExhaustedDate: exhaustedDate } : {}),
+    });
+  };
+  if (Array.isArray(rawAccounts)) {
+    for (const item of rawAccounts) pushAccount(item);
+  }
+  if (fallbackPrimary) {
+    pushAccount(fallbackPrimary);
+  }
+  return normalized;
+}
+
+export function isZLibraryAccountExhaustedToday(
+  account: Pick<ZLibraryAccount, 'quotaRemaining' | 'quotaExhaustedDate' | 'quotaCheckedAt'>,
+  todayKey = getLocalDateKey(),
+): boolean {
+  if (account.quotaExhaustedDate === todayKey) return true;
+  if (
+    typeof account.quotaRemaining === 'number' &&
+    account.quotaRemaining <= 0 &&
+    typeof account.quotaCheckedAt === 'number' &&
+    account.quotaCheckedAt > 0 &&
+    getLocalDateKey(account.quotaCheckedAt) === todayKey
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getZLibraryAccounts(config: ZLibraryConfig): ZLibraryAccount[] {
+  const accounts = normalizeAccountsList(config.accounts, config);
+  const activeId = (config.remixUserId || '').trim();
+  if (!activeId) return accounts;
+  return accounts.map((acc) => {
+    if (acc.remixUserId !== activeId) return acc;
+    return {
+      ...acc,
+      remixUserKey: config.remixUserKey.trim() || acc.remixUserKey,
+      email: config.email.trim() || acc.email,
+      quotaUsed: config.quotaUsed !== undefined ? toFiniteNumberOrNull(config.quotaUsed) : acc.quotaUsed,
+      quotaLimit: config.quotaLimit !== undefined ? toFiniteNumberOrNull(config.quotaLimit) : acc.quotaLimit,
+      quotaRemaining: config.quotaRemaining !== undefined ? toFiniteNumberOrNull(config.quotaRemaining) : acc.quotaRemaining,
+      quotaCheckedAt: config.quotaCheckedAt !== undefined ? toPositiveNumberOrUndefined(config.quotaCheckedAt) : acc.quotaCheckedAt,
+    };
+  });
+}
+
 export function createDefaultZLibraryConfig(): ZLibraryConfig {
   return {
     enabled: false,
@@ -366,34 +507,53 @@ export function normalizeSharedZLibraryConfig(raw: unknown): SharedZLibraryConfi
     'remixUserId' in raw ||
     'remixUserKey' in raw ||
     'email' in raw ||
-    'preferVietnamese' in raw;
+    'preferVietnamese' in raw ||
+    'accounts' in raw;
   if (!hasAnyField) return null;
+  const primary = {
+    remixUserId: typeof raw.remixUserId === 'string' ? raw.remixUserId.trim() : '',
+    remixUserKey: typeof raw.remixUserKey === 'string' ? raw.remixUserKey.trim() : '',
+    email: typeof raw.email === 'string' ? raw.email.trim() : '',
+  };
+  const accounts = normalizeSharedAccountsList(raw.accounts, primary);
+  const effectivePrimary =
+    primary.remixUserId && primary.remixUserKey
+      ? primary
+      : accounts[0] || primary;
   return {
     enabled: raw.enabled === true,
     mirrorUrl: typeof raw.mirrorUrl === 'string' && raw.mirrorUrl.trim()
       ? raw.mirrorUrl.trim()
       : DEFAULT_ZLIBRARY_MIRROR_URL,
-    remixUserId: typeof raw.remixUserId === 'string' ? raw.remixUserId.trim() : '',
-    remixUserKey: typeof raw.remixUserKey === 'string' ? raw.remixUserKey.trim() : '',
-    email: typeof raw.email === 'string' ? raw.email.trim() : '',
+    remixUserId: effectivePrimary.remixUserId,
+    remixUserKey: effectivePrimary.remixUserKey,
+    email: effectivePrimary.email,
     preferVietnamese: raw.preferVietnamese !== false,
-    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
-      ? raw.updatedAt
-      : 0,
+    updatedAt: toPositiveNumberOrUndefined(raw.updatedAt) ?? 0,
+    ...(accounts.length > 1 ? { accounts } : {}),
   };
 }
 
-export function toSharedZLibraryConfig(config: SharedZLibraryConfig): SharedZLibraryConfig {
-  return {
-    enabled: config.enabled === true,
-    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+export function toSharedZLibraryConfig(config: SharedZLibraryConfig | ZLibraryConfig): SharedZLibraryConfig {
+  const primary = {
     remixUserId: (config.remixUserId || '').trim(),
     remixUserKey: (config.remixUserKey || '').trim(),
     email: (config.email || '').trim(),
+  };
+  const accounts = normalizeSharedAccountsList(config.accounts, primary);
+  const effectivePrimary =
+    primary.remixUserId && primary.remixUserKey
+      ? primary
+      : accounts[0] || primary;
+  return {
+    enabled: config.enabled === true,
+    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+    remixUserId: effectivePrimary.remixUserId,
+    remixUserKey: effectivePrimary.remixUserKey,
+    email: effectivePrimary.email,
     preferVietnamese: config.preferVietnamese !== false,
-    updatedAt: typeof config.updatedAt === 'number' && Number.isFinite(config.updatedAt) && config.updatedAt > 0
-      ? config.updatedAt
-      : 0,
+    updatedAt: toPositiveNumberOrUndefined(config.updatedAt) ?? 0,
+    ...(accounts.length > 1 ? { accounts } : {}),
   };
 }
 
@@ -413,22 +573,34 @@ export function loadZLibraryConfig(): ZLibraryConfig {
     if (!raw) return defaults;
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return defaults;
+    const primary = {
+      remixUserId: typeof parsed.remixUserId === 'string' ? parsed.remixUserId.trim() : '',
+      remixUserKey: typeof parsed.remixUserKey === 'string' ? parsed.remixUserKey.trim() : '',
+      email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+      quotaUsed: toFiniteNumberOrNull(parsed.quotaUsed),
+      quotaLimit: toFiniteNumberOrNull(parsed.quotaLimit),
+      quotaRemaining: toFiniteNumberOrNull(parsed.quotaRemaining),
+      quotaCheckedAt: toPositiveNumberOrUndefined(parsed.quotaCheckedAt),
+    };
+    const accounts = normalizeAccountsList(parsed.accounts, primary);
+    const activeAccount =
+      (primary.remixUserId ? accounts.find((acc) => acc.remixUserId === primary.remixUserId) : undefined) ||
+      accounts[0];
     return {
       enabled: parsed.enabled === true,
       mirrorUrl: typeof parsed.mirrorUrl === 'string' && parsed.mirrorUrl.trim()
         ? parsed.mirrorUrl.trim()
         : DEFAULT_ZLIBRARY_MIRROR_URL,
-      remixUserId: typeof parsed.remixUserId === 'string' ? parsed.remixUserId.trim() : '',
-      remixUserKey: typeof parsed.remixUserKey === 'string' ? parsed.remixUserKey.trim() : '',
-      email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+      remixUserId: activeAccount?.remixUserId ?? primary.remixUserId,
+      remixUserKey: activeAccount?.remixUserKey ?? primary.remixUserKey,
+      email: activeAccount?.email ?? primary.email,
       preferVietnamese: parsed.preferVietnamese !== false,
-      updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) && parsed.updatedAt > 0
-        ? parsed.updatedAt
-        : 0,
-      quotaUsed: typeof parsed.quotaUsed === 'number' && Number.isFinite(parsed.quotaUsed) ? parsed.quotaUsed : null,
-      quotaLimit: typeof parsed.quotaLimit === 'number' && Number.isFinite(parsed.quotaLimit) ? parsed.quotaLimit : null,
-      quotaRemaining: typeof parsed.quotaRemaining === 'number' && Number.isFinite(parsed.quotaRemaining) ? parsed.quotaRemaining : null,
-      quotaCheckedAt: typeof parsed.quotaCheckedAt === 'number' && Number.isFinite(parsed.quotaCheckedAt) ? parsed.quotaCheckedAt : undefined,
+      updatedAt: toPositiveNumberOrUndefined(parsed.updatedAt) ?? 0,
+      quotaUsed: activeAccount ? activeAccount.quotaUsed ?? null : primary.quotaUsed,
+      quotaLimit: activeAccount ? activeAccount.quotaLimit ?? null : primary.quotaLimit,
+      quotaRemaining: activeAccount ? activeAccount.quotaRemaining ?? null : primary.quotaRemaining,
+      quotaCheckedAt: activeAccount ? activeAccount.quotaCheckedAt : primary.quotaCheckedAt,
+      ...(accounts.length > 0 ? { accounts } : {}),
     };
   } catch (error) {
     log.warn('[ZLibrary] Không thể đọc cấu hình cục bộ:', error);
@@ -440,20 +612,47 @@ export function saveZLibraryConfig(
   config: ZLibraryConfig,
   options: { notify?: boolean } = {},
 ): ZLibraryConfig {
-  const safeConfig: ZLibraryConfig = {
-    enabled: config.enabled === true,
-    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+  const primary = {
     remixUserId: (config.remixUserId || '').trim(),
     remixUserKey: (config.remixUserKey || '').trim(),
     email: (config.email || '').trim(),
+    quotaUsed: toFiniteNumberOrNull(config.quotaUsed),
+    quotaLimit: toFiniteNumberOrNull(config.quotaLimit),
+    quotaRemaining: toFiniteNumberOrNull(config.quotaRemaining),
+    quotaCheckedAt: toPositiveNumberOrUndefined(config.quotaCheckedAt),
+  };
+  const accounts = config.accounts !== undefined
+    ? normalizeAccountsList(config.accounts, primary).map((acc) => {
+        if (primary.remixUserId && acc.remixUserId === primary.remixUserId) {
+          return {
+            ...acc,
+            remixUserKey: primary.remixUserKey || acc.remixUserKey,
+            email: primary.email || acc.email,
+            quotaUsed: primary.quotaUsed,
+            quotaLimit: primary.quotaLimit,
+            quotaRemaining: primary.quotaRemaining,
+            quotaCheckedAt: primary.quotaCheckedAt,
+          };
+        }
+        return acc;
+      })
+    : normalizeAccountsList(undefined, primary);
+  const activeAccount =
+    (primary.remixUserId ? accounts.find((acc) => acc.remixUserId === primary.remixUserId) : undefined) ||
+    accounts[0];
+  const safeConfig: ZLibraryConfig = {
+    enabled: config.enabled === true,
+    mirrorUrl: (config.mirrorUrl || DEFAULT_ZLIBRARY_MIRROR_URL).trim(),
+    remixUserId: activeAccount?.remixUserId ?? '',
+    remixUserKey: activeAccount?.remixUserKey ?? '',
+    email: activeAccount?.email ?? '',
     preferVietnamese: config.preferVietnamese !== false,
-    updatedAt: typeof config.updatedAt === 'number' && Number.isFinite(config.updatedAt) && config.updatedAt > 0
-      ? config.updatedAt
-      : 0,
-    quotaUsed: typeof config.quotaUsed === 'number' && Number.isFinite(config.quotaUsed) ? config.quotaUsed : null,
-    quotaLimit: typeof config.quotaLimit === 'number' && Number.isFinite(config.quotaLimit) ? config.quotaLimit : null,
-    quotaRemaining: typeof config.quotaRemaining === 'number' && Number.isFinite(config.quotaRemaining) ? config.quotaRemaining : null,
-    quotaCheckedAt: typeof config.quotaCheckedAt === 'number' && Number.isFinite(config.quotaCheckedAt) ? config.quotaCheckedAt : undefined,
+    updatedAt: toPositiveNumberOrUndefined(config.updatedAt) ?? 0,
+    quotaUsed: activeAccount ? activeAccount.quotaUsed ?? null : null,
+    quotaLimit: activeAccount ? activeAccount.quotaLimit ?? null : null,
+    quotaRemaining: activeAccount ? activeAccount.quotaRemaining ?? null : null,
+    quotaCheckedAt: activeAccount ? activeAccount.quotaCheckedAt : undefined,
+    ...(accounts.length > 0 ? { accounts } : {}),
   };
   try {
     if (typeof localStorage !== 'undefined') {
@@ -468,18 +667,240 @@ export function saveZLibraryConfig(
   return safeConfig;
 }
 
-export function updateZLibraryQuota(quota: ZLibraryQuota): ZLibraryConfig {
-  const latest = loadZLibraryConfig();
-  return saveZLibraryConfig(
-    {
-      ...latest,
+export function upsertZLibraryAccount(
+  config: ZLibraryConfig,
+  account: {
+    remixUserId: string;
+    remixUserKey: string;
+    email?: string;
+    quota?: ZLibraryQuota | null;
+  },
+  options: { setActive?: boolean } = {},
+): ZLibraryConfig {
+  const remixUserId = account.remixUserId.trim();
+  const remixUserKey = account.remixUserKey.trim();
+  if (!remixUserId || !remixUserKey) return config;
+  const existingAccounts = getZLibraryAccounts(config);
+  const existing = existingAccounts.find((item) => item.remixUserId === remixUserId);
+  const quota = account.quota;
+  const todayKey = getLocalDateKey();
+  const nextAccount: ZLibraryAccount = {
+    id: remixUserId,
+    remixUserId,
+    remixUserKey,
+    email: (account.email ?? existing?.email ?? '').trim(),
+    quotaUsed: quota ? quota.used : existing?.quotaUsed ?? null,
+    quotaLimit: quota ? quota.limit : existing?.quotaLimit ?? null,
+    quotaRemaining: quota ? quota.remaining : existing?.quotaRemaining ?? null,
+    quotaCheckedAt: quota ? quota.checkedAt : existing?.quotaCheckedAt,
+    ...(quota && typeof quota.remaining === 'number' && quota.remaining <= 0
+      ? { quotaExhaustedDate: getLocalDateKey(quota.checkedAt || Date.now()) }
+      : quota && typeof quota.remaining === 'number' && quota.remaining > 0
+        ? {}
+        : existing?.quotaExhaustedDate === todayKey
+          ? { quotaExhaustedDate: existing.quotaExhaustedDate }
+          : {}),
+  };
+  const nextAccounts = existing
+    ? existingAccounts.map((item) => (item.remixUserId === remixUserId ? nextAccount : item))
+    : [...existingAccounts, nextAccount];
+  const shouldActivate = options.setActive !== false || !hasZLibrarySession(config);
+  const active = shouldActivate
+    ? nextAccount
+    : nextAccounts.find((item) => item.remixUserId === config.remixUserId) || nextAccount;
+  return {
+    ...config,
+    enabled: true,
+    remixUserId: active.remixUserId,
+    remixUserKey: active.remixUserKey,
+    email: active.email,
+    quotaUsed: active.quotaUsed ?? null,
+    quotaLimit: active.quotaLimit ?? null,
+    quotaRemaining: active.quotaRemaining ?? null,
+    quotaCheckedAt: active.quotaCheckedAt,
+    accounts: nextAccounts,
+  };
+}
+
+export function setActiveZLibraryAccount(
+  config: ZLibraryConfig,
+  accountId: string,
+): ZLibraryConfig {
+  const targetId = accountId.trim();
+  const accounts = getZLibraryAccounts(config);
+  const target = accounts.find((item) => item.remixUserId === targetId || item.id === targetId);
+  if (!target) return config;
+  return {
+    ...config,
+    remixUserId: target.remixUserId,
+    remixUserKey: target.remixUserKey,
+    email: target.email,
+    quotaUsed: target.quotaUsed ?? null,
+    quotaLimit: target.quotaLimit ?? null,
+    quotaRemaining: target.quotaRemaining ?? null,
+    quotaCheckedAt: target.quotaCheckedAt,
+    accounts,
+  };
+}
+
+export function removeZLibraryAccount(
+  config: ZLibraryConfig,
+  accountId: string,
+): ZLibraryConfig {
+  const targetId = accountId.trim();
+  const nextAccounts = getZLibraryAccounts(config).filter(
+    (item) => item.remixUserId !== targetId && item.id !== targetId,
+  );
+  if (nextAccounts.length === 0) {
+    return {
+      ...config,
+      remixUserId: '',
+      remixUserKey: '',
+      email: '',
+      quotaUsed: null,
+      quotaLimit: null,
+      quotaRemaining: null,
+      quotaCheckedAt: undefined,
+      accounts: [],
+    };
+  }
+  const activeStillExists = nextAccounts.find((item) => item.remixUserId === config.remixUserId);
+  const nextActive = activeStillExists || nextAccounts[0];
+  return {
+    ...config,
+    remixUserId: nextActive.remixUserId,
+    remixUserKey: nextActive.remixUserKey,
+    email: nextActive.email,
+    quotaUsed: nextActive.quotaUsed ?? null,
+    quotaLimit: nextActive.quotaLimit ?? null,
+    quotaRemaining: nextActive.quotaRemaining ?? null,
+    quotaCheckedAt: nextActive.quotaCheckedAt,
+    accounts: nextAccounts,
+  };
+}
+
+export function applyQuotaToZLibraryAccount(
+  config: ZLibraryConfig,
+  accountId: string,
+  quota: ZLibraryQuota,
+): ZLibraryConfig {
+  const targetId = accountId.trim();
+  const accounts = getZLibraryAccounts(config);
+  const nextExhaustedDate =
+    typeof quota.remaining === 'number' && quota.remaining <= 0
+      ? getLocalDateKey(quota.checkedAt || Date.now())
+      : undefined;
+  const nextAccounts = accounts.map((item) => {
+    if (item.remixUserId !== targetId && item.id !== targetId) return item;
+    const updated: ZLibraryAccount = {
+      ...item,
       quotaUsed: quota.used,
       quotaLimit: quota.limit,
       quotaRemaining: quota.remaining,
       quotaCheckedAt: quota.checkedAt,
-    },
+    };
+    if (nextExhaustedDate) {
+      updated.quotaExhaustedDate = nextExhaustedDate;
+    } else {
+      delete updated.quotaExhaustedDate;
+    }
+    return updated;
+  });
+  const isActive = !targetId || config.remixUserId === targetId;
+  return {
+    ...config,
+    ...(isActive
+      ? {
+          quotaUsed: quota.used,
+          quotaLimit: quota.limit,
+          quotaRemaining: quota.remaining,
+          quotaCheckedAt: quota.checkedAt,
+        }
+      : {}),
+    accounts: nextAccounts,
+  };
+}
+
+export function updateZLibraryAccountQuota(
+  accountId: string,
+  quota: ZLibraryQuota,
+): ZLibraryConfig {
+  const latest = loadZLibraryConfig();
+  return saveZLibraryConfig(
+    applyQuotaToZLibraryAccount(latest, accountId, quota),
     { notify: false },
   );
+}
+
+export function updateZLibraryQuota(quota: ZLibraryQuota): ZLibraryConfig {
+  const latest = loadZLibraryConfig();
+  return saveZLibraryConfig(
+    applyQuotaToZLibraryAccount(latest, latest.remixUserId, quota),
+    { notify: false },
+  );
+}
+
+export function markZLibraryAccountExhausted(
+  config: ZLibraryConfig,
+  accountId: string,
+  now = Date.now(),
+): ZLibraryConfig {
+  const targetId = accountId.trim();
+  const todayKey = getLocalDateKey(now);
+  const accounts = getZLibraryAccounts(config).map((item) => {
+    if (item.remixUserId !== targetId && item.id !== targetId) return item;
+    return {
+      ...item,
+      quotaRemaining: 0,
+      quotaCheckedAt: now,
+      quotaExhaustedDate: todayKey,
+      ...(typeof item.quotaLimit === 'number' ? { quotaUsed: item.quotaLimit } : {}),
+    };
+  });
+  const isActive = config.remixUserId === targetId;
+  return {
+    ...config,
+    ...(isActive
+      ? {
+          quotaRemaining: 0,
+          quotaCheckedAt: now,
+          ...(typeof config.quotaLimit === 'number' ? { quotaUsed: config.quotaLimit } : {}),
+        }
+      : {}),
+    accounts,
+  };
+}
+
+export function isZLibraryQuotaError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('daily limit') ||
+    lower.includes('limit reached') ||
+    lower.includes('download limit') ||
+    lower.includes('maximum number of downloads') ||
+    lower.includes('hết lượt tải') ||
+    lower.includes('hết lượt truy cập') ||
+    lower.includes('không đủ quyền hoặc đã hết lượt tải')
+  );
+}
+
+export function getZLibraryDownloadCandidates(
+  config: ZLibraryConfig,
+  todayKey = getLocalDateKey(),
+): ZLibraryAccount[] {
+  const accounts = getZLibraryAccounts(config);
+  if (accounts.length <= 1) return accounts;
+  const activeId = config.remixUserId.trim();
+  const ordered = [
+    ...accounts.filter((acc) => acc.remixUserId === activeId),
+    ...accounts.filter((acc) => acc.remixUserId !== activeId),
+  ];
+  const available = ordered.filter((acc) => !isZLibraryAccountExhaustedToday(acc, todayKey));
+  const exhausted = ordered.filter((acc) => isZLibraryAccountExhaustedToday(acc, todayKey));
+  return available.length > 0 ? [...available, ...exhausted] : ordered;
 }
 
 export function clearZLibrarySession(current?: ZLibraryConfig): ZLibraryConfig {
@@ -493,6 +914,7 @@ export function clearZLibrarySession(current?: ZLibraryConfig): ZLibraryConfig {
     quotaLimit: null,
     quotaRemaining: null,
     quotaCheckedAt: undefined,
+    accounts: [],
   });
 }
 
@@ -3769,15 +4191,17 @@ export async function downloadZLibraryBookToFolder(options: {
   requestId?: string;
   signal?: AbortSignal;
   onProgress?: (progress: ZLibraryDownloadProgress) => void;
-}): Promise<DownloadEbookToFolderResult> {
-  const { config, item, folderUri, onProgress, signal } = options;
+  onAccountSwitch?: (account: ZLibraryAccount, reason: string) => void;
+}): Promise<ZLibraryDownloadResult> {
+  const { config, item, folderUri, onProgress, onAccountSwitch, signal } = options;
   if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
     throw new Error('Tính năng tải trực tiếp vào thư mục ebook chỉ khả dụng trên Android APK.');
   }
   if (!folderUri.trim()) {
     throw new Error('Chưa gắn thư mục ebook trên thiết bị. Hãy chọn thư mục trong Cài đặt.');
   }
-  if (!hasZLibrarySession(config)) {
+  const candidates = getZLibraryDownloadCandidates(config);
+  if (candidates.length === 0) {
     throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
   }
   if (signal?.aborted) {
@@ -3787,6 +4211,8 @@ export async function downloadZLibraryBookToFolder(options: {
   const fileName = sanitizeDownloadFileName(item.title, item.author, item.format);
   const requestId = options.requestId?.trim() || `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const startedAt = Date.now();
+  const originalActiveId = config.remixUserId.trim();
+  let workingConfig = config;
   let retryCount = 0;
   let progressListener: PluginListenerHandle | null = null;
   let disposed = false;
@@ -3796,19 +4222,8 @@ export async function downloadZLibraryBookToFolder(options: {
   if (signal) {
     signal.addEventListener('abort', handleAbort, { once: true });
   }
-  try {
-    let downloadUrl = await resolveZLibraryDownloadUrl(config, item);
-    if (signal?.aborted) {
-      throw new Error('Đã hủy tải sách.');
-    }
-    log.info('[ZLibrary] event=download_start', {
-      requestId,
-      externalSourceId: item.externalSourceId,
-      format: item.format,
-      fileName,
-      mirror: new URL(downloadUrl).origin,
-    });
 
+  try {
     if (onProgress) {
       progressListener = await EbookFolderPicker.addListener('ebookDownloadProgress', (event) => {
         if (disposed || event.requestId !== requestId) return;
@@ -3820,70 +4235,149 @@ export async function downloadZLibraryBookToFolder(options: {
       });
     }
 
-    let result: DownloadEbookToFolderResult | null = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let lastQuotaError: unknown = null;
+
+    for (let accountIdx = 0; accountIdx < candidates.length; accountIdx += 1) {
+      const candidate = candidates[accountIdx];
+      const switchedFromOriginal = candidate.remixUserId !== originalActiveId;
+      const candidateConfig: ZLibraryConfig = {
+        ...workingConfig,
+        remixUserId: candidate.remixUserId,
+        remixUserKey: candidate.remixUserKey,
+        email: candidate.email,
+      };
+
       if (signal?.aborted) {
         throw new Error('Đã hủy tải sách.');
       }
-      try {
-        result = await EbookFolderPicker.downloadEbookToFolder({
-          uri: folderUri,
-          downloadUrl,
-          fileName,
-          expectedFormat: item.format,
+
+      if (accountIdx > 0 || (switchedFromOriginal && accountIdx === 0)) {
+        log.info('[ZLibrary] event=download_account_switch', {
           requestId,
-          cookieHeader: buildCookieHeader(config),
-          headers: {
-            'remix-userid': config.remixUserId.trim(),
-            'remix-userkey': config.remixUserKey.trim(),
-          },
+          externalSourceId: item.externalSourceId,
+          accountIndex: accountIdx,
+          totalAccounts: candidates.length,
         });
-        break;
+        onAccountSwitch?.(
+          candidate,
+          accountIdx > 0
+            ? 'Tài khoản trước đã hết lượt tải trong ngày'
+            : 'Tài khoản hiện tại đã hết lượt tải hôm nay',
+        );
+      }
+
+      try {
+        let downloadUrl = await resolveZLibraryDownloadUrl(candidateConfig, item);
+        if (signal?.aborted) {
+          throw new Error('Đã hủy tải sách.');
+        }
+        log.info('[ZLibrary] event=download_start', {
+          requestId,
+          externalSourceId: item.externalSourceId,
+          format: item.format,
+          fileName,
+          mirror: new URL(downloadUrl).origin,
+          accountIndex: accountIdx,
+        });
+
+        let result: DownloadEbookToFolderResult | null = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (signal?.aborted) {
+            throw new Error('Đã hủy tải sách.');
+          }
+          try {
+            result = await EbookFolderPicker.downloadEbookToFolder({
+              uri: folderUri,
+              downloadUrl,
+              fileName,
+              expectedFormat: item.format,
+              requestId,
+              cookieHeader: buildCookieHeader(candidateConfig),
+              headers: {
+                'remix-userid': candidate.remixUserId.trim(),
+                'remix-userkey': candidate.remixUserKey.trim(),
+              },
+            });
+            break;
+          } catch (error) {
+            if (signal?.aborted || /đã hủy tải/i.test(String(error))) {
+              throw new Error('Đã hủy tải sách.');
+            }
+            if (isZLibraryQuotaError(error)) {
+              throw error;
+            }
+            if (attempt !== 0 || !isRetryableZLibraryError(error)) throw error;
+            retryCount += 1;
+            log.info('[ZLibrary] Lỗi tải file tạm thời; đang thử lại một lần.', {
+              event: 'download_retry',
+              requestId,
+              retryCount,
+              mirror: new URL(downloadUrl).origin,
+              ...getZLibraryErrorLogMetadata(error),
+            });
+            try {
+              const refreshedUrl = await resolveZLibraryDownloadUrl(candidateConfig, item);
+              if (refreshedUrl !== downloadUrl) {
+                downloadUrl = refreshedUrl;
+                log.info('[ZLibrary] Đã làm mới liên kết tải trước lần retry cuối.', {
+                  event: 'download_url_refreshed',
+                  requestId,
+                  externalSourceId: item.externalSourceId,
+                  mirror: new URL(downloadUrl).origin,
+                });
+              }
+            } catch (refreshError) {
+              if (isZLibraryQuotaError(refreshError)) throw refreshError;
+              log.warn('[ZLibrary] Không làm mới được liên kết tải; sẽ retry URL hiện tại.', {
+                event: 'download_url_refresh_failed',
+                requestId,
+                ...getZLibraryErrorLogMetadata(refreshError),
+              });
+            }
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+        }
+
+        if (!result) throw new Error('Không thể tải tệp Z-Library sau một lần thử lại.');
+
+        if (switchedFromOriginal) {
+          workingConfig = setActiveZLibraryAccount(workingConfig, candidate.remixUserId);
+          saveZLibraryConfig(workingConfig, { notify: false });
+        }
+
+        recordZLibraryDownloadHistory(item);
+        log.info('[ZLibrary] event=download_complete', {
+          requestId,
+          externalSourceId: item.externalSourceId,
+          fileName: result.fileName,
+          sizeBytes: result.sizeBytes,
+          retryCount,
+          switchedAccount: switchedFromOriginal,
+          durationMs: Date.now() - startedAt,
+        });
+        return {
+          ...result,
+          usedAccountId: candidate.remixUserId,
+          usedAccountEmail: candidate.email,
+          switchedAccount: switchedFromOriginal,
+        };
       } catch (error) {
         if (signal?.aborted || /đã hủy tải/i.test(String(error))) {
           throw new Error('Đã hủy tải sách.');
         }
-        if (attempt !== 0 || !isRetryableZLibraryError(error)) throw error;
-        retryCount = 1;
-        log.info('[ZLibrary] Lỗi tải file tạm thời; đang thử lại một lần.', {
-          event: 'download_retry',
-          requestId,
-          retryCount,
-          mirror: new URL(downloadUrl).origin,
-          ...getZLibraryErrorLogMetadata(error),
-        });
-        try {
-          const refreshedUrl = await resolveZLibraryDownloadUrl(config, item);
-          if (refreshedUrl !== downloadUrl) {
-            downloadUrl = refreshedUrl;
-            log.info('[ZLibrary] Đã làm mới liên kết tải trước lần retry cuối.', {
-              event: 'download_url_refreshed',
-              requestId,
-              externalSourceId: item.externalSourceId,
-              mirror: new URL(downloadUrl).origin,
-            });
+        if (isZLibraryQuotaError(error)) {
+          lastQuotaError = error;
+          workingConfig = markZLibraryAccountExhausted(workingConfig, candidate.remixUserId);
+          saveZLibraryConfig(workingConfig, { notify: false });
+          if (accountIdx + 1 < candidates.length) {
+            continue;
           }
-        } catch (refreshError) {
-          log.warn('[ZLibrary] Không làm mới được liên kết tải; sẽ retry URL hiện tại.', {
-            event: 'download_url_refresh_failed',
-            requestId,
-            ...getZLibraryErrorLogMetadata(refreshError),
-          });
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throw error;
       }
     }
-    if (!result) throw new Error('Không thể tải tệp Z-Library sau một lần thử lại.');
-    recordZLibraryDownloadHistory(item);
-    log.info('[ZLibrary] event=download_complete', {
-      requestId,
-      externalSourceId: item.externalSourceId,
-      fileName: result.fileName,
-      sizeBytes: result.sizeBytes,
-      retryCount,
-      durationMs: Date.now() - startedAt,
-    });
-    return result;
+
+    throw lastQuotaError ?? new Error('Tất cả tài khoản Z-Library đều đã hết lượt tải trong ngày.');
   } catch (error) {
     log.error('[ZLibrary] event=download_failed', {
       requestId,

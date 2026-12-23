@@ -936,3 +936,91 @@ test('synchronous ebook cache hydrates attached folders immediately and ignores 
     }
   }
 });
+
+test('mergeEbookRecords clears metadataConflict when explicitly resolved with a newer timestamp', () => {
+  const conflicted = ebook({
+    id: 'eb-1',
+    title: 'Tên A',
+    metadataUpdatedAt: 1000,
+    metadataUpdatedBy: 'devA',
+    is_ai_normalized: true,
+    metadataConflict: true,
+  });
+  const resolved = ebook({
+    id: 'eb-1',
+    title: 'Tên chuẩn',
+    metadataUpdatedAt: 2000,
+    metadataUpdatedBy: 'devB',
+    is_ai_normalized: true,
+    metadataConflict: false,
+  });
+
+  const merged = mergeEbookRecords(conflicted, resolved);
+  assert.equal(merged.title, 'Tên chuẩn');
+  assert.equal(merged.metadataConflict, false);
+});
+
+test('mergeScannedEbookFiles marks synced EPUB as pending (not error) when mtime changes without extracted metadata', () => {
+  const existing = ebook({
+    id: 'eb-sync',
+    filePath: 'Test Book.epub',
+    format: 'epub',
+    fileModifiedAt: 1000,
+    metadataWritebackStatus: 'synced',
+  });
+  const merged = mergeScannedEbookFiles(
+    [existing],
+    ['Folder/Test Book.epub'],
+    'Folder',
+    [],
+    {},
+    { 'Folder/Test Book.epub': 2000 },
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].fileAvailable, true);
+  assert.equal(merged[0].metadataWritebackStatus, 'pending');
+});
+
+test('canSafelyDeleteLegacyLibraryFile checks metadata and reading progress integrity', () => {
+  const legacyBook = ebook({
+    id: 'eb-leg',
+    filePath: 'Books/Classic.epub',
+    title: 'Classic',
+    is_ai_normalized: true,
+    pairedBookId: 'paper-1',
+    lastLocator: 'epubcfi(/6/4!/2)',
+    lastReaderUpdatedAt: 2000,
+    metadataUpdatedAt: 2000,
+  });
+  const legacyLib = {
+    schemaVersion: 6,
+    updatedAt: 2000,
+    books: [legacyBook],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
+  const missingLocatorReadBack = {
+    schemaVersion: 7,
+    updatedAt: 2000,
+    books: [{ ...legacyBook, lastLocator: undefined, lastReaderUpdatedAt: 1000 }],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
+  const completeReadBack = {
+    schemaVersion: 7,
+    updatedAt: 3000,
+    books: [legacyBook],
+    blockedFiles: [],
+    ignoredDuplicatePairs: [],
+  };
+
+  assert.equal(
+    canSafelyDeleteLegacyLibraryFile(legacyLib, missingLocatorReadBack, missingLocatorReadBack),
+    false,
+  );
+  assert.equal(
+    canSafelyDeleteLegacyLibraryFile(legacyLib, completeReadBack, completeReadBack),
+    true,
+  );
+});
+

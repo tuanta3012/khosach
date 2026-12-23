@@ -25,6 +25,7 @@ import {
   filterZLibraryResultsNotInEbookLibrary,
   formatZLibraryError,
   formatZLibraryLanguageLabel,
+  getZLibraryAccounts,
   hasZLibrarySession,
   isLargeZLibraryPdf,
   isVietnameseBookItem,
@@ -32,7 +33,7 @@ import {
   loadZLibraryConfig,
   recordZLibraryBookClick,
   searchZLibraryBooks,
-  updateZLibraryQuota,
+  updateZLibraryAccountQuota,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
   type ZLibraryBookItem,
   type ZLibraryConfig,
@@ -560,6 +561,9 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         item,
         folderUri: selection.folderUri,
         requestId: downloadRequestId,
+        onAccountSwitch: (account) => {
+          showToast(`Hết lượt TK cũ, đã chuyển sang ${account.email || `ID ${account.remixUserId}`}.`, 'info');
+        },
         onProgress: (progress) => {
           setDownloadStates((prev) => {
             const current = prev[item.externalSourceId];
@@ -617,10 +621,21 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           });
       }
 
-      // Refresh quota silently without clearing caches or triggering a recommendation reload
-      fetchZLibraryProfile(latestConfig)
+      // Refresh quota silently for the account that actually completed the download
+      const usedAccountId = saved.usedAccountId || latestConfig.remixUserId;
+      const latestAfterDownload = loadZLibraryConfig();
+      const usedAccount = getZLibraryAccounts(latestAfterDownload).find((acc) => acc.remixUserId === usedAccountId);
+      const quotaTargetConfig = usedAccount
+        ? {
+            ...latestAfterDownload,
+            remixUserId: usedAccount.remixUserId,
+            remixUserKey: usedAccount.remixUserKey,
+            email: usedAccount.email,
+          }
+        : latestAfterDownload;
+      fetchZLibraryProfile(quotaTargetConfig)
         .then((quota) => {
-          setConfig(updateZLibraryQuota(quota));
+          setConfig(updateZLibraryAccountQuota(usedAccountId, quota));
         })
         .catch((quotaError) => {
           log.warn('[ZLibrary] Không thể cập nhật hạn mức sau khi tải:', quotaError);

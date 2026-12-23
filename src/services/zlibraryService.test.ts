@@ -14,14 +14,22 @@ import {
   isVietnameseBookItem,
   normalizeAndValidateHttpsUrl,
   fetchZLibraryDomains,
+  createDefaultZLibraryConfig,
+  getZLibraryAccounts,
+  getZLibraryDownloadCandidates,
   isZLibraryConfigured,
+  isZLibraryQuotaError,
+  markZLibraryAccountExhausted,
   normalizeSharedZLibraryConfig,
   normalizeZLibrarySearchResponse,
   parseCookiePair,
   rankZLibraryResults,
+  removeZLibraryAccount,
   searchZLibraryBooks,
   sanitizeDownloadFileName,
+  setActiveZLibraryAccount,
   toSharedZLibraryConfig,
+  upsertZLibraryAccount,
   validateDownloadUrl,
   clearZLibraryRecommendationsCache,
   clearZLibraryHistoryCache,
@@ -1522,6 +1530,56 @@ test('buildZLibraryEditionKeys deduplicates NFD/NFC, translator suffixes, genre 
     fileSizeBytes: 520000,
   });
   assert.equal(vol2.some((k) => vol1.has(k)), false);
+});
+
+test('multi-account Z-Library helpers upsert, switch, exhaust, prioritize failover, and serialize shared accounts', () => {
+  let config = createDefaultZLibraryConfig();
+  config = upsertZLibraryAccount(config, {
+    remixUserId: '101',
+    remixUserKey: 'key-101',
+    email: 'acc1@example.com',
+    quota: { used: 3, limit: 10, remaining: 7, checkedAt: 1700000000000 },
+  });
+  config = upsertZLibraryAccount(config, {
+    remixUserId: '202',
+    remixUserKey: 'key-202',
+    email: 'acc2@example.com',
+    quota: { used: 1, limit: 10, remaining: 9, checkedAt: 1700000000000 },
+  });
+
+  assert.equal(getZLibraryAccounts(config).length, 2);
+  assert.equal(config.remixUserId, '202');
+
+  config = setActiveZLibraryAccount(config, '101');
+  assert.equal(config.remixUserId, '101');
+  assert.equal(config.email, 'acc1@example.com');
+
+  const today = '2026-12-23';
+  const exhausted = markZLibraryAccountExhausted(config, '101', new Date('2026-12-23T10:00:00').getTime());
+  const candidates = getZLibraryDownloadCandidates(exhausted, today);
+  assert.deepEqual(
+    candidates.map((acc) => acc.remixUserId),
+    ['202', '101'],
+  );
+
+  // Shared config keeps accounts list only when > 1 account and omits quota fields
+  const shared = toSharedZLibraryConfig(exhausted);
+  assert.equal(shared.accounts?.length, 2);
+  assert.equal('quotaRemaining' in (shared.accounts?.[0] || {}), false);
+  const roundTripped = normalizeSharedZLibraryConfig(shared);
+  assert.equal(roundTripped?.accounts?.length, 2);
+
+  // Removing active account promotes remaining account cleanly
+  const afterRemove = removeZLibraryAccount(exhausted, '101');
+  assert.equal(getZLibraryAccounts(afterRemove).length, 1);
+  assert.equal(afterRemove.remixUserId, '202');
+  assert.equal(toSharedZLibraryConfig(afterRemove).accounts, undefined);
+
+  // Quota error detection catches EAPI and HTTP limit variants
+  assert.equal(isZLibraryQuotaError(new Error('HTTP 429 Too Many Requests')), true);
+  assert.equal(isZLibraryQuotaError(new Error('Daily limit reached')), true);
+  assert.equal(isZLibraryQuotaError(new Error('Tài khoản hiện tại không đủ quyền hoặc đã hết lượt tải sách này.')), true);
+  assert.equal(isZLibraryQuotaError(new Error('HTTP 404 Not Found')), false);
 });
 
 

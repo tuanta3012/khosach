@@ -5,6 +5,7 @@ import { useKeepScreenAwake } from './hooks/useKeepScreenAwake';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   BookRecord,
+  DeletedEbookTombstone,
   EbookRecord,
   BookDeleteFailure,
   EbookLibraryFile,
@@ -80,6 +81,7 @@ import {
   getAccessToken,
   isGoogleTokenValid,
   handleTokenErrorAndReauthorize,
+  ensureFirebaseAuthUser,
 } from './services/googleAuthService';
 import { setupNetworkRecoveryListener } from './services/networkService';
 import { setupAppLifecycleListener } from './services/appLifecycleService';
@@ -162,16 +164,20 @@ import {
   getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
   getScannedEbookPaths,
+  getTombstonedLocalFilesToDelete,
   isEpubMetadataComplete,
   isSupportedEbookPath,
   loadCachedEbookLibrary,
+  loadCurrentDeviceEbookLibrary,
   loadEbookLibrary,
+  loadMergedEbookLibraryDetails,
   mergeScannedEbookFiles,
   normalizePath,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
   saveEbookLibrary,
   copySharedMetadata,
+  verifyAndDeleteLegacyLibraryFile,
   writeEpubMetadataToSource,
   classifyEpubWritebackError,
 } from './services/ebookLibraryService';
@@ -182,6 +188,23 @@ import {
   processDueAudioBookCleanups,
 } from './services/audioBookCleanupService';
 import { arePaperBookListsEquivalent } from './utils/driveSyncSafety';
+import {
+  getCachedDeviceIdSync,
+  getOrResolveDeviceIdentity,
+} from './utils/deviceIdentity';
+import {
+  flushPendingLibraryJsonProgressSync,
+  flushPendingReaderProgressSave,
+  setReaderProgressCloudSyncHook,
+} from './utils/readerProgressStorage';
+import {
+  deleteEbookProgressFromFirestore,
+  flushPendingFirestoreProgressSync,
+  pickLatestReaderProgress,
+  queueEbookProgressCloudSync,
+  seedRecentEbookProgressToFirestore,
+  subscribeEbookProgressWindow,
+} from './services/firestoreProgressService';
 
 const BACKGROUND_SYNC_COOLDOWN_MS = 30 * 60 * 1000;
 const WORKSPACE_LINK_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -297,21 +320,29 @@ export default function App() {
     let persistedBooks = ebookBooksRef.current;
     const updateTask = ebookMutationQueueRef.current.then(async () => {
       let currentBooks = ebookBooksRef.current;
+      let existingLibrary: EbookLibraryFile | null = null;
       if (folderUri) {
         try {
-          const latestLibrary = await loadEbookLibrary(folderUri);
-          if (latestLibrary.books.length > 0) {
-            currentBooks = latestLibrary.books;
+          existingLibrary = await loadCurrentDeviceEbookLibrary(folderUri);
+          if (existingLibrary.books.length > 0) {
+            currentBooks = existingLibrary.books;
           }
         } catch (error) {
-          log.warn('[EbookLibrary] Không thể đọc JSON mới nhất trước khi ghi patch; dùng cache ứng dụng:', error);
+          log.warn('[EbookLibrary] Không thể đọc JSON thiết bị trước khi ghi patch; dùng cache ứng dụng:', error);
         }
       }
       const nextBooks = currentBooks.map((book) => {
         const patch = patches.get(book.id);
         return patch ? { ...book, ...patch } : book;
       });
-      const savedLibrary = await saveEbookLibrary(folderUri, nextBooks);
+      const savedLibrary = await saveEbookLibrary(
+        folderUri,
+        nextBooks,
+        existingLibrary?.blockedFiles,
+        existingLibrary?.ignoredDuplicatePairs,
+        existingLibrary?.knownFilePaths,
+        existingLibrary?.deletedBooks,
+      );
       persistedBooks = savedLibrary.books;
       ebookBooksRef.current = persistedBooks;
       setEbookBooks(persistedBooks);
@@ -600,8 +631,14 @@ export default function App() {
     if (canScanFolder && !isQuietAutoCheck) setIsScanningEbooks(true);
 
     const operation = (async () => {
-      const currentLibrary = selection.folderUri
-        ? await loadEbookLibrary(selection.folderUri)
+      const mergedDetails = selection.folderUri
+        ? await loadMergedEbookLibraryDetails(selection.folderUri)
+        : null;
+      const deviceIdentity = mergedDetails
+        ? mergedDetails.deviceIdentity
+        : await getOrResolveDeviceIdentity();
+      const currentLibrary = mergedDetails
+        ? mergedDetails.library
         : await loadEbookLibrary('');
       if (!isEbookLibraryOperationCurrent(generation)) return [];
       if (
@@ -621,7 +658,12 @@ export default function App() {
         let reconciled = booksToCheck;
         try {
           const { reconcileEbookAudioBookStatus } = await import('./services/audioBookService');
-          reconciled = await reconcileEbookAudioBookStatus(booksToCheck, selection.folderUri || undefined);
+          reconciled = await reconcileEbookAudioBookStatus(
+            booksToCheck,
+            selection.folderUri || undefined,
+            undefined,
+            deviceIdentity.shortDeviceId,
+          );
         } catch (error) {
           log.error('[EbookLibrary] Không thể đối chiếu các gói AudioBook:', error);
           showToast('Không thể quét thư mục AudioBook; trạng thái audiobook đang lưu được giữ nguyên.', 'warning');
@@ -747,7 +789,14 @@ export default function App() {
         }
 
         if (Capacitor.getPlatform() === 'android') {
-          const orphanedPaths = getEbookFilesRemovedFromLibrary(currentLibrary, fileNames, folderName);
+          const tombstonedPaths = getTombstonedLocalFilesToDelete(
+            currentLibrary.deletedBooks,
+            fileNames,
+            folderName,
+            currentLibrary.books,
+          );
+          const legacyOrphanedPaths = getEbookFilesRemovedFromLibrary(currentLibrary, fileNames, folderName);
+          const orphanedPaths = Array.from(new Set([...tombstonedPaths, ...legacyOrphanedPaths]));
           if (orphanedPaths.length > 0) {
             try {
               const result = await EbookFolderPicker.deleteEbooks({
@@ -755,6 +804,9 @@ export default function App() {
                 relativePaths: orphanedPaths,
               });
               const deletedPathKeys = new Set(result.deletedPaths.map(normalizePath));
+              for (const deletedPath of result.deletedPaths) {
+                void deleteEbookProgressFromFirestore(deletedPath).catch(() => {});
+              }
               const folderPrefix = `${folderName}/`;
               fileNames = fileNames.filter((path) => {
                 const normalized = path.replace(/\\/g, '/');
@@ -860,6 +912,10 @@ export default function App() {
         currentLibrary.blockedFiles,
         sourceMetadataByPath,
         fileModifiedAt,
+        {
+          pendingRemotePaths: mergedDetails?.remoteFilePaths,
+          deletedBooks: currentLibrary.deletedBooks,
+        },
       );
       if (!isEbookLibraryOperationCurrent(generation)) return [];
       let nextBooks = await reconcileAudioBookFlags(scannedBooks);
@@ -881,15 +937,40 @@ export default function App() {
       const knownPathsChanged = JSON.stringify(
         (currentLibrary.knownFilePaths || []).map(normalizePath).sort(),
       ) !== JSON.stringify(knownFilePaths.map(normalizePath).sort());
-      const savedLibrary = ebooksChanged || knownPathsChanged
-        ? await saveEbookLibrary(
-            selection.folderUri || '',
-            nextBooks,
-            currentLibrary.blockedFiles,
-            currentLibrary.ignoredDuplicatePairs,
-            knownFilePaths,
-          )
-        : currentLibrary;
+      const mustCreateOrMigrateDeviceFile = Boolean(
+        selection.folderUri &&
+        Capacitor.isNativePlatform() &&
+        mergedDetails &&
+        (!mergedDetails.hasCurrentDeviceFile || mergedDetails.hasLegacyFile),
+      );
+      const savedLibrary =
+        ebooksChanged || knownPathsChanged || mustCreateOrMigrateDeviceFile
+          ? await saveEbookLibrary(
+              selection.folderUri || '',
+              nextBooks,
+              currentLibrary.blockedFiles,
+              currentLibrary.ignoredDuplicatePairs,
+              knownFilePaths,
+              currentLibrary.deletedBooks,
+              {
+                deviceId: deviceIdentity.shortDeviceId,
+                deviceName: deviceIdentity.deviceName,
+                fileName: deviceIdentity.libraryFileName,
+              },
+            )
+          : currentLibrary;
+      if (
+        selection.folderUri &&
+        mergedDetails?.hasLegacyFile &&
+        mergedDetails.legacyLibrary
+      ) {
+        void verifyAndDeleteLegacyLibraryFile(
+          selection.folderUri,
+          mergedDetails.legacyLibrary,
+          savedLibrary,
+          deviceIdentity.libraryFileName,
+        );
+      }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
       if (changedPapers.length > 0) {
         if (!isEbookLibraryOperationCurrent(generation)) return [];
@@ -995,6 +1076,8 @@ export default function App() {
           reconciliation.ebooks,
           library.blockedFiles,
           library.ignoredDuplicatePairs,
+          library.knownFilePaths,
+          library.deletedBooks,
         );
 
     if (!isEbookLibraryOperationCurrent(generation)) return paperBooks;
@@ -1215,9 +1298,16 @@ export default function App() {
       cleanupResult.books.forEach((nextBook, idx) => {
         const prevBook = currentBooks[idx];
         if (prevBook && prevBook !== nextBook) {
+          const audioChanged = nextBook.hasAudioBook !== prevBook.hasAudioBook;
+          const deviceId = getCachedDeviceIdSync() || undefined;
           patches.set(nextBook.id, {
-            ...(nextBook.hasAudioBook !== prevBook.hasAudioBook
-              ? { hasAudioBook: nextBook.hasAudioBook }
+            ...(audioChanged
+              ? {
+                  hasAudioBook: nextBook.hasAudioBook,
+                  audioBookUpdatedAt: now,
+                  ...(deviceId ? { audioBookUpdatedBy: deviceId } : {}),
+                  audioBookLocalStatus: nextBook.hasAudioBook ? 'ready' : undefined,
+                }
               : {}),
             ...(nextBook.completedAt !== prevBook.completedAt
               ? { completedAt: nextBook.completedAt }
@@ -1285,7 +1375,13 @@ export default function App() {
   const handleAudioBookStatusChanged = useCallback(async (ebookId: string, hasAudioBook: boolean) => {
     if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
     const existing = ebookBooksRef.current.find((book) => book.id === ebookId);
-    const patch: Partial<EbookRecord> = { hasAudioBook };
+    const deviceId = (await getOrResolveDeviceIdentity().catch(() => null))?.shortDeviceId || getCachedDeviceIdSync() || undefined;
+    const patch: Partial<EbookRecord> = {
+      hasAudioBook,
+      audioBookUpdatedAt: Date.now(),
+      ...(deviceId ? { audioBookUpdatedBy: deviceId } : {}),
+      audioBookLocalStatus: hasAudioBook ? 'ready' : undefined,
+    };
     if (!hasAudioBook) {
       patch.audioBookCleanupScheduledAt = undefined;
     } else if (existing?.isCompleted) {
@@ -1855,6 +1951,112 @@ export default function App() {
     return 'VIEWER';
   };
 
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
+  const seededFirestoreForUidRef = useRef<string | null>(null);
+
+  // Đăng ký hook đẩy tiến độ đọc/nghe lên Firestore + flush khi đóng tab/app nền
+  useEffect(() => {
+    setReaderProgressCloudSyncHook((event) => {
+      queueEbookProgressCloudSync(event);
+    });
+    const handlePageHide = () => {
+      void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
+      void flushPendingLibraryJsonProgressSync();
+      void flushPendingFirestoreProgressSync();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      setReaderProgressCloudSyncHook(null);
+    };
+  }, []);
+
+  // Lắng nghe cửa sổ tiến độ đọc/nghe trên Firestore (≤ 150 sách đang hoạt động)
+  useEffect(() => {
+    if (!firebaseUid) return;
+    const unsubscribe = subscribeEbookProgressWindow(
+      firebaseUid,
+      (remoteDocs) => {
+        if (
+          seededFirestoreForUidRef.current !== firebaseUid &&
+          ebookBooksRef.current.length > 0
+        ) {
+          seededFirestoreForUidRef.current = firebaseUid;
+          void seedRecentEbookProgressToFirestore(ebookBooksRef.current).catch((err) => {
+            log.warn('[FirestoreProgress] Không thể seed tiến độ đọc ban đầu:', err);
+          });
+        }
+
+        if (remoteDocs.length === 0 || ebookBooksRef.current.length === 0) return;
+
+        const remoteByNormPath = new Map(
+          remoteDocs.map((doc) => [normalizePath(doc.normalizedPath), doc]),
+        );
+        const patches = new Map<string, Partial<EbookRecord>>();
+        for (const book of ebookBooksRef.current) {
+          const remote = remoteByNormPath.get(normalizePath(book.filePath));
+          if (!remote || remote.format !== book.format) continue;
+
+          const winner = pickLatestReaderProgress({
+            format: book.format,
+            libraryBook: book,
+            firestoreDoc: remote,
+          });
+          if (!winner || winner.source !== 'firestore') continue;
+
+          const localUpdatedAt = book.lastReaderUpdatedAt || 0;
+          const isNewer = winner.updatedAt > localUpdatedAt;
+          const newlyCompleted = Boolean(winner.isCompleted && !book.isCompleted);
+          if (!isNewer && !newlyCompleted) continue;
+
+          patches.set(book.id, {
+            lastLocator: winner.locator,
+            lastProgress: winner.progress,
+            lastReaderUpdatedAt: winner.updatedAt,
+            ...(winner.lastOpenedAt ? { lastOpenedAt: Math.max(book.lastOpenedAt || 0, winner.lastOpenedAt) } : {}),
+            ...(winner.tts
+              ? { lastTtsLocator: winner.tts.locator, lastTtsOffset: winner.tts.offset }
+              : {}),
+            ...(winner.audio
+              ? {
+                  lastAudioChunkIndex: winner.audio.chunkIndex,
+                  lastAudioTimeSec: winner.audio.timeSec,
+                  ...(winner.audio.durationSec !== undefined
+                    ? { lastAudioDurationSec: winner.audio.durationSec }
+                    : {}),
+                }
+              : winner.audio === null
+                ? {
+                    lastAudioChunkIndex: undefined,
+                    lastAudioTimeSec: undefined,
+                    lastAudioDurationSec: undefined,
+                  }
+                : {}),
+            ...(winner.isCompleted ? { isCompleted: true } : {}),
+            ...(winner.completedAt ? { completedAt: winner.completedAt } : {}),
+          });
+        }
+
+        if (patches.size > 0) {
+          const selection = loadLocalEbookSelection();
+          void persistEbookWritebackPatches(
+            selection.folderUri || '',
+            ebookLibraryGenerationRef.current,
+            patches,
+          ).catch((err) => {
+            log.warn('[FirestoreProgress] Không thể ghi tiến độ đồng bộ về device JSON:', err);
+          });
+        }
+      },
+      (error) => {
+        log.warn('[FirestoreProgress] Lỗi đồng bộ realtime tiến độ đọc:', error);
+      },
+    );
+    return () => {
+      unsubscribe();
+    };
+  }, [firebaseUid, persistEbookWritebackPatches]);
+
   // Khởi tạo Auth listener
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -1867,6 +2069,14 @@ export default function App() {
         };
         currentUserRef.current = u;
         setCurrentUser(u);
+
+        if (user?.uid) {
+          setFirebaseUid(user.uid);
+        } else {
+          void ensureFirebaseAuthUser().then((fbUser) => {
+            if (fbUser?.uid) setFirebaseUid(fbUser.uid);
+          });
+        }
 
         // NẾU phát hiện phiên Google Auth hợp lệ, tự động chuyển sang chế độ Online và kiểm tra liên kết nếu chưa có
         if (token) {
@@ -1894,6 +2104,8 @@ export default function App() {
         log.info('[Auth] Người dùng đã đăng xuất hoặc mất phiên.');
         currentUserRef.current = null;
         setCurrentUser(null);
+        setFirebaseUid(null);
+        seededFirestoreForUidRef.current = null;
       }
     );
     return () => unsubscribe();
@@ -2425,6 +2637,7 @@ export default function App() {
   // Tự động kiểm tra mạng (Wifi + Mobile Data) và chỉ đồng bộ khi có thay đổi chờ đẩy hoặc đã quá 30 phút
   useEffect(() => {
     const cleanup = setupNetworkRecoveryListener(() => {
+      void flushPendingFirestoreProgressSync().catch(() => {});
       if (isBatchTaskActiveRef.current || activeSyncPromiseRef.current) {
         log.info('[Network] Đang có tác vụ hàng loạt/đồng bộ đang chạy, hoãn đồng bộ khi có mạng lại.');
         return;
@@ -2452,7 +2665,13 @@ export default function App() {
       onTokenRefreshed: (_newToken) => {
         log.info('[AppLifecycle] Token Google mới đã được gia hạn ngầm thành công khi quay lại app.');
       },
+      onBackground: () => {
+        void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
+        void flushPendingLibraryJsonProgressSync();
+        void flushPendingFirestoreProgressSync();
+      },
       onForeground: () => {
+        void flushPendingFirestoreProgressSync().catch(() => {});
         if (isBatchTaskActiveRef.current || activeSyncPromiseRef.current) {
           log.info('[AppLifecycle] Đang chạy tác vụ hàng loạt, bỏ qua đồng bộ ngầm khi quay lại app.');
           return;
@@ -3054,10 +3273,20 @@ export default function App() {
             if (!isEbookLibraryOperationCurrent(ebookGeneration)) return;
             const currentEbooks = ebookBooksRef.current;
             const updatesById = new Map(updates.map((book) => [book.id, book]));
+            const deviceId = getCachedDeviceIdSync() || undefined;
+            const now = Date.now();
             let nextEbooks = currentEbooks.map((ebook) => {
               const update = updatesById.get(ebook.id);
               return update
-                ? { ...ebook, ...update, filePath: ebook.filePath, format: ebook.format, fileAvailable: ebook.fileAvailable }
+                ? {
+                    ...ebook,
+                    ...update,
+                    filePath: ebook.filePath,
+                    format: ebook.format,
+                    fileAvailable: ebook.fileAvailable,
+                    metadataUpdatedAt: now,
+                    ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
+                  }
                 : ebook;
             });
             await saveEbookLibrary(loadLocalEbookSelection().folderUri || '', nextEbooks);
@@ -3363,12 +3592,17 @@ export default function App() {
     });
     if (pairedEbooksToUpdate.length > 0) {
       const updateIdSet = new Set(pairedEbooksToUpdate.map((ebook) => ebook.id));
+      const now = Date.now();
+      const deviceId = getCachedDeviceIdSync() || undefined;
       const nextEbooks = ebookBooks.map((ebook) =>
         updateIdSet.has(ebook.id)
           ? {
               ...ebook,
               ...sharedPaperMeta,
-              updated_at: Date.now(),
+              updated_at: now,
+              metadataUpdatedAt: now,
+              ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
+              metadataConflict: false,
             }
           : ebook,
       );
@@ -3451,13 +3685,18 @@ export default function App() {
     if (!existing) {
       throw new Error('Hãy quét và chọn tệp ebook trong Cài đặt trước khi thêm metadata.');
     }
+    const now = Date.now();
+    const deviceId = getCachedDeviceIdSync() || undefined;
     const nextEbook: EbookRecord = {
       ...existing,
       ...book,
       filePath: existing.filePath,
       format: existing.format,
       fileAvailable: existing.fileAvailable,
-      updated_at: Date.now(),
+      updated_at: now,
+      metadataUpdatedAt: now,
+      ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
+      metadataConflict: false,
     };
     const pairedPaper = nextEbook.pairedBookId
       ? books.find((paper) => paper.id === nextEbook.pairedBookId)
@@ -3637,6 +3876,8 @@ export default function App() {
         }
       }
 
+      const now = Date.now();
+      const deviceId = getCachedDeviceIdSync() || undefined;
       let nextEbooks = currentEbooks.map((ebook) => {
         const update = ebookUpdateMap.get(ebook.id);
         if (update) {
@@ -3646,11 +3887,19 @@ export default function App() {
             filePath: ebook.filePath,
             format: ebook.format,
             fileAvailable: ebook.fileAvailable,
+            metadataUpdatedAt: now,
+            ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
           };
         }
         const pairedPaperUpdate = ebook.pairedBookId ? paperUpdateMap.get(ebook.pairedBookId) : undefined;
         return pairedPaperUpdate
-          ? { ...ebook, ...copySharedMetadata(pairedPaperUpdate), updated_at: Date.now() }
+          ? {
+              ...ebook,
+              ...copySharedMetadata(pairedPaperUpdate),
+              updated_at: now,
+              metadataUpdatedAt: now,
+              ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
+            }
           : ebook;
       });
       const ebookNeedsSave = ebookUpdateMap.size > 0 ||
@@ -3842,8 +4091,21 @@ export default function App() {
     const optimisticJsonSyncPromise = ebooksEligibleForDeletion.length > 0
       ? (async () => {
           try {
-            const library = await loadEbookLibrary(selection.folderUri || '');
+            const library = await loadCurrentDeviceEbookLibrary(selection.folderUri || '');
             const deletingPaths = new Set(ebooksEligibleForDeletion.map((ebook) => normalizePath(ebook.filePath)));
+            const deletedAt = Date.now();
+            const deletedBy = getCachedDeviceIdSync() || undefined;
+            const nextDeletedBooks: Record<string, DeletedEbookTombstone> = {
+              ...(library.deletedBooks || {}),
+            };
+            for (const ebook of ebooksEligibleForDeletion) {
+              const norm = normalizePath(ebook.filePath);
+              nextDeletedBooks[norm] = {
+                filePath: ebook.filePath,
+                deletedAt,
+                ...(deletedBy ? { deletedBy } : {}),
+              };
+            }
             return {
               library: await saveEbookLibrary(
                 selection.folderUri || '',
@@ -3854,6 +4116,7 @@ export default function App() {
                   ...(options?.ignoredDuplicatePairsToAdd || []),
                 ])),
                 library.knownFilePaths?.filter((filePath) => !deletingPaths.has(normalizePath(filePath))),
+                nextDeletedBooks,
               ),
             };
           } catch (error) {
@@ -3954,9 +4217,16 @@ export default function App() {
         }
       }
 
+      for (const deletedId of deletedEbookIds) {
+        const deletedEbook = currentEbooks.find((ebook) => ebook.id === deletedId);
+        if (deletedEbook) {
+          void deleteEbookProgressFromFirestore(deletedEbook.filePath).catch(() => {});
+        }
+      }
+
       if (ebooksToDelete.length > 0 && (failedEbooks.length > 0 || jsonSaveError)) {
         try {
-          const library = await loadEbookLibrary(selection.folderUri || '');
+          const library = await loadCurrentDeviceEbookLibrary(selection.folderUri || '');
           const latestById = new Map(library.books.map((ebook) => [ebook.id, ebook]));
           deletedEbookIds.forEach((id) => latestById.delete(id));
           failedEbooks.forEach((ebook) => latestById.set(ebook.id, ebook));
@@ -3966,6 +4236,24 @@ export default function App() {
               .filter((path): path is string => Boolean(path))
               .map(normalizePath),
           );
+          const deletedAt = Date.now();
+          const deletedBy = getCachedDeviceIdSync() || undefined;
+          const nextDeletedBooks: Record<string, DeletedEbookTombstone> = {
+            ...(library.deletedBooks || {}),
+          };
+          for (const failed of failedEbooks) {
+            delete nextDeletedBooks[normalizePath(failed.filePath)];
+          }
+          for (const deletedId of deletedEbookIds) {
+            const deletedEbook = currentEbooks.find((ebook) => ebook.id === deletedId);
+            if (deletedEbook) {
+              nextDeletedBooks[normalizePath(deletedEbook.filePath)] = {
+                filePath: deletedEbook.filePath,
+                deletedAt,
+                ...(deletedBy ? { deletedBy } : {}),
+              };
+            }
+          }
           const knownFilePaths = library.knownFilePaths
             ? Array.from(new Set([
                 ...library.knownFilePaths.filter((filePath) => !deletedPaths.has(normalizePath(filePath))),
@@ -3981,6 +4269,7 @@ export default function App() {
               ...(options?.ignoredDuplicatePairsToAdd || []),
             ])),
             knownFilePaths,
+            nextDeletedBooks,
           );
           optimisticSavedLibrary = savedLibrary;
           jsonSaveError = undefined;
@@ -4657,19 +4946,31 @@ export default function App() {
           onClose={closeUpdateModal}
         />
       )}
-      {readerFile && (
-        <ReaderView
-          title={readerFile.title}
-          filePath={readerFile.filePath}
-          folderUri={readerFile.folderUri}
-          bookId={readerFile.ebookId}
-          category={readerFile.category}
-          onClose={() => setReaderFile(null)}
-          onReaderOpened={handleReaderOpened}
-          onAudioBookStatusChanged={handleAudioBookStatusChanged}
-          onEbookCompleted={handleEbookCompleted}
-        />
-      )}
+      {readerFile && (() => {
+        const activeEbook = readerFile.ebookId
+          ? ebookBooks.find((item) => item.id === readerFile.ebookId)
+          : undefined;
+        return (
+          <ReaderView
+            title={readerFile.title}
+            filePath={readerFile.filePath}
+            relativePath={activeEbook?.filePath}
+            folderUri={readerFile.folderUri}
+            bookId={readerFile.ebookId}
+            initialBookProgress={activeEbook}
+            category={readerFile.category}
+            onClose={() => {
+              void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
+              void flushPendingLibraryJsonProgressSync(readerFile.folderUri);
+              void flushPendingFirestoreProgressSync();
+              setReaderFile(null);
+            }}
+            onReaderOpened={handleReaderOpened}
+            onAudioBookStatusChanged={handleAudioBookStatusChanged}
+            onEbookCompleted={handleEbookCompleted}
+          />
+        );
+      })()}
       </Suspense>
     </div>
   );

@@ -11,19 +11,27 @@ import {
   RefreshCw,
   KeyRound,
   UserCheck,
+  Plus,
+  X,
 } from 'lucide-react';
 import {
-  clearZLibrarySession,
+  applyQuotaToZLibraryAccount,
   fetchZLibraryProfile,
   formatZLibraryError,
+  getZLibraryAccounts,
   hasZLibrarySession,
+  isZLibraryAccountExhaustedToday,
   loadZLibraryConfig,
   loginZLibrary,
   normalizeAndValidateHttpsUrl,
   parseCookiePair,
+  removeZLibraryAccount,
   saveZLibraryConfig,
+  setActiveZLibraryAccount,
   testZLibraryConnection,
+  upsertZLibraryAccount,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
+  type ZLibraryAccount,
   type ZLibraryConfig,
 } from '../services/zlibraryService';
 import { log } from '../utils/logger';
@@ -35,6 +43,23 @@ interface ZLibrarySettingsSectionProps {
   canSyncToDrive?: boolean;
 }
 
+function formatCompactAccountQuota(account: ZLibraryAccount): { label: string; exhausted: boolean } | null {
+  const exhausted = isZLibraryAccountExhaustedToday(account);
+  if (typeof account.quotaLimit === 'number' && typeof account.quotaUsed === 'number') {
+    const remaining = typeof account.quotaRemaining === 'number'
+      ? account.quotaRemaining
+      : Math.max(0, account.quotaLimit - account.quotaUsed);
+    return {
+      label: exhausted ? 'Hết' : `${account.quotaUsed}/${account.quotaLimit} · còn ${remaining}`,
+      exhausted,
+    };
+  }
+  if (exhausted) {
+    return { label: 'Hết', exhausted: true };
+  }
+  return null;
+}
+
 export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
   isOpen = true,
   onSyncConfig,
@@ -43,24 +68,26 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
 }) => {
   const [config, setConfig] = useState<ZLibraryConfig>(() => loadZLibraryConfig());
   const [isExpanded, setIsExpanded] = useState(false);
+  const [showAuthForm, setShowAuthForm] = useState(() => !hasZLibrarySession(loadZLibraryConfig()));
   const [authTab, setAuthTab] = useState<'login' | 'cookie'>('login');
 
   const [mirrorInput, setMirrorInput] = useState(config.mirrorUrl);
-  const [emailInput, setEmailInput] = useState(config.email);
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [cookieInput, setCookieInput] = useState('');
-  const [userIdInput, setUserIdInput] = useState(config.remixUserId);
-  const [userKeyInput, setUserKeyInput] = useState(config.remixUserKey);
+  const [userIdInput, setUserIdInput] = useState('');
+  const [userKeyInput, setUserKeyInput] = useState('');
 
   const [suggestedDomains, setSuggestedDomains] = useState<string[]>([]);
   const [isTesting, setIsTesting] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isSavingCookie, setIsSavingCookie] = useState(false);
-  const [isRefreshingQuota, setIsRefreshingQuota] = useState(false);
+  const [refreshingAccountId, setRefreshingAccountId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
 
   const isNative = Capacitor.isNativePlatform();
-  const isSignedIn = hasZLibrarySession(config);
+  const accounts = getZLibraryAccounts(config);
+  const isSignedIn = hasZLibrarySession(config) && accounts.length > 0;
 
   useEffect(() => {
     if (!isOpen) {
@@ -70,9 +97,9 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     const latest = loadZLibraryConfig();
     setConfig(latest);
     setMirrorInput(latest.mirrorUrl);
-    setEmailInput(latest.email);
-    setUserIdInput(latest.remixUserId);
-    setUserKeyInput(latest.remixUserKey);
+    if (!hasZLibrarySession(latest)) {
+      setShowAuthForm(true);
+    }
   }, [isOpen]);
 
   useEffect(() => {
@@ -80,9 +107,9 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       const latest = loadZLibraryConfig();
       setConfig(latest);
       setMirrorInput(latest.mirrorUrl);
-      setEmailInput(latest.email);
-      setUserIdInput(latest.remixUserId);
-      setUserKeyInput(latest.remixUserKey);
+      if (!hasZLibrarySession(latest)) {
+        setShowAuthForm(true);
+      }
     };
     window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, syncConfig);
     return () => {
@@ -132,15 +159,14 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       const result = await testZLibraryConnection({ ...config, mirrorUrl: validatedMirror });
       setSuggestedDomains(result.domains);
       const latest = loadZLibraryConfig();
-      if (result.quota) {
-        persistConfig({
-          ...latest,
-          mirrorUrl: validatedMirror,
-          quotaUsed: result.quota.used,
-          quotaLimit: result.quota.limit,
-          quotaRemaining: result.quota.remaining,
-          quotaCheckedAt: result.quota.checkedAt,
-        });
+      if (result.quota && latest.remixUserId) {
+        persistConfig(
+          applyQuotaToZLibraryAccount(
+            { ...latest, mirrorUrl: validatedMirror },
+            latest.remixUserId,
+            result.quota,
+          ),
+        );
       }
       if (result.warning) {
         setStatusMessage({
@@ -170,28 +196,24 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     try {
       const session = await loginZLibrary(validatedMirror, emailInput, passwordInput);
       const latest = loadZLibraryConfig();
-      setPasswordInput('');
-      setUserIdInput(session.remixUserId);
-      setUserKeyInput(session.remixUserKey);
-      setEmailInput(session.email);
-      persistConfig(
+      const updated = upsertZLibraryAccount(
+        { ...latest, mirrorUrl: validatedMirror },
         {
-          ...latest,
-          enabled: true,
-          mirrorUrl: validatedMirror,
           remixUserId: session.remixUserId,
           remixUserKey: session.remixUserKey,
           email: session.email,
-          quotaUsed: session.quota?.used ?? latest.quotaUsed ?? null,
-          quotaLimit: session.quota?.limit ?? latest.quotaLimit ?? null,
-          quotaRemaining: session.quota?.remaining ?? latest.quotaRemaining ?? null,
-          quotaCheckedAt: session.quota?.checkedAt ?? latest.quotaCheckedAt,
+          quota: session.quota,
         },
-        true,
+        { setActive: true },
       );
+      const saved = persistConfig(updated, true);
+      const total = getZLibraryAccounts(saved).length;
+      setPasswordInput('');
+      setEmailInput('');
+      setShowAuthForm(false);
       setStatusMessage({
         type: 'success',
-        text: `Đã đăng nhập ${session.email}.`,
+        text: total > 1 ? `Đã lưu ${session.email} (${total} TK).` : `Đã đăng nhập ${session.email}.`,
       });
     } catch (error) {
       log.warn('[ZLibrary] Đăng nhập thất bại:', error);
@@ -231,83 +253,78 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
     try {
       const quota = await fetchZLibraryProfile(candidateConfig);
       const latestAfter = loadZLibraryConfig();
-      persistConfig(
+      const updated = upsertZLibraryAccount(
+        { ...latestAfter, mirrorUrl: validatedMirror },
         {
-          ...latestAfter,
-          enabled: true,
-          mirrorUrl: validatedMirror,
           remixUserId: nextUserId,
           remixUserKey: nextUserKey,
-          quotaUsed: quota.used,
-          quotaLimit: quota.limit,
-          quotaRemaining: quota.remaining,
-          quotaCheckedAt: quota.checkedAt,
+          email: emailInput.trim() || undefined,
+          quota,
         },
-        true,
+        { setActive: true },
       );
-      setUserIdInput(nextUserId);
-      setUserKeyInput(nextUserKey);
+      const saved = persistConfig(updated, true);
+      const total = getZLibraryAccounts(saved).length;
+      setUserIdInput('');
+      setUserKeyInput('');
       setCookieInput('');
-      setStatusMessage({ type: 'success', text: 'Cookie hợp lệ · Đã lưu và đồng bộ.' });
+      setEmailInput('');
+      setShowAuthForm(false);
+      setStatusMessage({
+        type: 'success',
+        text: total > 1 ? `Đã thêm cookie (${total} TK).` : 'Cookie hợp lệ · Đã lưu.',
+      });
     } catch (error) {
       log.warn('[ZLibrary] Cookie không hợp lệ hoặc không xác thực được:', error);
       setStatusMessage({
         type: 'error',
-        text: `Cookie chưa hợp lệ (đã giữ nguyên phiên cũ): ${formatZLibraryError(error)}`,
+        text: `Cookie chưa hợp lệ: ${formatZLibraryError(error)}`,
       });
     } finally {
       setIsSavingCookie(false);
     }
   };
 
-  const handleRefreshQuota = async () => {
+  const handleRefreshAccountQuota = async (account: ZLibraryAccount) => {
     setStatusMessage(null);
-    setIsRefreshingQuota(true);
+    setRefreshingAccountId(account.remixUserId);
     try {
       const current = loadZLibraryConfig();
-      const quota = await fetchZLibraryProfile(current);
-      const latest = loadZLibraryConfig();
-      persistConfig({
-        ...latest,
-        quotaUsed: quota.used,
-        quotaLimit: quota.limit,
-        quotaRemaining: quota.remaining,
-        quotaCheckedAt: quota.checkedAt,
+      const quota = await fetchZLibraryProfile({
+        ...current,
+        remixUserId: account.remixUserId,
+        remixUserKey: account.remixUserKey,
+        email: account.email,
       });
+      const latest = loadZLibraryConfig();
+      persistConfig(applyQuotaToZLibraryAccount(latest, account.remixUserId, quota));
       setStatusMessage({ type: 'success', text: 'Đã cập nhật hạn mức.' });
     } catch (error) {
       log.warn('[ZLibrary] Không thể làm mới hạn mức:', error);
       setStatusMessage({ type: 'error', text: formatZLibraryError(error) });
     } finally {
-      setIsRefreshingQuota(false);
+      setRefreshingAccountId(null);
     }
   };
 
-  const handleLogout = () => {
-    const cleared = clearZLibrarySession({ ...config, updatedAt: Date.now() });
-    setConfig(cleared);
-    setUserIdInput('');
-    setUserKeyInput('');
-    setPasswordInput('');
-    setCookieInput('');
-    setEmailInput('');
-    if (onSyncConfig) {
-      void Promise.resolve(onSyncConfig(cleared)).catch((err) => {
-        log.warn('[ZLibrary] Đồng bộ đăng xuất Z-Library lên Drive thất bại:', err);
-      });
-    }
-    setStatusMessage({ type: 'success', text: 'Đã đăng xuất.' });
+  const handleSelectAccount = (accountId: string) => {
+    if (accountId === config.remixUserId) return;
+    const latest = loadZLibraryConfig();
+    persistConfig(setActiveZLibraryAccount(latest, accountId), true);
   };
 
-  const quotaSummary = (() => {
-    if (typeof config.quotaLimit === 'number' && typeof config.quotaUsed === 'number') {
-      const remaining = typeof config.quotaRemaining === 'number'
-        ? config.quotaRemaining
-        : Math.max(0, config.quotaLimit - config.quotaUsed);
-      return `${config.quotaUsed}/${config.quotaLimit} · Còn ${remaining} lượt`;
+  const handleRemoveAccount = (account: ZLibraryAccount) => {
+    const latest = loadZLibraryConfig();
+    const updated = removeZLibraryAccount(latest, account.remixUserId);
+    const saved = persistConfig(updated, true);
+    const remaining = getZLibraryAccounts(saved).length;
+    if (remaining === 0) {
+      setShowAuthForm(true);
+      setStatusMessage({ type: 'success', text: 'Đã đăng xuất.' });
+    } else {
+      setStatusMessage({ type: 'success', text: `Đã xóa ${account.email || `ID ${account.remixUserId}`}.` });
     }
-    return null;
-  })();
+  };
 
   return (
     <section
@@ -336,7 +353,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
             <p className="truncate text-xs text-slate-500">
               {config.enabled
                 ? isSignedIn
-                  ? `Đang bật · ${config.email || `ID ${config.remixUserId}`}`
+                  ? `${config.email || `ID ${config.remixUserId}`}${accounts.length > 1 ? ` · ${accounts.length} TK` : ''}`
                   : 'Đang bật · Chưa đăng nhập'
                 : 'Đang tắt'}
             </p>
@@ -447,136 +464,192 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           </div>
 
           {isSignedIn && (
-            <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/60 p-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800">
-                    <UserCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{config.email || `Phiên ID: ${config.remixUserId}`}</span>
+            <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white p-2">
+              {accounts.map((account) => {
+                const isActive = account.remixUserId === config.remixUserId;
+                const quotaInfo = formatCompactAccountQuota(account);
+                const isRefreshing = refreshingAccountId === account.remixUserId;
+                return (
+                  <div
+                    key={account.remixUserId}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 transition ${
+                      isActive
+                        ? 'border-emerald-200 bg-emerald-50/70'
+                        : 'border-slate-100 bg-slate-50/70'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAccount(account.remixUserId)}
+                      className="flex min-h-[34px] min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <UserCheck
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          isActive ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      />
+                      <span
+                        className={`truncate text-xs font-semibold ${
+                          isActive ? 'text-emerald-900' : 'text-slate-700'
+                        }`}
+                      >
+                        {account.email || `ID ${account.remixUserId}`}
+                      </span>
+                      {quotaInfo && (
+                        <span
+                          className={`ml-auto shrink-0 whitespace-nowrap text-[11px] font-medium tabular-nums ${
+                            quotaInfo.exhausted ? 'text-amber-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {quotaInfo.label}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRefreshAccountQuota(account)}
+                      disabled={isRefreshing}
+                      aria-label="Cập nhật hạn mức tải"
+                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-60"
+                    >
+                      {isRefreshing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveAccount(account)}
+                      aria-label={accounts.length > 1 ? 'Xóa tài khoản này' : 'Đăng xuất Z-Library'}
+                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-rose-200 bg-white text-rose-600"
+                    >
+                      {accounts.length > 1 ? (
+                        <X className="h-3.5 w-3.5" />
+                      ) : (
+                        <LogOut className="h-3.5 w-3.5" />
+                      )}
+                    </button>
                   </div>
-                  {quotaSummary && (
-                    <p className="mt-0.5 text-[11px] font-medium tabular-nums text-emerald-700">
-                      {quotaSummary}
-                    </p>
+                );
+              })}
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="truncate text-[11px] text-slate-500">
+                  {accounts.length > 1 ? 'Tự đổi TK khi hết lượt.' : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAuthForm((prev) => !prev)}
+                  className="inline-flex min-h-[32px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold text-[#0284C7] hover:bg-sky-50"
+                >
+                  {showAuthForm ? (
+                    <>
+                      <X className="h-3.5 w-3.5" />
+                      <span>Đóng</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Thêm TK</span>
+                    </>
                   )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={handleRefreshQuota}
-                    disabled={isRefreshingQuota}
-                    aria-label="Cập nhật hạn mức tải"
-                    className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-emerald-200 bg-white text-emerald-700 disabled:opacity-60"
-                  >
-                    {isRefreshingQuota ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    aria-label="Đăng xuất Z-Library"
-                    className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-lg border border-rose-200 bg-white px-2.5 text-[11px] font-semibold text-rose-600"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>Đăng xuất</span>
-                  </button>
-                </div>
+                </button>
               </div>
             </div>
           )}
 
-          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-2.5">
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
-              <button
-                type="button"
-                onClick={() => setAuthTab('login')}
-                className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
-                  authTab === 'login' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
-                }`}
-              >
-                Đăng nhập
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthTab('cookie')}
-                className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
-                  authTab === 'cookie' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
-                }`}
-              >
-                Cookie
-              </button>
-            </div>
+          {(!isSignedIn || showAuthForm) && (
+            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-2.5">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setAuthTab('login')}
+                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
+                    authTab === 'login' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  Đăng nhập
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuthTab('cookie')}
+                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
+                    authTab === 'cookie' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  Cookie
+                </button>
+              </div>
 
-            {authTab === 'login' ? (
-              <div className="space-y-2">
-                <input
-                  type="email"
-                  autoComplete="off"
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="Email"
-                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
-                />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Mật khẩu"
-                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleLogin}
-                  disabled={isLoggingIn}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
-                >
-                  {isLoggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-                  <span>Đăng nhập</span>
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <textarea
-                  rows={2}
-                  value={cookieInput}
-                  onChange={(e) => setCookieInput(e.target.value)}
-                  placeholder="remix_userid=...; remix_userkey=..."
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
-                />
-                <div className="grid grid-cols-2 gap-2">
+              {authTab === 'login' ? (
+                <div className="space-y-2">
                   <input
-                    type="text"
+                    type="email"
                     autoComplete="off"
-                    value={userIdInput}
-                    onChange={(e) => setUserIdInput(e.target.value)}
-                    placeholder="remix_userid"
-                    className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="Email"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
                   />
                   <input
-                    type="text"
+                    type="password"
                     autoComplete="off"
-                    value={userKeyInput}
-                    onChange={(e) => setUserKeyInput(e.target.value)}
-                    placeholder="remix_userkey"
-                    className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Mật khẩu"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
                   />
+                  <button
+                    type="button"
+                    onClick={handleLogin}
+                    disabled={isLoggingIn}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
+                  >
+                    {isLoggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    <span>{isSignedIn ? 'Thêm tài khoản' : 'Đăng nhập'}</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleSaveCookies}
-                  disabled={isSavingCookie}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
-                >
-                  {isSavingCookie ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-                  <span>{isSavingCookie ? 'Đang kiểm tra cookie...' : 'Lưu cookie'}</span>
-                </button>
-              </div>
-            )}
-          </div>
+              ) : (
+                <div className="space-y-2">
+                  <textarea
+                    rows={2}
+                    value={cookieInput}
+                    onChange={(e) => setCookieInput(e.target.value)}
+                    placeholder="remix_userid=...; remix_userkey=..."
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={userIdInput}
+                      onChange={(e) => setUserIdInput(e.target.value)}
+                      placeholder="remix_userid"
+                      className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    />
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={userKeyInput}
+                      onChange={(e) => setUserKeyInput(e.target.value)}
+                      placeholder="remix_userkey"
+                      className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSaveCookies}
+                    disabled={isSavingCookie}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
+                  >
+                    {isSavingCookie ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    <span>{isSavingCookie ? 'Đang kiểm tra...' : 'Lưu cookie'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {statusMessage && (
             <div

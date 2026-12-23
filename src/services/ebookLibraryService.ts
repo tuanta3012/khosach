@@ -20,7 +20,13 @@ import {
   loadLocalEbookSelection,
   type LocalEbookSelection,
 } from '../utils/localEbookStorage';
+import {
+  getOrResolveDeviceIdentity,
+  isValidDeviceLibraryFileName,
+  type DeviceIdentity,
+} from '../utils/deviceIdentity';
 
+export const LEGACY_LIBRARY_FILE_NAME = 'ebook-library.json';
 const EBOOK_LIBRARY_STORAGE_KEY = 'ebook_library_web_v1';
 const EBOOK_LIBRARY_SCHEMA_VERSION = 7;
 const EPUB_METADATA_SIGNATURE_FIELDS = [
@@ -276,9 +282,40 @@ export function saveCachedEbookLibrary(selectionKey: string, books: EbookRecord[
   }
 }
 
-export async function loadEbookLibrary(folderUri: string): Promise<EbookLibraryFile> {
-  if (!folderUri && Capacitor.isNativePlatform()) return emptyEbookLibrary();
-  if (!Capacitor.isNativePlatform()) {
+export interface MergedEbookLibraryDetails extends MergedEbookLibraryResult {
+  hasLegacyFile: boolean;
+  legacyLibrary: EbookLibraryFile | null;
+  hasCurrentDeviceFile: boolean;
+  deviceIdentity: DeviceIdentity;
+}
+
+export async function readLibraryFileByName(
+  folderUri: string,
+  fileName: string,
+): Promise<{ exists: boolean; library: EbookLibraryFile | null }> {
+  if (!folderUri || !Capacitor.isNativePlatform()) {
+    return { exists: false, library: null };
+  }
+  const result = await EbookFolderPicker.readLibraryMetadata({
+    uri: folderUri,
+    fileName,
+  });
+  if (!result.exists) {
+    return { exists: false, library: null };
+  }
+  if (typeof result.content !== 'string') {
+    throw new Error(`Plugin không trả nội dung ${fileName} hợp lệ.`);
+  }
+  return {
+    exists: true,
+    library: parseLibraryFile(result.content),
+  };
+}
+
+export async function loadCurrentDeviceEbookLibrary(
+  folderUri: string,
+): Promise<EbookLibraryFile> {
+  if (!folderUri || !Capacitor.isNativePlatform()) {
     try {
       const saved = localStorage.getItem(EBOOK_LIBRARY_STORAGE_KEY);
       return saved ? parseLibraryFile(saved) : emptyEbookLibrary();
@@ -288,12 +325,169 @@ export async function loadEbookLibrary(folderUri: string): Promise<EbookLibraryF
     }
   }
 
-  const result = await EbookFolderPicker.readLibraryMetadata({ uri: folderUri });
-  if (!result.exists) return emptyEbookLibrary();
-  if (typeof result.content !== 'string') {
-    throw new Error('Plugin không trả nội dung ebook-library.json hợp lệ.');
+  const deviceIdentity = await getOrResolveDeviceIdentity();
+  const currentRes = await readLibraryFileByName(folderUri, deviceIdentity.libraryFileName);
+  if (currentRes.exists && currentRes.library) {
+    return currentRes.library;
   }
-  return parseLibraryFile(result.content);
+  return loadEbookLibrary(folderUri);
+}
+
+export async function loadMergedEbookLibraryDetails(
+  folderUri: string,
+): Promise<MergedEbookLibraryDetails> {
+  const deviceIdentity = await getOrResolveDeviceIdentity();
+
+  if (!folderUri || !Capacitor.isNativePlatform()) {
+    try {
+      const saved = localStorage.getItem(EBOOK_LIBRARY_STORAGE_KEY);
+      const webLib = saved ? parseLibraryFile(saved) : emptyEbookLibrary();
+      return {
+        library: webLib,
+        remoteFilePaths: new Set<string>(),
+        hasConflicts: false,
+        hasLegacyFile: false,
+        legacyLibrary: null,
+        hasCurrentDeviceFile: Boolean(saved),
+        deviceIdentity,
+      };
+    } catch (error) {
+      log.error('[EbookLibrary] Không thể đọc metadata ebook trên thiết bị:', error);
+      throw error;
+    }
+  }
+
+  let candidateFileNames: string[] = [];
+  const pickerWithList = EbookFolderPicker as unknown as {
+    listLibraryMetadataFiles?: (options: { uri: string }) => Promise<{ files?: string[] }>;
+  };
+  if (typeof pickerWithList.listLibraryMetadataFiles === 'function') {
+    try {
+      const listResult = await pickerWithList.listLibraryMetadataFiles({ uri: folderUri });
+      if (Array.isArray(listResult?.files)) {
+        candidateFileNames = listResult.files.filter(
+          (name) =>
+            typeof name === 'string' &&
+            (name === LEGACY_LIBRARY_FILE_NAME || isValidDeviceLibraryFileName(name)),
+        );
+      }
+    } catch (error) {
+      log.warn('[EbookLibrary] Không liệt kê được danh sách JSON trong Backup; fallback đọc file hiện tại và legacy:', error);
+    }
+  }
+
+  const uniqueFiles = new Set<string>(candidateFileNames);
+  if (uniqueFiles.size === 0) {
+    uniqueFiles.add(deviceIdentity.libraryFileName);
+    uniqueFiles.add(LEGACY_LIBRARY_FILE_NAME);
+  }
+
+  const snapshots: Array<{
+    fileName: string;
+    library: EbookLibraryFile;
+    isLegacy?: boolean;
+    isCurrentDevice?: boolean;
+  }> = [];
+  let hasLegacyFile = false;
+  let legacyLibrary: EbookLibraryFile | null = null;
+  let hasCurrentDeviceFile = false;
+
+  for (const fileName of uniqueFiles) {
+    try {
+      const readRes = await readLibraryFileByName(folderUri, fileName);
+      if (!readRes.exists || !readRes.library) continue;
+      const isLegacy = fileName === LEGACY_LIBRARY_FILE_NAME;
+      const isCurrentDevice =
+        fileName === deviceIdentity.libraryFileName ||
+        (!isLegacy &&
+          Boolean(readRes.library.deviceId) &&
+          readRes.library.deviceId === deviceIdentity.shortDeviceId);
+
+      if (isLegacy) {
+        hasLegacyFile = true;
+        legacyLibrary = readRes.library;
+      }
+      if (isCurrentDevice) {
+        hasCurrentDeviceFile = true;
+      }
+      snapshots.push({
+        fileName,
+        library: readRes.library,
+        isLegacy,
+        isCurrentDevice,
+      });
+    } catch (error) {
+      if (fileName === deviceIdentity.libraryFileName || fileName === LEGACY_LIBRARY_FILE_NAME) {
+        log.warn(`[EbookLibrary] Không thể đọc file ${fileName}:`, error);
+      } else {
+        log.warn(`[EbookLibrary] Bỏ qua file JSON thiết bị lỗi ${fileName}:`, error);
+      }
+    }
+  }
+
+  if (snapshots.length === 0) {
+    return {
+      library: emptyEbookLibrary(),
+      remoteFilePaths: new Set<string>(),
+      hasConflicts: false,
+      hasLegacyFile: false,
+      legacyLibrary: null,
+      hasCurrentDeviceFile: false,
+      deviceIdentity,
+    };
+  }
+
+  const merged = mergeEbookLibrarySnapshots(snapshots);
+  return {
+    ...merged,
+    hasLegacyFile,
+    legacyLibrary,
+    hasCurrentDeviceFile,
+    deviceIdentity,
+  };
+}
+
+export async function loadEbookLibrary(folderUri: string): Promise<EbookLibraryFile> {
+  if (!folderUri && Capacitor.isNativePlatform()) return emptyEbookLibrary();
+  const details = await loadMergedEbookLibraryDetails(folderUri);
+  return details.library;
+}
+
+export async function verifyAndDeleteLegacyLibraryFile(
+  folderUri: string,
+  legacyLib: EbookLibraryFile,
+  savedDeviceLib: EbookLibraryFile,
+  deviceFileName?: string,
+): Promise<boolean> {
+  if (!folderUri || !Capacitor.isNativePlatform()) return false;
+  const targetDeviceFileName =
+    deviceFileName || (await getOrResolveDeviceIdentity()).libraryFileName;
+  const pickerWithDelete = EbookFolderPicker as unknown as {
+    deleteLibraryFile?: (options: { uri: string; fileName: string }) => Promise<{ deleted?: boolean }>;
+  };
+  if (typeof pickerWithDelete.deleteLibraryFile !== 'function') return false;
+
+  try {
+    const readBackRes = await readLibraryFileByName(folderUri, targetDeviceFileName);
+    if (!readBackRes.exists || !readBackRes.library) {
+      return false;
+    }
+    if (!canSafelyDeleteLegacyLibraryFile(legacyLib, savedDeviceLib, readBackRes.library)) {
+      log.warn('[EbookLibrary] Chưa xóa ebook-library.json cũ vì kiểm tra chéo với file thiết bị chưa đạt.');
+      return false;
+    }
+    const deleteRes = await pickerWithDelete.deleteLibraryFile({
+      uri: folderUri,
+      fileName: LEGACY_LIBRARY_FILE_NAME,
+    });
+    if (deleteRes?.deleted) {
+      log.info(`[EbookLibrary] Đã xác minh ${targetDeviceFileName} và xóa legacy ${LEGACY_LIBRARY_FILE_NAME}.`);
+      return true;
+    }
+  } catch (error) {
+    log.warn('[EbookLibrary] Không thể xác minh/xóa legacy ebook-library.json:', error);
+  }
+  return false;
 }
 
 export async function saveEbookLibrary(
@@ -309,12 +503,26 @@ export async function saveEbookLibrary(
     fileName?: string;
   },
 ): Promise<EbookLibraryFile> {
-  const existingLibrary = blockedFiles === undefined ||
+  const needsExistingFields =
+    blockedFiles === undefined ||
     ignoredDuplicatePairs === undefined ||
     knownFilePaths === undefined ||
-    deletedBooks === undefined
-    ? await loadEbookLibrary(folderUri)
+    deletedBooks === undefined;
+  const existingLibrary = needsExistingFields
+    ? await loadCurrentDeviceEbookLibrary(folderUri)
     : null;
+  const deviceIdentity =
+    options?.deviceId && options?.deviceName && options?.fileName
+      ? {
+          deviceName: options.deviceName,
+          shortDeviceId: options.deviceId,
+          libraryFileName: options.fileName,
+        }
+      : await getOrResolveDeviceIdentity();
+  const targetFileName =
+    options?.fileName && isValidDeviceLibraryFileName(options.fileName)
+      ? options.fileName
+      : deviceIdentity.libraryFileName;
   const resolvedKnownFilePaths = knownFilePaths ?? existingLibrary?.knownFilePaths;
   const resolvedDeletedBooks = deletedBooks ?? existingLibrary?.deletedBooks;
   const library: EbookLibraryFile = {
@@ -338,12 +546,8 @@ export async function saveEbookLibrary(
           )),
         }
       : {}),
-    ...(options?.deviceId || existingLibrary?.deviceId
-      ? { deviceId: options?.deviceId || existingLibrary?.deviceId }
-      : {}),
-    ...(options?.deviceName || existingLibrary?.deviceName
-      ? { deviceName: options?.deviceName || existingLibrary?.deviceName }
-      : {}),
+    deviceId: options?.deviceId || deviceIdentity.shortDeviceId,
+    deviceName: options?.deviceName || deviceIdentity.deviceName,
     ...(resolvedDeletedBooks && Object.keys(resolvedDeletedBooks).length > 0
       ? { deletedBooks: resolvedDeletedBooks }
       : {}),
@@ -357,7 +561,11 @@ export async function saveEbookLibrary(
       throw error;
     }
   } else {
-    await EbookFolderPicker.writeLibraryMetadata({ uri: folderUri, content });
+    await EbookFolderPicker.writeLibraryMetadata({
+      uri: folderUri,
+      content,
+      fileName: targetFileName,
+    });
   }
   const cacheSelectionKey = folderUri || loadLocalEbookSelection().folderName || '';
   if (cacheSelectionKey) {
@@ -493,9 +701,12 @@ export function mergeScannedEbookFiles(
             mergedBook.metadataWritebackSignature = mergedSignature;
           }
         } else if (sourceChanged) {
-          mergedBook.metadataWritebackStatus = 'error';
-          mergedBook.metadataWritebackError =
-            'EPUB đã thay đổi nhưng chưa đọc được metadata; cần quét lại trước khi ghi đồng bộ.';
+          // FolderSync may touch fileModifiedAt before metadata re-extraction runs;
+          // avoid flashing a permanent red error triangle unless an actual writeback fails.
+          if (mergedBook.metadataWritebackStatus === 'synced') {
+            mergedBook.metadataWritebackStatus = 'pending';
+            mergedBook.metadataWritebackError = undefined;
+          }
         }
       }
       next.set(book.id, mergedBook);
@@ -554,6 +765,7 @@ export function mergeEbookRecords(left: EbookRecord, right: EbookRecord): EbookR
   const rightMetaTime = right.metadataUpdatedAt ?? right.updated_at ?? right.created_at ?? 0;
   const metaWinner = rightMetaTime > leftMetaTime ? right : left;
 
+  const metaLoser = metaWinner === right ? left : right;
   const bothAi = Boolean(left.is_ai_normalized && right.is_ai_normalized);
   const differentUpdaters = Boolean(
     left.metadataUpdatedBy &&
@@ -562,7 +774,14 @@ export function mergeEbookRecords(left: EbookRecord, right: EbookRecord): EbookR
   );
   const titleDiff = normalizeForComparison(left.title) !== normalizeForComparison(right.title);
   const hasAiConflict = bothAi && differentUpdaters && titleDiff;
-  const metadataConflict = Boolean(left.metadataConflict || right.metadataConflict || hasAiConflict);
+  const winnerMetaTime = metaWinner.metadataUpdatedAt ?? metaWinner.updated_at ?? 0;
+  const loserMetaTime = metaLoser.metadataUpdatedAt ?? metaLoser.updated_at ?? 0;
+  const explicitlyResolvedByWinner =
+    metaWinner.metadataConflict === false &&
+    winnerMetaTime > loserMetaTime;
+  const metadataConflict = explicitlyResolvedByWinner
+    ? false
+    : Boolean(left.metadataConflict || right.metadataConflict || hasAiConflict);
 
   const leftReaderTime = left.lastReaderUpdatedAt ?? left.lastOpenedAt ?? 0;
   const rightReaderTime = right.lastReaderUpdatedAt ?? right.lastOpenedAt ?? 0;
@@ -742,6 +961,22 @@ export function canSafelyDeleteLegacyLibraryFile(
     }
     const readBackBook = readBackByPath.get(norm);
     if (!readBackBook) return false;
+    if (!readBackBook.title?.trim() && legacyBook.title?.trim()) return false;
+    if (legacyBook.pairedBookId && !readBackBook.pairedBookId) {
+      const readBackMetaTime = readBackBook.metadataUpdatedAt ?? readBackBook.updated_at ?? 0;
+      const legacyMetaTime = legacyBook.metadataUpdatedAt ?? legacyBook.updated_at ?? 0;
+      if (readBackMetaTime <= legacyMetaTime) return false;
+    }
+    if (legacyBook.is_ai_normalized && !readBackBook.is_ai_normalized) {
+      const readBackMetaTime = readBackBook.metadataUpdatedAt ?? readBackBook.updated_at ?? 0;
+      const legacyMetaTime = legacyBook.metadataUpdatedAt ?? legacyBook.updated_at ?? 0;
+      if (readBackMetaTime <= legacyMetaTime) return false;
+    }
+    if (legacyBook.lastLocator && !readBackBook.lastLocator) {
+      const readBackReaderTime = readBackBook.lastReaderUpdatedAt ?? 0;
+      const legacyReaderTime = legacyBook.lastReaderUpdatedAt ?? 0;
+      if (readBackReaderTime <= legacyReaderTime) return false;
+    }
   }
 
   const readBackBlocked = new Set((readBackLib.blockedFiles || []).map(normalizePath));

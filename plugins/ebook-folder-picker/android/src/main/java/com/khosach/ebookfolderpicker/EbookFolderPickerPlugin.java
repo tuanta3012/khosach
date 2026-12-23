@@ -176,18 +176,20 @@ public class EbookFolderPickerPlugin extends Plugin {
         final String finalFileName = fileName;
         executor.execute(() -> {
             try {
-                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                DocumentFile metadata = backup == null ? null : backup.findFile(finalFileName);
-                JSObject response = new JSObject();
-                response.put("exists", metadata != null && metadata.isFile());
-                if (metadata != null && metadata.isFile()) {
-                    try (InputStream input = getContext().getContentResolver().openInputStream(metadata.getUri())) {
-                        if (input == null) throw new IllegalStateException("Không thể đọc file metadata ebook.");
-                        response.put("content", new String(readAllBytes(input), java.nio.charset.StandardCharsets.UTF_8));
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                    DocumentFile metadata = backup == null ? null : backup.findFile(finalFileName);
+                    JSObject response = new JSObject();
+                    response.put("exists", metadata != null && metadata.isFile());
+                    if (metadata != null && metadata.isFile()) {
+                        try (InputStream input = getContext().getContentResolver().openInputStream(metadata.getUri())) {
+                            if (input == null) throw new IllegalStateException("Không thể đọc file metadata ebook.");
+                            response.put("content", new String(readAllBytes(input), java.nio.charset.StandardCharsets.UTF_8));
+                        }
                     }
+                    call.resolve(response);
                 }
-                call.resolve(response);
             } catch (Exception error) {
                 String reason = error.getMessage();
                 if (reason == null || reason.trim().isEmpty()) {
@@ -217,45 +219,47 @@ public class EbookFolderPickerPlugin extends Plugin {
 
         executor.execute(() -> {
             try {
-                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                DocumentFile backup = getOrCreateDirectory(root, "Backup", true);
-                DocumentFile existing = backup.findFile(targetFileName);
-                DocumentFile temporary = backup.findFile(tmpFileName);
-                if (temporary != null && !temporary.delete()) {
-                    throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
-                }
-                temporary = backup.createFile("application/json", tmpFileName);
-                if (temporary == null) throw new IllegalStateException("Không thể tạo file metadata tạm.");
-
-                try (java.io.OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
-                    if (output == null) throw new IllegalStateException("Không thể ghi file metadata tạm.");
-                    output.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    output.flush();
-                }
-
-                DocumentFile previous = backup.findFile(bakFileName);
-                if (previous != null && !previous.delete()) {
-                    temporary.delete();
-                    throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
-                }
-                if (existing != null && !existing.renameTo(bakFileName)) {
-                    temporary.delete();
-                    throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
-                }
-                if (!temporary.renameTo(targetFileName)) {
-                    DocumentFile backupFile = backup.findFile(bakFileName);
-                    boolean restored = backupFile == null || backupFile.renameTo(targetFileName);
-                    temporary.delete();
-                    if (!restored) {
-                        throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở " + bakFileName);
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile backup = getOrCreateDirectory(root, "Backup", true);
+                    DocumentFile existing = backup.findFile(targetFileName);
+                    DocumentFile temporary = backup.findFile(tmpFileName);
+                    if (temporary != null && !temporary.delete()) {
+                        throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
                     }
-                    throw new IllegalStateException("Không thể thay thế file metadata ebook.");
+                    temporary = backup.createFile("application/json", tmpFileName);
+                    if (temporary == null) throw new IllegalStateException("Không thể tạo file metadata tạm.");
+
+                    try (java.io.OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
+                        if (output == null) throw new IllegalStateException("Không thể ghi file metadata tạm.");
+                        output.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        output.flush();
+                    }
+
+                    DocumentFile previous = backup.findFile(bakFileName);
+                    if (previous != null && !previous.delete()) {
+                        temporary.delete();
+                        throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
+                    }
+                    if (existing != null && !existing.renameTo(bakFileName)) {
+                        temporary.delete();
+                        throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
+                    }
+                    if (!temporary.renameTo(targetFileName)) {
+                        DocumentFile backupFile = backup.findFile(bakFileName);
+                        boolean restored = backupFile == null || backupFile.renameTo(targetFileName);
+                        temporary.delete();
+                        if (!restored) {
+                            throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở " + bakFileName);
+                        }
+                        throw new IllegalStateException("Không thể thay thế file metadata ebook.");
+                    }
+                    DocumentFile backupFile = backup.findFile(bakFileName);
+                    if (backupFile != null && !backupFile.delete()) {
+                        android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
+                    }
+                    call.resolve();
                 }
-                DocumentFile backupFile = backup.findFile(bakFileName);
-                if (backupFile != null && !backupFile.delete()) {
-                    android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
-                }
-                call.resolve();
             } catch (Exception error) {
                 String reason = error.getMessage();
                 if (reason == null || reason.trim().isEmpty()) {
@@ -276,23 +280,33 @@ public class EbookFolderPickerPlugin extends Plugin {
 
         executor.execute(() -> {
             try {
-                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                JSArray filesArray = new JSArray();
-                if (backup != null && backup.isDirectory()) {
-                    DocumentFile[] files = backup.listFiles();
-                    for (DocumentFile f : files) {
-                        if (f != null && f.isFile()) {
-                            String name = f.getName();
-                            if (name != null && (name.equals("ebook-library.json") || (name.startsWith("ebook-library_") && name.endsWith(".json")))) {
-                                filesArray.put(name);
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                    JSArray filesArray = new JSArray();
+                    if (backup != null && backup.isDirectory()) {
+                        DocumentFile[] files = backup.listFiles();
+                        if (files != null) {
+                            for (DocumentFile f : files) {
+                                if (f != null && f.isFile()) {
+                                    String name = f.getName();
+                                    if (name != null) {
+                                        String lower = name.toLowerCase(Locale.ROOT);
+                                        boolean isValidName =
+                                            name.equals("ebook-library.json") ||
+                                            (name.startsWith("ebook-library_") && name.endsWith(".json"));
+                                        if (isValidName && !lower.contains("conflict")) {
+                                            filesArray.put(name);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    JSObject res = new JSObject();
+                    res.put("files", filesArray);
+                    call.resolve(res);
                 }
-                JSObject res = new JSObject();
-                res.put("files", filesArray);
-                call.resolve(res);
             } catch (Exception error) {
                 String reason = error.getMessage();
                 if (reason == null || reason.trim().isEmpty()) {
@@ -314,22 +328,24 @@ public class EbookFolderPickerPlugin extends Plugin {
 
         executor.execute(() -> {
             try {
-                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                boolean deleted = false;
-                if (backup != null && backup.isDirectory()) {
-                    DocumentFile target = backup.findFile(fileName);
-                    if (target != null && target.isFile()) {
-                        deleted = target.delete();
+                synchronized (getFolderMutationLock(uriValue)) {
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                    boolean deleted = false;
+                    if (backup != null && backup.isDirectory()) {
+                        DocumentFile target = backup.findFile(fileName);
+                        if (target != null && target.isFile()) {
+                            deleted = target.delete();
+                        }
+                        DocumentFile bakFile = backup.findFile(fileName + ".bak");
+                        if (bakFile != null && bakFile.isFile()) {
+                            bakFile.delete();
+                        }
                     }
-                    DocumentFile bakFile = backup.findFile(fileName + ".bak");
-                    if (bakFile != null && bakFile.isFile()) {
-                        bakFile.delete();
-                    }
+                    JSObject res = new JSObject();
+                    res.put("deleted", deleted);
+                    call.resolve(res);
                 }
-                JSObject res = new JSObject();
-                res.put("deleted", deleted);
-                call.resolve(res);
             } catch (Exception error) {
                 String reason = error.getMessage();
                 if (reason == null || reason.trim().isEmpty()) {

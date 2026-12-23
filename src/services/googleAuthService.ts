@@ -757,14 +757,65 @@ export async function handleTokenErrorAndReauthorize(): Promise<string | null> {
   return ongoingReauthPromise;
 }
 
+let ensureFirebaseAuthPromise: Promise<User | null> | null = null;
+
 export async function ensureFirebaseAuthUser(): Promise<User | null> {
   if (auth?.currentUser) return auth.currentUser;
-  try {
-    const runtime = await loadFirebaseAuthRuntime();
-    return runtime.auth.currentUser;
-  } catch {
-    return null;
-  }
+  if (ensureFirebaseAuthPromise) return ensureFirebaseAuthPromise;
+
+  ensureFirebaseAuthPromise = (async (): Promise<User | null> => {
+    try {
+      const runtime = await loadFirebaseAuthRuntime();
+      if (runtime.auth.currentUser) return runtime.auth.currentUser;
+
+      const hydratedUser = await new Promise<User | null>((resolve) => {
+        let settled = false;
+        let unsubscribe: (() => void) | null = null;
+        const finish = (user: User | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          unsubscribe?.();
+          resolve(user);
+        };
+        const timer = setTimeout(() => finish(runtime.auth.currentUser), 1500);
+        try {
+          unsubscribe = runtime.authModule.onAuthStateChanged(runtime.auth, (u) => {
+            finish(u);
+          });
+        } catch {
+          finish(runtime.auth.currentUser);
+        }
+      });
+
+      if (hydratedUser) return hydratedUser;
+
+      const idToken =
+        typeof localStorage !== 'undefined' ? localStorage.getItem(ID_TOKEN_KEY) : null;
+      const accessToken =
+        cachedAccessToken ||
+        (typeof localStorage !== 'undefined' ? localStorage.getItem(TOKEN_KEY) : null);
+
+      if (idToken || accessToken) {
+        try {
+          const credential = runtime.authModule.GoogleAuthProvider.credential(
+            idToken || null,
+            accessToken && accessToken !== idToken ? accessToken : null,
+          );
+          const result = await runtime.authModule.signInWithCredential(runtime.auth, credential);
+          return result.user;
+        } catch (err) {
+          log.warn('[GoogleAuth] Không thể khôi phục phiên Firebase Auth ngầm:', err);
+        }
+      }
+
+      return runtime.auth.currentUser;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    ensureFirebaseAuthPromise = null;
+  });
+
+  return ensureFirebaseAuthPromise;
 }
-
-

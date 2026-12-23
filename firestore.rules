@@ -161,7 +161,7 @@ service cloud.firestore {
 
     // Đồng bộ tiến độ đọc/nghe cá nhân hóa: chỉ chính chủ request.auth.uid == userId
     match /users/{userId}/ebook_progress/{bookKey} {
-      allow list: if isOwner(userId) && isValidId(userId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
       allow get: if isOwner(userId) && isValidId(userId) && isValidBookKey(bookKey);
       allow create: if isVerifiedUser()
         && isOwner(userId)

@@ -103,3 +103,78 @@ test('saveReaderProgress triggers registered cloudSyncHook and loadEpubLocations
     setReaderProgressCloudSyncHook(null);
   }
 });
+
+test('flushPendingLibraryJsonProgressSync writes canonical rel:: key progress to library JSON via registered binding', async () => {
+  const { flushPendingLibraryJsonProgressSync } = await import('./readerProgressStorage');
+  const { saveEbookLibrary, loadEbookLibrary } = await import('../services/ebookLibraryService');
+
+  const storageMap = new Map<string, string>();
+  const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+  });
+
+  try {
+    const filePath = 'Van Hoc/Test Progress.epub';
+    await saveEbookLibrary(
+      'content://test-folder',
+      [
+        {
+          id: 'eb-prog-1',
+          title: 'Test Progress',
+          author: 'Author',
+          category: 'Văn học',
+          publisher: '',
+          filePath,
+          format: 'epub',
+          fileAvailable: true,
+        },
+      ],
+      [],
+      [],
+      [filePath],
+    );
+
+    const canonicalKey = buildCanonicalReaderProgressKey(filePath);
+    registerReaderProgressBinding(canonicalKey, {
+      folderUri: 'content://test-folder',
+      relativePath: filePath,
+      bookTitle: 'Test Progress',
+    });
+
+    await saveReaderProgress(
+      {
+        fileKey: canonicalKey,
+        format: 'epub',
+        locator: 'epubcfi(/6/14!/4/2/1:0)',
+        progress: 0.63,
+        updatedAt: 9999,
+      },
+      { immediate: true },
+    );
+
+    await flushPendingLibraryJsonProgressSync('content://test-folder');
+    const saved = await loadEbookLibrary('content://test-folder');
+    assert.equal(saved.books.length, 1);
+    assert.equal(saved.books[0].lastLocator, 'epubcfi(/6/14!/4/2/1:0)');
+    assert.equal(saved.books[0].lastProgress, 0.63);
+    assert.equal(saved.books[0].lastReaderUpdatedAt, 9999);
+    assert.deepEqual(saved.knownFilePaths, [filePath]);
+  } finally {
+    if (origLocalStorage) {
+      Object.defineProperty(globalThis, 'localStorage', origLocalStorage);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  }
+});
+
