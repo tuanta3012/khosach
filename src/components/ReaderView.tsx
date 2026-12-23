@@ -2929,7 +2929,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 finishResolve();
                 return;
               }
-              if (getNativePlaybackSnapshotOutcome(liveState.state) === 'ended') {
+              if (
+                getNativePlaybackSnapshotOutcome(liveState.state) === 'ended' ||
+                liveState.endedPlaybackId === activePlaybackId
+              ) {
                 finishResolve();
                 return;
               }
@@ -3061,7 +3064,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   });
                 } else {
                   const snapshotOutcome = getNativePlaybackSnapshotOutcome(liveState.state);
-                  if (snapshotOutcome === 'ended') {
+                  if (snapshotOutcome === 'ended' || liveState.endedPlaybackId === activePlaybackId) {
                     if (liveState.duration > 0) {
                       finishResolve();
                       return;
@@ -3071,7 +3074,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       format,
                       playbackId: previousId,
                       fallbackPlaybackId: nextId,
-                      reason: 'idle-before-start',
+                      reason: liveState.endedPlaybackId === activePlaybackId ? 'ended-before-attach' : 'idle-before-start',
                       native: true,
                     });
                   } else if (snapshotOutcome === 'active') {
@@ -3920,7 +3923,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const runTtsPlaylist = async (controller: AbortController) => {
-    const TRANSIENT_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
+    const TRANSIENT_RETRY_DELAYS_MS = [2000, 4000, 8000, 12000] as const;
+    const PREFETCH_RETRY_DELAYS_MS = [2000, 4000, 8000] as const;
     const waitRetryDelay = (ms: number) =>
       new Promise<void>((resolve, reject) => {
         if (controller.signal.aborted) {
@@ -3971,28 +3975,55 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const nextLabel = nextUnit
           ? `Đoạn ${next.cursor.chunkIndex + 1}/${nextUnit.chunks.length}`
           : fallbackLabel;
-        const fetchPromise = trackTtsChunkDownload(
-          generateReaderTtsAudio(
-            next.chunk.text,
-            getEffectiveTtsSettings(ttsSettingsRef.current),
-            controller.signal,
-            {
-              priority: 'prefetch',
-              bookId: resolvedBookId,
-              unitId: next.chunk.sourceUnitId || next.chunk.unitId,
-              chunkIndex: next.cursor.chunkIndex,
-              parentChunkIndex: next.cursor.chunkIndex,
-              splitDepth: 0,
-              subIndex: 0,
-              rewriteVersion: 0,
-              textHash: computeChunkTextHash(next.chunk.text),
-              enableCopyrightSplitFallback: true,
-            },
-          ),
-          next.chunk.text,
-          nextLabel,
-          true,
-        );
+        const fetchWithRetry = async (): Promise<Awaited<ReturnType<typeof generateReaderTtsAudio>>> => {
+          let retryIndex = 0;
+          while (true) {
+            try {
+              return await trackTtsChunkDownload(
+                generateReaderTtsAudio(
+                  next.chunk.text,
+                  getEffectiveTtsSettings(ttsSettingsRef.current),
+                  controller.signal,
+                  {
+                    priority: 'prefetch',
+                    bookId: resolvedBookId,
+                    unitId: next.chunk.sourceUnitId || next.chunk.unitId,
+                    chunkIndex: next.cursor.chunkIndex,
+                    parentChunkIndex: next.cursor.chunkIndex,
+                    splitDepth: 0,
+                    subIndex: 0,
+                    rewriteVersion: 0,
+                    textHash: computeChunkTextHash(next.chunk.text),
+                    enableCopyrightSplitFallback: true,
+                  },
+                ),
+                next.chunk.text,
+                retryIndex > 0 ? `${nextLabel} (thử lại ${retryIndex})` : nextLabel,
+                true,
+              );
+            } catch (error) {
+              if (
+                controller.signal.aborted ||
+                !allowTtsPrefetchRef.current ||
+                retryIndex >= PREFETCH_RETRY_DELAYS_MS.length ||
+                !isTransientOnlineTtsPlaybackError(error)
+              ) {
+                throw error;
+              }
+              const retryDelayMs = PREFETCH_RETRY_DELAYS_MS[retryIndex];
+              retryIndex += 1;
+              log.tts('playlist.prefetch.retry', {
+                sourceId: nextUnit?.source.id,
+                chunkIndex: next.cursor.chunkIndex,
+                attempt: retryIndex,
+                delayMs: retryDelayMs,
+                message: error instanceof Error ? error.message : String(error),
+              });
+              await waitRetryDelay(retryDelayMs);
+            }
+          }
+        };
+        const fetchPromise = fetchWithRetry();
         nextChunkPrefetchPromise = fetchPromise;
         const prefetchEntry: NonNullable<typeof prefetchedAudioRef.current> = { key, promise: fetchPromise };
         prefetchedAudioRef.current = prefetchEntry;
@@ -4010,18 +4041,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             if (!isNativeBackgroundAudio || controller.signal.aborted) return;
             await afterNativeStartedPromise;
             if (controller.signal.aborted || prefetchedAudioRef.current !== prefetchEntry) return;
-            const targetAfterPlaybackId = getTargetPlaybackId();
+            let targetAfterPlaybackId = getTargetPlaybackId();
             if (!targetAfterPlaybackId || nativePlaybackIdRef.current !== targetAfterPlaybackId) return;
             const nextBase64 = await blobToBase64(prefetchedAudio.blob);
-            if (
-              controller.signal.aborted ||
-              prefetchedAudioRef.current !== prefetchEntry ||
-              nativePlaybackIdRef.current !== targetAfterPlaybackId
-            ) {
+            if (controller.signal.aborted || prefetchedAudioRef.current !== prefetchEntry) {
+              return;
+            }
+            targetAfterPlaybackId = getTargetPlaybackId();
+            if (!targetAfterPlaybackId || nativePlaybackIdRef.current !== targetAfterPlaybackId) {
               return;
             }
             const nextPlaybackId = createPlaybackUuid();
-            const queued = await BackgroundReaderAudio.queueNextAudio({
+            let queued = await BackgroundReaderAudio.queueNextAudio({
               playbackId: nextPlaybackId,
               afterPlaybackId: targetAfterPlaybackId,
               base64: nextBase64,
@@ -4029,6 +4060,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               title: bookTitle,
               subtitle: nextLabel,
             }).catch(() => ({ queued: false }));
+            if (
+              !queued.queued &&
+              !controller.signal.aborted &&
+              prefetchedAudioRef.current === prefetchEntry
+            ) {
+              const latestTargetId = getTargetPlaybackId();
+              if (
+                latestTargetId &&
+                latestTargetId !== targetAfterPlaybackId &&
+                nativePlaybackIdRef.current === latestTargetId
+              ) {
+                targetAfterPlaybackId = latestTargetId;
+                queued = await BackgroundReaderAudio.queueNextAudio({
+                  playbackId: nextPlaybackId,
+                  afterPlaybackId: targetAfterPlaybackId,
+                  base64: nextBase64,
+                  mimeType: prefetchedAudio.blob.type || 'audio/wav',
+                  title: bookTitle,
+                  subtitle: nextLabel,
+                }).catch(() => ({ queued: false }));
+              }
+            }
             log.tts('playlist.prefetch.queue-next', {
               queued: queued.queued,
               afterPlaybackId: targetAfterPlaybackId,
@@ -4256,7 +4309,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const nextChunkPrefetchPromise = pendingNextChunk.getPrefetchPromise();
         const needWaitNext =
           !pendingNextChunk.isSettled() ||
-          (Boolean(nextChunkPrefetchPromise) && !pendingNextChunk.isPrefetchSettled());
+          (Boolean(nextChunkPrefetchPromise) && !pendingNextChunk.isPrefetchSettled()) ||
+          Boolean(pendingNextChunk.getPrefetchError());
         const waitNextStartedAt = Date.now();
         if (needWaitNext) {
           // Immediately flip native service state to 'loading' without a throttled setTimeout
@@ -5936,8 +5990,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const activeSingle = activeNativePlaybackRef.current;
         if (activeSingle) {
           if (
-            snapshot.state === 'idle' &&
-            (!snapshot.playbackId || snapshot.playbackId === activeSingle.playbackId)
+            (snapshot.state === 'idle' &&
+              (!snapshot.playbackId || snapshot.playbackId === activeSingle.playbackId)) ||
+            snapshot.endedPlaybackId === activeSingle.playbackId
           ) {
             activeSingle.resolveEnded();
             return;

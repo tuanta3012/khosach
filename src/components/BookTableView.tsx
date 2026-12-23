@@ -1388,16 +1388,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                               aria-label="Có xung đột metadata AI giữa các thiết bị"
                             />
                           </span>
-                        ) : indicators.metadataWritebackStatus === 'error' ? (
-                          <span
-                            title={indicators.metadataWritebackError || 'Lỗi ghi metadata vào tệp EPUB'}
-                            className="inline-flex items-center ml-1 align-[-2px]"
-                          >
-                            <AlertTriangle
-                              className="h-3.5 w-3.5 text-rose-600"
-                              aria-label="Lỗi ghi metadata vào tệp EPUB"
-                            />
-                          </span>
                         ) : indicators.metadataWritebackStatus === 'pending' ? (
                           <span
                             title="Đang chờ ghi metadata vào tệp EPUB"

@@ -259,6 +259,7 @@ export interface BackgroundReaderPlaybackState {
   queueFinished?: boolean;
   stoppedByUser?: boolean;
   errorMessage?: string;
+  endedPlaybackId?: string;
 }
 
 export interface PersistedOfflineAudioPosition {

@@ -83,6 +83,7 @@ public class BackgroundReaderService extends Service {
         public final boolean queueFinished;
         public final boolean stoppedByUser;
         public final String errorMessage;
+        public final String endedPlaybackId;
 
         public PlaybackSnapshot(
             String state,
@@ -93,7 +94,8 @@ public class BackgroundReaderService extends Service {
             double durationSec,
             boolean queueFinished,
             boolean stoppedByUser,
-            String errorMessage
+            String errorMessage,
+            String endedPlaybackId
         ) {
             this.state = state != null ? state : "idle";
             this.playbackId = playbackId != null ? playbackId : "";
@@ -104,6 +106,7 @@ public class BackgroundReaderService extends Service {
             this.queueFinished = queueFinished;
             this.stoppedByUser = stoppedByUser;
             this.errorMessage = errorMessage != null ? errorMessage : "";
+            this.endedPlaybackId = endedPlaybackId != null ? endedPlaybackId : "";
         }
     }
 
@@ -149,6 +152,7 @@ public class BackgroundReaderService extends Service {
         0.0,
         false,
         false,
+        "" ,
         ""
     );
 
@@ -180,6 +184,24 @@ public class BackgroundReaderService extends Service {
     private boolean queueFinishedFlag = false;
     private boolean stoppedByUserFlag = false;
     private String lastPlaybackErrorMessage = "";
+    private String lastEndedPlaybackId = "";
+    private static final long WAITING_NEXT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000L;
+    private final Runnable waitingNextChunkWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (isMediaPlayerPlaying() || isOfflineQueueActive()) {
+                return;
+            }
+            if ("loading".equals(currentState) && !lastEndedPlaybackId.isEmpty()) {
+                Log.w(TAG, "Timed out waiting for next online chunk; releasing wake locks.");
+                currentState = "idle";
+                releaseWakeLocks();
+                updateMediaSessionMetadataAndState();
+                updateNotification();
+                publishSnapshotOnMain();
+            }
+        }
+    };
 
     // Single-chunk pre-queued audio (for online TTS pre-fetch)
     private String singleQueuedPlaybackId = "";
@@ -542,6 +564,7 @@ public class BackgroundReaderService extends Service {
         persistOfflineQueuePosition(true);
         queueEpoch.incrementAndGet();
         mainHandler.removeCallbacks(progressRunnable);
+        mainHandler.removeCallbacks(waitingNextChunkWatchdog);
         releasePlayerAndTempFile();
         clearSingleQueuedFile();
         clearStagedQueueFile();
@@ -618,7 +641,8 @@ public class BackgroundReaderService extends Service {
             lastDurationMs / 1000.0,
             queueFinishedFlag,
             stoppedByUserFlag,
-            lastPlaybackErrorMessage
+            lastPlaybackErrorMessage,
+            lastEndedPlaybackId
         );
     }
 
@@ -649,7 +673,16 @@ public class BackgroundReaderService extends Service {
             }
             if ("loading".equals(currentState) || "playing".equals(currentState)) {
                 acquireWakeLocks();
+                if ("playing".equals(currentState)) {
+                    lastEndedPlaybackId = "";
+                    mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+                } else if (!lastEndedPlaybackId.isEmpty()) {
+                    mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+                    mainHandler.postDelayed(waitingNextChunkWatchdog, WAITING_NEXT_CHUNK_TIMEOUT_MS);
+                }
             } else {
+                lastEndedPlaybackId = "";
+                mainHandler.removeCallbacks(waitingNextChunkWatchdog);
                 releaseWakeLocks();
             }
             ensureForeground();
@@ -786,6 +819,8 @@ public class BackgroundReaderService extends Service {
             queueFinishedFlag = false;
             stoppedByUserFlag = false;
             pausedByTransientAudioFocus = false;
+            lastEndedPlaybackId = "";
+            mainHandler.removeCallbacks(waitingNextChunkWatchdog);
 
             if (title != null && !title.trim().isEmpty()) {
                 currentTitle = title.trim();
@@ -1171,6 +1206,8 @@ public class BackgroundReaderService extends Service {
         stoppedByUserFlag = false;
         queueFinishedFlag = false;
         lastPlaybackErrorMessage = "";
+        lastEndedPlaybackId = "";
+        mainHandler.removeCallbacks(waitingNextChunkWatchdog);
         currentState = "loading";
         ensureForeground();
         acquireWakeLocks();
@@ -1247,6 +1284,7 @@ public class BackgroundReaderService extends Service {
             player.setOnCompletionListener(completed -> {
                 if (mediaPlayer != completed) return;
                 mainHandler.removeCallbacks(progressRunnable);
+                acquireWakeLocks();
                 String finishedId = currentPlaybackId;
                 releasePlayerAndTempFile();
                 mainHandler.post(() -> handlePlaybackCompletedOnMain(finishedId));
@@ -1382,21 +1420,33 @@ public class BackgroundReaderService extends Service {
             singleQueuedFilePath = "";
             singleQueuedTitle = "";
             singleQueuedSubtitle = "";
+            lastEndedPlaybackId = "";
+            mainHandler.removeCallbacks(waitingNextChunkWatchdog);
 
+            // Start the pre-queued next chunk BEFORE notifying JS so any immediate
+            // getPlaybackState() call from JS already observes nextId.
+            playFileInternal(nextId, nextPath, nextTitle, nextSubtitle, 0, 0L);
             Listener activeListener = listener;
             if (activeListener != null && !finishedId.isEmpty()) {
                 activeListener.onPlaybackEnded(finishedId);
                 activeListener.onQueuedAudioStarted(nextId, finishedId, nextSubtitle);
             }
-            playFileInternal(nextId, nextPath, nextTitle, nextSubtitle, 0, 0L);
             return;
         }
 
-        currentState = "idle";
+        // No pre-queued online chunk yet: keep the foreground mediaPlayback service
+        // in 'loading' (STATE_BUFFERING, ongoing notification, wake/Wi-Fi locks held)
+        // so Android does not throttle JS/network while fetching the next chunk with screen off.
+        lastEndedPlaybackId = finishedId != null ? finishedId : "";
+        currentState = "loading";
+        currentSubtitle = "Đang chuẩn bị đoạn tiếp theo…";
         acquireWakeLocks();
+        ensureForeground();
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();
+        mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+        mainHandler.postDelayed(waitingNextChunkWatchdog, WAITING_NEXT_CHUNK_TIMEOUT_MS);
         Listener activeListener = listener;
         if (activeListener != null && !finishedId.isEmpty()) {
             activeListener.onPlaybackEnded(finishedId);
@@ -1481,11 +1531,13 @@ public class BackgroundReaderService extends Service {
             persistOfflineQueuePosition(true);
             queueEpoch.incrementAndGet();
             mainHandler.removeCallbacks(progressRunnable);
+            mainHandler.removeCallbacks(waitingNextChunkWatchdog);
             clearOfflineQueueState();
             clearSingleQueuedFile();
             clearStagedQueueFile();
             currentState = "idle";
             currentPlaybackId = "";
+            lastEndedPlaybackId = "";
             lastPlaybackErrorMessage = "";
             pausedByTransientAudioFocus = false;
             queueFinishedFlag = false;
@@ -1575,6 +1627,8 @@ public class BackgroundReaderService extends Service {
             }
         }
         lastKnownQueuePosMs = posMs;
+        lastEndedPlaybackId = "";
+        mainHandler.removeCallbacks(waitingNextChunkWatchdog);
         currentState = "paused";
         persistOfflineQueuePosition(true);
         releaseWakeLocks();

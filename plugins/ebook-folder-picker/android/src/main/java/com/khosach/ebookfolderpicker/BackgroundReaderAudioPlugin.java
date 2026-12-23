@@ -468,6 +468,9 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             if (snapshot.errorMessage != null && !snapshot.errorMessage.isEmpty()) {
                 result.put("errorMessage", snapshot.errorMessage);
             }
+            if (snapshot.endedPlaybackId != null && !snapshot.endedPlaybackId.isEmpty()) {
+                result.put("endedPlaybackId", snapshot.endedPlaybackId);
+            }
             call.resolve(result);
         });
     }

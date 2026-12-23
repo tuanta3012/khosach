@@ -170,7 +170,6 @@ export const BookCover: React.FC<BookCoverProps> = ({
       )}
       {(filePendingSync ||
         metadataConflict ||
-        metadataWritebackStatus === 'error' ||
         metadataWritebackStatus === 'pending' ||
         hasAudioBook) && (
         <div className="absolute right-1 top-1 z-20 flex items-center gap-0.5">
@@ -188,14 +187,6 @@ export const BookCover: React.FC<BookCoverProps> = ({
               title="Có xung đột metadata AI giữa các thiết bị"
               aria-label="Có xung đột metadata AI giữa các thiết bị"
               className="rounded-md bg-orange-600 p-1 text-white shadow-sm flex items-center justify-center"
-            >
-              <AlertTriangle className="h-3 w-3" />
-            </span>
-          ) : metadataWritebackStatus === 'error' ? (
-            <span
-              title="Lỗi ghi metadata vào tệp EPUB"
-              aria-label="Lỗi ghi metadata vào tệp EPUB"
-              className="rounded-md bg-rose-600 p-1 text-white shadow-sm flex items-center justify-center"
             >
               <AlertTriangle className="h-3 w-3" />
             </span>
