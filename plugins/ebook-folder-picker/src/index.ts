@@ -100,8 +100,11 @@ export interface EbookFolderPickerPlugin {
     coverUrl: string;
     updateCover?: boolean;
   }): Promise<{ modifiedAt: number; written: boolean }>;
-  readLibraryMetadata(options: { uri: string }): Promise<{ exists: boolean; content?: string }>;
-  writeLibraryMetadata(options: { uri: string; content: string }): Promise<void>;
+  readLibraryMetadata(options: { uri: string; fileName?: string }): Promise<{ exists: boolean; content?: string }>;
+  writeLibraryMetadata(options: { uri: string; content: string; fileName?: string }): Promise<void>;
+  listLibraryMetadataFiles(options: { uri: string }): Promise<{ files: string[] }>;
+  deleteLibraryFile(options: { uri: string; fileName: string }): Promise<{ deleted: boolean }>;
+  getDeviceIdentity(): Promise<{ deviceName: string; shortDeviceId: string }>;
   readAudioBookFile(options: {
     uri: string;
     bookDir: string;

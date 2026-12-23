@@ -164,16 +164,21 @@ public class EbookFolderPickerPlugin extends Plugin {
     @PluginMethod
     public void readLibraryMetadata(PluginCall call) {
         String uriValue = call.getString("uri");
+        String fileName = call.getString("fileName", "ebook-library.json");
+        if (fileName == null || fileName.trim().isEmpty()) {
+            fileName = "ebook-library.json";
+        }
         if (uriValue == null || uriValue.isEmpty()) {
             call.reject("Thiếu đường dẫn thư mục ebook.");
             return;
         }
 
+        final String finalFileName = fileName;
         executor.execute(() -> {
             try {
                 DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
                 DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                DocumentFile metadata = backup == null ? null : backup.findFile("ebook-library.json");
+                DocumentFile metadata = backup == null ? null : backup.findFile(finalFileName);
                 JSObject response = new JSObject();
                 response.put("exists", metadata != null && metadata.isFile());
                 if (metadata != null && metadata.isFile()) {
@@ -197,21 +202,29 @@ public class EbookFolderPickerPlugin extends Plugin {
     public void writeLibraryMetadata(PluginCall call) {
         String uriValue = call.getString("uri");
         String content = call.getString("content");
+        String fileName = call.getString("fileName", "ebook-library.json");
+        if (fileName == null || fileName.trim().isEmpty()) {
+            fileName = "ebook-library.json";
+        }
         if (uriValue == null || uriValue.isEmpty() || content == null) {
             call.reject("Thiếu thư mục hoặc nội dung metadata ebook.");
             return;
         }
 
+        final String targetFileName = fileName;
+        final String tmpFileName = fileName + ".tmp";
+        final String bakFileName = fileName + ".bak";
+
         executor.execute(() -> {
             try {
                 DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
                 DocumentFile backup = getOrCreateDirectory(root, "Backup", true);
-                DocumentFile existing = backup.findFile("ebook-library.json");
-                DocumentFile temporary = backup.findFile("ebook-library.json.tmp");
+                DocumentFile existing = backup.findFile(targetFileName);
+                DocumentFile temporary = backup.findFile(tmpFileName);
                 if (temporary != null && !temporary.delete()) {
                     throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
                 }
-                temporary = backup.createFile("application/json", "ebook-library.json.tmp");
+                temporary = backup.createFile("application/json", tmpFileName);
                 if (temporary == null) throw new IllegalStateException("Không thể tạo file metadata tạm.");
 
                 try (java.io.OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
@@ -220,25 +233,25 @@ public class EbookFolderPickerPlugin extends Plugin {
                     output.flush();
                 }
 
-                DocumentFile previous = backup.findFile("ebook-library.json.bak");
+                DocumentFile previous = backup.findFile(bakFileName);
                 if (previous != null && !previous.delete()) {
                     temporary.delete();
                     throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
                 }
-                if (existing != null && !existing.renameTo("ebook-library.json.bak")) {
+                if (existing != null && !existing.renameTo(bakFileName)) {
                     temporary.delete();
                     throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
                 }
-                if (!temporary.renameTo("ebook-library.json")) {
-                    DocumentFile backupFile = backup.findFile("ebook-library.json.bak");
-                    boolean restored = backupFile == null || backupFile.renameTo("ebook-library.json");
+                if (!temporary.renameTo(targetFileName)) {
+                    DocumentFile backupFile = backup.findFile(bakFileName);
+                    boolean restored = backupFile == null || backupFile.renameTo(targetFileName);
                     temporary.delete();
                     if (!restored) {
-                        throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở ebook-library.json.bak.");
+                        throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở " + bakFileName);
                     }
                     throw new IllegalStateException("Không thể thay thế file metadata ebook.");
                 }
-                DocumentFile backupFile = backup.findFile("ebook-library.json.bak");
+                DocumentFile backupFile = backup.findFile(bakFileName);
                 if (backupFile != null && !backupFile.delete()) {
                     android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
                 }
@@ -251,6 +264,110 @@ public class EbookFolderPickerPlugin extends Plugin {
                 call.reject("Không thể lưu metadata ebook trong Backup: " + reason, error);
             }
         });
+    }
+
+    @PluginMethod
+    public void listLibraryMetadataFiles(PluginCall call) {
+        String uriValue = call.getString("uri");
+        if (uriValue == null || uriValue.isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục ebook.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                JSArray filesArray = new JSArray();
+                if (backup != null && backup.isDirectory()) {
+                    DocumentFile[] files = backup.listFiles();
+                    for (DocumentFile f : files) {
+                        if (f != null && f.isFile()) {
+                            String name = f.getName();
+                            if (name != null && (name.equals("ebook-library.json") || (name.startsWith("ebook-library_") && name.endsWith(".json")))) {
+                                filesArray.put(name);
+                            }
+                        }
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("files", filesArray);
+                call.resolve(res);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể đọc danh sách file metadata trong Backup: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void deleteLibraryFile(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String fileName = call.getString("fileName");
+        if (uriValue == null || uriValue.isEmpty() || fileName == null || fileName.isEmpty()) {
+            call.reject("Thiếu thông tin file cần xóa.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
+                boolean deleted = false;
+                if (backup != null && backup.isDirectory()) {
+                    DocumentFile target = backup.findFile(fileName);
+                    if (target != null && target.isFile()) {
+                        deleted = target.delete();
+                    }
+                    DocumentFile bakFile = backup.findFile(fileName + ".bak");
+                    if (bakFile != null && bakFile.isFile()) {
+                        bakFile.delete();
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("deleted", deleted);
+                call.resolve(res);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể xóa file metadata trong Backup: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getDeviceIdentity(PluginCall call) {
+        try {
+            String deviceName = android.os.Build.MODEL;
+            if (deviceName == null || deviceName.trim().isEmpty()) {
+                deviceName = android.os.Build.DEVICE;
+            }
+            String androidId = android.provider.Settings.Secure.getString(
+                getContext().getContentResolver(),
+                android.provider.Settings.Secure.ANDROID_ID
+            );
+            String shortDeviceId = "";
+            if (androidId != null && androidId.trim().length() >= 4) {
+                shortDeviceId = androidId.trim().toLowerCase().replaceAll("[^a-z0-9]", "");
+                if (shortDeviceId.length() > 8) {
+                    shortDeviceId = shortDeviceId.substring(0, 8);
+                }
+            }
+            JSObject res = new JSObject();
+            res.put("deviceName", deviceName != null ? deviceName.trim() : "Android");
+            res.put("shortDeviceId", shortDeviceId);
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = new JSObject();
+            res.put("deviceName", "Android");
+            res.put("shortDeviceId", "");
+            call.resolve(res);
+        }
     }
 
     private DocumentFile getOrCreateDirectory(DocumentFile parent, String name, boolean create) {
