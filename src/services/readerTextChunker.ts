@@ -663,77 +663,15 @@ export function chunkEpubChapters(
   });
 }
 
-export const ONLINE_FIRST_CHUNK_MIN_WORDS = 200;
-export const ONLINE_FIRST_CHUNK_TARGET_WORDS = 225;
-export const ONLINE_FIRST_CHUNK_MAX_WORDS = 250;
-const ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS = 150;
+export const ONLINE_FIRST_CHUNK_MIN_WORDS = READER_CHUNK_MIN_WORDS;
+export const ONLINE_FIRST_CHUNK_TARGET_WORDS = READER_CHUNK_TARGET_WORDS;
+export const ONLINE_FIRST_CHUNK_MAX_WORDS = READER_CHUNK_MAX_WORDS;
 
 export function chunkReaderTextForOnline(
   text: string,
   startOffset = 0,
 ): ReaderTextChunk[] {
-  let start = Math.max(0, Math.min(text.length, Math.floor(startOffset)));
-  while (start < text.length && /\s/.test(text[start])) start += 1;
-  if (start >= text.length) return [];
-
-  const minWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_MIN_WORDS).end;
-  const fallbackMinWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_FALLBACK_MIN_WORDS).end;
-  const targetWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_TARGET_WORDS).end;
-  const maxWordEnd = findWordBoundary(text, start, ONLINE_FIRST_CHUNK_MAX_WORDS).end;
-  let end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
-    requireParagraphEnd: true,
-    requireBalancedQuotes: true,
-  });
-  if (end < 0) {
-    end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
-      requireParagraphEnd: false,
-      requireBalancedQuotes: true,
-    });
-  }
-  if (end < 0) {
-    end = findSentenceBreakCandidate(text, start, minWordEnd, targetWordEnd, maxWordEnd, {
-      requireParagraphEnd: false,
-      requireBalancedQuotes: false,
-    });
-  }
-  if (end < 0) {
-    end = findSentenceBreakCandidate(text, start, fallbackMinWordEnd, targetWordEnd, maxWordEnd, {
-      requireParagraphEnd: false,
-      requireBalancedQuotes: true,
-    });
-  }
-  if (end < 0) {
-    end = findSentenceBreakCandidate(text, start, fallbackMinWordEnd, targetWordEnd, maxWordEnd, {
-      requireParagraphEnd: false,
-      requireBalancedQuotes: false,
-    });
-  }
-  if (end < 0) end = maxWordEnd;
-  while (end > start && /\s/.test(text[end - 1])) end -= 1;
-
-  if (end < text.length) {
-    const remainingText = text.slice(end).trim();
-    const remainingWordCount = remainingText ? countWordsFrom(text, end) : 0;
-    const mergedWordCount = countWordsBetween(text, start, text.length);
-    if (
-      remainingText.length > 0 &&
-      remainingText.length <= 420 &&
-      remainingWordCount <= 95 &&
-      mergedWordCount <= 350 &&
-      text.length - start <= 2400
-    ) {
-      end = text.length;
-      while (end > start && /\s/.test(text[end - 1])) end -= 1;
-    }
-  }
-
-  const firstChunk = {
-    text: text.slice(start, end),
-    startOffset: start,
-    endOffset: end,
-  };
-  const remainingChunks = chunkReaderText(text, end);
-  return [firstChunk, ...remainingChunks].filter((chunk) => hasSpeakableCharacters(chunk.text));
+  return chunkReaderText(text, startOffset);
 }
 
 export const TextChunker = {
