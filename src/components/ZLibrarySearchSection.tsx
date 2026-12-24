@@ -591,8 +591,8 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
             if (!current || current.status !== 'downloading' || current.requestId !== downloadRequestId) {
               return prev;
             }
-            const isSaving = progress.percent >= 100;
-            const nextPercent = progress.percent >= 0 ? Math.min(99, progress.percent) : undefined;
+            const isSaving = Boolean(progress.saving) || progress.percent >= 100;
+            const nextPercent = progress.percent >= 0 ? Math.min(99, progress.percent) : current.percent;
             if (current.percent === nextPercent && current.saving === isSaving) return prev;
             return {
               ...prev,
@@ -607,6 +607,22 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         },
       });
       fileDownloaded = true;
+      setDownloadStates((prev) => {
+        const current = prev[item.externalSourceId];
+        if (!current || current.status !== 'downloading' || current.requestId !== downloadRequestId) {
+          return prev;
+        }
+        if (current.saving && current.percent === 99) return prev;
+        return {
+          ...prev,
+          [item.externalSourceId]: {
+            status: 'downloading',
+            requestId: downloadRequestId,
+            percent: 99,
+            saving: true,
+          },
+        };
+      });
 
       const registeredEbook = onRegisterDownloadedEbook
         ? await onRegisterDownloadedEbook({

@@ -203,6 +203,7 @@ export interface EbookDownloadProgressEvent {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
+  saving?: boolean;
 }
 
 export interface BackgroundReaderPlaybackProgress {

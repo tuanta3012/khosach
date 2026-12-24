@@ -178,6 +178,7 @@ export interface ZLibraryDownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
+  saving?: boolean;
 }
 
 export interface ZLibraryTestResult {
@@ -4247,8 +4248,8 @@ export async function resolveZLibraryDownloadUrl(
     url: endpoint,
     method: 'GET',
     headers: buildEapiHeaders(config),
-    connectTimeout: 15000,
-    readTimeout: 25000,
+    connectTimeout: 10000,
+    readTimeout: 18000,
   });
   checkHttpStatus(response.status, 'Lấy liên kết tải');
   const payload = parseJsonResponse(response.data);
@@ -4362,6 +4363,7 @@ export async function downloadZLibraryBookToFolder(options: {
           downloadedBytes: event.downloadedBytes,
           totalBytes: event.totalBytes,
           percent: event.percent,
+          ...(typeof event.saving === 'boolean' ? { saving: event.saving } : {}),
         });
       });
     }
@@ -4402,6 +4404,12 @@ export async function downloadZLibraryBookToFolder(options: {
         if (signal?.aborted) {
           throw new Error('Đã hủy tải sách.');
         }
+        onProgress?.({
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 5,
+          saving: false,
+        });
         log.info('[ZLibrary] event=download_start', {
           requestId,
           externalSourceId: item.externalSourceId,

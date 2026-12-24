@@ -1,16 +1,34 @@
 const MAX_PATTERN_LENGTH = 256;
 const MAX_QUANTIFIERS = 6;
+const MAX_SAFE_REGEX_CACHE = 512;
 
 interface GroupState {
   hasQuantifier: boolean;
   hasAlternation: boolean;
 }
 
-export function createSafeRegex(pattern: string, flags = 'i'): RegExp | null {
+const validatedPatternCache = new Map<string, boolean>();
+const statelessRegexCache = new Map<string, RegExp>();
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+function isPatternSafe(pattern: string): boolean {
+  const cached = validatedPatternCache.get(pattern);
+  if (cached !== undefined) return cached;
+
   if (typeof pattern !== 'string' ||
       pattern.length > MAX_PATTERN_LENGTH ||
       /\\[1-9]|\(\?/.test(pattern)) {
-    return null;
+    setBoundedCache(validatedPatternCache, pattern, false, MAX_SAFE_REGEX_CACHE);
+    return false;
   }
 
   const groups: GroupState[] = [];
@@ -54,7 +72,8 @@ export function createSafeRegex(pattern: string, flags = 'i'): RegExp | null {
         nextCharacter === '?' ||
         (nextCharacter === '{' && /^\{\d/.test(pattern.slice(index + 1)));
       if (isQuantified && closedGroup && (closedGroup.hasQuantifier || closedGroup.hasAlternation)) {
-        return null;
+        setBoundedCache(validatedPatternCache, pattern, false, MAX_SAFE_REGEX_CACHE);
+        return false;
       }
       if (isQuantified && groups.length > 0) {
         groups[groups.length - 1].hasQuantifier = true;
@@ -68,13 +87,36 @@ export function createSafeRegex(pattern: string, flags = 'i'): RegExp | null {
       (character === '{' && /^\{\d/.test(pattern.slice(index)));
     if (isQuantifier) {
       quantifierCount += 1;
-      if (quantifierCount > MAX_QUANTIFIERS) return null;
+      if (quantifierCount > MAX_QUANTIFIERS) {
+        setBoundedCache(validatedPatternCache, pattern, false, MAX_SAFE_REGEX_CACHE);
+        return false;
+      }
       for (const group of groups) group.hasQuantifier = true;
     }
   }
 
+  setBoundedCache(validatedPatternCache, pattern, true, MAX_SAFE_REGEX_CACHE);
+  return true;
+}
+
+export function createSafeRegex(pattern: string, flags = 'i'): RegExp | null {
+  if (typeof pattern !== 'string' || !isPatternSafe(pattern)) {
+    return null;
+  }
+
+  const isStateful = flags.includes('g') || flags.includes('y');
+  const cacheKey = `${flags}\0${pattern}`;
+  if (!isStateful) {
+    const cachedRegex = statelessRegexCache.get(cacheKey);
+    if (cachedRegex) return cachedRegex;
+  }
+
   try {
-    return new RegExp(pattern, flags);
+    const compiled = new RegExp(pattern, flags);
+    if (!isStateful) {
+      setBoundedCache(statelessRegexCache, cacheKey, compiled, MAX_SAFE_REGEX_CACHE);
+    }
+    return compiled;
   } catch {
     return null;
   }

@@ -167,11 +167,23 @@ function isNativePlatform(): boolean {
   }
 }
 
-async function fetchWithRateLimit(
+const EXPIRED_DEADLINE_RESPONSE = {
+  ok: false,
+  status: 408,
+  json: async () => ({}),
+  text: async () => '',
+};
+
+export async function fetchWithRateLimit(
   url: string,
   provider: BookSource['provider'],
-  options?: { useNativeHttp?: boolean; timeoutMs?: number }
+  options?: { useNativeHttp?: boolean; timeoutMs?: number; deadlineAt?: number }
 ): Promise<{ ok: boolean; status: number; json: () => Promise<any>; text: () => Promise<string> }> {
+  const deadlineAt = options?.deadlineAt;
+  if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+    return EXPIRED_DEADLINE_RESPONSE;
+  }
+
   const providerKey = provider || 'Web';
   let release!: () => void;
   const previous = providerRequestQueues.get(providerKey) || Promise.resolve();
@@ -182,14 +194,28 @@ async function fetchWithRateLimit(
   await previous;
 
   try {
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      return EXPIRED_DEADLINE_RESPONSE;
+    }
+
+    const now = Date.now();
     const nextRequestAt = providerNextRequestAt.get(providerKey) || 0;
-    const delay = Math.max(0, nextRequestAt - Date.now());
+    const delay = Math.max(0, nextRequestAt - now);
+    if (deadlineAt !== undefined && now + delay >= deadlineAt) {
+      return EXPIRED_DEADLINE_RESPONSE;
+    }
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      return EXPIRED_DEADLINE_RESPONSE;
+    }
 
     const minInterval = PROVIDER_MIN_INTERVAL_MS[providerKey] ?? 250;
     providerNextRequestAt.set(providerKey, Date.now() + minInterval);
 
-    const timeoutMs = options?.timeoutMs || 4800;
+    const baseTimeoutMs = options?.timeoutMs || 4800;
+    const timeoutMs = deadlineAt !== undefined
+      ? Math.max(300, Math.min(baseTimeoutMs, deadlineAt - Date.now()))
+      : baseTimeoutMs;
 
     if (options?.useNativeHttp && isNativePlatform()) {
       const res = await CapacitorHttp.get({
@@ -299,11 +325,23 @@ function loadCache(): void {
   }
 }
 
-function saveCache(): void {
+let cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let coverCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushCacheToStorage(): void {
+  cacheSaveTimer = null;
   const entries = [...lookupCache.entries()].slice(-MAX_CACHE_ENTRIES);
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify(entries));
   } catch {}
+}
+
+function saveCache(): void {
+  if (cacheSaveTimer !== null) return;
+  cacheSaveTimer = setTimeout(flushCacheToStorage, 450);
+  if (typeof (cacheSaveTimer as { unref?: () => void }).unref === 'function') {
+    (cacheSaveTimer as { unref: () => void }).unref();
+  }
 }
 
 function loadCoverCache(): void {
@@ -320,11 +358,20 @@ function loadCoverCache(): void {
   } catch {}
 }
 
-function saveCoverCache(): void {
+function flushCoverCacheToStorage(): void {
+  coverCacheSaveTimer = null;
   const entries = [...coverCache.entries()].slice(-MAX_CACHE_ENTRIES);
   try {
     localStorage.setItem(COVER_CACHE_KEY, JSON.stringify(entries));
   } catch {}
+}
+
+function saveCoverCache(): void {
+  if (coverCacheSaveTimer !== null) return;
+  coverCacheSaveTimer = setTimeout(flushCoverCacheToStorage, 450);
+  if (typeof (coverCacheSaveTimer as { unref?: () => void }).unref === 'function') {
+    (coverCacheSaveTimer as { unref: () => void }).unref();
+  }
 }
 
 function getSafeHttpsUrl(value: string | undefined, fallback: string): string {
@@ -546,7 +593,8 @@ async function searchGoodreadsCoverCandidates(
   query: string,
   refTitle: string,
   refAuthor: string,
-  extraOriginalTitle = ''
+  extraOriginalTitle = '',
+  deadlineAt?: number
 ): Promise<BookCoverCandidate[]> {
   const cleanQ = query.trim();
   if (!cleanQ) return [];
@@ -560,6 +608,7 @@ async function searchGoodreadsCoverCandidates(
     const resp = await fetchWithRateLimit(targetUrl, 'Goodreads', {
       useNativeHttp: useNative,
       timeoutMs: 6000,
+      deadlineAt,
     });
     if (!resp.ok) return [];
 
@@ -595,7 +644,8 @@ async function searchAppleBooksCoverCandidates(
   refTitle: string,
   refAuthor: string,
   country?: string,
-  extraOriginalTitle = ''
+  extraOriginalTitle = '',
+  deadlineAt?: number
 ): Promise<BookCoverCandidate[]> {
   const cleanQ = query.trim();
   if (!cleanQ) return [];
@@ -609,7 +659,7 @@ async function searchAppleBooksCoverCandidates(
     const resp = await fetchWithRateLimit(
       `https://itunes.apple.com/search?${params.toString()}`,
       'Apple Books',
-      { timeoutMs: 5500 }
+      { timeoutMs: 5500, deadlineAt }
     );
     if (!resp.ok) return [];
     const payload = (await resp.json()) as AppleBooksResponse;
@@ -641,7 +691,8 @@ async function searchOpenLibraryCoverCandidates(
   title: string,
   author: string,
   isbn?: string,
-  extraOriginalTitle = ''
+  extraOriginalTitle = '',
+  deadlineAt?: number
 ): Promise<BookCoverCandidate[]> {
   const cleanTitle = title.trim();
   const cleanIsbn = (isbn || '').replace(/[^0-9Xx]/g, '');
@@ -662,7 +713,7 @@ async function searchOpenLibraryCoverCandidates(
     const resp = await fetchWithRateLimit(
       `https://openlibrary.org/search.json?${params.toString()}`,
       'Open Library',
-      { timeoutMs: 6000 }
+      { timeoutMs: 6000, deadlineAt }
     );
     if (!resp.ok) return [];
     const payload = (await resp.json()) as OpenLibraryResponse;
@@ -702,7 +753,8 @@ async function searchGoogleBooksCoverCandidates(
   title: string,
   author: string,
   isbn?: string,
-  extraOriginalTitle = ''
+  extraOriginalTitle = '',
+  deadlineAt?: number
 ): Promise<BookCoverCandidate[]> {
   const cleanTitle = title.trim();
   const cleanIsbn = (isbn || '').replace(/[^0-9Xx]/g, '');
@@ -719,7 +771,7 @@ async function searchGoogleBooksCoverCandidates(
     const resp = await fetchWithRateLimit(
       `https://www.googleapis.com/books/v1/volumes?${params.toString()}`,
       'Google Books',
-      { timeoutMs: 5500 }
+      { timeoutMs: 5500, deadlineAt }
     );
     if (!resp.ok) {
       recordGoogleBooksRateLimit(resp.status);
@@ -753,7 +805,11 @@ async function searchGoogleBooksCoverCandidates(
   }
 }
 
-async function searchWikipediaCoverCandidate(title: string, author: string): Promise<BookCoverCandidate[]> {
+async function searchWikipediaCoverCandidate(
+  title: string,
+  author: string,
+  deadlineAt?: number
+): Promise<BookCoverCandidate[]> {
   const cleanTitle = stripTitleSubtitles(title);
   if (!cleanTitle) return [];
   try {
@@ -770,7 +826,7 @@ async function searchWikipediaCoverCandidate(title: string, author: string): Pro
     const resp = await fetchWithRateLimit(
       `https://vi.wikipedia.org/w/api.php?${params.toString()}`,
       'Wikipedia',
-      { timeoutMs: 5000 }
+      { timeoutMs: 5000, deadlineAt }
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as WikipediaQueryResponse;
@@ -869,9 +925,10 @@ export async function findBookCoverCandidates(
 
   const allCandidates: BookCoverCandidate[] = [];
   const searchStartedAt = Date.now();
+  const deadlineAt = options?.maxWaitMs !== undefined ? searchStartedAt + options.maxWaitMs : undefined;
   const waitForCandidates = async (tasks: Promise<BookCoverCandidate[]>[]) => {
-    if (options?.maxWaitMs === undefined) return (await Promise.all(tasks)).flat();
-    const remainingMs = options.maxWaitMs - (Date.now() - searchStartedAt);
+    if (deadlineAt === undefined) return (await Promise.all(tasks)).flat();
+    const remainingMs = deadlineAt - Date.now();
     return collectBookCoverCandidatesWithinTimeLimit(tasks, remainingMs);
   };
   const intlTitle = origTitle || shortTitle || cleanTitle;
@@ -882,37 +939,38 @@ export async function findBookCoverCandidates(
   // Chạy song song Goodreads (truy vấn chính) + Open Library + Apple Books + Google Books + Wikipedia
   const primaryTasks: Array<Promise<BookCoverCandidate[]>> = [
     ...(primaryGoodreadsQuery
-      ? [searchGoodreadsCoverCandidates(primaryGoodreadsQuery, cleanTitle, author, origTitle)]
+      ? [searchGoodreadsCoverCandidates(primaryGoodreadsQuery, cleanTitle, author, origTitle, deadlineAt)]
       : []),
-    searchOpenLibraryCoverCandidates(intlTitle, intlAuthor, isbn || undefined, origTitle),
+    searchOpenLibraryCoverCandidates(intlTitle, intlAuthor, isbn || undefined, origTitle, deadlineAt),
     searchAppleBooksCoverCandidates(
       [intlTitle, intlAuthor].filter(Boolean).join(' '),
       cleanTitle,
       author,
       origTitle ? undefined : 'vn',
-      origTitle
+      origTitle,
+      deadlineAt
     ),
-    searchGoogleBooksCoverCandidates(shortTitle || cleanTitle, cleanAuthor, isbn || undefined, origTitle),
-    searchWikipediaCoverCandidate(cleanTitle, author),
+    searchGoogleBooksCoverCandidates(shortTitle || cleanTitle, cleanAuthor, isbn || undefined, origTitle, deadlineAt),
+    searchWikipediaCoverCandidate(cleanTitle, author, deadlineAt),
   ];
 
   allCandidates.push(...await waitForCandidates(primaryTasks));
 
   // Chỉ gọi thêm Goodreads phụ/ASCII nếu vòng song song chưa có kết quả độ khớp cao (>= 82)
   const searchTimeRemains = () =>
-    options?.maxWaitMs === undefined || Date.now() - searchStartedAt < options.maxWaitMs;
+    deadlineAt === undefined || Date.now() < deadlineAt;
   if (!allCandidates.some((c) => c.score >= 82) && searchTimeRemains()) {
     const asciiFallbackQuery = normalizedBookText([shortTitle || cleanTitle, cleanAuthor].filter(Boolean).join(' '));
     const extraTasks: Array<Promise<BookCoverCandidate[]>> = [];
     if (secondaryGoodreadsQuery) {
-      extraTasks.push(searchGoodreadsCoverCandidates(secondaryGoodreadsQuery, cleanTitle, author, origTitle));
+      extraTasks.push(searchGoodreadsCoverCandidates(secondaryGoodreadsQuery, cleanTitle, author, origTitle, deadlineAt));
     }
     if (
       allCandidates.length === 0 &&
       asciiFallbackQuery &&
       !uniqueQueries.some((q) => normalizedBookText(q) === asciiFallbackQuery)
     ) {
-      extraTasks.push(searchGoodreadsCoverCandidates(asciiFallbackQuery, cleanTitle, author, origTitle));
+      extraTasks.push(searchGoodreadsCoverCandidates(asciiFallbackQuery, cleanTitle, author, origTitle, deadlineAt));
     }
     if (extraTasks.length > 0) {
       allCandidates.push(...await waitForCandidates(extraTasks));

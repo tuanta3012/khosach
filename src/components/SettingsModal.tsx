@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import { useState, useRef, useEffect, useCallback, type FC } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, type FC } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
@@ -68,13 +68,14 @@ import {
 import { getAccessToken } from '../services/googleAuthService';
 import { saveAllLocalBooks, resolveNormalizeFields } from '../utils/localBooksStorage';
 import {
-  applyActiveRulesToBookRecord,
+  createBookRuleNormalizer,
+  createDistinctPairChecker,
   getActiveLearnedRules,
   guardAiProposalWithRules,
   recordApprovedProposalsWithCount,
-  recordKeptDuplicatesAndHotReload,
-  recordMergedDuplicatesAndHotReload,
-  shouldRulesMarkPairDistinct,
+  recordKeptDuplicateGroupsAndHotReload,
+  recordMergedDuplicateGroupsAndHotReload,
+  syncLearnedRulesToSheetConfig,
   syncStartupCloudRulesOnce,
   flushSessionContributionsToCloud,
 } from '../services/curationLearningService';
@@ -239,18 +240,34 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   );
   const ebookFolderInputRef = useRef<HTMLInputElement>(null);
 
+  const paperById = useMemo(
+    () => new Map(paperBooks.map((book) => [book.id, book])),
+    [paperBooks],
+  );
+  const ebookByPairedId = useMemo(() => {
+    const map = new Map<string, EbookRecord>();
+    for (const ebook of ebookBooks) {
+      if (ebook.pairedBookId && !map.has(ebook.pairedBookId)) {
+        map.set(ebook.pairedBookId, ebook);
+      }
+    }
+    return map;
+  }, [ebookBooks]);
+
   // States cho xử lý trùng lặp chọn lọc thủ công
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[] | null>(null);
   const [selectedKeepIds, setSelectedKeepIds] = useState<Record<string, string[]>>({});
+  const [visibleDuplicateLimit, setVisibleDuplicateLimit] = useState(40);
 
   const isAiNormalizedPairedRecord = useCallback((book: BookRecord): boolean => {
+    const pairedBookId = 'pairedBookId' in book && typeof book.pairedBookId === 'string'
+      ? book.pairedBookId
+      : '';
     const pairedBook = maintenanceTarget === 'ebook'
-      ? ('pairedBookId' in book && book.pairedBookId
-          ? paperBooks.find((paper) => paper.id === book.pairedBookId)
-          : undefined)
-      : ebookBooks.find((ebook) => ebook.pairedBookId === book.id);
+      ? (pairedBookId ? paperById.get(pairedBookId) : undefined)
+      : ebookByPairedId.get(book.id);
     return isAiNormalizedPair(book, pairedBook);
-  }, [maintenanceTarget, paperBooks, ebookBooks]);
+  }, [maintenanceTarget, paperById, ebookByPairedId]);
 
   const compareDuplicateKeepPreference = useCallback(
     (left: BookRecord, right: BookRecord): number => {
@@ -266,9 +283,18 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
   // States cho duyệt đề xuất thay đổi Tên sách & Tác giả sau khi chạy xong hoặc bấm tạm dừng
   const [reviewProposals, setReviewProposals] = useState<TitleAuthorProposal[] | null>(null);
+  const [visibleProposalLimit, setVisibleProposalLimit] = useState(50);
   const [pendingReviewCount, setPendingReviewCount] = useState<number>(() => loadTargetPendingReviews().length);
   const pendingReviewAccumulatorRef = useRef<TitleAuthorProposal[]>(loadTargetPendingReviews());
   const sourceLookupWarningsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!reviewProposals) setVisibleProposalLimit(50);
+  }, [reviewProposals]);
+
+  useEffect(() => {
+    if (!duplicateGroups) setVisibleDuplicateLimit(40);
+  }, [duplicateGroups]);
 
   // States cho chuẩn hóa bằng AI
   const [isNormalizing, setIsNormalizing] = useState(false);
@@ -306,44 +332,69 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setSelectedNormalizeFields(resolveNormalizeFields(savedFields));
   }, [settings.normalizeFields, settings.normalizeEbookFields, maintenanceTarget, isOpen]);
 
-  const requiredNormalizeFields = selectedNormalizeFields.length > 0
-    ? selectedNormalizeFields
-    : resolveNormalizeFields(
-        maintenanceTarget === 'ebook' ? settings.normalizeEbookFields : settings.normalizeFields,
-      );
+  const requiredNormalizeFields = useMemo(
+    () =>
+      selectedNormalizeFields.length > 0
+        ? selectedNormalizeFields
+        : resolveNormalizeFields(
+            maintenanceTarget === 'ebook' ? settings.normalizeEbookFields : settings.normalizeFields,
+          ),
+    [selectedNormalizeFields, maintenanceTarget, settings.normalizeEbookFields, settings.normalizeFields],
+  );
 
   // Chỉ tính hoàn tất khi đủ trường và không còn đề xuất tên/tác giả chờ duyệt.
   const isBookComplete = useCallback((b: BookRecord) => {
+    const pairedBookId = 'pairedBookId' in b && typeof b.pairedBookId === 'string'
+      ? b.pairedBookId
+      : '';
     const pairedBook = maintenanceTarget === 'ebook'
-      ? ('pairedBookId' in b && b.pairedBookId
-          ? paperBooks.find((paper) => paper.id === b.pairedBookId)
-          : undefined)
-      : ebookBooks.find((ebook) => ebook.pairedBookId === b.id);
+      ? (pairedBookId ? paperById.get(pairedBookId) : undefined)
+      : ebookByPairedId.get(b.id);
     return isAiNormalizationCompleteForPair(b, pairedBook, requiredNormalizeFields);
   }, [
     maintenanceTarget,
     requiredNormalizeFields,
-    paperBooks,
-    ebookBooks,
-    settings.normalizeFields,
-    settings.normalizeEbookFields,
+    paperById,
+    ebookByPairedId,
   ]);
 
   const totalBooks = books.length;
-  const pendingReviewIds = new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId));
-  const booksWithCurrentRunProgress = books.map((book) =>
-    normalizationProgressBookOverrides.get(book.id) || book,
+  const pendingReviewIds = useMemo(
+    () => new Set(pendingReviewAccumulatorRef.current.map((proposal) => proposal.bookId)),
+    [pendingReviewCount, maintenanceTarget, isOpen],
   );
-  const normalizedCount = countAiProcessedBooks(
-    booksWithCurrentRunProgress,
-    requiredNormalizeFields,
-    pendingReviewIds,
+  const booksWithCurrentRunProgress = useMemo(
+    () =>
+      normalizationProgressBookOverrides.size === 0
+        ? books
+        : books.map((book) => normalizationProgressBookOverrides.get(book.id) || book),
+    [books, normalizationProgressBookOverrides],
   );
-  const hasNormalizationInProgress = books.some((book) => book.is_ai_normalized);
-  const pendingBooks = books.filter((book) =>
-    !isBookComplete(book) && !pendingReviewIds.has(book.id),
+  const normalizedCount = useMemo(
+    () =>
+      countAiProcessedBooks(
+        booksWithCurrentRunProgress,
+        requiredNormalizeFields,
+        pendingReviewIds,
+      ),
+    [booksWithCurrentRunProgress, requiredNormalizeFields, pendingReviewIds],
+  );
+  const hasNormalizationInProgress = useMemo(
+    () => books.some((book) => book.is_ai_normalized),
+    [books],
+  );
+  const pendingBooks = useMemo(
+    () => books.filter((book) => !isBookComplete(book) && !pendingReviewIds.has(book.id)),
+    [books, isBookComplete, pendingReviewIds],
   );
   const activeReviewCount = reviewProposals?.length ?? pendingReviewCount;
+  const selectedProposalCount = useMemo(
+    () => (reviewProposals ? reviewProposals.reduce((acc, p) => acc + (p.selected ? 1 : 0), 0) : 0),
+    [reviewProposals],
+  );
+  const allProposalsSelected = Boolean(
+    reviewProposals && reviewProposals.length > 0 && selectedProposalCount === reviewProposals.length,
+  );
 
   useEffect(() => {
     setNormalizationProgressBookOverrides(new Map());
@@ -742,12 +793,52 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       coverHintsMap.set(book.id, { alreadyAnalyzedByAi: true });
     });
 
+    const allRulesForManual = getActiveLearnedRules({ includeDisabled: true });
+    const bufferedBookUpdates = new Map<string, BookRecord>();
+    const bufferedProposals = new Map<string, TitleAuthorProposal>();
+    let lastFlushAt = Date.now();
+    let flushChain: Promise<void> = Promise.resolve();
+
+    const flushBufferedPhase1 = async (force = false) => {
+      const doFlush = async () => {
+        const now = Date.now();
+        const hasPendingData = bufferedBookUpdates.size > 0 || bufferedProposals.size > 0;
+        if (!hasPendingData) return;
+        const thresholdReached =
+          bufferedBookUpdates.size >= 36 ||
+          bufferedProposals.size >= 36 ||
+          now - lastFlushAt >= 8000;
+        if (!force && !thresholdReached) return;
+
+        lastFlushAt = now;
+        const proposalsToFlush = Array.from(bufferedProposals.values());
+        bufferedProposals.clear();
+        const booksToFlush = Array.from(bufferedBookUpdates.values());
+        bufferedBookUpdates.clear();
+
+        if (proposalsToFlush.length > 0) {
+          upsertPendingTitleAuthorProposals(proposalsToFlush);
+          pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
+          setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
+        }
+        if (booksToFlush.length > 0) {
+          await onBatchUpdateBooks(booksToFlush, {
+            skipSync: true,
+            skipEpubWriteback: deferEpubWriteback,
+            deferEbookUiUpdate: deferEpubWriteback,
+          });
+        }
+      };
+
+      const next = flushChain.then(doFlush, doFlush);
+      flushChain = next.catch(() => {});
+      return next;
+    };
+
     const onChunkComplete = async (normalizedChunk: any[], remaining: number) => {
       if (!normalizedChunk || normalizedChunk.length === 0) return;
 
       const safeUpdatedList: BookRecord[] = [];
-      const chunkProposals: TitleAuthorProposal[] = [];
-      const allRulesForManual = getActiveLearnedRules({ includeDisabled: true });
       for (const normItem of normalizedChunk) {
         if (normItem.sourceWarning) sourceLookupWarningsRef.current.add(normItem.sourceWarning);
         const orig = localPendingById.get(normItem.id);
@@ -823,9 +914,13 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         }
 
         safeUpdatedList.push(updatedBook);
+        bufferedBookUpdates.set(updatedBook.id, updatedBook);
+        if (deferEpubWriteback) {
+          updatedEbookIds.add(updatedBook.id);
+        }
 
         if (titleMeaningfullyChanged || authorMeaningfullyChanged) {
-          chunkProposals.push({
+          bufferedProposals.set(orig.id, {
             bookId: orig.id,
             collection: maintenanceTarget,
             originalTitle: orig.title,
@@ -846,28 +941,22 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         }
       }
 
-      if (chunkProposals.length > 0) {
-        upsertPendingTitleAuthorProposals(chunkProposals);
-        pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
-      }
-
       if (safeUpdatedList.length > 0) {
-        if (deferEpubWriteback) {
-          safeUpdatedList.forEach((book) => updatedEbookIds.add(book.id));
-        }
-        // Chỉ lưu cục bộ trong lúc đang chạy lô để tránh đồng bộ Drive chồng chéo & tốn quota
-        await onBatchUpdateBooks(safeUpdatedList, {
-          skipSync: true,
-          skipEpubWriteback: deferEpubWriteback,
-          deferEbookUiUpdate: deferEpubWriteback,
-        });
         recordProgressBooks(safeUpdatedList);
         hasLocalUpdates = true;
         currentProcessed += safeUpdatedList.length;
         safeUpdatedList.forEach((book) => completedInRun.add(book.id));
       }
 
-      setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
+      await flushBufferedPhase1(false);
+
+      if (bufferedProposals.size > 0) {
+        const mergedPreviewCount = new Set([
+          ...pendingReviewAccumulatorRef.current.map((p) => p.bookId),
+          ...bufferedProposals.keys(),
+        ]).size;
+        setPendingReviewCount(mergedPreviewCount);
+      }
       if (!stopNormalizingRef.current && !abortController.signal.aborted) {
         setCurrentBatchText(
           remaining > 0
@@ -922,6 +1011,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         if (res.stopped || stopNormalizingRef.current || abortController.signal.aborted) break;
       }
 
+      await flushBufferedPhase1(true);
+
       const phase1Sec = ((Date.now() - normalizeStartedAt) / 1000).toFixed(1);
       log.info(
         `[Normalize] Xong pha 1 sau ${phase1Sec}s: ${currentProcessed} cuốn, ` +
@@ -939,9 +1030,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           useAiFallback: false,
           skipGrounding: true,
           precomputedHints: coverHintsMap,
-          catalogWorkers: maintenanceTarget === 'ebook' ? 8 : 12,
+          catalogWorkers: 12,
+          saveChunkSize: 30,
           ...(maintenanceTarget === 'ebook'
-            ? { perBookSearchTimeoutMs: 7000, parallelProbes: true }
+            ? { perBookSearchTimeoutMs: 4000, parallelProbes: true }
             : {}),
           stopSignal: stopNormalizingRef,
           onProgress: (prog) => {
@@ -1023,6 +1115,9 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         showToast(`Lỗi chuẩn hóa: ${err?.message || String(err)}`, 'error');
       }
     } finally {
+      await flushBufferedPhase1(true).catch((flushErr) => {
+        log.warn('[Normalize] Lỗi ghi bộ đệm cuối phiên hiệu chỉnh:', flushErr);
+      });
       if (deferEpubWriteback && updatedEbookIds.size > 0) {
         setCurrentBatchText(`Đã xếp ${updatedEbookIds.size} EPUB vào hàng đợi đồng bộ nền.`);
         void onFinalizeEbookWriteback?.(
@@ -1140,10 +1235,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     }
     setIsSaving(true);
     try {
-      const currentBookIds = new Set(books.map((book) => book.id));
-      const selectedOnes = reviewProposals.filter((p) => p.selected && currentBookIds.has(p.bookId));
+      const booksById = new Map(books.map((book) => [book.id, book]));
+      const selectedOnes = reviewProposals.filter((p) => p.selected && booksById.has(p.bookId));
       const staleSelectedIds = reviewProposals
-        .filter((p) => p.selected && !currentBookIds.has(p.bookId))
+        .filter((p) => p.selected && !booksById.has(p.bookId))
         .map((p) => p.bookId);
       if (selectedOnes.length === 0) {
         if (staleSelectedIds.length > 0) {
@@ -1161,7 +1256,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       }
 
       const updatedList: BookRecord[] = selectedOnes.map((p) => {
-        const orig = books.find((b) => b.id === p.bookId);
+        const orig = booksById.get(p.bookId);
         const finalSummary = p.summary || orig?.summary || '';
         const finalCover = p.cover_url || orig?.cover_url || '';
         const finalTitle = resolveApprovedProposalTitle(p);
@@ -1189,19 +1284,22 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         approvedProposalIds: selectedOnes.map((proposal) => proposal.bookId),
       });
 
-      // Ghi nhận đầy đủ 3 tín hiệu (duyệt AI, bỏ qua, tự sửa) cho cả sách giấy và ebook rồi đồng bộ cộng đồng
-      const reviewBatchForLearning = reviewProposals.filter((p) => currentBookIds.has(p.bookId));
-      let learnedCount = 0;
-      const sheetContext = maintenanceTarget === 'paper'
-        ? await getAccessToken()
-            .then((token) => ({
-              accessToken: token || undefined,
-              spreadsheetId: spreadsheetInfo?.id || undefined,
-            }))
-            .catch(() => undefined)
-        : undefined;
-      learnedCount = recordApprovedProposalsWithCount(reviewBatchForLearning, sheetContext).learnedCount;
+      // Ghi nhận đầy đủ 3 tín hiệu (duyệt AI, bỏ qua, tự sửa) tức thì tại máy, đẩy Drive/Cloud ngầm không chặn UI
+      const reviewBatchForLearning = reviewProposals.filter((p) => booksById.has(p.bookId));
+      const { learnedCount } = recordApprovedProposalsWithCount(reviewBatchForLearning);
       flushSessionContributionsToCloud().catch(() => {});
+      if (maintenanceTarget === 'paper' && learnedCount > 0 && spreadsheetInfo?.id) {
+        const targetSheetId = spreadsheetInfo.id;
+        const latestAllRules = getActiveLearnedRules({ includeDisabled: true });
+        void getAccessToken()
+          .then((token) => {
+            if (token) {
+              return syncLearnedRulesToSheetConfig(token, targetSheetId, latestAllRules);
+            }
+            return false;
+          })
+          .catch(() => {});
+      }
 
       showToast(
         learnedCount > 0
@@ -1329,40 +1427,26 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setBatchDeleteFailures([]);
     setDuplicateCleanupError('');
     try {
-      await syncStartupCloudRulesOnce(true).catch(() => undefined);
-      const activeRules = getActiveLearnedRules();
-
       let ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
       if (maintenanceTarget === 'ebook') {
         const selection = loadLocalEbookSelection();
         const folderUri = selection.folderUri || '';
-        const mergedLibrary = await loadEbookLibrary(folderUri);
+        const [, mergedLibrary] = await Promise.all([
+          syncStartupCloudRulesOnce(true).catch(() => undefined),
+          loadEbookLibrary(folderUri),
+        ]);
         ignoredPairs = Array.from(new Set([
           ...ignoredPairs,
           ...mergedLibrary.ignoredDuplicatePairs,
         ]));
-        await enqueueEbookLibraryOperation(folderUri, async () => {
-          const deviceLibrary = await loadCurrentDeviceEbookLibrary(folderUri);
-          const mergedDevicePairs = Array.from(new Set([
-            ...deviceLibrary.ignoredDuplicatePairs,
-            ...ignoredPairs,
-          ]));
-          if (mergedDevicePairs.some((pair) => !deviceLibrary.ignoredDuplicatePairs.includes(pair))) {
-            const prunedBooks = pruneTombstonedEbooks(
-              deviceLibrary.books,
-              deviceLibrary.deletedBooks,
-            ).books;
-            await saveEbookLibrary(
-              folderUri,
-              prunedBooks,
-              deviceLibrary.blockedFiles,
-              mergedDevicePairs,
-              deviceLibrary.knownFilePaths,
-              deviceLibrary.deletedBooks,
-            );
-          }
-        });
+      } else {
+        await syncStartupCloudRulesOnce(true).catch(() => undefined);
       }
+
+      const activeRules = getActiveLearnedRules();
+      const normalizeBook = createBookRuleNormalizer(activeRules);
+      const shouldMarkDistinct = createDistinctPairChecker(activeRules);
+
       const groups = await groupDuplicateBooksAsync(
         books,
         (percent, current, total) => {
@@ -1377,8 +1461,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             .filter((bookId): bookId is string => Boolean(bookId))
           : [],
         {
-          normalizeBook: (book) => applyActiveRulesToBookRecord(book, activeRules),
-          shouldMarkDistinct: (left, right) => shouldRulesMarkPairDistinct(left, right, activeRules),
+          normalizeBook,
+          shouldMarkDistinct,
         },
       );
       setDedupScannedCount(books.length);
@@ -1390,14 +1474,18 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       // Tự động dọn trùng lặp trực tiếp không cần duyệt theo quy tắc chung của cộng đồng
       const idsToDelete: string[] = [];
       const keepMap: Record<string, string[]> = {};
+      const merges: Array<{ keptBook: BookRecord; removedBooks: BookRecord[] }> = [];
       for (const group of groups) {
         const kept = group.books[0];
         const removed = group.books.slice(1);
         keepMap[group.id] = [kept.id];
-        removed.forEach((book) => idsToDelete.push(book.id));
         if (removed.length > 0) {
-          recordMergedDuplicatesAndHotReload(kept, removed);
+          removed.forEach((book) => idsToDelete.push(book.id));
+          merges.push({ keptBook: kept, removedBooks: removed });
         }
+      }
+      if (merges.length > 0) {
+        recordMergedDuplicateGroupsAndHotReload(merges);
       }
       flushSessionContributionsToCloud().catch(() => {});
 
@@ -1612,6 +1700,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       const newIgnoredSignatures: string[] = [];
       let ignoredEbookPairsToAdd: string[] = [];
       const keptBooksForLearning: BookRecord[][] = [];
+      const mergedGroupsForLearning: Array<{ keptBook: BookRecord; removedBooks: BookRecord[] }> = [];
       let paperIgnoredSignaturesToSync: string[] = [];
 
       duplicateGroups.forEach((group) => {
@@ -1632,7 +1721,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         } else if (keptBooks.length === 1) {
           const removedBooks = group.books.filter((b) => !keepIds.has(b.id));
           if (removedBooks.length > 0) {
-            recordMergedDuplicatesAndHotReload(keptBooks[0], removedBooks);
+            mergedGroupsForLearning.push({ keptBook: keptBooks[0], removedBooks });
           }
         }
 
@@ -1642,6 +1731,13 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           }
         });
       });
+
+      if (mergedGroupsForLearning.length > 0) {
+        recordMergedDuplicateGroupsAndHotReload(mergedGroupsForLearning);
+      }
+      if (keptBooksForLearning.length > 0) {
+        recordKeptDuplicateGroupsAndHotReload(keptBooksForLearning);
+      }
 
       // Ebook duplicate signatures stay local; paper signatures may be shared with the family library.
       if (newIgnoredSignatures.length > 0) {
@@ -1658,25 +1754,25 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       }
 
       const syncPaperDedupMetadata = async () => {
-        for (const keptBooks of keptBooksForLearning) {
+        if (maintenanceTarget === 'paper' && (keptBooksForLearning.length > 0 || paperIgnoredSignaturesToSync.length > 0)) {
           try {
             const token = await getAccessToken();
-            recordKeptDuplicatesAndHotReload(keptBooks, {
-              accessToken: token || undefined,
-              spreadsheetId: spreadsheetInfo?.id || undefined,
-            });
-          } catch {
-            recordKeptDuplicatesAndHotReload(keptBooks);
-          }
-        }
-        if (maintenanceTarget === 'paper' && paperIgnoredSignaturesToSync.length > 0) {
-          try {
-            const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
-            if (savedSheetRaw) {
-              const sheetInfo = JSON.parse(savedSheetRaw);
-              const token = await getAccessToken();
-              if (token && sheetInfo?.id) {
-                await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, paperIgnoredSignaturesToSync);
+            if (token) {
+              if (keptBooksForLearning.length > 0 && spreadsheetInfo?.id) {
+                await syncLearnedRulesToSheetConfig(
+                  token,
+                  spreadsheetInfo.id,
+                  getActiveLearnedRules({ includeDisabled: true }),
+                );
+              }
+              if (paperIgnoredSignaturesToSync.length > 0) {
+                const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
+                if (savedSheetRaw) {
+                  const sheetInfo = JSON.parse(savedSheetRaw);
+                  if (sheetInfo?.id) {
+                    await syncIgnoredDuplicatePairsWithDrive(token, sheetInfo.id, paperIgnoredSignaturesToSync);
+                  }
+                }
               }
             }
           } catch (syncError) {
@@ -1716,7 +1812,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             );
           });
         }
-        await syncPaperDedupMetadata();
+        void syncPaperDedupMetadata();
         showToast('Đã giữ lại tất cả sách và đánh dấu không phải trùng lặp!', 'success');
         setDuplicateGroups(null);
         return;
@@ -1882,7 +1978,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           <div className="flex flex-col flex-1 overflow-hidden">
             <div className="px-4 py-2 bg-purple-50 border-b border-purple-100 flex items-center justify-between text-xs shrink-0">
               <span className="text-purple-950 font-bold text-[11px]">
-                Duyệt đổi tên: <strong className="text-[#653f96] font-black">{reviewProposals.filter((p) => p.selected).length}</strong>/{reviewProposals.length}
+                Duyệt đổi tên: <strong className="text-[#653f96] font-black">{selectedProposalCount}</strong>/{reviewProposals.length}
               </span>
               <button
                 type="button"
@@ -1891,13 +1987,13 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               >
                 <CheckCheck className="w-3.5 h-3.5" />
                 <span>
-                  {reviewProposals.every((p) => p.selected) ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
+                  {allProposalsSelected ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
                 </span>
               </button>
             </div>
 
             <div className="p-3.5 space-y-2.5 overflow-y-auto flex-1 bg-slate-50">
-              {reviewProposals.map((proposal, idx) => (
+              {reviewProposals.slice(0, visibleProposalLimit).map((proposal, idx) => (
                 <div
                   key={proposal.bookId}
                   className={`p-3 rounded-2xl border transition-all select-none space-y-2.5 ${
@@ -2026,6 +2122,15 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                   </div>
                 </div>
               ))}
+              {reviewProposals.length > visibleProposalLimit && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleProposalLimit((prev) => prev + 50)}
+                  className="w-full py-2.5 rounded-2xl border border-purple-200 bg-white text-xs font-bold text-[#653f96] hover:bg-purple-50 transition cursor-pointer"
+                >
+                  Hiển thị thêm ({reviewProposals.length - visibleProposalLimit} đề xuất còn lại)
+                </button>
+              )}
             </div>
 
             <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 shrink-0">
@@ -2039,14 +2144,14 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={handleApplyApprovedProposals}
-                disabled={isSaving || reviewProposals.filter((p) => p.selected).length === 0}
+                disabled={isSaving || selectedProposalCount === 0}
                 className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#653f96] hover:bg-[#52327c] rounded-xl shadow-xs transition disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
                 <span>
                   {isSaving
                     ? 'Đang áp dụng...'
-                    : `Áp dụng (${reviewProposals.filter((p) => p.selected).length})`}
+                    : `Áp dụng (${selectedProposalCount})`}
                 </span>
               </button>
             </div>
@@ -2092,7 +2197,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                   </ul>
                 </div>
               )}
-              {duplicateGroups.map((group, groupIdx) => {
+              {duplicateGroups.slice(0, visibleDuplicateLimit).map((group, groupIdx) => {
                 const groupKeepIds = selectedKeepIds[group.id] || [];
                 return (
                   <div
@@ -2159,6 +2264,15 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                   </div>
                 );
               })}
+              {duplicateGroups.length > visibleDuplicateLimit && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleDuplicateLimit((prev) => prev + 40)}
+                  className="w-full py-2.5 rounded-2xl border border-rose-200 bg-white text-xs font-bold text-[#88284c] hover:bg-rose-50 transition cursor-pointer"
+                >
+                  Hiển thị thêm ({duplicateGroups.length - visibleDuplicateLimit} nhóm còn lại)
+                </button>
+              )}
             </div>
 
             {/* Footer Buttons */}

@@ -41,26 +41,50 @@ export function normalizeForComparison(raw: string): string {
 }
 
 /**
- * Tính khoảng cách Levenshtein giữa 2 chuỗi
+ * Tính khoảng cách Levenshtein giữa 2 chuỗi (tối ưu bộ nhớ O(min(m, n)), không cấp phát ma trận 2D)
  */
 export function levenshteinDistance(s1: string, s2: string): number {
-  const m = s1.length;
-  const n = s2.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  if (s1 === s2) return 0;
+  let a = s1;
+  let b = s2;
+  if (a.length < b.length) {
+    a = s2;
+    b = s1;
+  }
+  const m = a.length;
+  const n = b.length;
+  if (n === 0) return m;
 
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
 
   for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const chA = a.charCodeAt(i - 1);
     for (let j = 1; j <= n; j++) {
-      if (s1[i - 1] === s2[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1];
-      } else {
-        dp[i][j] = 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
-      }
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      let best = del < ins ? del : ins;
+      if (sub < best) best = sub;
+      curr[j] = best;
     }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
   }
-  return dp[m][n];
+  return prev[n];
+}
+
+function rawNormalizedSimilarity(s1: string, s2: string): number {
+  if (!s1 && !s2) return 1.0;
+  if (!s1 || !s2) return 0.0;
+  if (s1 === s2) return 1.0;
+  const maxLen = Math.max(s1.length, s2.length);
+  if (maxLen === 0) return 1.0;
+  return 1 - levenshteinDistance(s1, s2) / maxLen;
 }
 
 /**
@@ -69,16 +93,7 @@ export function levenshteinDistance(s1: string, s2: string): number {
 export function stringSimilarity(str1: string, str2: string): number {
   const s1 = normalizeForComparison(str1);
   const s2 = normalizeForComparison(str2);
-
-  if (!s1 && !s2) return 1.0;
-  if (!s1 || !s2) return 0.0;
-  if (s1 === s2) return 1.0;
-
-  const maxLen = Math.max(s1.length, s2.length);
-  if (maxLen === 0) return 1.0;
-
-  const dist = levenshteinDistance(s1, s2);
-  return 1 - dist / maxLen;
+  return rawNormalizedSimilarity(s1, s2);
 }
 
 /**
@@ -1080,10 +1095,352 @@ export function isPairIgnored(
   return sigs.some((s) => ignoredSet.has(s));
 }
 
+interface PreparedAuthorData {
+  norm: string;
+  isAnon: boolean;
+  words: string[];
+  sortedWords: string;
+}
+
+interface PreparedDuplicateCandidate {
+  id: string;
+  rawTitle: string;
+  rawNormPairSig: string;
+  cleanTitle: string;
+  volume: string | null;
+  isLaterVol: boolean;
+  normClean: string;
+  words: string[];
+  tokenSet: Set<string>;
+  noParensNorm: string;
+  parenNorm: string;
+  seriesPrefixNorm: string;
+  seriesSubtitleNorm: string;
+  author: PreparedAuthorData;
+}
+
+function prepareAuthorData(author?: string): PreparedAuthorData {
+  const norm = normalizeForComparison(cleanAuthorName(author));
+  const isAnon =
+    !norm ||
+    norm === 'khuyet danh' ||
+    norm === 'chua ro' ||
+    norm === 'nhieu tac gia' ||
+    norm === 'unknown' ||
+    norm === 'dang cap nhat';
+  if (isAnon) {
+    return { norm, isAnon: true, words: [], sortedWords: '' };
+  }
+  const words = norm.split(/\s+/).filter(Boolean);
+  return {
+    norm,
+    isAnon: false,
+    words,
+    sortedWords: [...words].sort().join(' '),
+  };
+}
+
+function checkPreparedAuthorsCompatible(
+  a: PreparedAuthorData,
+  b: PreparedAuthorData,
+): { compatible: boolean; confidence: number; isKnownDifferent: boolean } {
+  if (a.isAnon || b.isAnon) {
+    return { compatible: true, confidence: 0.5, isKnownDifferent: false };
+  }
+  if (a.norm === b.norm) {
+    return { compatible: true, confidence: 1.0, isKnownDifferent: false };
+  }
+  if (a.norm.length >= 3 && b.norm.length >= 3) {
+    if (a.norm.startsWith(b.norm) || b.norm.startsWith(a.norm) || a.norm.includes(b.norm) || b.norm.includes(a.norm)) {
+      return { compatible: true, confidence: 0.92, isKnownDifferent: false };
+    }
+  }
+  if (a.sortedWords === b.sortedWords) {
+    return { compatible: true, confidence: 0.95, isKnownDifferent: false };
+  }
+  const words1 = a.words;
+  const words2 = b.words;
+  if (words1.length >= 2 && words2.length >= 2 && words1.length === words2.length) {
+    let straightMatch = true;
+    for (let i = 0; i < words1.length; i++) {
+      const wA = words1[i];
+      const wB = words2[i];
+      if (wA === wB) continue;
+      if ((wA.length === 1 && wB.startsWith(wA)) || (wB.length === 1 && wA.startsWith(wB))) continue;
+      straightMatch = false;
+      break;
+    }
+    if (straightMatch) {
+      return { compatible: true, confidence: 0.90, isKnownDifferent: false };
+    }
+
+    const unusedB = [...words2];
+    let permutedMatch = true;
+    for (const wordA of words1) {
+      const idx = unusedB.findIndex((wordB) =>
+        wordA === wordB ||
+        (wordA.length === 1 && wordB.startsWith(wordA)) ||
+        (wordB.length === 1 && wordA.startsWith(wordB)),
+      );
+      if (idx === -1) {
+        permutedMatch = false;
+        break;
+      }
+      unusedB.splice(idx, 1);
+    }
+    if (permutedMatch && unusedB.length === 0) {
+      return { compatible: true, confidence: 0.90, isKnownDifferent: false };
+    }
+  }
+
+  if (words1.length === 1 || words2.length === 1) {
+    const singleWord = words1.length === 1 ? words1[0] : words2[0];
+    const multiWords = words1.length === 1 ? words2 : words1;
+    if (singleWord.length >= 3 && multiWords.includes(singleWord)) {
+      return { compatible: true, confidence: 0.85, isKnownDifferent: false };
+    }
+  }
+
+  const maxLen = Math.max(a.norm.length, b.norm.length);
+  const minLen = Math.min(a.norm.length, b.norm.length);
+  if (maxLen > 0 && minLen / maxLen < 0.70) {
+    return { compatible: false, confidence: minLen / maxLen, isKnownDifferent: true };
+  }
+  const sim = rawNormalizedSimilarity(a.norm, b.norm);
+  if (sim >= 0.70) {
+    return { compatible: true, confidence: sim, isKnownDifferent: false };
+  }
+  return { compatible: false, confidence: sim, isKnownDifferent: true };
+}
+
+function checkPreparedDuplicate(
+  a: PreparedDuplicateCandidate,
+  b: PreparedDuplicateCandidate,
+): { isDuplicate: boolean; score: number; reason: string } {
+  if (!a.rawTitle || !b.rawTitle) {
+    return { isDuplicate: false, score: 0, reason: 'Thiếu tên sách' };
+  }
+
+  if (a.volume && b.volume && a.volume !== b.volume) {
+    return { isDuplicate: false, score: 0, reason: `Khác tập: Tập ${a.volume} vs Tập ${b.volume}` };
+  }
+  if ((a.isLaterVol && !b.volume) || (b.isLaterVol && !a.volume)) {
+    return { isDuplicate: false, score: 0, reason: 'Một cuốn là phần tiếp theo' };
+  }
+
+  const authorCheck = checkPreparedAuthorsCompatible(a.author, b.author);
+  if (authorCheck.isKnownDifferent) {
+    return { isDuplicate: false, score: 0, reason: 'Khác tác giả' };
+  }
+
+  const normCleanA = a.normClean;
+  const normCleanB = b.normClean;
+
+  if (a.seriesPrefixNorm && b.seriesPrefixNorm) {
+    const pMax = Math.max(a.seriesPrefixNorm.length, b.seriesPrefixNorm.length);
+    const pMin = Math.min(a.seriesPrefixNorm.length, b.seriesPrefixNorm.length);
+    if (pMax > 0 && pMin / pMax >= 0.85) {
+      const prefixSim = rawNormalizedSimilarity(a.seriesPrefixNorm, b.seriesPrefixNorm);
+      if (prefixSim >= 0.85 && a.seriesSubtitleNorm && b.seriesSubtitleNorm) {
+        const sMax = Math.max(a.seriesSubtitleNorm.length, b.seriesSubtitleNorm.length);
+        const sMin = Math.min(a.seriesSubtitleNorm.length, b.seriesSubtitleNorm.length);
+        const subSim = sMax > 0 && sMin / sMax < 0.6
+          ? sMin / sMax
+          : rawNormalizedSimilarity(a.seriesSubtitleNorm, b.seriesSubtitleNorm);
+        if (subSim < 0.6) {
+          return { isDuplicate: false, score: 0, reason: 'Cùng bộ nhưng khác tựa con' };
+        }
+      }
+    }
+  }
+
+  const wordsA = a.words;
+  const wordsB = b.words;
+  let commonPrefixWords = 0;
+  while (
+    commonPrefixWords < wordsA.length &&
+    commonPrefixWords < wordsB.length &&
+    wordsA[commonPrefixWords] === wordsB[commonPrefixWords]
+  ) {
+    commonPrefixWords++;
+  }
+
+  if (commonPrefixWords >= 2) {
+    const restA = wordsA.slice(commonPrefixWords).join(' ');
+    const restB = wordsB.slice(commonPrefixWords).join(' ');
+    if (restA.length >= 4 && restB.length >= 4) {
+      const rMax = Math.max(restA.length, restB.length);
+      const rMin = Math.min(restA.length, restB.length);
+      const restSim = rMax > 0 && rMin / rMax < 0.5
+        ? rMin / rMax
+        : rawNormalizedSimilarity(restA, restB);
+      if (restSim < 0.5) {
+        return { isDuplicate: false, score: 0, reason: 'Cùng tựa đề tiền tố nhưng nội dung sau khác biệt' };
+      }
+    }
+  }
+
+  if (normCleanA !== normCleanB) {
+    const isSubstring = normCleanA.includes(normCleanB) || normCleanB.includes(normCleanA);
+    if (isSubstring) {
+      const aIsShort = normCleanA.length < normCleanB.length;
+      const shortStr = aIsShort ? normCleanA : normCleanB;
+      const longStr = aIsShort ? normCleanB : normCleanA;
+      const shortRaw = aIsShort ? a.rawTitle.trim() : b.rawTitle.trim();
+      const longRaw = aIsShort ? b.rawTitle.trim() : a.rawTitle.trim();
+      const shortTokensCount = aIsShort ? wordsA.length : wordsB.length;
+
+      if (shortStr.length >= 8 && shortTokensCount >= 2 && authorCheck.compatible) {
+        if (longStr.startsWith(shortStr)) {
+          const remainder = longStr.slice(shortStr.length).trim();
+          const hasSeparator = /[-–—:/(]/.test(longRaw.slice(shortRaw.length)) || /^[–—\-:/(]/.test(remainder);
+          const stopWords = new Set(['tap', 'quyen', 'phan', 'cuon', 'vol', 'nxb', 'ban', 'sach', 'nam', 'in', 'dich', 'tai', 'truyen', 'tieu', 'thuyet']);
+          const diffWords = remainder.split(/\s+/).filter((w) => !stopWords.has(w) && w.length >= 2);
+          if (hasSeparator || diffWords.length === 0) {
+            return {
+              isDuplicate: true,
+              score: 92,
+              reason: 'Một bản ghi chứa tựa đề gốc có thêm phụ đề hoặc thông tin ấn bản phía sau',
+            };
+          }
+        }
+
+        if (longStr.endsWith(shortStr)) {
+          const prefixPart = longStr.slice(0, longStr.length - shortStr.length).trim();
+          const rawPrefixPart = longRaw.slice(0, longRaw.length - shortRaw.length);
+          const hasSeparator = /[-–—:/(]/.test(rawPrefixPart) || /[-–—:/(]$/.test(prefixPart);
+          const isNumericOrShortPrefix = /^\d+$/.test(prefixPart) || prefixPart.length <= 10;
+          if (hasSeparator || isNumericOrShortPrefix) {
+            return {
+              isDuplicate: true,
+              score: 92,
+              reason: 'Một bản ghi chứa tựa đề gốc có thêm mã số/năm/tiền tố phía trước',
+            };
+          }
+        }
+      }
+    }
+  }
+
+  if (normCleanA === normCleanB && normCleanA.length > 0) {
+    return { isDuplicate: true, score: 100, reason: 'Tên sách hoàn toàn trùng khớp' };
+  }
+
+  if (a.noParensNorm && b.noParensNorm && a.noParensNorm === b.noParensNorm && a.noParensNorm.length >= 4) {
+    return { isDuplicate: true, score: 98, reason: 'Trùng tên chính (khác biệt phụ đề trong ngoặc)' };
+  }
+
+  if (a.parenNorm && a.parenNorm === normCleanB && normCleanB.length >= 4) {
+    return { isDuplicate: true, score: 95, reason: 'Trùng tên tiếng nước ngoài trong ngoặc' };
+  }
+  if (b.parenNorm && b.parenNorm === normCleanA && normCleanA.length >= 4) {
+    return { isDuplicate: true, score: 95, reason: 'Trùng tên tiếng nước ngoài trong ngoặc' };
+  }
+
+  if (wordsA.length === wordsB.length && wordsA.length >= 2) {
+    let diffWordCount = 0;
+    let diffWordA = '';
+    let diffWordB = '';
+
+    for (let i = 0; i < wordsA.length; i++) {
+      const wA = wordsA[i];
+      const wB = wordsB[i];
+      if (wA !== wB) {
+        const lenDiff = Math.abs(wA.length - wB.length);
+        const isMinorTypo =
+          (lenDiff <= 1 && levenshteinDistance(wA, wB) <= 1) ||
+          (wA.length >= 5 && wB.length >= 5 && lenDiff <= 2 && levenshteinDistance(wA, wB) <= 2);
+        if (isMinorTypo) {
+          diffWordCount++;
+          diffWordA = wA;
+          diffWordB = wB;
+        } else {
+          diffWordCount += 2;
+        }
+        if (diffWordCount > 1) break;
+      }
+    }
+
+    if (diffWordCount === 1 && authorCheck.compatible && authorCheck.confidence >= 0.7) {
+      return {
+        isDuplicate: true,
+        score: 92,
+        reason: `Trùng tên sách (sai khác nhẹ 1 ký tự: "${diffWordA}" vs "${diffWordB}")`,
+      };
+    }
+  }
+
+  if (
+    authorCheck.compatible &&
+    authorCheck.confidence >= 0.7 &&
+    Math.abs(wordsA.length - wordsB.length) === 1
+  ) {
+    const shortTokens = wordsA.length < wordsB.length ? wordsA : wordsB;
+    const longTokens = wordsA.length < wordsB.length ? wordsB : wordsA;
+    if (shortTokens.length >= 3) {
+      let diffIdx = -1;
+      let sIdx = 0;
+      for (let lIdx = 0; lIdx < longTokens.length; lIdx++) {
+        if (sIdx < shortTokens.length && longTokens[lIdx] === shortTokens[sIdx]) {
+          sIdx++;
+        } else if (diffIdx === -1) {
+          diffIdx = lIdx;
+        } else {
+          diffIdx = -2;
+          break;
+        }
+      }
+
+      if (sIdx === shortTokens.length && diffIdx !== -2) {
+        const extraWord = longTokens[diffIdx >= 0 ? diffIdx : longTokens.length - 1];
+        const isVolOrNumber = /^\d+$/.test(extraWord) || ['tap', 'phan', 'vol', 'quyen', 'thuong', 'ha', 'trung', 'cuon', 'i', 'ii', 'iii', 'iv', 'v'].includes(extraWord);
+        if (!isVolOrNumber) {
+          return {
+            isDuplicate: true,
+            score: 88,
+            reason: `Cùng tác giả, tên sách chỉ thêm 1 từ bổ trợ ("${extraWord}")`,
+          };
+        }
+      }
+    }
+  }
+
+  if (authorCheck.compatible && normCleanA.length >= 4 && normCleanB.length >= 4) {
+    const maxLen = Math.max(normCleanA.length, normCleanB.length);
+    const minLen = Math.min(normCleanA.length, normCleanB.length);
+    const lenRatio = maxLen > 0 ? minLen / maxLen : 0;
+    if (lenRatio < 0.70) {
+      return { isDuplicate: false, score: 0, reason: 'Hai cuốn sách khác nhau' };
+    }
+
+    let intersectionCount = 0;
+    for (const t of a.tokenSet) {
+      if (b.tokenSet.has(t)) intersectionCount++;
+    }
+    const unionCount = a.tokenSet.size + b.tokenSet.size - intersectionCount;
+    const jaccard = unionCount > 0 ? intersectionCount / unionCount : 0;
+
+    if (jaccard < 0.75 && lenRatio < 0.82) {
+      return { isDuplicate: false, score: 0, reason: 'Hai cuốn sách khác nhau' };
+    }
+
+    const overallSim = rawNormalizedSimilarity(normCleanA, normCleanB);
+    if (overallSim >= 0.82 || (jaccard >= 0.75 && overallSim >= 0.70)) {
+      const matchScore = Math.round(Math.max(overallSim, jaccard) * 100);
+      return {
+        isDuplicate: true,
+        score: matchScore,
+        reason: `Độ tương đồng cao (${matchScore}%) giữa "${a.cleanTitle}" và "${b.cleanTitle}"`,
+      };
+    }
+  }
+
+  return { isDuplicate: false, score: 0, reason: 'Hai cuốn sách khác nhau' };
+}
+
 /**
  * Phân nhóm tất cả các sách trùng lặp bất đồng bộ có báo cáo tiến độ % (Non-blocking Progressive Scanner)
- * Nhường quyền xử lý cho UI Event Loop để giao diện không bị giật lag, hiển thị tiến trình mượt mà
- * Hỗ trợ whitelist bỏ qua các cặp sách người dùng đã chủ động xác nhận giữ lại (không phải trùng)
+ * Nhường quyền xử lý cho UI Event Loop theo khung thời gian thực (~35ms) để giao diện mượt mà không bị nghẽn sleep.
  */
 export async function groupDuplicateBooksAsync(
   books: BookRecord[],
@@ -1102,71 +1459,202 @@ export async function groupDuplicateBooksAsync(
     ? excludedBookIds
     : new Set(excludedBookIds);
   const candidates = books.filter((book) => !isDuplicateProtectedBook(book, excludedIds));
-  const normalizedCandidates = options?.normalizeBook
-    ? candidates.map((book) => options.normalizeBook!(book))
-    : candidates;
   const total = candidates.length;
-  const candidatesByToken = new Map<string, number[]>();
-  const titleTokens = normalizedCandidates.map((book) => {
-    const cleanTitle = normalizeForComparison(extractBookMetadata(book.title || '').cleanTitle);
-    const tokens = new Set(
-      cleanTitle.split(/\s+/).filter((token) => token.length >= 3),
-    );
-    if (cleanTitle) tokens.add(`title:${cleanTitle}`);
-    return tokens;
-  });
-  titleTokens.forEach((tokens, index) => {
-    for (const token of tokens) {
-      const candidatesForToken = candidatesByToken.get(token) || [];
-      candidatesForToken.push(index);
-      candidatesByToken.set(token, candidatesForToken);
-    }
-  });
+  if (total === 0) {
+    if (onProgress) onProgress(100, 0, 0);
+    return groups;
+  }
+
   const ignoredSet = ignoredPairSignatures
     ? ignoredPairSignatures instanceof Set
       ? ignoredPairSignatures
       : new Set(ignoredPairSignatures)
     : new Set<string>();
+  const hasIgnoredSet = ignoredSet.size > 0;
 
-  for (let i = 0; i < total; i++) {
-    // Nhường quyền cho giao diện React sau mỗi 8 cuốn để cập nhật tiến trình mượt mà
-    if (i % 8 === 0 || i === total - 1) {
-      const percent = Math.min(100, Math.round(((i + 1) / total) * 100));
-      if (onProgress) {
-        onProgress(percent, i + 1, total);
+  const candidatesByKey = new Map<string, number[]>();
+  const addKeyIndex = (key: string, idx: number) => {
+    let list = candidatesByKey.get(key);
+    if (!list) {
+      list = [];
+      candidatesByKey.set(key, list);
+    }
+    list.push(idx);
+  };
+
+  const preparedCandidates: PreparedDuplicateCandidate[] = new Array(total);
+  const candidateTokenLists: string[][] = new Array(total);
+
+  for (let index = 0; index < total; index++) {
+    const book = candidates[index];
+    const normBook = options?.normalizeBook ? options.normalizeBook(book) : book;
+    const rawTitle = normBook.title || '';
+    const meta = extractBookMetadata(rawTitle);
+    const normClean = normalizeForComparison(meta.cleanTitle);
+    const words = normClean ? normClean.split(/\s+/).filter(Boolean) : [];
+    const tokenSet = new Set(words);
+    const parenMatch = meta.cleanTitle.match(/\((.*?)\)/)?.[1] || '';
+    const noParensNorm = normalizeForComparison(meta.cleanTitle.replace(/\(.*?\)/g, '').replace(/\[.*?\]/g, ''));
+    const parenNorm = parenMatch ? normalizeForComparison(parenMatch) : '';
+
+    preparedCandidates[index] = {
+      id: book.id,
+      rawTitle,
+      rawNormPairSig: hasIgnoredSet
+        ? `${normalizeForComparison(book.title)}|${normalizeForComparison(book.author || '')}`
+        : '',
+      cleanTitle: meta.cleanTitle,
+      volume: meta.volume,
+      isLaterVol: meta.volume !== null && meta.volume !== '1' && meta.volume !== 'thuong',
+      normClean,
+      words,
+      tokenSet,
+      noParensNorm,
+      parenNorm,
+      seriesPrefixNorm: meta.seriesPrefix ? normalizeForComparison(meta.seriesPrefix) : '',
+      seriesSubtitleNorm: meta.seriesSubtitle ? normalizeForComparison(meta.seriesSubtitle) : '',
+      author: prepareAuthorData(normBook.author),
+    };
+
+    const indexedTokens: string[] = [];
+    for (const token of tokenSet) {
+      if (token.length >= 2) {
+        indexedTokens.push(token);
+        addKeyIndex(`tok:${token}`, index);
       }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    if (indexedTokens.length === 0) {
+      for (const token of tokenSet) {
+        indexedTokens.push(token);
+        addKeyIndex(`tok:${token}`, index);
+      }
+    }
+    candidateTokenLists[index] = indexedTokens;
+
+    if (normClean) {
+      addKeyIndex(`title:${normClean}`, index);
+    }
+    if (noParensNorm && noParensNorm !== normClean) {
+      addKeyIndex(`noparens:${noParensNorm}`, index);
+    }
+    if (parenNorm) {
+      addKeyIndex(`paren:${parenNorm}`, index);
+    }
+  }
+
+  // Xử lý từ tựa đề ngắn đến dài để tập token nhỏ luôn đi trước tập token lớn (đảm bảo nguyên lý chuồng bồ câu)
+  const processingOrder = new Array<number>(total);
+  for (let i = 0; i < total; i++) processingOrder[i] = i;
+  processingOrder.sort((a, b) => {
+    const wordDiff = preparedCandidates[a].words.length - preparedCandidates[b].words.length;
+    if (wordDiff !== 0) return wordDiff;
+    return preparedCandidates[a].normClean.length - preparedCandidates[b].normClean.length;
+  });
+  const rankByIndex = new Int32Array(total);
+  for (let rank = 0; rank < total; rank++) {
+    rankByIndex[processingOrder[rank]] = rank;
+  }
+
+  let lastYieldAt = Date.now();
+  if (onProgress) {
+    onProgress(0, 0, total);
+  }
+
+  const collectBucketAfterRank = (key: string, minRank: number, target: Set<number>) => {
+    const bucket = candidatesByKey.get(key);
+    if (!bucket) return;
+    for (let k = 0; k < bucket.length; k++) {
+      const idx = bucket[k];
+      if (rankByIndex[idx] > minRank) {
+        target.add(idx);
+      }
+    }
+  };
+
+  for (let rank = 0; rank < total; rank++) {
+    if (rank > 0 && ((rank & 63) === 0 || rank === total - 1)) {
+      const now = Date.now();
+      if (now - lastYieldAt >= 35) {
+        const percent = Math.min(100, Math.round(((rank + 1) / total) * 100));
+        if (onProgress) {
+          onProgress(percent, rank + 1, total);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        lastYieldAt = Date.now();
+      }
     }
 
+    const i = processingOrder[rank];
     const book = candidates[i];
-    const normBook = normalizedCandidates[i];
     if (visited.has(book.id)) continue;
 
+    const prepA = preparedCandidates[i];
     const dupBooks: BookRecord[] = [book];
     let groupReason = '';
 
     const candidateIndexes = new Set<number>();
-    for (const token of titleTokens[i]) {
-      for (const index of candidatesByToken.get(token) || []) {
-        if (index > i) candidateIndexes.add(index);
+    if (prepA.normClean) {
+      collectBucketAfterRank(`title:${prepA.normClean}`, rank, candidateIndexes);
+      collectBucketAfterRank(`noparens:${prepA.normClean}`, rank, candidateIndexes);
+      collectBucketAfterRank(`paren:${prepA.normClean}`, rank, candidateIndexes);
+    }
+    if (prepA.noParensNorm) {
+      collectBucketAfterRank(`noparens:${prepA.noParensNorm}`, rank, candidateIndexes);
+      collectBucketAfterRank(`title:${prepA.noParensNorm}`, rank, candidateIndexes);
+    }
+    if (prepA.parenNorm) {
+      collectBucketAfterRank(`title:${prepA.parenNorm}`, rank, candidateIndexes);
+    }
+
+    const tokensA = candidateTokenLists[i];
+    if (tokensA.length > 0) {
+      const minRequiredProbes = tokensA.length === 1
+        ? 1
+        : Math.min(tokensA.length, Math.max(2, Math.floor(tokensA.length / 7) + 1));
+
+      if (tokensA.length <= minRequiredProbes) {
+        for (let t = 0; t < tokensA.length; t++) {
+          collectBucketAfterRank(`tok:${tokensA[t]}`, rank, candidateIndexes);
+        }
+      } else {
+        const rankedTokens = tokensA
+          .map((token) => ({
+            token,
+            size: candidatesByKey.get(`tok:${token}`)?.length || 0,
+          }))
+          .sort((a, b) => a.size - b.size);
+        for (let t = 0; t < minRequiredProbes; t++) {
+          collectBucketAfterRank(`tok:${rankedTokens[t].token}`, rank, candidateIndexes);
+        }
+        // Dò thêm tối đa 1 token thứ 3 nếu bucket nhỏ (<= 120) để bắt thêm trường hợp 2 từ lỗi chính tả nhẹ
+        if (
+          minRequiredProbes < tokensA.length &&
+          rankedTokens[minRequiredProbes] &&
+          rankedTokens[minRequiredProbes].size <= 120
+        ) {
+          collectBucketAfterRank(`tok:${rankedTokens[minRequiredProbes].token}`, rank, candidateIndexes);
+        }
       }
     }
 
     for (const j of candidateIndexes) {
       const other = candidates[j];
-      const normOther = normalizedCandidates[j];
       if (visited.has(other.id)) continue;
 
-      // Nếu cặp sách này đã được người dùng xác nhận giữ lại (đánh dấu không trùng) -> Bỏ qua
-      if (isPairIgnored(book, other, ignoredSet)) continue;
-      // Tôn trọng quy tắc cộng đồng phân biệt tác phẩm (khác tập / ấn bản...)
+      const prepB = preparedCandidates[j];
+      if (hasIgnoredSet) {
+        const idKey = prepA.id <= prepB.id ? `id:${prepA.id}:::${prepB.id}` : `id:${prepB.id}:::${prepA.id}`;
+        if (ignoredSet.has(idKey)) continue;
+        const sigKey =
+          prepA.rawNormPairSig <= prepB.rawNormPairSig
+            ? `sig:${prepA.rawNormPairSig}:::${prepB.rawNormPairSig}`
+            : `sig:${prepB.rawNormPairSig}:::${prepA.rawNormPairSig}`;
+        if (ignoredSet.has(sigKey)) continue;
+      }
+
       if (options?.shouldMarkDistinct?.(book, other)) continue;
 
-      const res = isTrueDuplicate(
-        { title: normBook.title, author: normBook.author, publisher: normBook.publisher },
-        { title: normOther.title, author: normOther.author, publisher: normOther.publisher },
-      );
-
+      const res = checkPreparedDuplicate(prepA, prepB);
       if (res.isDuplicate) {
         dupBooks.push(other);
         visited.add(other.id);
@@ -1176,7 +1664,6 @@ export async function groupDuplicateBooksAsync(
 
     if (dupBooks.length > 1) {
       visited.add(book.id);
-      // Prefer an AI-normalized record for the default keep selection, then rank by richness.
       dupBooks.sort((a, b) => {
         const preferred = compareKeepPreference?.(a, b) || 0;
         if (preferred) return preferred;

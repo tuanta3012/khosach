@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CURATION_RULES_UPDATED_EVENT,
   applyActiveRulesToBookRecord,
+  createBookRuleNormalizer,
+  createDistinctPairChecker,
   getActiveLearnedRules,
   guardAiProposalWithRules,
   isSafeLearnedRule,
   recordApprovedProposalsWithCount,
+  recordKeptDuplicateGroupsAndHotReload,
+  recordMergedDuplicateGroupsAndHotReload,
   saveLearnedRulesLocally,
   setLocalRuleDisabled,
   shouldRulesMarkPairDistinct,
@@ -193,4 +198,73 @@ test('rules apply immediately without vote threshold, respect latest disabled st
     ),
     true,
   );
+});
+
+test('createBookRuleNormalizer preserves reference when unchanged and batch duplicate recorders emit one update event', () => {
+  localStorage.clear();
+  const activeRules = getActiveLearnedRules();
+  const normalizeBook = createBookRuleNormalizer(activeRules);
+  const distinctChecker = createDistinctPairChecker(activeRules);
+
+  const cleanBook = makeBook({ id: 'c1', title: 'Lão Hạc', author: 'Nam Cao', category: 'Văn học Việt Nam' });
+  assert.equal(normalizeBook(cleanBook), cleanBook);
+  assert.equal(
+    distinctChecker(
+      { title: 'Harry Potter Tập 1', author: 'J.K. Rowling' },
+      { title: 'Harry Potter Tập 3', author: 'J.K. Rowling' },
+    ),
+    true,
+  );
+
+  assert.equal(
+    distinctChecker(
+      { title: 'Rừng Na Uy', author: 'Haruki Murakami' },
+      { title: 'Rừng Na Uy (Tái bản)', author: 'Haruki Murakami' },
+    ),
+    false,
+  );
+
+  const globalRecord = globalThis as unknown as { window?: EventTarget };
+  const hadWindow = typeof globalRecord.window !== 'undefined';
+  const eventTarget: EventTarget = hadWindow ? globalRecord.window! : new EventTarget();
+  if (!hadWindow) {
+    globalRecord.window = eventTarget;
+  }
+
+  let eventCount = 0;
+  const listener = () => {
+    eventCount += 1;
+  };
+  eventTarget.addEventListener(CURATION_RULES_UPDATED_EVENT, listener);
+  try {
+    recordMergedDuplicateGroupsAndHotReload([
+      {
+        keptBook: makeBook({ id: 'k1', title: 'Sapiens', author: 'Yuval Noah Harari' }),
+        removedBooks: [makeBook({ id: 'r1', title: 'Sapiens (Z-Library)', author: 'Yuval Noah Harari' })],
+      },
+      {
+        keptBook: makeBook({ id: 'k2', title: 'Nhà Giả Kim', author: 'Paulo Coelho' }),
+        removedBooks: [makeBook({ id: 'r2', title: 'Nhà Giả Kim [EPUB]', author: 'Paulo Coelho (Dịch giả)' })],
+      },
+    ]);
+    assert.equal(eventCount, 1);
+
+    eventCount = 0;
+    recordKeptDuplicateGroupsAndHotReload([
+      [
+        makeBook({ id: 'v1', title: 'Kính Vạn Hoa Tập 1', author: 'Nguyễn Nhật Ánh' }),
+        makeBook({ id: 'v2', title: 'Kính Vạn Hoa Tập 2', author: 'Nguyễn Nhật Ánh' }),
+      ],
+      [
+        makeBook({ id: 'y1', title: 'Tài Chính 2021', author: 'Tác giả A' }),
+        makeBook({ id: 'y2', title: 'Tài Chính 2025', author: 'Tác giả A' }),
+      ],
+    ]);
+    assert.equal(eventCount, 1);
+  } finally {
+    eventTarget.removeEventListener(CURATION_RULES_UPDATED_EVENT, listener);
+    if (!hadWindow) {
+      delete globalRecord.window;
+    }
+  }
 });

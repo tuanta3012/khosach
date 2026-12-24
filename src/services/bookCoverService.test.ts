@@ -8,6 +8,7 @@ import {
 } from './bookCoverService';
 import {
   collectBookCoverCandidatesWithinTimeLimit,
+  fetchWithRateLimit,
   type BookCoverCandidate,
 } from './bookLookupService';
 
@@ -78,4 +79,24 @@ test('parallel probe mode returns the highest-ranked usable cover', async () => 
   ];
 
   assert.equal(await pickFirstLoadableCover(candidates, 2, 20, true), candidates[0]);
+});
+
+test('fetchWithRateLimit short-circuits expired deadlines without enqueueing or fetching', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('fetch should not be called');
+  }) as typeof fetch;
+
+  try {
+    const resp = await fetchWithRateLimit('https://example.test/api', 'Open Library', {
+      deadlineAt: Date.now() - 10,
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.status, 408);
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

@@ -87,6 +87,8 @@ public class EbookFolderPickerPlugin extends Plugin {
     ));
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService metadataJsonExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService fileMutationExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService readerCacheExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService metadataWritebackExecutor = Executors.newSingleThreadExecutor();
@@ -97,11 +99,13 @@ public class EbookFolderPickerPlugin extends Plugin {
         return thread;
     });
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
+    private final Map<String, Object> backupMetadataLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> epubFileLocks = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> audioCompressionCancellations = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> downloadCancellations = new ConcurrentHashMap<>();
     private final Map<String, HttpURLConnection> activeDownloadConnections = new ConcurrentHashMap<>();
     private final Map<String, Uri> resolvedEbookUrisByKey = new ConcurrentHashMap<>();
+    private final Map<String, Uri> backupDirUriCache = new ConcurrentHashMap<>();
     private final Map<String, Uri> audioBookDirUriCache = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Uri>> audioBookFileUriCache = new ConcurrentHashMap<>();
     private volatile String lastScannedTreeUri;
@@ -109,6 +113,10 @@ public class EbookFolderPickerPlugin extends Plugin {
 
     private Object getFolderMutationLock(String uriValue) {
         return folderMutationLocks.computeIfAbsent(uriValue, ignored -> new Object());
+    }
+
+    private Object getBackupMetadataLock(String uriValue) {
+        return backupMetadataLocks.computeIfAbsent(uriValue, ignored -> new Object());
     }
 
     private Object getEpubFileLock(String treeUri, String normalizedRelativePath) {
@@ -248,6 +256,81 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
     }
 
+    private Uri resolveBackupDirUri(String uriValue, Uri treeUri, boolean create) {
+        Uri cached = backupDirUriCache.get(uriValue);
+        if (cached != null) {
+            return cached;
+        }
+        String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+        String[] projection = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor cursor = getContext().getContentResolver().query(rootChildrenUri, projection, null, null, null)) {
+            if (cursor != null) {
+                int idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                while (cursor.moveToNext()) {
+                    if (idIdx < 0 || nameIdx < 0) continue;
+                    String name = cursor.getString(nameIdx);
+                    if (!"Backup".equals(name)) continue;
+                    String mime = mimeIdx >= 0 ? cursor.getString(mimeIdx) : null;
+                    if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                        throw new IllegalStateException("'Backup' tồn tại nhưng không phải là thư mục.");
+                    }
+                    String docId = cursor.getString(idIdx);
+                    if (docId != null) {
+                        Uri dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        backupDirUriCache.put(uriValue, dirUri);
+                        return dirUri;
+                    }
+                }
+            }
+        }
+        if (!create) return null;
+        DocumentFile root = DocumentFile.fromTreeUri(getContext(), treeUri);
+        if (root == null || !root.isDirectory()) {
+            throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
+        }
+        DocumentFile created = root.createDirectory("Backup");
+        if (created == null) throw new IllegalStateException("Không thể tạo thư mục 'Backup'.");
+        Uri dirUri = created.getUri();
+        backupDirUriCache.put(uriValue, dirUri);
+        return dirUri;
+    }
+
+    private Map<String, Uri> listBackupChildrenMap(Uri treeUri, Uri backupDirUri) {
+        Map<String, Uri> map = new HashMap<>();
+        String parentDocId = DocumentsContract.getDocumentId(backupDirUri);
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor cursor = getContext().getContentResolver().query(childrenUri, projection, null, null, null)) {
+            if (cursor == null) {
+                throw new IllegalStateException("Không thể đọc nội dung thư mục Backup.");
+            }
+            int idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            while (cursor.moveToNext()) {
+                if (idIdx < 0 || nameIdx < 0) continue;
+                String docId = cursor.getString(idIdx);
+                String name = cursor.getString(nameIdx);
+                String mime = mimeIdx >= 0 ? cursor.getString(mimeIdx) : null;
+                if (docId != null && name != null && !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    map.put(name, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                }
+            }
+        }
+        return map;
+    }
+
     @PluginMethod
     public void readLibraryMetadata(PluginCall call) {
         String uriValue = call.getString("uri");
@@ -261,21 +344,38 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
 
         final String finalFileName = fileName;
-        executor.execute(() -> {
+        metadataJsonExecutor.execute(() -> {
             try {
-                synchronized (getFolderMutationLock(uriValue)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                    DocumentFile metadata = backup == null ? null : backup.findFile(finalFileName);
-                    JSObject response = new JSObject();
-                    response.put("exists", metadata != null && metadata.isFile());
-                    if (metadata != null && metadata.isFile()) {
-                        try (InputStream input = getContext().getContentResolver().openInputStream(metadata.getUri())) {
-                            if (input == null) throw new IllegalStateException("Không thể đọc file metadata ebook.");
-                            response.put("content", new String(readAllBytes(input), java.nio.charset.StandardCharsets.UTF_8));
+                Uri treeUri = Uri.parse(uriValue);
+                synchronized (getBackupMetadataLock(uriValue)) {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            Uri backupDirUri = resolveBackupDirUri(uriValue, treeUri, false);
+                            JSObject response = new JSObject();
+                            if (backupDirUri == null) {
+                                response.put("exists", false);
+                                call.resolve(response);
+                                return;
+                            }
+                            Map<String, Uri> files = listBackupChildrenMap(treeUri, backupDirUri);
+                            Uri targetUri = files.get(finalFileName);
+                            response.put("exists", targetUri != null);
+                            if (targetUri != null) {
+                                try (InputStream input = getContext().getContentResolver().openInputStream(targetUri)) {
+                                    if (input == null) throw new IllegalStateException("Không thể đọc file metadata ebook.");
+                                    response.put("content", new String(readAllBytes(input), java.nio.charset.StandardCharsets.UTF_8));
+                                }
+                            }
+                            call.resolve(response);
+                            return;
+                        } catch (Exception firstError) {
+                            if (attempt == 0) {
+                                backupDirUriCache.remove(uriValue);
+                                continue;
+                            }
+                            throw firstError;
                         }
                     }
-                    call.resolve(response);
                 }
             } catch (Exception error) {
                 String reason = error.getMessage();
@@ -303,49 +403,96 @@ public class EbookFolderPickerPlugin extends Plugin {
         final String targetFileName = fileName;
         final String tmpFileName = fileName + ".tmp";
         final String bakFileName = fileName + ".bak";
+        final byte[] payload = content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
-        executor.execute(() -> {
+        metadataJsonExecutor.execute(() -> {
             try {
-                synchronized (getFolderMutationLock(uriValue)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile backup = getOrCreateDirectory(root, "Backup", true);
-                    DocumentFile existing = backup.findFile(targetFileName);
-                    DocumentFile temporary = backup.findFile(tmpFileName);
-                    if (temporary != null && !temporary.delete()) {
-                        throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
-                    }
-                    temporary = backup.createFile("application/json", tmpFileName);
-                    if (temporary == null) throw new IllegalStateException("Không thể tạo file metadata tạm.");
+                Uri treeUri = Uri.parse(uriValue);
+                android.content.ContentResolver resolver = getContext().getContentResolver();
+                synchronized (getBackupMetadataLock(uriValue)) {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            Uri backupDirUri = resolveBackupDirUri(uriValue, treeUri, true);
+                            if (backupDirUri == null) {
+                                throw new IllegalStateException("Không thể mở thư mục 'Backup'.");
+                            }
+                            Map<String, Uri> files = listBackupChildrenMap(treeUri, backupDirUri);
+                            Uri existingUri = files.get(targetFileName);
+                            Uri oldTmpUri = files.get(tmpFileName);
+                            Uri oldBakUri = files.get(bakFileName);
 
-                    try (java.io.OutputStream output = getContext().getContentResolver().openOutputStream(temporary.getUri(), "wt")) {
-                        if (output == null) throw new IllegalStateException("Không thể ghi file metadata tạm.");
-                        output.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                        output.flush();
-                    }
+                            if (oldTmpUri != null && !DocumentsContract.deleteDocument(resolver, oldTmpUri)) {
+                                throw new IllegalStateException("Không thể dọn metadata ebook tạm cũ.");
+                            }
+                            Uri temporaryUri = DocumentsContract.createDocument(resolver, backupDirUri, "application/json", tmpFileName);
+                            if (temporaryUri == null) {
+                                throw new IllegalStateException("Không thể tạo file metadata tạm.");
+                            }
+                            try (java.io.OutputStream output = resolver.openOutputStream(temporaryUri, "wt")) {
+                                if (output == null) throw new IllegalStateException("Không thể ghi file metadata tạm.");
+                                output.write(payload);
+                                output.flush();
+                            } catch (Exception writeErr) {
+                                deleteDocumentQuietly(temporaryUri);
+                                throw writeErr;
+                            }
 
-                    DocumentFile previous = backup.findFile(bakFileName);
-                    if (previous != null && !previous.delete()) {
-                        temporary.delete();
-                        throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
-                    }
-                    if (existing != null && !existing.renameTo(bakFileName)) {
-                        temporary.delete();
-                        throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
-                    }
-                    if (!temporary.renameTo(targetFileName)) {
-                        DocumentFile backupFile = backup.findFile(bakFileName);
-                        boolean restored = backupFile == null || backupFile.renameTo(targetFileName);
-                        temporary.delete();
-                        if (!restored) {
-                            throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở " + bakFileName);
+                            if (oldBakUri != null && !DocumentsContract.deleteDocument(resolver, oldBakUri)) {
+                                deleteDocumentQuietly(temporaryUri);
+                                throw new IllegalStateException("Không thể dọn bản sao lưu metadata ebook cũ.");
+                            }
+                            Uri backedUpUri = null;
+                            if (existingUri != null) {
+                                try {
+                                    backedUpUri = DocumentsContract.renameDocument(resolver, existingUri, bakFileName);
+                                } catch (Exception renameErr) {
+                                    backedUpUri = null;
+                                }
+                                if (backedUpUri == null) {
+                                    deleteDocumentQuietly(temporaryUri);
+                                    throw new IllegalStateException("Không thể sao lưu metadata ebook hiện tại.");
+                                }
+                            }
+                            Uri renamedFinal = null;
+                            try {
+                                renamedFinal = DocumentsContract.renameDocument(resolver, temporaryUri, targetFileName);
+                            } catch (Exception renameErr) {
+                                renamedFinal = null;
+                            }
+                            if (renamedFinal == null) {
+                                boolean restored = true;
+                                if (backedUpUri != null) {
+                                    try {
+                                        restored = DocumentsContract.renameDocument(resolver, backedUpUri, targetFileName) != null;
+                                    } catch (Exception ignored) {
+                                        restored = false;
+                                    }
+                                }
+                                deleteDocumentQuietly(temporaryUri);
+                                if (!restored) {
+                                    throw new IllegalStateException("Không thể thay thế metadata; bản sao lưu vẫn ở " + bakFileName);
+                                }
+                                throw new IllegalStateException("Không thể thay thế file metadata ebook.");
+                            }
+                            if (backedUpUri != null) {
+                                try {
+                                    if (!DocumentsContract.deleteDocument(resolver, backedUpUri)) {
+                                        android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
+                                    }
+                                } catch (Exception cleanupErr) {
+                                    android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.", cleanupErr);
+                                }
+                            }
+                            call.resolve();
+                            return;
+                        } catch (Exception firstError) {
+                            if (attempt == 0) {
+                                backupDirUriCache.remove(uriValue);
+                                continue;
+                            }
+                            throw firstError;
                         }
-                        throw new IllegalStateException("Không thể thay thế file metadata ebook.");
                     }
-                    DocumentFile backupFile = backup.findFile(bakFileName);
-                    if (backupFile != null && !backupFile.delete()) {
-                        android.util.Log.w("EbookFolderPicker", "Could not remove previous ebook library metadata backup.");
-                    }
-                    call.resolve();
                 }
             } catch (Exception error) {
                 String reason = error.getMessage();
@@ -365,34 +512,39 @@ public class EbookFolderPickerPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        metadataJsonExecutor.execute(() -> {
             try {
-                synchronized (getFolderMutationLock(uriValue)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                    JSArray filesArray = new JSArray();
-                    if (backup != null && backup.isDirectory()) {
-                        DocumentFile[] files = backup.listFiles();
-                        if (files != null) {
-                            for (DocumentFile f : files) {
-                                if (f != null && f.isFile()) {
-                                    String name = f.getName();
-                                    if (name != null) {
-                                        String lower = name.toLowerCase(Locale.ROOT);
-                                        boolean isValidName =
-                                            name.equals("ebook-library.json") ||
-                                            (name.startsWith("ebook-library_") && name.endsWith(".json"));
-                                        if (isValidName && !lower.contains("conflict")) {
-                                            filesArray.put(name);
-                                        }
+                Uri treeUri = Uri.parse(uriValue);
+                synchronized (getBackupMetadataLock(uriValue)) {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            Uri backupDirUri = resolveBackupDirUri(uriValue, treeUri, false);
+                            JSArray filesArray = new JSArray();
+                            if (backupDirUri != null) {
+                                Map<String, Uri> files = listBackupChildrenMap(treeUri, backupDirUri);
+                                for (String name : files.keySet()) {
+                                    if (name == null) continue;
+                                    String lower = name.toLowerCase(Locale.ROOT);
+                                    boolean isValidName =
+                                        name.equals("ebook-library.json") ||
+                                        (name.startsWith("ebook-library_") && name.endsWith(".json"));
+                                    if (isValidName && !lower.contains("conflict")) {
+                                        filesArray.put(name);
                                     }
                                 }
                             }
+                            JSObject res = new JSObject();
+                            res.put("files", filesArray);
+                            call.resolve(res);
+                            return;
+                        } catch (Exception firstError) {
+                            if (attempt == 0) {
+                                backupDirUriCache.remove(uriValue);
+                                continue;
+                            }
+                            throw firstError;
                         }
                     }
-                    JSObject res = new JSObject();
-                    res.put("files", filesArray);
-                    call.resolve(res);
                 }
             } catch (Exception error) {
                 String reason = error.getMessage();
@@ -413,25 +565,38 @@ public class EbookFolderPickerPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        metadataJsonExecutor.execute(() -> {
             try {
-                synchronized (getFolderMutationLock(uriValue)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
-                    DocumentFile backup = getOrCreateDirectory(root, "Backup", false);
-                    boolean deleted = false;
-                    if (backup != null && backup.isDirectory()) {
-                        DocumentFile target = backup.findFile(fileName);
-                        if (target != null && target.isFile()) {
-                            deleted = target.delete();
-                        }
-                        DocumentFile bakFile = backup.findFile(fileName + ".bak");
-                        if (bakFile != null && bakFile.isFile()) {
-                            bakFile.delete();
+                Uri treeUri = Uri.parse(uriValue);
+                android.content.ContentResolver resolver = getContext().getContentResolver();
+                synchronized (getBackupMetadataLock(uriValue)) {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            Uri backupDirUri = resolveBackupDirUri(uriValue, treeUri, false);
+                            boolean deleted = false;
+                            if (backupDirUri != null) {
+                                Map<String, Uri> files = listBackupChildrenMap(treeUri, backupDirUri);
+                                Uri targetUri = files.get(fileName);
+                                if (targetUri != null) {
+                                    deleted = DocumentsContract.deleteDocument(resolver, targetUri);
+                                }
+                                Uri bakUri = files.get(fileName + ".bak");
+                                if (bakUri != null) {
+                                    deleteDocumentQuietly(bakUri);
+                                }
+                            }
+                            JSObject res = new JSObject();
+                            res.put("deleted", deleted);
+                            call.resolve(res);
+                            return;
+                        } catch (Exception firstError) {
+                            if (attempt == 0) {
+                                backupDirUriCache.remove(uriValue);
+                                continue;
+                            }
+                            throw firstError;
                         }
                     }
-                    JSObject res = new JSObject();
-                    res.put("deleted", deleted);
-                    call.resolve(res);
                 }
             } catch (Exception error) {
                 String reason = error.getMessage();
@@ -2463,7 +2628,7 @@ public class EbookFolderPickerPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        fileMutationExecutor.execute(() -> {
             try {
                 Uri treeUri = Uri.parse(uriValue);
                 DocumentFile root = DocumentFile.fromTreeUri(getContext(), treeUri);
@@ -2546,7 +2711,7 @@ public class EbookFolderPickerPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        fileMutationExecutor.execute(() -> {
             try {
                 DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
                 if (root == null || !root.isDirectory()) {
@@ -2643,71 +2808,69 @@ public class EbookFolderPickerPlugin extends Plugin {
                         treeUri,
                         current.documentId
                     );
-                    synchronized (getFolderMutationLock(uriValue)) {
-                        try (Cursor cursor = getContext().getContentResolver().query(
-                            childrenUri,
-                            projection,
-                            null,
-                            null,
-                            null
-                        )) {
-                            if (cursor == null) {
-                                throw new IllegalStateException("Không thể đọc nội dung thư mục con.");
-                            }
-                            int documentIdIndex = cursor.getColumnIndexOrThrow(
-                                DocumentsContract.Document.COLUMN_DOCUMENT_ID
-                            );
-                            int displayNameIndex = cursor.getColumnIndexOrThrow(
-                                DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                            );
-                            int mimeTypeIndex = cursor.getColumnIndexOrThrow(
-                                DocumentsContract.Document.COLUMN_MIME_TYPE
-                            );
-                            int modifiedAtIndex = cursor.getColumnIndex(
-                                DocumentsContract.Document.COLUMN_LAST_MODIFIED
-                            );
+                    try (Cursor cursor = getContext().getContentResolver().query(
+                        childrenUri,
+                        projection,
+                        null,
+                        null,
+                        null
+                    )) {
+                        if (cursor == null) {
+                            throw new IllegalStateException("Không thể đọc nội dung thư mục con.");
+                        }
+                        int documentIdIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID
+                        );
+                        int displayNameIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                        );
+                        int mimeTypeIndex = cursor.getColumnIndexOrThrow(
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        );
+                        int modifiedAtIndex = cursor.getColumnIndex(
+                            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                        );
 
-                            while (cursor.moveToNext()) {
-                                scannedItems++;
-                                String documentId = cursor.getString(documentIdIndex);
-                                String name = cursor.getString(displayNameIndex);
-                                String mimeType = cursor.getString(mimeTypeIndex);
-                                if (name == null || name.isEmpty() || documentId == null) continue;
+                        while (cursor.moveToNext()) {
+                            scannedItems++;
+                            String documentId = cursor.getString(documentIdIndex);
+                            String name = cursor.getString(displayNameIndex);
+                            String mimeType = cursor.getString(mimeTypeIndex);
+                            if (name == null || name.isEmpty() || documentId == null) continue;
 
-                                String relativePath = current.relativePath.isEmpty()
-                                    ? name
-                                    : current.relativePath + "/" + name;
-                                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType)) {
-                                    if (
-                                        current.relativePath.isEmpty() &&
-                                        ("Backup".equalsIgnoreCase(name) || "AudioBook".equalsIgnoreCase(name))
-                                    ) {
-                                        continue;
-                                    }
-                                    pendingDirectories.add(new DirectoryEntry(documentId, relativePath));
-                                } else if (isSupportedEbook(name)) {
-                                    filePaths.add(folderName + "/" + relativePath);
-                                    scannedUris.put(
-                                        relativePath.replace('\\', '/').toLowerCase(Locale.ROOT),
-                                        DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+                            String relativePath = current.relativePath.isEmpty()
+                                ? name
+                                : current.relativePath + "/" + name;
+                            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType)) {
+                                if (
+                                    current.relativePath.isEmpty() &&
+                                    ("Backup".equalsIgnoreCase(name) || "AudioBook".equalsIgnoreCase(name))
+                                ) {
+                                    continue;
+                                }
+                                pendingDirectories.add(new DirectoryEntry(documentId, relativePath));
+                            } else if (isSupportedEbook(name)) {
+                                filePaths.add(folderName + "/" + relativePath);
+                                scannedUris.put(
+                                    relativePath.replace('\\', '/').toLowerCase(Locale.ROOT),
+                                    DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+                                );
+                                if (modifiedAtIndex >= 0) {
+                                    modifiedAt.put(
+                                        folderName + "/" + relativePath,
+                                        cursor.getLong(modifiedAtIndex)
                                     );
-                                    if (modifiedAtIndex >= 0) {
-                                        modifiedAt.put(
-                                            folderName + "/" + relativePath,
-                                            cursor.getLong(modifiedAtIndex)
-                                        );
-                                    }
                                 }
+                            }
 
-                                long now = System.currentTimeMillis();
-                                if (scannedItems - lastReportedItems >= 100 || now - lastProgressUpdate >= 500) {
-                                    JSObject progress = new JSObject();
-                                    progress.put("scannedItems", scannedItems);
-                                    progress.put("ebookCount", filePaths.size());
-                                    notifyListeners("scanProgress", progress);
-                                    lastReportedItems = scannedItems;
-                                    lastProgressUpdate = now;
-                                }
+                            long now = System.currentTimeMillis();
+                            if (scannedItems - lastReportedItems >= 100 || now - lastProgressUpdate >= 500) {
+                                JSObject progress = new JSObject();
+                                progress.put("scannedItems", scannedItems);
+                                progress.put("ebookCount", filePaths.size());
+                                notifyListeners("scanProgress", progress);
+                                lastReportedItems = scannedItems;
+                                lastProgressUpdate = now;
                             }
                         }
                     }
@@ -2758,7 +2921,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                             }
                             fileUri = file.getUri();
                         }
-                        synchronized (getFolderMutationLock(uriValue)) {
+                        String normalizedLockPath = normalizeRelativeCachePath(root, relativePath);
+                        synchronized (getEpubFileLock(uriValue, normalizedLockPath)) {
                             result.put("metadata", readEpubMetadata(fileUri, relativePath));
                         }
                     } catch (Exception error) {
@@ -3147,8 +3311,8 @@ public class EbookFolderPickerPlugin extends Plugin {
                         activeDownloadConnections.put(effectiveRequestId, connection);
                     }
                     connection.setInstanceFollowRedirects(false);
-                    connection.setConnectTimeout(20000);
-                    connection.setReadTimeout(60000);
+                    connection.setConnectTimeout(12000);
+                    connection.setReadTimeout(45000);
                     connection.setRequestMethod("GET");
                     connection.setRequestProperty("Accept", "application/epub+zip, application/pdf, application/octet-stream, */*");
                     connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) KhoSach/1.0");
@@ -3242,7 +3406,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                     InputStream input = connection.getInputStream();
                     FileOutputStream output = new FileOutputStream(tempFile)
                 ) {
-                    byte[] buffer = new byte[16384];
+                    byte[] buffer = new byte[65536];
                     int bytesRead;
                     while ((bytesRead = input.read(buffer)) != -1) {
                         if (cancelledFlag.get() || Thread.currentThread().isInterrupted()) {
@@ -3258,11 +3422,11 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                         long now = System.currentTimeMillis();
                         int percent = totalBytes > 0
-                            ? (int) Math.min(99L, Math.round((downloadedBytes * 100.0) / totalBytes))
+                            ? (int) Math.min(98L, Math.round((downloadedBytes * 100.0) / totalBytes))
                             : -1;
                         if (
                             !requestId.isEmpty() &&
-                            now - lastProgressEmit >= 250 &&
+                            now - lastProgressEmit >= 120 &&
                             (percent < 0 || percent != lastPercent)
                         ) {
                             JSObject progress = new JSObject();
@@ -3270,6 +3434,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                             progress.put("downloadedBytes", downloadedBytes);
                             progress.put("totalBytes", Math.max(0L, totalBytes));
                             progress.put("percent", percent);
+                            progress.put("saving", false);
                             notifyListeners("ebookDownloadProgress", progress);
                             lastProgressEmit = now;
                             lastPercent = percent;
@@ -3317,45 +3482,64 @@ public class EbookFolderPickerPlugin extends Plugin {
                     );
                 }
 
+                if (!requestId.isEmpty()) {
+                    JSObject savingProgress = new JSObject();
+                    savingProgress.put("requestId", requestId);
+                    savingProgress.put("downloadedBytes", downloadedBytes);
+                    savingProgress.put("totalBytes", downloadedBytes);
+                    savingProgress.put("percent", 99);
+                    savingProgress.put("saving", true);
+                    notifyListeners("ebookDownloadProgress", savingProgress);
+                }
+
+                Uri treeUri = Uri.parse(uriValue);
                 String savedFileName;
                 long savedModifiedAt = System.currentTimeMillis();
                 String mimeType = "epub".equals(expectedFormat)
                     ? "application/epub+zip"
                     : "application/pdf";
 
+                DocumentFile targetFile;
                 synchronized (getFolderMutationLock(uriValue)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), Uri.parse(uriValue));
+                    DocumentFile root = DocumentFile.fromTreeUri(getContext(), treeUri);
                     if (root == null || !root.isDirectory()) {
                         throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
                     }
-                    savedFileName = resolveUniqueFileName(root, safeFileName, expectedFormat);
-                    DocumentFile targetFile = root.createFile(mimeType, savedFileName);
+                    savedFileName = resolveUniqueFileNameFast(treeUri, root, safeFileName, expectedFormat);
+                    targetFile = root.createFile(mimeType, savedFileName);
                     if (targetFile == null) {
                         throw new IllegalStateException("Không thể tạo tệp trong thư mục ebook.");
                     }
-                    try (
-                        FileInputStream in = new FileInputStream(tempFile);
-                        OutputStream out = getContext().getContentResolver().openOutputStream(targetFile.getUri(), "w")
-                    ) {
-                        if (out == null) {
-                            throw new IllegalStateException("Không thể ghi tệp vào thư mục ebook.");
-                        }
-                        byte[] copyBuffer = new byte[32768];
-                        int read;
-                        while ((read = in.read(copyBuffer)) != -1) {
-                            out.write(copyBuffer, 0, read);
-                        }
-                        out.flush();
-                    } catch (Exception writeError) {
-                        targetFile.delete();
-                        throw writeError;
+                }
+
+                try (
+                    FileInputStream in = new FileInputStream(tempFile);
+                    OutputStream out = getContext().getContentResolver().openOutputStream(targetFile.getUri(), "w")
+                ) {
+                    if (out == null) {
+                        throw new IllegalStateException("Không thể ghi tệp vào thư mục ebook.");
                     }
-                    long docModified = targetFile.lastModified();
-                    if (docModified > 0L) savedModifiedAt = docModified;
-                    String actualName = targetFile.getName();
-                    if (actualName != null && !actualName.trim().isEmpty()) {
-                        savedFileName = actualName;
+                    byte[] copyBuffer = new byte[65536];
+                    int read;
+                    while ((read = in.read(copyBuffer)) != -1) {
+                        out.write(copyBuffer, 0, read);
                     }
+                    out.flush();
+                } catch (Exception writeError) {
+                    targetFile.delete();
+                    throw writeError;
+                }
+
+                long docModified = targetFile.lastModified();
+                if (docModified > 0L) savedModifiedAt = docModified;
+                String actualName = targetFile.getName();
+                if (actualName != null && !actualName.trim().isEmpty()) {
+                    savedFileName = actualName;
+                }
+                String cacheKey = savedFileName.replace('\\', '/').toLowerCase(Locale.ROOT);
+                resolvedEbookUrisByKey.put(treeUri.toString() + "|" + cacheKey, targetFile.getUri());
+                if (uriValue.equals(lastScannedTreeUri)) {
+                    scannedEbookUrisByPath.put(cacheKey, targetFile.getUri());
                 }
 
                 if (!requestId.isEmpty()) {
@@ -3364,6 +3548,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                     doneProgress.put("downloadedBytes", downloadedBytes);
                     doneProgress.put("totalBytes", downloadedBytes);
                     doneProgress.put("percent", 100);
+                    doneProgress.put("saving", true);
                     notifyListeners("ebookDownloadProgress", doneProgress);
                 }
 
@@ -3490,6 +3675,53 @@ public class EbookFolderPickerPlugin extends Plugin {
         return base + ext;
     }
 
+    private String resolveUniqueFileNameFast(
+        Uri treeUri,
+        DocumentFile root,
+        String preferredFileName,
+        String expectedFormat
+    ) {
+        Set<String> existingLowerNames = new HashSet<>();
+        boolean queried = false;
+        try {
+            String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+            String[] projection = new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME };
+            try (Cursor cursor = getContext().getContentResolver().query(childrenUri, projection, null, null, null)) {
+                if (cursor != null) {
+                    queried = true;
+                    int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                    while (cursor.moveToNext()) {
+                        if (nameIdx < 0) continue;
+                        String name = cursor.getString(nameIdx);
+                        if (name != null && !name.isEmpty()) {
+                            existingLowerNames.add(name.toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            queried = false;
+        }
+        if (!queried) {
+            return resolveUniqueFileName(root, preferredFileName, expectedFormat);
+        }
+        if (!existingLowerNames.contains(preferredFileName.toLowerCase(Locale.ROOT))) {
+            return preferredFileName;
+        }
+        String ext = "." + expectedFormat;
+        String stem = preferredFileName.toLowerCase(Locale.ROOT).endsWith(ext)
+            ? preferredFileName.substring(0, preferredFileName.length() - ext.length())
+            : preferredFileName;
+        for (int index = 2; index <= 99; index++) {
+            String candidate = stem + " (" + index + ")" + ext;
+            if (!existingLowerNames.contains(candidate.toLowerCase(Locale.ROOT))) {
+                return candidate;
+            }
+        }
+        return stem + "-" + System.currentTimeMillis() + ext;
+    }
+
     private static String resolveUniqueFileName(DocumentFile root, String preferredFileName, String expectedFormat) {
         String ext = "." + expectedFormat;
         if (root.findFile(preferredFileName) == null) {
@@ -3539,6 +3771,8 @@ public class EbookFolderPickerPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         executor.shutdownNow();
+        metadataJsonExecutor.shutdownNow();
+        fileMutationExecutor.shutdownNow();
         readerCacheExecutor.shutdownNow();
         downloadExecutor.shutdownNow();
         metadataWritebackExecutor.shutdownNow();

@@ -38,6 +38,7 @@ export interface BatchFindCoversOptions {
   catalogWorkers?: number;
   perBookSearchTimeoutMs?: number;
   parallelProbes?: boolean;
+  saveChunkSize?: number;
   precomputedHints?: Map<string, PrecomputedCoverHint>;
   stopSignal?: { current: boolean };
   onProgress?: (progress: BatchCoverProgress) => void;
@@ -259,6 +260,7 @@ export async function batchFindBookCovers(
     catalogWorkers = 12,
     perBookSearchTimeoutMs,
     parallelProbes = false,
+    saveChunkSize = 24,
     precomputedHints,
     stopSignal,
     onProgress,
@@ -285,6 +287,7 @@ export async function batchFindBookCovers(
   const foundIds = new Set<string>();
   const notFoundSavedIds = new Set<string>();
   const summaryMap = new Map<string, string>();
+  const effectiveSaveChunkSize = Math.max(1, saveChunkSize);
 
   log.info(
     `[CoverBatch] Bắt đầu tìm bìa: ${targetBooks.length} cuốn • workers=${catalogWorkers} • useAiFallback=${useAiFallback} • skipGrounding=${skipGrounding}`
@@ -292,7 +295,7 @@ export async function batchFindBookCovers(
 
   const flushSaves = async (force = false) => {
     if (pendingSaveBuffer.length === 0) return;
-    if (!force && pendingSaveBuffer.length < 8) return;
+    if (!force && pendingSaveBuffer.length < effectiveSaveChunkSize) return;
     const batch = pendingSaveBuffer.splice(0, pendingSaveBuffer.length);
     if (onChunkSave) {
       await onChunkSave(batch);

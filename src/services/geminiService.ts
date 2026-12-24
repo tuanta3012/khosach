@@ -36,7 +36,7 @@ import {
 } from '../utils/titleLanguageNormalization';
 import {
   getActiveLearnedRules,
-  applyActiveRulesToBookRecord,
+  createBookRuleNormalizer,
   formatRulesForGeminiPrompt,
   syncStartupCloudRulesOnce,
 } from './curationLearningService';
@@ -1371,6 +1371,11 @@ export {
   normalizeTitleWithPublishedVietnameseEvidence,
 };
 
+interface PrecomputedNormalizeRuleContext {
+  dynamicRulesText: string;
+  applyRules: <T extends BookRecord>(book: T) => T;
+}
+
 /**
  * CHUẨN HÓA MỘT LÔ SÁCH (100% Client-Side)
  */
@@ -1382,11 +1387,21 @@ async function processChunk(
   stopSignal?: { current: boolean },
   preferredKey?: string,
   normalizeFields?: NormalizeFieldKey[],
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  ruleContext?: PrecomputedNormalizeRuleContext
 ): Promise<any[]> {
   if (!books || books.length === 0 || stopSignal?.current || abortSignal?.aborted) return [];
 
-  await syncStartupCloudRulesOnce(true);
+  let resolvedRuleContext = ruleContext;
+  if (!resolvedRuleContext) {
+    await syncStartupCloudRulesOnce(true);
+    const allRules = getActiveLearnedRules({ includeDisabled: true });
+    const activeRules = allRules.filter((r) => r.enabled !== false);
+    resolvedRuleContext = {
+      dynamicRulesText: formatRulesForGeminiPrompt(allRules),
+      applyRules: createBookRuleNormalizer(activeRules),
+    };
+  }
   const activeFields = normalizeFields && normalizeFields.length > 0 ? normalizeFields : [...DEFAULT_NORMALIZE_FIELDS];
   const applyTitle = activeFields.includes('title');
   const applyAuthor = activeFields.includes('author');
@@ -1407,11 +1422,9 @@ async function processChunk(
     }
   }).join(', ');
 
-  // Tự động nạp nóng bộ quy tắc đã học và áp dụng tiền xử lý tại máy
-  const allRules = getActiveLearnedRules({ includeDisabled: true });
-  const activeRules = allRules.filter((r) => r.enabled !== false);
-  const preprocessedBooks = books.map((b) => applyActiveRulesToBookRecord(b, activeRules));
-  const dynamicRulesText = formatRulesForGeminiPrompt(allRules);
+  // Áp dụng tiền xử lý tại máy bằng bộ quy tắc đã biên dịch sẵn
+  const preprocessedBooks = books.map((b) => resolvedRuleContext.applyRules(b));
+  const dynamicRulesText = resolvedRuleContext.dynamicRulesText;
 
   const cleanInput = preprocessedBooks.map((b, idx) => ({
     stt: idx + 1,
@@ -1422,16 +1435,19 @@ async function processChunk(
     category: (b.category || '').trim(),
   }));
   const sourceEntries: Array<{ id: string; sources: BookSource[]; warning?: string }> = [];
+  const sourceEntryById = new Map<string, { id: string; sources: BookSource[]; warning?: string }>();
   if (withSources) {
     for (const book of books) {
       if (stopSignal?.current || abortSignal?.aborted) break;
       const lookup = await findBookSources(book.title, book.author || '');
       if (lookup.sources.length > 0 || lookup.warning) {
-        sourceEntries.push({
+        const entry = {
           id: book.id,
           sources: lookup.sources.slice(0, 2),
           warning: lookup.warning,
-        });
+        };
+        sourceEntries.push(entry);
+        sourceEntryById.set(book.id, entry);
       }
     }
   }
@@ -1568,7 +1584,7 @@ Trả về mảng JSON đúng cấu trúc và BẮT BUỘC đúng trường "id"
 
   return books.map((origBook) => {
     const item = resultById.get(origBook.id) || {};
-    const sourceEntry = sourceEntries.find((entry) => entry.id === origBook.id);
+    const sourceEntry = sourceEntryById.get(origBook.id);
     const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
 
     const resolvedTitle = applyTitle && rawTitle
@@ -1657,15 +1673,22 @@ export async function batchNormalize(
     : [...DEFAULT_NORMALIZE_FIELDS];
   const hasSummary = activeFields.includes('summary');
 
-  // Khi có tóm tắt: gom 6 cuốn/lô để tạo phản hồi nhanh (5-7s) và người dùng thấy tiến độ nhảy liên tục.
-  // Khi không có tóm tắt: gom 12 cuốn/lô chạy siêu tốc (~1-2s).
-  const CHUNK_SIZE = hasSummary ? 6 : 12;
+  // Khi có tóm tắt: gom 10 cuốn/lô để giảm số lượt gọi mạng; khi không có tóm tắt: gom 18 cuốn/lô (tự động tách đôi nếu lỗi).
+  const CHUNK_SIZE = hasSummary ? 10 : 18;
   const chunks: BookRecord[][] = [];
   for (let i = 0; i < books.length; i += CHUNK_SIZE) {
     chunks.push(books.slice(i, i + CHUNK_SIZE));
   }
 
   await ensureGeminiAccessAvailable(options.abortSignal);
+  await syncStartupCloudRulesOnce(true).catch(() => undefined);
+  const allRules = getActiveLearnedRules({ includeDisabled: true });
+  const activeRules = allRules.filter((r) => r.enabled !== false);
+  const ruleContext: PrecomputedNormalizeRuleContext = {
+    dynamicRulesText: formatRulesForGeminiPrompt(allRules),
+    applyRules: createBookRuleNormalizer(activeRules),
+  };
+
   const keys = getEffectiveGeminiKeys();
   const concurrency = getSafeAiConcurrency(keys.length, 12);
   const categories = options.categories?.length ? options.categories : [...GEMINI_BOOK_CATEGORIES];
@@ -1716,7 +1739,8 @@ export async function batchNormalize(
           options.stopSignal,
           pinnedKey,
           options.normalizeFields,
-          options.abortSignal
+          options.abortSignal,
+          ruleContext
         );
       } catch (err: unknown) {
         if (options.abortSignal?.aborted || (err instanceof Error && err.message === 'CLIENT_ABORTED')) {
@@ -1755,7 +1779,8 @@ export async function batchNormalize(
                   options.stopSignal,
                   pinnedKey,
                   options.normalizeFields,
-                  options.abortSignal
+                  options.abortSignal,
+                  ruleContext
                 );
                 const secondHalf = (options.stopSignal?.current || options.abortSignal?.aborted)
                   ? []
@@ -1767,7 +1792,8 @@ export async function batchNormalize(
                       options.stopSignal,
                       pinnedKey,
                       options.normalizeFields,
-                      options.abortSignal
+                      options.abortSignal,
+                      ruleContext
                     );
                 if (firstHalf.length + secondHalf.length === chunk.length) {
                   normalizedChunk = [...firstHalf, ...secondHalf];
@@ -1781,7 +1807,8 @@ export async function batchNormalize(
                   options.stopSignal,
                   pinnedKey,
                   options.normalizeFields,
-                  options.abortSignal
+                  options.abortSignal,
+                  ruleContext
                 );
               }
             } catch (retryErr: unknown) {
@@ -1833,8 +1860,6 @@ export async function batchNormalize(
           message: finalError instanceof Error ? finalError.message : 'Không thể chuẩn hóa lô sách.',
         });
       }
-
-      if (!(await waitForAbortableDelay(60, options.abortSignal))) break;
     }
   };
 
@@ -1898,13 +1923,17 @@ async function reclassifyCategoryChunk(
   preferredModel: string | undefined,
   categories: string[],
   stopSignal?: { current: boolean },
-  preferredKey?: string
+  preferredKey?: string,
+  precomputedDynamicRulesText?: string
 ): Promise<ReclassifyCategoriesItem[]> {
   if (!books || books.length === 0 || stopSignal?.current) return [];
 
-  await syncStartupCloudRulesOnce(true);
-  const allRules = getActiveLearnedRules({ includeDisabled: true });
-  const dynamicRulesText = formatRulesForGeminiPrompt(allRules);
+  let dynamicRulesText = precomputedDynamicRulesText;
+  if (dynamicRulesText === undefined) {
+    await syncStartupCloudRulesOnce(true);
+    const allRules = getActiveLearnedRules({ includeDisabled: true });
+    dynamicRulesText = formatRulesForGeminiPrompt(allRules);
+  }
 
   const cleanInput = books.map((b, idx) => ({
     stt: idx + 1,
@@ -1985,14 +2014,17 @@ export async function reclassifyBookCategories(
     ? options.categories
     : [...GEMINI_BOOK_CATEGORIES];
 
-  // Lô 15 cuốn vì chỉ xuất ra {id, category}, vừa nhanh vừa đảm bảo AI phân tích chính xác từng đầu sách
-  const CHUNK_SIZE = 15;
+  // Lô 24 cuốn vì chỉ xuất ra {id, category}, vừa nhanh vừa đảm bảo AI phân tích chính xác từng đầu sách
+  const CHUNK_SIZE = 24;
   const chunks: BookRecord[][] = [];
   for (let i = 0; i < books.length; i += CHUNK_SIZE) {
     chunks.push(books.slice(i, i + CHUNK_SIZE));
   }
 
   await ensureGeminiAccessAvailable();
+  await syncStartupCloudRulesOnce(true).catch(() => undefined);
+  const allRules = getActiveLearnedRules({ includeDisabled: true });
+  const dynamicRulesText = formatRulesForGeminiPrompt(allRules);
   const keys = getEffectiveGeminiKeys();
   const concurrency = getSafeAiConcurrency(keys.length, 12);
 
@@ -2022,7 +2054,8 @@ export async function reclassifyBookCategories(
             options.preferredModel,
             categoryList,
             options.stopSignal,
-            pinnedKey
+            pinnedKey,
+            dynamicRulesText
           );
           break;
         } catch (err: unknown) {
@@ -2059,8 +2092,6 @@ export async function reclassifyBookCategories(
           message: finalError instanceof Error ? finalError.message : 'Không thể phân loại lại thể loại.',
         });
       }
-
-      await new Promise((r) => setTimeout(r, 100));
     }
   };
 

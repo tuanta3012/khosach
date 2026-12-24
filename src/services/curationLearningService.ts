@@ -1,6 +1,6 @@
 import { log } from '../utils/logger';
 import { BookRecord, ConsensusRule, RuleSignal } from '../types';
-import { canonicalizeVolume, removeVietnameseTones } from '../utils/fuzzyMatcher';
+import { extractBookMetadata, removeVietnameseTones } from '../utils/fuzzyMatcher';
 import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } from './driveSyncService';
 import { CURRENT_APP_VERSION } from '../version';
 import { createSafeRegex } from '../utils/safeRegex';
@@ -864,8 +864,8 @@ export function synthesizeRulesFromDuplicateReview(keptBooks: BookRecord[]): Con
     for (let j = i + 1; j < keptBooks.length; j++) {
       const b1 = keptBooks[i];
       const b2 = keptBooks[j];
-      const vol1 = canonicalizeVolume(b1.title);
-      const vol2 = canonicalizeVolume(b2.title);
+      const vol1 = extractBookMetadata(b1.title).volume || '';
+      const vol2 = extractBookMetadata(b2.title).volume || '';
 
       if (!addedVolume && vol1 && vol2 && vol1 !== vol2) {
         addedVolume = true;
@@ -982,6 +982,46 @@ export function recordMergedDuplicatesAndHotReload(
 ): { rules: ConsensusRule[]; learnedCount: number } {
   const synthesized = synthesizeRulesFromDuplicateMerge(keptBook, removedBooks);
   return commitRulesLocallyAndQueue(synthesized, sheetContext);
+}
+
+export function recordMergedDuplicateGroupsAndHotReload(
+  merges: Array<{ keptBook: BookRecord; removedBooks: BookRecord[] }>,
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): { rules: ConsensusRule[]; learnedCount: number } {
+  if (merges.length === 0) {
+    return { rules: getActiveLearnedRules(), learnedCount: 0 };
+  }
+  const resultMap = new Map<string, ConsensusRule>();
+  for (const { keptBook, removedBooks } of merges) {
+    if (removedBooks.length === 0) continue;
+    const synthesized = synthesizeRulesFromDuplicateMerge(keptBook, removedBooks);
+    for (const rule of synthesized) {
+      const prev = resultMap.get(rule.id);
+      if (!prev || rule.updatedAt >= prev.updatedAt) {
+        resultMap.set(rule.id, rule);
+      }
+    }
+  }
+  return commitRulesLocallyAndQueue(Array.from(resultMap.values()), sheetContext);
+}
+
+export function recordKeptDuplicateGroupsAndHotReload(
+  keptGroups: BookRecord[][],
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): ConsensusRule[] {
+  if (keptGroups.length === 0) return getActiveLearnedRules();
+  const resultMap = new Map<string, ConsensusRule>();
+  for (const keptBooks of keptGroups) {
+    if (keptBooks.length < 2) continue;
+    const synthesized = synthesizeRulesFromDuplicateReview(keptBooks);
+    for (const rule of synthesized) {
+      const prev = resultMap.get(rule.id);
+      if (!prev || rule.updatedAt >= prev.updatedAt) {
+        resultMap.set(rule.id, rule);
+      }
+    }
+  }
+  return commitRulesLocallyAndQueue(Array.from(resultMap.values()), sheetContext).rules;
 }
 
 /**
@@ -1157,71 +1197,107 @@ function invertAuthorComma(author: string): string {
 /**
  * Áp dụng các quy tắc tổng quát đang bật lên một cuốn sách (chỉ dùng trong Hiệu chỉnh & Dọn trùng lặp).
  */
+interface CompiledRuleEntry {
+  rule: ConsensusRule;
+  regex: RegExp | null;
+}
+
+export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
+  const enabledRules = activeRules.filter((r) => r.enabled !== false);
+  const preserveSubtitle = enabledRules.some((r) => r.id === 'rule_subtitle_preserve' && r.action === 'PRESERVE');
+  const compiled: CompiledRuleEntry[] = enabledRules.map((rule) => ({
+    rule,
+    regex:
+      rule.targetField === 'author' &&
+      (rule.type === 'AUTHOR_PREFIX_STRIP' || rule.type === 'AUTHOR_EDITORIAL_STRIP' || rule.action === 'STRIP')
+        ? createSafeRegex(rule.pattern)
+        : rule.targetField === 'title' &&
+          (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP')
+          ? createSafeRegex(rule.pattern)
+          : rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value
+            ? createSafeRegex(rule.pattern)
+            : null,
+  }));
+
+  return <T extends BookRecord>(book: T): T => {
+    const origTitle = (book.title || '').trim();
+    const origAuthor = (book.author || '').trim();
+    const origCategory = book.category || 'Chung';
+    let title = origTitle;
+    let author = origAuthor;
+    let category = origCategory;
+
+    for (let idx = 0; idx < compiled.length; idx += 1) {
+      const { rule, regex } = compiled[idx];
+      if (rule.targetField === 'author') {
+        if (rule.type === 'AUTHOR_PREFIX_STRIP' || rule.type === 'AUTHOR_EDITORIAL_STRIP') {
+          if (regex) author = author.replace(regex, '').trim();
+        } else if (rule.action === 'NORMALIZE_AUTHOR_ORDER') {
+          author = invertAuthorComma(author);
+        } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
+          author = collapsePunctuation(author);
+        } else if (rule.action === 'STRIP') {
+          if (regex) author = author.replace(regex, '').trim();
+        }
+      } else if (rule.targetField === 'title') {
+        if (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP') {
+          if (regex) {
+            let next = title;
+            const passes = rule.type === 'TITLE_TAG_STRIP' ? 3 : 1;
+            for (let i = 0; i < passes; i += 1) {
+              const stripped = next.replace(regex, '').trim();
+              if (stripped === next || !stripped) break;
+              next = stripped;
+            }
+            // Nếu có quy tắc bảo toàn phụ đề và phép xóa làm mất dấu ":", giữ nguyên gốc
+            if (next && !(preserveSubtitle && title.includes(':') && !next.includes(':'))) {
+              title = next;
+            }
+          }
+        } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
+          title = collapsePunctuation(title);
+        } else if (rule.action === 'TITLE_CASE' && isAllUpperOrLower(title)) {
+          title = toVietnameseTitleCase(title);
+        }
+      } else if (rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value) {
+        if (!category || category === 'Chung') {
+          if (regex && regex.test(title)) {
+            category = rule.value;
+          }
+        }
+      }
+    }
+
+    const nextTitle = title || book.title;
+    const nextAuthor = author || book.author;
+    const nextPublisher = book.publisher || '';
+    if (
+      nextTitle === book.title &&
+      nextAuthor === book.author &&
+      category === book.category &&
+      nextPublisher === book.publisher
+    ) {
+      return book;
+    }
+
+    return {
+      ...book,
+      title: nextTitle,
+      author: nextAuthor,
+      category,
+      publisher: nextPublisher,
+    };
+  };
+}
+
+/**
+ * Áp dụng các quy tắc tổng quát đang bật lên một cuốn sách (chỉ dùng trong Hiệu chỉnh & Dọn trùng lặp).
+ */
 export function applyActiveRulesToBookRecord<T extends BookRecord>(
   book: T,
   activeRules: ConsensusRule[],
 ): T {
-  let title = (book.title || '').trim();
-  let author = (book.author || '').trim();
-  let category = book.category || 'Chung';
-  const publisher = book.publisher || '';
-
-  const enabledRules = activeRules.filter((r) => r.enabled !== false);
-  const preserveSubtitle = enabledRules.some((r) => r.id === 'rule_subtitle_preserve' && r.action === 'PRESERVE');
-
-  for (const rule of enabledRules) {
-    if (rule.targetField === 'author') {
-      if (rule.type === 'AUTHOR_PREFIX_STRIP' || rule.type === 'AUTHOR_EDITORIAL_STRIP') {
-        const re = createSafeRegex(rule.pattern);
-        if (re) author = author.replace(re, '').trim();
-      } else if (rule.action === 'NORMALIZE_AUTHOR_ORDER') {
-        author = invertAuthorComma(author);
-      } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
-        author = collapsePunctuation(author);
-      } else if (rule.action === 'STRIP') {
-        const re = createSafeRegex(rule.pattern);
-        if (re) author = author.replace(re, '').trim();
-      }
-    } else if (rule.targetField === 'title') {
-      if (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP') {
-        const candidate = (() => {
-          const re = createSafeRegex(rule.pattern);
-          if (!re) return title;
-          let next = title;
-          const passes = rule.type === 'TITLE_TAG_STRIP' ? 3 : 1;
-          for (let i = 0; i < passes; i += 1) {
-            const stripped = next.replace(re, '').trim();
-            if (stripped === next || !stripped) break;
-            next = stripped;
-          }
-          return next;
-        })();
-        // Nếu có quy tắc bảo toàn phụ đề và phép xóa làm mất dấu ":", giữ nguyên gốc
-        if (candidate && !(preserveSubtitle && title.includes(':') && !candidate.includes(':'))) {
-          title = candidate;
-        }
-      } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
-        title = collapsePunctuation(title);
-      } else if (rule.action === 'TITLE_CASE' && isAllUpperOrLower(title)) {
-        title = toVietnameseTitleCase(title);
-      }
-    } else if (rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value) {
-      if (!category || category === 'Chung') {
-        const re = createSafeRegex(rule.pattern);
-        if (re && re.test(title)) {
-          category = rule.value;
-        }
-      }
-    }
-  }
-
-  return {
-    ...book,
-    title: title || book.title,
-    author: author || book.author,
-    category,
-    publisher,
-  };
+  return createBookRuleNormalizer(activeRules)(book);
 }
 
 /**
@@ -1259,6 +1335,39 @@ export function guardAiProposalWithRules(
   return { title, author };
 }
 
+export function createDistinctPairChecker(activeRules: ConsensusRule[]) {
+  const enabledRules = activeRules.filter((r) => r.enabled !== false && r.action === 'MARK_DISTINCT');
+  const checkVolume = enabledRules.some((r) => r.pattern === 'SAME_TITLE_DIFFERENT_VOLUME');
+  const checkEdition = enabledRules.some((r) => r.pattern === 'SAME_TITLE_DIFFERENT_EDITION');
+  const editionRe = checkEdition ? createSafeRegex(EDITION_YEAR_PATTERN) : null;
+  const cache = new WeakMap<object, { title: string; vol: string; edition: string }>();
+
+  const getMeta = (book: Pick<BookRecord, 'title' | 'author'>) => {
+    const rawTitle = book.title || '';
+    const cached = cache.get(book);
+    if (cached && cached.title === rawTitle) return cached;
+    const entry = {
+      title: rawTitle,
+      vol: checkVolume ? (extractBookMetadata(rawTitle).volume || '') : '',
+      edition: checkEdition && editionRe ? (rawTitle.match(editionRe)?.[0]?.toLowerCase() || '') : '',
+    };
+    cache.set(book, entry);
+    return entry;
+  };
+
+  return (
+    bookA: Pick<BookRecord, 'title' | 'author'>,
+    bookB: Pick<BookRecord, 'title' | 'author'>,
+  ): boolean => {
+    if (!checkVolume && !checkEdition) return false;
+    const metaA = getMeta(bookA);
+    const metaB = getMeta(bookB);
+    if (checkVolume && metaA.vol && metaB.vol && metaA.vol !== metaB.vol) return true;
+    if (checkEdition && metaA.edition && metaB.edition && metaA.edition !== metaB.edition) return true;
+    return false;
+  };
+}
+
 /**
  * Kiểm tra xem một cặp sách có được quy tắc MARK_DISTINCT cộng đồng bảo vệ không gộp trùng hay không.
  */
@@ -1267,22 +1376,7 @@ export function shouldRulesMarkPairDistinct(
   bookB: Pick<BookRecord, 'title' | 'author'>,
   activeRules: ConsensusRule[],
 ): boolean {
-  const enabledRules = activeRules.filter((r) => r.enabled !== false && r.action === 'MARK_DISTINCT');
-  for (const rule of enabledRules) {
-    if (rule.pattern === 'SAME_TITLE_DIFFERENT_VOLUME') {
-      const volA = canonicalizeVolume(bookA.title || '');
-      const volB = canonicalizeVolume(bookB.title || '');
-      if (volA && volB && volA !== volB) return true;
-    } else if (rule.pattern === 'SAME_TITLE_DIFFERENT_EDITION') {
-      const editionRe = createSafeRegex(EDITION_YEAR_PATTERN);
-      if (editionRe) {
-        const mA = (bookA.title || '').match(editionRe)?.[0]?.toLowerCase() || '';
-        const mB = (bookB.title || '').match(editionRe)?.[0]?.toLowerCase() || '';
-        if (mA && mB && mA !== mB) return true;
-      }
-    }
-  }
-  return false;
+  return createDistinctPairChecker(activeRules)(bookA, bookB);
 }
 
 /**
