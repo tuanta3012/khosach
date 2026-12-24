@@ -591,3 +591,77 @@ export function createChunkNavigationCoordinator(options?: {
   };
 }
 
+export interface PdfPageViewportAlignment {
+  offsetX: number;
+  offsetXRatio: number;
+  offsetY: number;
+  offsetYRatio: number;
+  sourceWidth: number;
+  sourceHeight: number;
+}
+
+export function capturePdfPageViewportAlignment(params: {
+  scrollLeft: number;
+  scrollTop: number;
+  slotLeft: number;
+  pageTop: number;
+  slotWidth: number;
+  slotHeight: number;
+  pagePaddingPx: number;
+}): PdfPageViewportAlignment {
+  const sourceWidth = Math.max(1, params.slotWidth);
+  const sourceHeight = Math.max(1, params.slotHeight);
+  const offsetX = params.scrollLeft - params.slotLeft;
+  const rawOffsetY = params.scrollTop - params.pageTop;
+  const offsetY = Math.min(
+    Math.max(-params.pagePaddingPx, rawOffsetY),
+    Math.max(0, sourceHeight - 32),
+  );
+  return {
+    offsetX,
+    offsetXRatio: offsetX / sourceWidth,
+    offsetY,
+    offsetYRatio: offsetY / sourceHeight,
+    sourceWidth,
+    sourceHeight,
+  };
+}
+
+export function resolvePdfPageScrollPosition(params: {
+  alignment: PdfPageViewportAlignment;
+  targetSlotLeft: number;
+  targetPageTop: number;
+  targetWidth: number;
+  targetHeight: number;
+  maxScrollLeft: number;
+  pagePaddingPx: number;
+}): { left: number; top: number } {
+  const targetWidth = Math.max(1, params.targetWidth);
+  const targetHeight = Math.max(1, params.targetHeight);
+  const { alignment } = params;
+
+  const resolvedOffsetX =
+    Math.abs(targetWidth - alignment.sourceWidth) <= 1
+      ? alignment.offsetX
+      : alignment.offsetXRatio * targetWidth;
+
+  const resolvedOffsetY =
+    alignment.offsetY < 0
+      ? alignment.offsetY
+      : Math.abs(targetHeight - alignment.sourceHeight) <= 1
+        ? alignment.offsetY
+        : alignment.offsetYRatio * targetHeight;
+
+  const clampedOffsetY = Math.min(
+    Math.max(-params.pagePaddingPx, resolvedOffsetY),
+    Math.max(0, targetHeight - 32),
+  );
+
+  const left = Math.min(
+    Math.max(0, Math.round(params.maxScrollLeft)),
+    Math.max(0, Math.round(params.targetSlotLeft + resolvedOffsetX)),
+  );
+  const top = Math.max(0, Math.round(params.targetPageTop + clampedOffsetY));
+
+  return { left, top };
+}

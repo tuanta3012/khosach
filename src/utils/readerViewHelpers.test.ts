@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  capturePdfPageViewportAlignment,
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
   estimateOnlinePlaybackDurationSec,
@@ -18,6 +19,7 @@ import {
   resolveMonotonicOnlinePlaybackState,
   resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
+  resolvePdfPageScrollPosition,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
@@ -476,4 +478,62 @@ test('resolveMonotonicOnlinePlaybackState prevents backward jumps within active 
   assert.equal(nextChunk.spokenOffset, 1140);
 });
 
+test('PDF viewport alignment preserves exact zoomed X/Y crop coordinates across same-size and varied-size pages', () => {
+  // User zoomed page 2 and aligned top/left margins to fit screen cleanly
+  const alignment = capturePdfPageViewportAlignment({
+    scrollLeft: 64,
+    scrollTop: 1250,
+    slotLeft: 16,
+    pageTop: 1200,
+    slotWidth: 1040,
+    slotHeight: 1450,
+    pagePaddingPx: 16,
+  });
+  assert.equal(alignment.offsetX, 48);
+  assert.equal(alignment.offsetY, 50);
 
+  // Turning to page 3 with same dimensions keeps exact pixel coordinates
+  const nextSameSize = resolvePdfPageScrollPosition({
+    alignment,
+    targetSlotLeft: 16,
+    targetPageTop: 2666,
+    targetWidth: 1040,
+    targetHeight: 1450,
+    maxScrollLeft: 120,
+    pagePaddingPx: 16,
+  });
+  assert.deepEqual(nextSameSize, { left: 64, top: 2716 });
+
+  // Turning to a differently sized page scales crop offsets proportionally without snapping to left=0
+  const nextScaled = resolvePdfPageScrollPosition({
+    alignment,
+    targetSlotLeft: 40,
+    targetPageTop: 4132,
+    targetWidth: 520,
+    targetHeight: 725,
+    maxScrollLeft: 120,
+    pagePaddingPx: 16,
+  });
+  assert.deepEqual(nextScaled, { left: 64, top: 4157 });
+
+  // Default unzoomed page top preserves PAGE_PADDING_PX gap and left=0
+  const unzoomed = capturePdfPageViewportAlignment({
+    scrollLeft: 0,
+    scrollTop: 0,
+    slotLeft: 16,
+    pageTop: 16,
+    slotWidth: 768,
+    slotHeight: 1080,
+    pagePaddingPx: 16,
+  });
+  const nextUnzoomed = resolvePdfPageScrollPosition({
+    alignment: unzoomed,
+    targetSlotLeft: 16,
+    targetPageTop: 1112,
+    targetWidth: 768,
+    targetHeight: 1080,
+    maxScrollLeft: 0,
+    pagePaddingPx: 16,
+  });
+  assert.deepEqual(nextUnzoomed, { left: 0, top: 1096 });
+});

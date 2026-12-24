@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
-  Clock,
   CloudDownload,
   FileText,
   Headphones,
@@ -20,7 +19,6 @@ interface BookCoverProps {
   hasAudioBook?: boolean;
   filePendingSync?: boolean;
   audioBookSyncing?: boolean;
-  metadataWritebackStatus?: 'pending' | 'synced' | 'error';
   metadataConflict?: boolean;
   isCompleted?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'grid';
@@ -123,7 +121,6 @@ export const BookCover: React.FC<BookCoverProps> = ({
   hasAudioBook = false,
   filePendingSync = false,
   audioBookSyncing = false,
-  metadataWritebackStatus,
   metadataConflict = false,
   isCompleted = false,
   size = 'sm',
@@ -170,7 +167,6 @@ export const BookCover: React.FC<BookCoverProps> = ({
       )}
       {(filePendingSync ||
         metadataConflict ||
-        metadataWritebackStatus === 'pending' ||
         hasAudioBook) && (
         <div className="absolute right-1 top-1 z-20 flex items-center gap-0.5">
           {filePendingSync && (
@@ -182,7 +178,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
               <CloudDownload className="h-3 w-3" />
             </span>
           )}
-          {metadataConflict ? (
+          {metadataConflict && (
             <span
               title="Có xung đột metadata AI giữa các thiết bị"
               aria-label="Có xung đột metadata AI giữa các thiết bị"
@@ -190,15 +186,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
             >
               <AlertTriangle className="h-3 w-3" />
             </span>
-          ) : metadataWritebackStatus === 'pending' ? (
-            <span
-              title="Đang chờ ghi metadata vào tệp EPUB"
-              aria-label="Đang chờ ghi metadata vào tệp EPUB"
-              className="rounded-md bg-amber-500 p-1 text-white shadow-sm flex items-center justify-center"
-            >
-              <Clock className="h-3 w-3" />
-            </span>
-          ) : null}
+          )}
           {hasAudioBook && (
             <span
               title={

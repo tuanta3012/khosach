@@ -21,7 +21,6 @@ import {
   Headphones,
   CheckCircle2,
   CloudDownload,
-  Clock,
   AlertTriangle,
 } from "lucide-react";
 import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../types";
@@ -339,8 +338,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       audioBookSyncing: Boolean(
         linkedEbook?.hasAudioBook && linkedEbook.audioBookLocalStatus === 'syncing',
       ),
-      metadataWritebackStatus: linkedEbook?.metadataWritebackStatus,
-      metadataWritebackError: linkedEbook?.metadataWritebackError,
       metadataConflict: Boolean(linkedEbook?.metadataConflict),
     };
     if (selectedCategory === 'ALL') {
@@ -1286,7 +1283,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           hasAudioBook={indicators.hasAudioBook}
                           filePendingSync={indicators.filePendingSync}
                           audioBookSyncing={indicators.audioBookSyncing}
-                          metadataWritebackStatus={indicators.metadataWritebackStatus}
                           metadataConflict={indicators.metadataConflict}
                           isCompleted={isEbookView && isEbookCompleted(book)}
                           size="grid"
@@ -1396,7 +1392,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                             />
                           </span>
                         )}
-                        {indicators.metadataConflict ? (
+                        {indicators.metadataConflict && (
                           <span
                             title="Có xung đột metadata AI giữa các thiết bị"
                             className="inline-flex items-center ml-1 align-[-2px]"
@@ -1406,17 +1402,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                               aria-label="Có xung đột metadata AI giữa các thiết bị"
                             />
                           </span>
-                        ) : indicators.metadataWritebackStatus === 'pending' ? (
-                          <span
-                            title="Đang chờ ghi metadata vào tệp EPUB"
-                            className="inline-flex items-center ml-1 align-[-2px]"
-                          >
-                            <Clock
-                              className="h-3.5 w-3.5 text-amber-600"
-                              aria-label="Đang chờ ghi metadata vào tệp EPUB"
-                            />
-                          </span>
-                        ) : null}
+                        )}
                         {isEbookView && isEbookCompleted(book) && (() => {
                           const cleanupDaysLeft = isEbookRecord(book)
                             ? getAudioBookCleanupDaysRemaining(book)

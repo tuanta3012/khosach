@@ -334,6 +334,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const controlsTransitionUntilRef = useRef(0);
   const lastUiLayoutTransitionAtRef = useRef(0);
   const contentGestureStartRef = useRef<{ x: number; y: number } | null>(null);
+  const contentTapOriginRef = useRef<{ x: number; y: number } | null>(null);
   const pdfPinchStateRef = useRef<{
     initialDistance: number;
     initialZoom: number;
@@ -1968,6 +1969,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setPdfZoom(nextZoom);
         const savedPrefs = saveLocalReaderPrefs({ pdfZoom: nextZoom });
         onReaderPrefsChanged?.(savedPrefs);
+      } else {
+        const containerRect = container.getBoundingClientRect();
+        const deltaX = state.startClientX - (containerRect.left + state.lastMidX);
+        const deltaY = state.startClientY - (containerRect.top + state.lastMidY);
+        if (Math.abs(deltaX) > 1 || Math.abs(deltaY) > 1) {
+          container.scrollLeft = Math.max(0, container.scrollLeft + deltaX);
+          container.scrollTop = Math.max(0, container.scrollTop + deltaY);
+        }
       }
     };
 
@@ -6713,7 +6722,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }`}
             onPointerDown={(event) => {
               userInteractedRef.current = true;
-              contentGestureStartRef.current = { x: event.clientX, y: event.clientY };
+              const point = { x: event.clientX, y: event.clientY };
+              contentGestureStartRef.current = point;
+              contentTapOriginRef.current = point;
             }}
             onPointerMove={(event) => {
               const current = { x: event.clientX, y: event.clientY };
@@ -6739,11 +6750,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onPointerCancel={() => {
               contentGestureStartRef.current = null;
+              contentTapOriginRef.current = null;
             }}
             onTouchStart={(event) => {
               userInteractedRef.current = true;
               const touch = event.touches[0];
-              contentGestureStartRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+              const point = touch ? { x: touch.clientX, y: touch.clientY } : null;
+              contentGestureStartRef.current = point;
+              contentTapOriginRef.current = point;
             }}
             onTouchMove={(event) => {
               if (pdfPinchStateRef.current || event.touches.length >= 2) return;
@@ -6772,6 +6786,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onTouchCancel={() => {
               contentGestureStartRef.current = null;
+              contentTapOriginRef.current = null;
             }}
             onWheel={() => {
               userInteractedRef.current = true;
@@ -6786,6 +6801,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }}
             onClick={(event) => {
               if (Date.now() < suppressReaderClickUntilRef.current) return;
+              const tapOrigin = contentTapOriginRef.current;
+              contentTapOriginRef.current = null;
+              if (
+                hasExceededDragThreshold(
+                  tapOrigin,
+                  { x: event.clientX, y: event.clientY },
+                  READER_TAP_JITTER_THRESHOLD_PX,
+                )
+              ) {
+                return;
+              }
               if (
                 event.target instanceof Element &&
                 event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')

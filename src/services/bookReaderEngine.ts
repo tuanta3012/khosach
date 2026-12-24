@@ -22,7 +22,12 @@ import {
   type EpubSpineEvaluationResult,
 } from './epubContentExtractor';
 import { findNormalizedExcerptMatchOffset } from './audioBookService';
-import { hasExceededDragThreshold } from '../utils/readerViewHelpers';
+import {
+  capturePdfPageViewportAlignment,
+  hasExceededDragThreshold,
+  resolvePdfPageScrollPosition,
+  type PdfPageViewportAlignment,
+} from '../utils/readerViewHelpers';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import {
   computePdfBufferFingerprint,
@@ -2966,8 +2971,22 @@ class PdfReaderEngine implements BookReaderEngine {
   private scrollRafId: number | null = null;
   private suppressScrollTrackingUntil = 0;
   private lastEmittedPage = 0;
+  private pendingPageAlignment: {
+    pageNumber: number;
+    alignment: PdfPageViewportAlignment;
+    appliedLeft: number;
+    appliedTop: number;
+  } | null = null;
   private readonly handleScroll = () => {
     if (this.destroyed || !this.document) return;
+    if (
+      this.pendingPageAlignment &&
+      Date.now() >= this.suppressScrollTrackingUntil &&
+      (Math.abs(this.container.scrollLeft - this.pendingPageAlignment.appliedLeft) > 6 ||
+        Math.abs(this.container.scrollTop - this.pendingPageAlignment.appliedTop) > 6)
+    ) {
+      this.pendingPageAlignment = null;
+    }
     if (this.scrollRafId !== null) return;
     this.scrollRafId = window.requestAnimationFrame(() => {
       this.scrollRafId = null;
@@ -3093,13 +3112,15 @@ class PdfReaderEngine implements BookReaderEngine {
 
   async next(): Promise<void> {
     if (this.document && this.currentPage < this.document.numPages) {
-      await this.goTo(String(this.currentPage + 1));
+      const alignment = this.captureCurrentPageAlignment(this.currentPage);
+      await this.goToPageWithAlignment(this.currentPage + 1, alignment);
     }
   }
 
   async previous(): Promise<void> {
     if (this.currentPage > 1) {
-      await this.goTo(String(this.currentPage - 1));
+      const alignment = this.captureCurrentPageAlignment(this.currentPage);
+      await this.goToPageWithAlignment(this.currentPage - 1, alignment);
     }
   }
 
@@ -3107,8 +3128,21 @@ class PdfReaderEngine implements BookReaderEngine {
     const page = Number(locator);
     if (!this.document || !Number.isFinite(page)) return;
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    this.pendingPageAlignment = null;
     this.currentPage = targetPage;
-    this.scrollToPageSlot(targetPage, 0, 'auto');
+    this.scrollToPageSlot(targetPage, 0, 'auto', this.zoom > 1.005);
+    this.scheduleRenderWindow(targetPage);
+    this.emitCurrentLocation();
+  }
+
+  private async goToPageWithAlignment(
+    page: number,
+    alignment: PdfPageViewportAlignment,
+  ): Promise<void> {
+    if (!this.document || !Number.isFinite(page)) return;
+    const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    this.currentPage = targetPage;
+    this.applyPageAlignmentScroll(targetPage, alignment, 'auto');
     this.scheduleRenderWindow(targetPage);
     this.emitCurrentLocation();
   }
@@ -3232,6 +3266,10 @@ class PdfReaderEngine implements BookReaderEngine {
     if (anchor) {
       const slot = this.mountPageSlot(anchor.pageNumber);
       if (slot) {
+        this.container.scrollLeft = Math.max(
+          0,
+          slot.offsetLeft + slot.offsetWidth * anchor.ratioX - this.container.clientWidth / 2,
+        );
         this.container.scrollTop = Math.max(
           0,
           slot.offsetTop + slot.offsetHeight * anchor.ratioY - this.container.clientHeight / 2,
@@ -4014,7 +4052,71 @@ class PdfReaderEngine implements BookReaderEngine {
     this.updateMountedSlotPositions(updateCanvasCss);
   }
 
-  private scrollToPageSlot(pageNumber: number, intraFraction: number, behavior: ScrollBehavior): void {
+  private getSlotLeft(pageNumber: number): number {
+    const { width } = this.getSlotPixelSize(pageNumber, this.lastRenderedWidth);
+    const rootWidth = Math.max(
+      this.container.clientWidth,
+      this.totalPageWidth + PdfReaderEngine.PAGE_PADDING_PX * 2,
+    );
+    return Math.max(0, (rootWidth - width) / 2);
+  }
+
+  private captureCurrentPageAlignment(referencePage: number): PdfPageViewportAlignment {
+    const slotSize = this.getSlotPixelSize(referencePage, this.lastRenderedWidth);
+    const slotHeight = this.pageHeights[referencePage - 1] || slotSize.height;
+    return capturePdfPageViewportAlignment({
+      scrollLeft: this.container.scrollLeft,
+      scrollTop: this.container.scrollTop,
+      slotLeft: this.getSlotLeft(referencePage),
+      pageTop: this.getPageTop(referencePage),
+      slotWidth: slotSize.width,
+      slotHeight,
+      pagePaddingPx: PdfReaderEngine.PAGE_PADDING_PX,
+    });
+  }
+
+  private applyPageAlignmentScroll(
+    pageNumber: number,
+    alignment: PdfPageViewportAlignment,
+    behavior: ScrollBehavior,
+  ): void {
+    if (!this.document || pageNumber < 1 || pageNumber > this.document.numPages) return;
+    const targetSize = this.getSlotPixelSize(pageNumber, this.lastRenderedWidth);
+    const targetHeight = this.pageHeights[pageNumber - 1] || targetSize.height;
+    const rootWidth = Math.max(
+      this.container.clientWidth,
+      this.totalPageWidth + PdfReaderEngine.PAGE_PADDING_PX * 2,
+    );
+    const maxScrollLeft = Math.max(0, rootWidth - this.container.clientWidth);
+    const { left, top } = resolvePdfPageScrollPosition({
+      alignment,
+      targetSlotLeft: this.getSlotLeft(pageNumber),
+      targetPageTop: this.getPageTop(pageNumber),
+      targetWidth: targetSize.width,
+      targetHeight,
+      maxScrollLeft,
+      pagePaddingPx: PdfReaderEngine.PAGE_PADDING_PX,
+    });
+    this.pendingPageAlignment = {
+      pageNumber,
+      alignment,
+      appliedLeft: left,
+      appliedTop: top,
+    };
+    this.suppressScrollTrackingUntil = Date.now() + 250;
+    this.container.scrollTo({
+      top,
+      left,
+      behavior,
+    });
+  }
+
+  private scrollToPageSlot(
+    pageNumber: number,
+    intraFraction: number,
+    behavior: ScrollBehavior,
+    preserveHorizontal = false,
+  ): void {
     if (!this.document || pageNumber < 1 || pageNumber > this.document.numPages) return;
     const clampedFrac = Math.min(1, Math.max(0, intraFraction));
     const targetTop = Math.max(
@@ -4022,10 +4124,11 @@ class PdfReaderEngine implements BookReaderEngine {
       this.getPageTop(pageNumber) - PdfReaderEngine.PAGE_PADDING_PX +
         Math.round((this.pageHeights[pageNumber - 1] || 0) * clampedFrac),
     );
+    const targetLeft = preserveHorizontal ? this.container.scrollLeft : 0;
     this.suppressScrollTrackingUntil = Date.now() + 200;
     this.container.scrollTo({
       top: targetTop,
-      left: 0,
+      left: targetLeft,
       behavior,
     });
   }
@@ -4047,12 +4150,22 @@ class PdfReaderEngine implements BookReaderEngine {
 
   private updateVisiblePageFromScroll(): void {
     if (!this.document || this.document.numPages <= 0) return;
-    const probeY = this.container.scrollTop + this.container.clientHeight * 0.4;
+    if (Date.now() < this.suppressScrollTrackingUntil) {
+      this.scheduleRenderWindow(this.currentPage);
+      return;
+    }
+    const currentSlotHeight =
+      this.pageHeights[this.currentPage - 1] || this.container.clientHeight;
+    const probeOffset = Math.min(
+      this.container.clientHeight * 0.4,
+      currentSlotHeight * 0.55,
+    );
+    const probeY = this.container.scrollTop + probeOffset;
     const visibleIdx = this.findClosestSlotIndex(probeY);
     const visiblePage = visibleIdx + 1;
     if (visiblePage !== this.currentPage) {
       this.currentPage = visiblePage;
-      if (Date.now() >= this.suppressScrollTrackingUntil && visiblePage !== this.lastEmittedPage) {
+      if (visiblePage !== this.lastEmittedPage) {
         this.emitCurrentLocation();
       }
     }
@@ -4177,7 +4290,9 @@ class PdfReaderEngine implements BookReaderEngine {
       const resized = this.getSlotPixelSize(pageNumber, availableWidth);
       this.totalPageWidth = Math.max(this.totalPageWidth, resized.width);
       this.updatePageHeight(pageNumber, resized.height);
-      if (wasAboveViewport && Math.abs(resized.height - prevHeight) > 1) {
+      if (this.pendingPageAlignment && this.pendingPageAlignment.pageNumber === pageNumber) {
+        this.applyPageAlignmentScroll(pageNumber, this.pendingPageAlignment.alignment, 'auto');
+      } else if (wasAboveViewport && Math.abs(resized.height - prevHeight) > 1) {
         this.container.scrollTop = Math.max(0, this.container.scrollTop + (resized.height - prevHeight));
       }
     }
