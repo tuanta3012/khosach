@@ -37,4 +37,39 @@ public class ScreenAwakePlugin extends Plugin {
             call.resolve();
         });
     }
+
+    @PluginMethod
+    public void setBrightness(PluginCall call) {
+        Double rawBrightness = call.getDouble("brightness");
+        if (rawBrightness == null) {
+            call.reject("Missing required brightness value.");
+            return;
+        }
+
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Android activity is unavailable.");
+            return;
+        }
+
+        final float targetBrightness = rawBrightness < 0
+            ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            : Math.max(0.0f, Math.min(1.0f, rawBrightness.floatValue()));
+
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing()) {
+                call.reject("Android activity is finishing.");
+                return;
+            }
+
+            WindowManager.LayoutParams params = activity.getWindow().getAttributes();
+            params.screenBrightness = targetBrightness;
+            activity.getWindow().setAttributes(params);
+            if (targetBrightness >= 0.0f && targetBrightness <= 0.01f) {
+                activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            call.resolve();
+        });
+    }
 }
+

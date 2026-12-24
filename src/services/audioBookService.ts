@@ -1886,6 +1886,8 @@ export interface RunAudioBookDownloadParams {
   ) => Promise<ReaderAudioResult>;
   maxConcurrency?: number;
   startFromChunkIndex?: number;
+  startFromAnchor?: ViewportManifestAnchor | null;
+  onlyFromCurrentPosition?: boolean;
   continueOnPaused400?: boolean;
   paused400Policy?: 'pause' | 'skip';
   preferredModels?: string[];
@@ -2548,15 +2550,26 @@ export async function runAudioBookDownload(
       );
     pendingEntries.sort((a, b) => a.index - b.index);
 
-    if (
-      typeof params.startFromChunkIndex === 'number' &&
-      params.startFromChunkIndex > 0 &&
-      pendingEntries.length > 0
-    ) {
-      const startIdx = Math.max(0, Math.min(params.startFromChunkIndex, manifest.chunks.length - 1));
+    let resolvedStartIdx: number | undefined =
+      typeof params.startFromChunkIndex === 'number' && params.startFromChunkIndex > 0
+        ? params.startFromChunkIndex
+        : undefined;
+    if (resolvedStartIdx === undefined && params.startFromAnchor && manifest.chunks.length > 0) {
+      const mapped = mapViewportAnchorToManifestChunk(manifest, params.startFromAnchor, scripts);
+      if (mapped && mapped.chunk.index > 0) {
+        resolvedStartIdx = mapped.chunk.index;
+      }
+    }
+
+    if (resolvedStartIdx !== undefined && resolvedStartIdx > 0 && pendingEntries.length > 0) {
+      const startIdx = Math.max(0, Math.min(resolvedStartIdx, manifest.chunks.length - 1));
       const fromCurrent = pendingEntries.filter((entry) => entry.index >= startIdx);
-      const beforeCurrent = pendingEntries.filter((entry) => entry.index < startIdx);
-      pendingEntries = [...fromCurrent, ...beforeCurrent];
+      if (params.onlyFromCurrentPosition) {
+        pendingEntries = fromCurrent;
+      } else {
+        const beforeCurrent = pendingEntries.filter((entry) => entry.index < startIdx);
+        pendingEntries = [...fromCurrent, ...beforeCurrent];
+      }
     }
 
     const allConfiguredKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
@@ -2640,10 +2653,10 @@ export async function runAudioBookDownload(
     let manifestSaveTimer: ReturnType<typeof setTimeout> | null = null;
     let dirtyCompletionsSinceSave = 0;
     let lastCheckpointCompletedAt = Date.now();
-    const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 12_000;
-    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 90_000;
-    const MANIFEST_CHECKPOINT_BATCH_COUNT = 4;
-    const MAX_IN_FLIGHT_POST_PROCESS = 6;
+    const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 20_000;
+    const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 120_000;
+    const MANIFEST_CHECKPOINT_BATCH_COUNT = 8;
+    const MAX_IN_FLIGHT_POST_PROCESS = 3;
     let postProcessInFlight = 0;
     const postProcessWaiters: Array<() => void> = [];
     const postProcessTasks = new Set<Promise<void>>();
@@ -2713,18 +2726,38 @@ export async function runAudioBookDownload(
           const snapshot = recalculateManifestSummary(manifest!);
           snapshot.chunks = manifest!.chunks.map((chunk) => ({ ...chunk }));
           const checkpointStartedAt = Date.now();
-          if (scriptsSnapshot) {
-            await storage.writeTextFile(
-              params.folderUri,
-              snapshot.bookDir,
-              AUDIOBOOK_SCRIPTS_FILE,
-              JSON.stringify(scriptsSnapshot),
-            );
+          if (scriptsSnapshot && typeof storage.writeFilesBatch === 'function') {
+            await storage.writeFilesBatch(params.folderUri, snapshot.bookDir, [
+              {
+                fileName: AUDIOBOOK_SCRIPTS_FILE,
+                content: JSON.stringify(scriptsSnapshot),
+                encoding: 'utf8',
+                mimeType: 'application/json',
+              },
+              {
+                fileName: AUDIOBOOK_MANIFEST_FILE,
+                content: JSON.stringify(snapshot),
+                encoding: 'utf8',
+                mimeType: 'application/json',
+              },
+            ]);
             if (manifestMutationRevision === targetRevision) {
               scriptsDirty = false;
             }
+          } else {
+            if (scriptsSnapshot) {
+              await storage.writeTextFile(
+                params.folderUri,
+                snapshot.bookDir,
+                AUDIOBOOK_SCRIPTS_FILE,
+                JSON.stringify(scriptsSnapshot),
+              );
+              if (manifestMutationRevision === targetRevision) {
+                scriptsDirty = false;
+              }
+            }
+            await saveAudioBookManifest(params.folderUri, snapshot, storage);
           }
-          await saveAudioBookManifest(params.folderUri, snapshot, storage);
           lastCheckpointCompletedAt = Date.now();
           const checkpointMs = lastCheckpointCompletedAt - checkpointStartedAt;
           if (checkpointMs > 2_000) {
@@ -2909,22 +2942,55 @@ export async function runAudioBookDownload(
             textHash: entry.textHash || computeChunkTextHash(chunkText),
             cachePurpose: 'online',
           };
-          const lookupModel = resolvedSplitDepth > 0 ? FALLBACK_TTS_MODEL : PRIMARY_TTS_MODEL;
+          const liveKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
+          const livePrimaryReady = liveKeys.filter(
+            (key) => !geminiApiCoordinator.isChannelRpdBlocked(key, PRIMARY_TTS_MODEL),
+          ).length;
+          const liveFallbackReady = liveKeys.filter(
+            (key) => !geminiApiCoordinator.isChannelRpdBlocked(key, FALLBACK_TTS_MODEL),
+          ).length;
+          const dynamicPreferredModels =
+            params.preferredModels && params.preferredModels.length > 0
+              ? params.preferredModels
+              : livePrimaryReady === 0 && liveFallbackReady > 0
+                ? [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]
+                : undefined;
+
+          const baseCacheModels =
+            resolvedSplitDepth > 0
+              ? [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]
+              : dynamicPreferredModels && dynamicPreferredModels.length > 0
+                ? [...dynamicPreferredModels, PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL]
+                : [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL];
+          const cacheLookupModels = Array.from(new Set(baseCacheModels));
+
           const cacheLookupStartedAt = Date.now();
-          const primaryCacheKey = await createReaderTtsAudioCacheKey(
-            chunkText,
-            activeTtsSettings,
-            lookupModel,
-            'online',
-            cacheScope,
-          );
-          const cachedOnlineBlob = await readReaderTtsCachedAudio(
-            primaryCacheKey,
-            createRequestId(),
-            lookupModel,
-            workersController.signal,
-            manifest!.bookId,
-          ).catch(() => null);
+          let lookupModel = cacheLookupModels[0] || PRIMARY_TTS_MODEL;
+          let primaryCacheKey = '';
+          let cachedOnlineBlob: Blob | null = null;
+          for (const candidateModel of cacheLookupModels) {
+            const candidateCacheKey = await createReaderTtsAudioCacheKey(
+              chunkText,
+              activeTtsSettings,
+              candidateModel,
+              'online',
+              cacheScope,
+            );
+            if (!primaryCacheKey) primaryCacheKey = candidateCacheKey;
+            const hitBlob = await readReaderTtsCachedAudio(
+              candidateCacheKey,
+              createRequestId(),
+              candidateModel,
+              workersController.signal,
+              manifest!.bookId,
+            ).catch(() => null);
+            if (hitBlob && hitBlob.size > 0) {
+              lookupModel = candidateModel;
+              primaryCacheKey = candidateCacheKey;
+              cachedOnlineBlob = hitBlob;
+              break;
+            }
+          }
           cacheLookupMs = Date.now() - cacheLookupStartedAt;
           let synthResult: ReaderAudioResult;
           if (cachedOnlineBlob && cachedOnlineBlob.size > 0) {
@@ -2946,6 +3012,7 @@ export async function runAudioBookDownload(
               audioBytes: cachedOnlineBlob.size,
               audioMimeType: cachedOnlineBlob.type || undefined,
               cacheKeyPrefix: primaryCacheKey.slice(0, 10),
+              cacheModel: lookupModel,
               voiceConfig: manifest!.voiceConfig,
             });
             emitSnapshot(
@@ -2977,7 +3044,7 @@ export async function runAudioBookDownload(
               enableCopyrightSplitFallback: false,
               skipCompression: true,
               speechOptions: { stripChapterHeaders: true },
-              preferredModels: params.preferredModels,
+              preferredModels: dynamicPreferredModels,
               onModelSelected: (selectedModel) => {
                 currentActiveModel = selectedModel;
                 emitSnapshot(
@@ -3027,9 +3094,11 @@ export async function runAudioBookDownload(
                 signal: workersController.signal,
               });
               const packageDurationMs = Date.now() - packageStart;
-              compressionMs = packageDurationMs;
+              const encodeDurationMs = packaged.encodeDurationMs ?? packageDurationMs;
+              const queueWaitMs = packaged.queueWaitMs ?? Math.max(0, packageDurationMs - encodeDurationMs);
+              compressionMs = encodeDurationMs;
               const slowThresholdMs = getSlowCompressionThresholdMs(capturedSynthResult.blob.size);
-              if (packageDurationMs > slowThresholdMs) {
+              if (encodeDurationMs > slowThresholdMs) {
                 const liveSlowIdx = findEntryArrayIndex(entry);
                 log.warn(`[AudioBook] Nén audio chunk kéo dài vượt ${Math.round(slowThresholdMs / 1000)} giây:`, {
                   bookId: manifest!.bookId,
@@ -3037,6 +3106,8 @@ export async function runAudioBookDownload(
                   chunkIndex: liveSlowIdx >= 0 ? entry.index : capturedEntryArrayIndex,
                   chunkId: capturedStableEntryId,
                   attempt: (entry.rewriteVersion ?? 0) + 1,
+                  encodeDurationMs,
+                  queueWaitMs,
                   packageDurationMs,
                   thresholdMs: slowThresholdMs,
                   codec: packaged.audioFormat.codec,
@@ -3048,7 +3119,9 @@ export async function runAudioBookDownload(
                   chunkId: capturedStableEntryId,
                   attempt: (entry.rewriteVersion ?? 0) + 1,
                   chunkIndex: liveSlowIdx >= 0 ? entry.index : capturedEntryArrayIndex,
-                  elapsedMs: packageDurationMs,
+                  elapsedMs: encodeDurationMs,
+                  queueWaitMs,
+                  packageDurationMs,
                   audioBytes: capturedSynthResult.blob.size,
                 });
               }

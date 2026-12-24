@@ -30,6 +30,7 @@ import {
   mergeSyncedZLibraryTaste,
   normalizeSyncedRecentEbooks,
   normalizeSyncedZLibraryQuota,
+  pruneTombstonedEbooks,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
   saveEbookLibrary,
@@ -1474,6 +1475,20 @@ test('saveEbookLibrary and mergeEbookLibrarySnapshots preserve and synchronize t
   assert.equal(snapMerged.recentEbooks?.items[0].lastOpenedAt, 25_000);
   assert.equal(snapMerged.recentEbooks?.items[1].normalizedPath, 'a.epub');
   assert.equal(snapMerged.recentEbooks?.items[1].lastOpenedAt, 20_000);
+});
+
+test('pruneTombstonedEbooks removes matching tombstoned books regardless of slash or casing and keeps newer re-added files', () => {
+  const books = [
+    ebook({ id: 'keep-1', filePath: 'Keep.epub', updated_at: 1000 }),
+    ebook({ id: 'del-1', filePath: 'Sub\\Deleted_Book.epub', updated_at: 2000 }),
+    ebook({ id: 'readded-1', filePath: 'Readded.epub', updated_at: 9000 }),
+  ];
+  const result = pruneTombstonedEbooks(books, {
+    'sub/deleted_book.epub': { filePath: 'Sub/Deleted_Book.epub', deletedAt: 5000 },
+    'readded.epub': { filePath: 'Readded.epub', deletedAt: 4000 },
+  });
+  assert.deepEqual(result.books.map((b) => b.id), ['keep-1', 'readded-1']);
+  assert.deepEqual(result.removedPaths, ['sub/deleted_book.epub']);
 });
 
 

@@ -22,7 +22,13 @@ import { log } from '../utils/logger';
 import type { ReaderAudioResumePosition, ReaderProgress } from '../utils/readerProgressStorage';
 import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { normalizePath } from './ebookLibraryService';
-import { getSharedFirestore, isDeviceOffline } from './firebaseDb';
+import {
+  computeExponentialBackoffMs,
+  createResilientFirestoreSubscription,
+  getSharedFirestore,
+  isDeviceOffline,
+  isTransientFirestoreTransportError,
+} from './firebaseDb';
 import { ensureFirebaseAuthUser } from './googleAuthService';
 
 export enum OperationType {
@@ -172,6 +178,8 @@ const knownRemoteDocsByBookKey = new Map<string, RemoteEbookProgressDoc>();
 const pendingQueueByBookKey = new Map<string, PendingCloudProgressEntry>();
 const lastUploadedSignatureByBookKey = new Map<string, string>();
 let syncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let flushRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let flushRetryAttempt = 0;
 let flushInFlightPromise: Promise<void> | null = null;
 let connectionTestedThisSession = false;
 
@@ -315,16 +323,7 @@ export function hasMeaningfulReadingProgress(entry: {
 }
 
 function isNetworkOrOfflineError(error: unknown): boolean {
-  if (isDeviceOffline()) return true;
-  const message = error instanceof Error ? error.message : String(error);
-  const code = typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code?: unknown }).code)
-    : '';
-  return (
-    code === 'unavailable' ||
-    code === 'failed-precondition' ||
-    /offline|unavailable|network|failed to fetch|timed out|client is offline/i.test(message)
-  );
+  return isTransientFirestoreTransportError(error);
 }
 
 function isPermissionDeniedError(error: unknown): boolean {
@@ -541,31 +540,37 @@ export function subscribeEbookProgressWindow(
     orderBy('lastReaderUpdatedAt', 'desc'),
     limit(windowLimit),
   );
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const docs: RemoteEbookProgressDoc[] = [];
-      snapshot.forEach((docSnap) => {
-        const parsed = parseRemoteDoc(docSnap.data());
-        if (parsed) {
-          knownRemoteDocsByBookKey.set(parsed.bookKey, parsed);
-          docs.push(parsed);
-        }
-      });
-      onDocs(docs);
-    },
-    (error) => {
-      if (isPermissionDeniedError(error)) {
-        void handleFirestoreError(error, OperationType.LIST, path).catch((wrappedErr) => {
-          onError?.(wrappedErr);
-        });
-        return;
-      }
-      if (!isNetworkOrOfflineError(error)) {
-        log.warn('[FirestoreProgress] Lỗi lắng nghe tiến độ đọc Firestore:', error);
-      }
-      onError?.(error);
-    },
+  return createResilientFirestoreSubscription(
+    ({ onHealthy, onTransientError }) =>
+      onSnapshot(
+        q,
+        (snapshot) => {
+          onHealthy();
+          const docs: RemoteEbookProgressDoc[] = [];
+          snapshot.forEach((docSnap) => {
+            const parsed = parseRemoteDoc(docSnap.data());
+            if (parsed) {
+              knownRemoteDocsByBookKey.set(parsed.bookKey, parsed);
+              docs.push(parsed);
+            }
+          });
+          onDocs(docs);
+        },
+        (error) => {
+          if (isPermissionDeniedError(error)) {
+            void handleFirestoreError(error, OperationType.LIST, path).catch((wrappedErr) => {
+              onError?.(wrappedErr);
+            });
+            return;
+          }
+          if (onTransientError(error)) {
+            return;
+          }
+          log.warn('[FirestoreProgress] Lỗi lắng nghe tiến độ đọc Firestore:', error);
+          onError?.(error);
+        },
+      ),
+    { label: 'ebook_progress' },
   );
 }
 
@@ -901,17 +906,46 @@ export async function pruneOldCompletedProgressDocs(
   return deleted;
 }
 
+function scheduleFlushRetry(): void {
+  if (flushRetryTimer !== null || pendingQueueByBookKey.size === 0) return;
+  const delayMs = computeExponentialBackoffMs(flushRetryAttempt, {
+    baseMs: 3_000,
+    maxMs: 60_000,
+  });
+  flushRetryAttempt += 1;
+  flushRetryTimer = setTimeout(() => {
+    flushRetryTimer = null;
+    if (pendingQueueByBookKey.size > 0 && !isDeviceOffline()) {
+      void flushPendingFirestoreProgressSync();
+    }
+  }, delayMs);
+}
+
+function clearFlushRetryTimer(): void {
+  if (flushRetryTimer !== null) {
+    clearTimeout(flushRetryTimer);
+    flushRetryTimer = null;
+  }
+  flushRetryAttempt = 0;
+}
+
 export async function flushPendingFirestoreProgressSync(): Promise<void> {
   if (syncDebounceTimer !== null) {
     clearTimeout(syncDebounceTimer);
     syncDebounceTimer = null;
   }
-  if (pendingQueueByBookKey.size === 0) return;
+  if (pendingQueueByBookKey.size === 0) {
+    clearFlushRetryTimer();
+    return;
+  }
   if (isDeviceOffline()) return;
 
   if (flushInFlightPromise) {
     await flushInFlightPromise;
-    if (pendingQueueByBookKey.size === 0) return;
+    if (pendingQueueByBookKey.size === 0) {
+      clearFlushRetryTimer();
+      return;
+    }
   }
 
   const run = (async () => {
@@ -922,6 +956,7 @@ export async function flushPendingFirestoreProgressSync(): Promise<void> {
     const deviceIdentity = await getOrResolveDeviceIdentity().catch(() => null);
     const deviceId = deviceIdentity?.shortDeviceId || getCachedDeviceIdSync() || undefined;
 
+    let anyFailed = false;
     const batchEntries = Array.from(pendingQueueByBookKey.entries());
     for (const [bookKey, entry] of batchEntries) {
       const ok = await writePendingProgressEntry(user.uid, entry, deviceId);
@@ -931,9 +966,17 @@ export async function flushPendingFirestoreProgressSync(): Promise<void> {
           pendingQueueByBookKey.delete(bookKey);
           lastUploadedSignatureByBookKey.set(bookKey, buildEntrySignature(entry));
         }
+      } else {
+        anyFailed = true;
       }
     }
     savePersistedPendingQueue();
+
+    if (pendingQueueByBookKey.size === 0) {
+      clearFlushRetryTimer();
+    } else if (anyFailed) {
+      scheduleFlushRetry();
+    }
 
     if (knownRemoteDocsByBookKey.size >= ACTIVE_PROGRESS_WINDOW_LIMIT) {
       void pruneOldCompletedProgressDocs(user.uid).catch(() => undefined);
@@ -1330,6 +1373,7 @@ export function resetFirestoreProgressMemoryForTest(): void {
     clearTimeout(syncDebounceTimer);
     syncDebounceTimer = null;
   }
+  clearFlushRetryTimer();
   pendingQueueByBookKey.clear();
   knownRemoteDocsByBookKey.clear();
   lastUploadedSignatureByBookKey.clear();

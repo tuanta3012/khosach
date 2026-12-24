@@ -36,7 +36,7 @@ import {
   type ZLibraryMixedRecommendationsResult,
 } from '../services/zlibraryService';
 import { normalizeForComparison } from '../utils/fuzzyMatcher';
-import { loadLocalEbookSelection } from '../utils/localEbookStorage';
+import { loadLocalEbookSelection, type LocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
 import { log } from '../utils/logger';
 import { BookCover } from './BookCover';
@@ -49,6 +49,7 @@ export interface ZLibraryRecommendationsSectionProps {
   localBooks: BookRecord[];
   onOpenSettings?: () => void;
   onOpenEbookReader?: (ebook: EbookRecord) => void;
+  onEnsureEbookFolder?: () => Promise<LocalEbookSelection | null>;
   onRegisterDownloadedEbook?: (payload: {
     fileName: string;
     relativePath: string;
@@ -228,6 +229,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   localBooks,
   onOpenSettings,
   onOpenEbookReader,
+  onEnsureEbookFolder,
   onRegisterDownloadedEbook,
   searchFilterQuery = '',
   viewMode = 'grid',
@@ -512,12 +514,20 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       return;
     }
 
-    const selection = loadLocalEbookSelection();
+    let selection = loadLocalEbookSelection();
     if (!selection.folderUri) {
-      showToast('Hãy chọn thư mục Ebook trong Cài đặt trước khi tải sách.', 'warning');
-      onOpenSettings?.();
-      return;
+      if (onEnsureEbookFolder) {
+        const ensured = await onEnsureEbookFolder();
+        if (!ensured?.folderUri) return;
+        selection = ensured;
+      } else {
+        showToast('Hãy chọn thư mục Ebook trong Cài đặt trước khi tải sách.', 'warning');
+        onOpenSettings?.();
+        return;
+      }
     }
+    const targetFolderUri = selection.folderUri;
+    if (!targetFolderUri) return;
 
     const downloadRequestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     setDownloadStates((prev) => ({
@@ -530,7 +540,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       const saved = await downloadZLibraryBookToFolder({
         config: latestConfig,
         item,
-        folderUri: selection.folderUri,
+        folderUri: targetFolderUri,
         requestId: downloadRequestId,
         onAccountSwitch: (account) => {
           showToast(`Hết lượt TK cũ, đã chuyển sang ${account.email || `ID ${account.remixUserId}`}.`, 'info');
@@ -627,17 +637,42 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         'error',
       );
     }
-  }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
+  }, [onEnsureEbookFolder, onOpenSettings, onRegisterDownloadedEbook, showToast]);
 
   const isConfigured = isZLibraryConfigured(config);
+  const trimmedSearchFilter = searchFilterQuery.trim();
+  const isFiltering = trimmedSearchFilter.length > 0;
+
+  if (isConfigured && isFiltering && !isLoading && !error && visibleItems.length === 0) {
+    return null;
+  }
 
   return (
     <div
       ref={sectionRef}
-      className="w-full space-y-2.5 pb-4 min-h-full"
+      className={
+        isFiltering
+          ? 'w-full space-y-2 pb-1'
+          : 'w-full space-y-2.5 pb-4 min-h-full'
+      }
     >
+      {/* Compact Header when filtering matches */}
+      {isConfigured && isFiltering && visibleItems.length > 0 && (
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Compass className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+            <span className="text-xs font-bold text-slate-700 truncate">
+              Trong đề xuất
+            </span>
+            <span className="text-[11px] font-medium tabular-nums text-slate-500">
+              · {visibleItems.length} sách
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Fallback Language Notice */}
-      {isConfigured && recommendationMeta?.fallbackUsed && (
+      {isConfigured && !isFiltering && recommendationMeta?.fallbackUsed && (
         <div className="pt-0.5">
           <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
             Ít sách tiếng Việt phù hợp trên mirror hiện tại, đã bổ sung thêm đầu sách quốc tế.
@@ -720,12 +755,10 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       )}
 
       {/* Empty State */}
-      {isConfigured && !isLoading && visibleItems.length === 0 && !error && (
+      {isConfigured && !isLoading && !isFiltering && visibleItems.length === 0 && !error && (
         <div className="py-12 text-center space-y-2.5">
           <p className="text-xs text-slate-500">
-            {searchFilterQuery.trim()
-              ? 'Không có sách đề xuất nào khớp từ khóa lọc hiện tại.'
-              : 'Chưa tìm thấy sách đề xuất mới ngoài kho Ebook của bạn.'}
+            Chưa tìm thấy sách đề xuất mới ngoài kho Ebook của bạn.
           </p>
         </div>
       )}
@@ -767,7 +800,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       )}
 
       {/* Smooth Explicit Pagination Controls (replaces laggy scroll-event infinite loading) */}
-      {isConfigured && !isLoading && visibleItems.length > 0 && (
+      {isConfigured && !isLoading && !isFiltering && visibleItems.length > 0 && (
         <div className="pt-4 pb-2 flex flex-col items-center gap-2.5">
           {loadMoreHint && (
             <p className="text-[11px] text-slate-500 text-center px-4">{loadMoreHint}</p>

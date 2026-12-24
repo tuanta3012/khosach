@@ -1,12 +1,28 @@
 import { log } from '../utils/logger';
-import { BookRecord, ConsensusRule } from '../types';
+import { BookRecord, ConsensusRule, RuleSignal } from '../types';
 import { canonicalizeVolume, removeVietnameseTones } from '../utils/fuzzyMatcher';
 import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } from './driveSyncService';
 import { CURRENT_APP_VERSION } from '../version';
 import { createSafeRegex } from '../utils/safeRegex';
 
 export const LEARNED_RULES_STORAGE_KEY = 'library_learned_rules_v1';
+export const PENDING_RULE_UPDATES_STORAGE_KEY = 'library_pending_rule_updates_v1';
+export const DISABLED_LOCAL_RULES_STORAGE_KEY = 'library_disabled_local_rules_v1';
 export const CLOUD_COMMUNITY_DOC_PATH = 'community_knowledge/consensus_rules_v1';
+export const CURATION_RULES_UPDATED_EVENT = 'khosach:curation-rules-updated';
+
+const MAX_CLOUD_RULES = 500;
+const MAX_PATTERN_LENGTH = 240;
+const MAX_EXAMPLE_LENGTH = 120;
+
+const SOURCE_TAG_PATTERN = '\\s*[\\(\\[]\\s*(z-lib|z-library|zlib|pdfdrive|libgen|ebook|epub|pdf|mobi|azw3|full)\\s*[\\)\\]]\\s*$';
+const ENGLISH_PAREN_PATTERN = '\\s*\\([^)]*[A-Za-z]{3,}[^)]*\\)$';
+const AUTHOR_PREFIX_PATTERN = '^(BS\\.|ThS\\.|TS\\.|GS\\.|PGS\\.|PGS\\.TS\\.|TS\\.BS\\.|Bác sĩ|Thạc sĩ|Tiến sĩ|Giáo sư|Phó giáo sư)\\s+';
+const AUTHOR_EDITORIAL_PATTERN = '\\s*\\((chủ biên|biên dịch|dịch giả|tuyển chọn|biên soạn|hiệu đính|cb)\\)$';
+const EDITION_YEAR_PATTERN = '(tái bản|ấn bản|lần thứ|edition|revised|19\\d{2}|20\\d{2})';
+const SUBTITLE_PATTERN = ':\\s*.+';
+
+const DANGEROUS_PATTERNS = new Set(['.*', '.+', '^.*$', '^.+$', '\\s*', '^\\s*$', '.', '\\w+', '\\d+']);
 
 async function loadCommunityFirestoreDependencies() {
   const [firestore, database] = await Promise.all([
@@ -16,42 +32,42 @@ async function loadCommunityFirestoreDependencies() {
   return { ...firestore, ...database };
 }
 
-// Cờ phiên trong bộ nhớ: Chỉ check Cloud đúng 1 lần duy nhất khi khởi động ứng dụng
 let hasCheckedCloudRulesThisSession = false;
 
-// Hàng đợi delta quy tắc chờ gửi Cloud Firestore khi kết thúc toàn bộ quy trình
-const pendingSessionRuleVotes: Map<string, { rule: ConsensusRule; voteDelta: number }> = new Map();
-
 /**
- * Bộ quy tắc cốt lõi mặc định đã kiểm định cho sách tiếng Việt (Baseline Rules)
- * Đảm bảo ứng dụng thông minh ngay từ lần đầu mở máy kể cả khi chưa có mạng.
+ * Bộ quy tắc cốt lõi mặc định đã kiểm định cho sách tiếng Việt (Baseline Rules).
+ * Áp dụng ngay không cần vote xác nhận; có thể bật/tắt bằng cập nhật updatedAt mới hơn.
  */
 export const DEFAULT_BASELINE_RULES: ConsensusRule[] = [
   {
     id: 'rule_author_prefix_strip',
     type: 'AUTHOR_PREFIX_STRIP',
     title: 'Xóa danh xưng học hàm trước tên tác giả',
-    description: 'Tự động lược bỏ các tiền tố học hàm như BS., ThS., TS., GS., Bác sĩ, Thạc sĩ trước tên tác giả',
+    description: 'Tự động lược bỏ các tiền tố học hàm như BS., ThS., TS., GS., PGS., Bác sĩ, Thạc sĩ trước tên tác giả',
     targetField: 'author',
-    pattern: '^(BS\\.|ThS\\.|TS\\.|GS\\.|Bác sĩ|Thạc sĩ|Tiến sĩ|Giáo sư)\\s+',
+    pattern: AUTHOR_PREFIX_PATTERN,
     action: 'STRIP',
     source: 'COMMUNITY',
-    voteCount: 150,
+    voteCount: 1,
     confidenceRate: 0.98,
     updatedAt: 1740000000000,
+    enabled: true,
+    example: 'TS. Nguyễn Văn A → Nguyễn Văn A',
   },
   {
     id: 'rule_author_editorial_strip',
     type: 'AUTHOR_EDITORIAL_STRIP',
     title: 'Xóa vai trò phụ chú biên soạn sau tên tác giả',
-    description: 'Xóa phần phụ chú trong ngoặc đơn như (Chủ biên), (Biên dịch), (Dịch giả) ở cuối tên tác giả',
+    description: 'Xóa phần phụ chú trong ngoặc đơn như (Chủ biên), (Biên dịch), (Dịch giả), (Biên soạn) ở cuối tên tác giả',
     targetField: 'author',
-    pattern: '\\s*\\((chủ biên|biên dịch|dịch giả|tuyển chọn|cb)\\)$',
+    pattern: AUTHOR_EDITORIAL_PATTERN,
     action: 'STRIP',
     source: 'COMMUNITY',
-    voteCount: 120,
+    voteCount: 1,
     confidenceRate: 0.95,
     updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Trần B (Chủ biên) → Trần B',
   },
   {
     id: 'rule_volume_disambiguation',
@@ -62,22 +78,56 @@ export const DEFAULT_BASELINE_RULES: ConsensusRule[] = [
     pattern: 'SAME_TITLE_DIFFERENT_VOLUME',
     action: 'MARK_DISTINCT',
     source: 'COMMUNITY',
-    voteCount: 200,
+    voteCount: 1,
     confidenceRate: 0.99,
     updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Dế Mèn Tập 1 ≠ Dế Mèn Tập 2',
   },
   {
     id: 'rule_subtitle_preserve',
     type: 'SUBTITLE_PRESERVE',
     title: 'Bảo toàn phụ đề sau dấu hai chấm',
-    description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) hoặc gạch nối (-) khi chuẩn hóa tiêu đề sách',
+    description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) khi chuẩn hóa tiêu đề sách',
     targetField: 'title',
-    pattern: ':\\s*.+',
+    pattern: SUBTITLE_PATTERN,
     action: 'PRESERVE',
     source: 'COMMUNITY',
-    voteCount: 95,
+    voteCount: 1,
     confidenceRate: 0.92,
     updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Sapiens: Lược sử loài người',
+  },
+  {
+    id: 'rule_strip_source_tags',
+    type: 'TITLE_TAG_STRIP',
+    title: 'Xóa nhãn nguồn tải / định dạng cuối tên sách',
+    description: 'Tự động xóa các nhãn thừa ở cuối tên sách như (Z-Library), [EPUB], [PDF], (PDFDrive), (Libgen)',
+    targetField: 'title',
+    pattern: SOURCE_TAG_PATTERN,
+    action: 'STRIP',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.99,
+    updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Nhà Giả Kim (Z-Library) → Nhà Giả Kim',
+  },
+  {
+    id: 'rule_title_punctuation_clean',
+    type: 'TITLE_PUNCTUATION_CLEAN',
+    title: 'Làm sạch dấu câu và khoảng trắng thừa ở tên sách',
+    description: 'Chuẩn hóa dấu gạch dưới thành khoảng trắng, gộp khoảng trắng kép và bỏ dấu chấm/gạch nối thừa ở cuối tên sách',
+    targetField: 'title',
+    pattern: 'COLLAPSE_PUNCTUATION',
+    action: 'COLLAPSE_PUNCTUATION',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.97,
+    updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Đắc_Nhân_Tâm... → Đắc Nhân Tâm',
   },
   {
     id: 'rule_cat_keyword_kinhte',
@@ -85,13 +135,14 @@ export const DEFAULT_BASELINE_RULES: ConsensusRule[] = [
     title: 'Nhận diện sách Kinh tế qua từ khóa tiêu đề',
     description: 'Gán thể loại Kinh Tế khi tiêu đề chứa từ khóa kinh tế, đầu tư, chứng khoán, tài chính, doanh nghiệp',
     targetField: 'category',
-    pattern: '(kinh tế|đầu tư|chứng khoán|tài chính|doanh nghiệp|maketing|marketing)',
+    pattern: '(kinh tế|đầu tư|chứng khoán|tài chính|doanh nghiệp|marketing)',
     action: 'SET_CATEGORY',
     value: 'Kinh Tế',
     source: 'COMMUNITY',
-    voteCount: 88,
+    voteCount: 1,
     confidenceRate: 0.91,
     updatedAt: 1740000000000,
+    enabled: true,
   },
   {
     id: 'rule_cat_keyword_trinhtham',
@@ -103,75 +154,238 @@ export const DEFAULT_BASELINE_RULES: ConsensusRule[] = [
     action: 'SET_CATEGORY',
     value: 'Văn học - Trinh thám',
     source: 'COMMUNITY',
-    voteCount: 85,
+    voteCount: 1,
     confidenceRate: 0.93,
     updatedAt: 1740000000000,
+    enabled: true,
   },
   {
     id: 'rule_strip_english_parenthetical_titles',
     type: 'TITLE_CLEAN_ENGLISH',
     title: 'Loại bỏ tên tiếng Anh trong ngoặc đơn ở sách tiếng Việt',
-    description: 'Tự động lược bỏ phần dịch tên tiếng Anh đặt trong ngoặc đơn sau tên sách tiếng Việt (ví dụ: Phải sống (To live) -> Phải sống)',
+    description: 'Tự động lược bỏ phần dịch tên tiếng Anh đặt trong ngoặc đơn sau tên sách tiếng Việt (ví dụ: Phải sống (To live) → Phải sống)',
     targetField: 'title',
-    pattern: '\\s*\\([^)]*[A-Za-z]{3,}[^)]*\\)$',
+    pattern: ENGLISH_PAREN_PATTERN,
     action: 'STRIP',
     source: 'COMMUNITY',
-    voteCount: 180,
+    voteCount: 1,
     confidenceRate: 0.98,
     updatedAt: 1740000000000,
+    enabled: true,
+    example: 'Phải sống (To Live) → Phải sống',
   },
 ];
 
-/**
- * Đọc toàn bộ danh sách quy tắc đang có hiệu lực (LocalStorage + Baseline Rules)
- */
-export function getActiveLearnedRules(): ConsensusRule[] {
+function notifyRulesUpdated(): void {
   try {
-    const raw = localStorage.getItem(LEARNED_RULES_STORAGE_KEY);
-    let stored: ConsensusRule[] = [];
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        stored = parsed;
-      }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(CURATION_RULES_UPDATED_EVENT));
     }
-
-    const map = new Map<string, ConsensusRule>();
-    // Nạp baseline rules trước
-    for (const r of DEFAULT_BASELINE_RULES) {
-      map.set(r.id, r);
-    }
-    // Ghi đè hoặc bổ sung từ storage
-    for (const r of stored) {
-      if (r && r.id) {
-        map.set(r.id, r);
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) => b.voteCount - a.voteCount);
   } catch {
-    return [...DEFAULT_BASELINE_RULES];
+    // ignore in non-browser tests
   }
 }
 
+export function isSafeLearnedRule(rule: unknown): rule is ConsensusRule {
+  if (!rule || typeof rule !== 'object') return false;
+  const r = rule as Partial<ConsensusRule>;
+  if (typeof r.id !== 'string' || !/^[a-zA-Z0-9_-]{3,128}$/.test(r.id)) return false;
+  if (typeof r.type !== 'string' || r.type.length === 0 || r.type.length > 64) return false;
+  if (typeof r.title !== 'string' || r.title.trim().length === 0 || r.title.length > 160) return false;
+  if (typeof r.description !== 'string' || r.description.length > 400) return false;
+  if (!['title', 'author', 'category', 'publisher', 'pair'].includes(String(r.targetField))) return false;
+  if (typeof r.pattern !== 'string' || r.pattern.trim().length === 0 || r.pattern.length > MAX_PATTERN_LENGTH) {
+    return false;
+  }
+  const trimmedPattern = r.pattern.trim();
+  if (DANGEROUS_PATTERNS.has(trimmedPattern)) return false;
+  if (
+    r.action === 'STRIP' ||
+    r.action === 'REPLACE' ||
+    r.action === 'SET_CATEGORY' ||
+    r.action === 'PRESERVE'
+  ) {
+    if (
+      trimmedPattern !== 'SAME_TITLE_DIFFERENT_VOLUME' &&
+      trimmedPattern !== 'SAME_TITLE_DIFFERENT_EDITION' &&
+      trimmedPattern !== 'COLLAPSE_PUNCTUATION' &&
+      trimmedPattern !== 'AUTHOR_COMMA_INVERT' &&
+      trimmedPattern !== 'TITLE_CASE_CONVERT'
+    ) {
+      const re = createSafeRegex(trimmedPattern);
+      if (!re) return false;
+      // Tuyệt đối chặn regex khớp chuỗi rỗng
+      try {
+        if (re.test('')) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (r.example !== undefined && (typeof r.example !== 'string' || r.example.length > MAX_EXAMPLE_LENGTH)) {
+    return false;
+  }
+  if (typeof r.updatedAt !== 'number' || !Number.isFinite(r.updatedAt) || r.updatedAt <= 0) return false;
+  return true;
+}
+
+function sanitizeRule(rule: ConsensusRule): ConsensusRule {
+  return {
+    id: rule.id,
+    type: rule.type,
+    title: rule.title.trim().slice(0, 160),
+    description: rule.description.trim().slice(0, 400),
+    targetField: rule.targetField,
+    pattern: rule.pattern.trim().slice(0, MAX_PATTERN_LENGTH),
+    action: rule.action,
+    ...(rule.value !== undefined ? { value: String(rule.value).slice(0, 120) } : {}),
+    source: rule.source === 'COMMUNITY' ? 'COMMUNITY' : 'USER_LOCAL',
+    voteCount: Number.isFinite(rule.voteCount) ? Math.max(1, Math.floor(rule.voteCount)) : 1,
+    confidenceRate: Number.isFinite(rule.confidenceRate) ? Math.min(1, Math.max(0, rule.confidenceRate)) : 0.95,
+    updatedAt: Math.floor(rule.updatedAt),
+    enabled: rule.enabled !== false,
+    ...(rule.lastSignal ? { lastSignal: rule.lastSignal } : {}),
+    ...(rule.example ? { example: rule.example.slice(0, MAX_EXAMPLE_LENGTH) } : {}),
+  };
+}
+
+function mergeRulesByLatestUpdatedAt(...lists: ConsensusRule[][]): ConsensusRule[] {
+  const map = new Map<string, ConsensusRule>();
+  for (const list of lists) {
+    for (const raw of list) {
+      if (!isSafeLearnedRule(raw)) continue;
+      const rule = sanitizeRule(raw);
+      const existing = map.get(rule.id);
+      if (!existing || rule.updatedAt > existing.updatedAt) {
+        map.set(rule.id, rule);
+      } else if (rule.updatedAt === existing.updatedAt && rule.source === 'COMMUNITY' && existing.source !== 'COMMUNITY') {
+        map.set(rule.id, rule);
+      }
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, MAX_CLOUD_RULES);
+}
+
+function readStoredRules(): ConsensusRule[] {
+  try {
+    const raw = localStorage.getItem(LEARNED_RULES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter(isSafeLearnedRule) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getDisabledLocalRuleIds(): string[] {
+  try {
+    const raw = localStorage.getItem(DISABLED_LOCAL_RULES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setLocalRuleDisabled(ruleId: string, disabled: boolean): string[] {
+  const current = new Set(getDisabledLocalRuleIds());
+  if (disabled) current.add(ruleId);
+  else current.delete(ruleId);
+  const next = Array.from(current);
+  try {
+    localStorage.setItem(DISABLED_LOCAL_RULES_STORAGE_KEY, JSON.stringify(next));
+  } catch (err) {
+    log.warn('[CurationLearning] Không thể lưu trạng thái bật/tắt quy tắc cục bộ:', err);
+  }
+  notifyRulesUpdated();
+  return next;
+}
+
+function readPendingRuleUpdates(): Map<string, ConsensusRule> {
+  const map = new Map<string, ConsensusRule>();
+  try {
+    const raw = localStorage.getItem(PENDING_RULE_UPDATES_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const r of parsed) {
+        if (isSafeLearnedRule(r)) {
+          const clean = sanitizeRule(r);
+          const existing = map.get(clean.id);
+          if (!existing || clean.updatedAt >= existing.updatedAt) {
+            map.set(clean.id, clean);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt queue
+  }
+  return map;
+}
+
+function writePendingRuleUpdates(map: Map<string, ConsensusRule>): void {
+  try {
+    const items = Array.from(map.values()).slice(0, MAX_CLOUD_RULES);
+    if (items.length === 0) {
+      localStorage.removeItem(PENDING_RULE_UPDATES_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PENDING_RULE_UPDATES_STORAGE_KEY, JSON.stringify(items));
+    }
+  } catch (err) {
+    log.warn('[CurationLearning] Lỗi lưu hàng đợi quy tắc chờ đồng bộ:', err);
+  }
+}
+
+function enqueuePendingRuleUpdates(rules: ConsensusRule[]): void {
+  if (rules.length === 0) return;
+  const pending = readPendingRuleUpdates();
+  for (const r of rules) {
+    if (!isSafeLearnedRule(r)) continue;
+    const clean = sanitizeRule(r);
+    const existing = pending.get(clean.id);
+    if (!existing || clean.updatedAt >= existing.updatedAt) {
+      pending.set(clean.id, clean);
+    }
+  }
+  writePendingRuleUpdates(pending);
+}
+
 /**
- * Lưu danh sách quy tắc vào LocalStorage
+ * Đọc toàn bộ quy tắc đã biết (kể cả quy tắc đã tắt) để hiển thị trong bảng Cài đặt.
  */
+export function getAllKnownRules(): ConsensusRule[] {
+  return mergeRulesByLatestUpdatedAt(DEFAULT_BASELINE_RULES, readStoredRules());
+}
+
+/**
+ * Đọc danh sách quy tắc đang có hiệu lực (KHÔNG cần vote xác nhận — mọi quy tắc enabled !== false đều áp dụng ngay).
+ * Tự động loại các quy tắc đã bị tắt bởi cập nhật mới nhất hoặc bị người dùng tạm tắt cục bộ.
+ */
+export function getActiveLearnedRules(options?: { includeDisabled?: boolean }): ConsensusRule[] {
+  const all = getAllKnownRules();
+  if (options?.includeDisabled) return all;
+  const disabledLocal = new Set(getDisabledLocalRuleIds());
+  return all.filter((rule) => rule.enabled !== false && !disabledLocal.has(rule.id));
+}
+
 export function saveLearnedRulesLocally(rules: ConsensusRule[]): void {
   try {
-    localStorage.setItem(LEARNED_RULES_STORAGE_KEY, JSON.stringify(rules));
+    const clean = mergeRulesByLatestUpdatedAt(rules);
+    localStorage.setItem(LEARNED_RULES_STORAGE_KEY, JSON.stringify(clean));
+    notifyRulesUpdated();
   } catch (err) {
     log.warn('[CurationLearning] Lỗi lưu rules vào localStorage:', err);
   }
 }
 
-/**
- * Đồng bộ danh sách quy tắc lên tab __CONFIG__ của Google Sheet (ở mục Custom Settings)
- */
 export async function syncLearnedRulesToSheetConfig(
   accessToken: string,
   spreadsheetId: string,
-  rules: ConsensusRule[]
+  rules: ConsensusRule[],
 ): Promise<boolean> {
   try {
     if (!accessToken || !spreadsheetId) return false;
@@ -205,148 +419,447 @@ export async function syncLearnedRulesToSheetConfig(
 export interface ProposalInputItem {
   originalTitle: string;
   proposedTitle: string;
+  initialAiTitle?: string;
+  titleChanged?: boolean;
   originalAuthor: string;
   proposedAuthor: string;
+  initialAiAuthor?: string;
+  authorChanged?: boolean;
   category?: string;
   publisher?: string;
   selected: boolean;
 }
 
-/**
- * Thuật toán suy diễn quy tắc tại máy (Rule Induction Heuristics):
- * Phân tích đối chiếu giữa dữ liệu gốc và dữ liệu được người dùng duyệt
- */
-export function synthesizeRulesFromProposals(proposals: ProposalInputItem[]): ConsensusRule[] {
-  const newRules: ConsensusRule[] = [];
-  const approved = proposals.filter((p) => p.selected);
+function isLikelyTitleCase(value: string): boolean {
+  const words = value.split(/\s+/).filter((w) => /[A-Za-zÀ-ỹ]/.test(w));
+  if (words.length < 2) return false;
+  const capitalized = words.filter((w) => w[0] === w[0].toLocaleUpperCase('vi-VN'));
+  return capitalized.length >= Math.ceil(words.length * 0.7);
+}
 
-  for (const item of approved) {
-    const origAuth = (item.originalAuthor || '').trim();
-    const propAuth = (item.proposedAuthor || '').trim();
-    const origTitle = (item.originalTitle || '').trim();
-    const propTitle = (item.proposedTitle || '').trim();
+function isAllUpperOrLower(value: string): boolean {
+  const letters = value.replace(/[^A-Za-zÀ-ỹ]/g, '');
+  if (letters.length < 4) return false;
+  return letters === letters.toLocaleUpperCase('vi-VN') || letters === letters.toLocaleLowerCase('vi-VN');
+}
 
-    // 1. Kiểm tra tiền tố học hàm ở tác giả
-    const prefixMatch = origAuth.match(/^(BS\.|ThS\.|TS\.|GS\.|Bác sĩ|Thạc sĩ|Tiến sĩ|Giáo sư)\s+/i);
-    if (prefixMatch && !propAuth.match(/^(BS\.|ThS\.|TS\.|GS\.|Bác sĩ|Thạc sĩ|Tiến sĩ|Giáo sư)\s+/i)) {
-      newRules.push({
-        id: 'rule_author_prefix_strip',
-        type: 'AUTHOR_PREFIX_STRIP',
-        title: 'Xóa danh xưng học hàm trước tên tác giả',
-        description: 'Tự động lược bỏ các tiền tố học hàm như BS., ThS., TS., GS., Bác sĩ, Thạc sĩ trước tên tác giả',
-        targetField: 'author',
-        pattern: '^(BS\\.|ThS\\.|TS\\.|GS\\.|Bác sĩ|Thạc sĩ|Tiến sĩ|Giáo sư)\\s+',
-        action: 'STRIP',
-        source: 'USER_LOCAL',
-        voteCount: 1,
-        confidenceRate: 0.95,
-        updatedAt: Date.now(),
-      });
-    }
+function isInvertedAuthorSwap(original: string, target: string): boolean {
+  const parts = original.split(',');
+  if (parts.length !== 2) return false;
+  const left = parts[0].trim();
+  const right = parts[1].trim();
+  if (!left || !right) return false;
+  if (left.split(/\s+/).length > 3 || right.split(/\s+/).length > 3) return false;
+  return normalizePlain(target) === normalizePlain(`${right} ${left}`);
+}
 
-    // 2. Kiểm tra vai trò phụ chú tác giả trong ngoặc
-    const editorialMatch = origAuth.match(/\s*\((chủ biên|biên dịch|dịch giả|tuyển chọn|cb)\)$/i);
-    if (editorialMatch && !propAuth.match(/\s*\((chủ biên|biên dịch|dịch giả|tuyển chọn|cb)\)$/i)) {
-      newRules.push({
-        id: 'rule_author_editorial_strip',
-        type: 'AUTHOR_EDITORIAL_STRIP',
-        title: 'Xóa vai trò phụ chú biên soạn sau tên tác giả',
-        description: 'Xóa phần phụ chú trong ngoặc đơn như (Chủ biên), (Biên dịch), (Dịch giả) ở cuối tên tác giả',
-        targetField: 'author',
-        pattern: '\\s*\\((chủ biên|biên dịch|dịch giả|tuyển chọn|cb)\\)$',
-        action: 'STRIP',
-        source: 'USER_LOCAL',
-        voteCount: 1,
-        confidenceRate: 0.95,
-        updatedAt: Date.now(),
-      });
-    }
+function normalizePlain(text: string): string {
+  return removeVietnameseTones(text).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
 
-    // 3. Kiểm tra bảo toàn phụ đề
-    if (origTitle.includes(':') && propTitle.includes(':')) {
-      newRules.push({
-        id: 'rule_subtitle_preserve',
-        type: 'SUBTITLE_PRESERVE',
-        title: 'Bảo toàn phụ đề sau dấu hai chấm',
-        description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) hoặc gạch nối (-) khi chuẩn hóa tiêu đề sách',
-        targetField: 'title',
-        pattern: ':\\s*.+',
-        action: 'PRESERVE',
-        source: 'USER_LOCAL',
-        voteCount: 1,
-        confidenceRate: 0.92,
-        updatedAt: Date.now(),
-      });
-    }
+function hasTrailingSourceTag(text: string): boolean {
+  const re = createSafeRegex(SOURCE_TAG_PATTERN);
+  return Boolean(re && re.test(text));
+}
 
-    // 3.5. Kiểm tra tên tiếng Anh trong ngoặc đơn
-    if (/\([^)]*[a-zA-Z]{3,}[^)]*\)/.test(propTitle)) {
-      newRules.push({
-        id: 'rule_strip_english_parenthetical_titles',
-        type: 'TITLE_CLEAN_ENGLISH',
-        title: 'Loại bỏ tên tiếng Anh trong ngoặc đơn ở sách tiếng Việt',
-        description: 'Tự động lược bỏ phần dịch tên tiếng Anh đặt trong ngoặc đơn sau tên sách tiếng Việt',
-        targetField: 'title',
-        pattern: '\\s*\\([^)]*[A-Za-z]{3,}[^)]*\\)$',
-        action: 'STRIP',
-        source: 'USER_LOCAL',
-        voteCount: 1,
-        confidenceRate: 0.98,
-        updatedAt: Date.now(),
-      });
-    }
+function hasTrailingEnglishParen(text: string): boolean {
+  const re = createSafeRegex(ENGLISH_PAREN_PATTERN);
+  return Boolean(re && re.test(text));
+}
 
-    // 4. Kiểm tra phân loại thể loại theo từ khóa tiêu đề
-    if (item.category && item.category !== 'Chung') {
-      const cleanTitleNoTones = removeVietnameseTones(propTitle).toLowerCase();
-      const cleanCatNoTones = removeVietnameseTones(item.category).toLowerCase();
+function hasAuthorPrefix(text: string): boolean {
+  const re = createSafeRegex(AUTHOR_PREFIX_PATTERN);
+  return Boolean(re && re.test(text));
+}
 
-      // Kiểm tra một số thể loại phổ biến
-      if (cleanCatNoTones.includes('kinh te') && (cleanTitleNoTones.includes('kinh te') || cleanTitleNoTones.includes('dau tu') || cleanTitleNoTones.includes('tai chinh') || cleanTitleNoTones.includes('chung khoan'))) {
-        newRules.push({
-          id: 'rule_cat_keyword_kinhte',
-          type: 'CATEGORY_KEYWORD_MAP',
-          title: 'Nhận diện sách Kinh tế qua từ khóa tiêu đề',
-          description: 'Gán thể loại Kinh Tế khi tiêu đề chứa từ khóa kinh tế, đầu tư, chứng khoán, tài chính',
-          targetField: 'category',
-          pattern: '(kinh tế|đầu tư|chứng khoán|tài chính|doanh nghiệp)',
-          action: 'SET_CATEGORY',
-          value: item.category,
-          source: 'USER_LOCAL',
-          voteCount: 1,
-          confidenceRate: 0.9,
-          updatedAt: Date.now(),
-        });
-      } else if (cleanCatNoTones.includes('trinh tham') && (cleanTitleNoTones.includes('trinh tham') || cleanTitleNoTones.includes('vu an') || cleanTitleNoTones.includes('pha an') || cleanTitleNoTones.includes('conan') || cleanTitleNoTones.includes('holmes'))) {
-        newRules.push({
-          id: 'rule_cat_keyword_trinhtham',
-          type: 'CATEGORY_KEYWORD_MAP',
-          title: 'Nhận diện sách Trinh thám qua từ khóa tiêu đề',
-          description: 'Gán thể loại Trinh thám khi tiêu đề chứa từ khóa trinh thám, vụ án, phá án, conan, holmes',
-          targetField: 'category',
-          pattern: '(trinh thám|vụ án|phá án|conan|holmes|sát nhân)',
-          action: 'SET_CATEGORY',
-          value: item.category,
-          source: 'USER_LOCAL',
-          voteCount: 1,
-          confidenceRate: 0.92,
-          updatedAt: Date.now(),
-        });
-      }
+function hasAuthorEditorial(text: string): boolean {
+  const re = createSafeRegex(AUTHOR_EDITORIAL_PATTERN);
+  return Boolean(re && re.test(text));
+}
+
+function hasPunctuationDirt(text: string): boolean {
+  return /_|\s{2,}|(?:\.{2,}|[-–—,;:.]+)$/.test(text);
+}
+
+function buildRule(
+  base: Omit<ConsensusRule, 'source' | 'voteCount' | 'confidenceRate' | 'updatedAt'>,
+  now: number,
+  enabled: boolean,
+  lastSignal: RuleSignal,
+  example?: string,
+): ConsensusRule {
+  return sanitizeRule({
+    ...base,
+    source: 'USER_LOCAL',
+    voteCount: 1,
+    confidenceRate: enabled ? 0.96 : 0.5,
+    updatedAt: now,
+    enabled,
+    lastSignal,
+    ...(example ? { example: example.slice(0, MAX_EXAMPLE_LENGTH) } : {}),
+  });
+}
+
+function inferGeneralRulesFromChange(
+  origTitle: string,
+  targetTitle: string,
+  origAuthor: string,
+  targetAuthor: string,
+  signal: RuleSignal,
+  now: number,
+  category?: string,
+): ConsensusRule[] {
+  const rules: ConsensusRule[] = [];
+  const titleChanged = origTitle !== targetTitle && targetTitle.length > 0;
+  const authorChanged = origAuthor !== targetAuthor && targetAuthor.length > 0;
+
+  // 1. Tiền tố học hàm tác giả
+  if (authorChanged && hasAuthorPrefix(origAuthor) && !hasAuthorPrefix(targetAuthor)) {
+    rules.push(buildRule({
+      id: 'rule_author_prefix_strip',
+      type: 'AUTHOR_PREFIX_STRIP',
+      title: 'Xóa danh xưng học hàm trước tên tác giả',
+      description: 'Tự động lược bỏ các tiền tố học hàm như BS., ThS., TS., GS., PGS., Bác sĩ, Thạc sĩ trước tên tác giả',
+      targetField: 'author',
+      pattern: AUTHOR_PREFIX_PATTERN,
+      action: 'STRIP',
+    }, now, true, signal, `${origAuthor} → ${targetAuthor}`));
+  }
+
+  // 2. Vai trò biên soạn/dịch giả trong ngoặc ở tác giả
+  if (authorChanged && hasAuthorEditorial(origAuthor) && !hasAuthorEditorial(targetAuthor)) {
+    rules.push(buildRule({
+      id: 'rule_author_editorial_strip',
+      type: 'AUTHOR_EDITORIAL_STRIP',
+      title: 'Xóa vai trò phụ chú biên soạn sau tên tác giả',
+      description: 'Xóa phần phụ chú trong ngoặc đơn như (Chủ biên), (Biên dịch), (Dịch giả), (Biên soạn) ở cuối tên tác giả',
+      targetField: 'author',
+      pattern: AUTHOR_EDITORIAL_PATTERN,
+      action: 'STRIP',
+    }, now, true, signal, `${origAuthor} → ${targetAuthor}`));
+  }
+
+  // 3. Đảo thứ tự "Họ, Tên" -> "Tên Họ"
+  if (authorChanged && isInvertedAuthorSwap(origAuthor, targetAuthor)) {
+    rules.push(buildRule({
+      id: 'rule_author_order_normalize',
+      type: 'AUTHOR_ORDER_NORMALIZE',
+      title: 'Đảo thứ tự tên tác giả dạng "Họ, Tên"',
+      description: 'Chuẩn hóa tên tác giả đơn viết ngược dạng "Họ, Tên" thành "Tên Họ"',
+      targetField: 'author',
+      pattern: 'AUTHOR_COMMA_INVERT',
+      action: 'NORMALIZE_AUTHOR_ORDER',
+    }, now, true, signal, `${origAuthor} → ${targetAuthor}`));
+  }
+
+  // 4. Làm sạch dấu câu / khoảng trắng thừa ở tác giả
+  if (authorChanged && hasPunctuationDirt(origAuthor) && !hasPunctuationDirt(targetAuthor)) {
+    rules.push(buildRule({
+      id: 'rule_author_punctuation_clean',
+      type: 'TITLE_PUNCTUATION_CLEAN',
+      title: 'Làm sạch dấu câu và khoảng trắng thừa ở tác giả',
+      description: 'Gộp khoảng trắng kép và bỏ dấu chấm/gạch nối thừa ở cuối tên tác giả',
+      targetField: 'author',
+      pattern: 'COLLAPSE_PUNCTUATION',
+      action: 'COLLAPSE_PUNCTUATION',
+    }, now, true, signal, `${origAuthor} → ${targetAuthor}`));
+  }
+
+  // 5. Loại bỏ nhãn nguồn tải / định dạng cuối tên sách (Z-Library, EPUB, PDF...)
+  if (titleChanged && hasTrailingSourceTag(origTitle) && !hasTrailingSourceTag(targetTitle)) {
+    rules.push(buildRule({
+      id: 'rule_strip_source_tags',
+      type: 'TITLE_TAG_STRIP',
+      title: 'Xóa nhãn nguồn tải / định dạng cuối tên sách',
+      description: 'Tự động xóa các nhãn thừa ở cuối tên sách như (Z-Library), [EPUB], [PDF], (PDFDrive), (Libgen)',
+      targetField: 'title',
+      pattern: SOURCE_TAG_PATTERN,
+      action: 'STRIP',
+    }, now, true, signal, `${origTitle} → ${targetTitle}`));
+  }
+
+  // 6. Loại bỏ tên tiếng Anh trong ngoặc đơn (đã sửa lỗi điều kiện ngược!)
+  if (titleChanged && hasTrailingEnglishParen(origTitle) && !hasTrailingEnglishParen(targetTitle)) {
+    rules.push(buildRule({
+      id: 'rule_strip_english_parenthetical_titles',
+      type: 'TITLE_CLEAN_ENGLISH',
+      title: 'Loại bỏ tên tiếng Anh trong ngoặc đơn ở sách tiếng Việt',
+      description: 'Tự động lược bỏ phần dịch tên tiếng Anh đặt trong ngoặc đơn sau tên sách tiếng Việt',
+      targetField: 'title',
+      pattern: ENGLISH_PAREN_PATTERN,
+      action: 'STRIP',
+    }, now, true, signal, `${origTitle} → ${targetTitle}`));
+  }
+
+  // 7. Bảo toàn phụ đề sau dấu hai chấm
+  if (origTitle.includes(':') && targetTitle.includes(':')) {
+    rules.push(buildRule({
+      id: 'rule_subtitle_preserve',
+      type: 'SUBTITLE_PRESERVE',
+      title: 'Bảo toàn phụ đề sau dấu hai chấm',
+      description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) khi chuẩn hóa tiêu đề sách',
+      targetField: 'title',
+      pattern: SUBTITLE_PATTERN,
+      action: 'PRESERVE',
+    }, now, true, signal, targetTitle));
+  }
+
+  // 8. Làm sạch dấu câu / gạch dưới thừa ở tên sách
+  if (titleChanged && hasPunctuationDirt(origTitle) && !hasPunctuationDirt(targetTitle)) {
+    rules.push(buildRule({
+      id: 'rule_title_punctuation_clean',
+      type: 'TITLE_PUNCTUATION_CLEAN',
+      title: 'Làm sạch dấu câu và khoảng trắng thừa ở tên sách',
+      description: 'Chuẩn hóa dấu gạch dưới thành khoảng trắng, gộp khoảng trắng kép và bỏ dấu chấm/gạch nối thừa ở cuối tên sách',
+      targetField: 'title',
+      pattern: 'COLLAPSE_PUNCTUATION',
+      action: 'COLLAPSE_PUNCTUATION',
+    }, now, true, signal, `${origTitle} → ${targetTitle}`));
+  }
+
+  // 9. Chuẩn hóa viết hoa kiểu Title Case khi gốc toàn chữ HOA hoặc toàn chữ thường
+  if (
+    titleChanged &&
+    isAllUpperOrLower(origTitle) &&
+    isLikelyTitleCase(targetTitle) &&
+    normalizePlain(origTitle) === normalizePlain(targetTitle)
+  ) {
+    rules.push(buildRule({
+      id: 'rule_title_case_normalize',
+      type: 'TITLE_NORMALIZATION',
+      title: 'Chuẩn hóa tên sách từ IN HOA / thường sang chữ hoa đầu từ',
+      description: 'Chuyển tên sách bị viết toàn bộ chữ IN HOA hoặc chữ thường sang định dạng dễ đọc hơn',
+      targetField: 'title',
+      pattern: 'TITLE_CASE_CONVERT',
+      action: 'TITLE_CASE',
+    }, now, true, signal, `${origTitle} → ${targetTitle}`));
+  }
+
+  // 10. Gán thể loại theo từ khóa tiêu đề phổ biến
+  if (category && category !== 'Chung') {
+    const cleanTitleNoTones = removeVietnameseTones(targetTitle || origTitle).toLowerCase();
+    const cleanCatNoTones = removeVietnameseTones(category).toLowerCase();
+    if (
+      cleanCatNoTones.includes('kinh te') &&
+      /(kinh te|dau tu|tai chinh|chung khoan|doanh nghiep)/.test(cleanTitleNoTones)
+    ) {
+      rules.push(buildRule({
+        id: 'rule_cat_keyword_kinhte',
+        type: 'CATEGORY_KEYWORD_MAP',
+        title: 'Nhận diện sách Kinh tế qua từ khóa tiêu đề',
+        description: 'Gán thể loại Kinh Tế khi tiêu đề chứa từ khóa kinh tế, đầu tư, chứng khoán, tài chính, doanh nghiệp',
+        targetField: 'category',
+        pattern: '(kinh tế|đầu tư|chứng khoán|tài chính|doanh nghiệp|marketing)',
+        action: 'SET_CATEGORY',
+        value: category,
+      }, now, true, signal));
+    } else if (
+      cleanCatNoTones.includes('trinh tham') &&
+      /(trinh tham|vu an|pha an|conan|holmes|sat nhan|tham tu)/.test(cleanTitleNoTones)
+    ) {
+      rules.push(buildRule({
+        id: 'rule_cat_keyword_trinhtham',
+        type: 'CATEGORY_KEYWORD_MAP',
+        title: 'Nhận diện sách Trinh thám qua từ khóa tiêu đề',
+        description: 'Gán thể loại Trinh thám khi tiêu đề chứa từ khóa trinh thám, vụ án, phá án, conan, holmes, sát nhân',
+        targetField: 'category',
+        pattern: '(trinh thám|vụ án|phá án|conan|holmes|sát nhân|kẻ sát nhân|thám tử)',
+        action: 'SET_CATEGORY',
+        value: category,
+      }, now, true, signal));
+    } else if (
+      (cleanCatNoTones.includes('ky nang') || cleanCatNoTones.includes('tam ly')) &&
+      /(ky nang|thoi quen|giao tiep|tu duy|tam ly|hanh phuc)/.test(cleanTitleNoTones)
+    ) {
+      rules.push(buildRule({
+        id: 'rule_cat_keyword_kynang',
+        type: 'CATEGORY_KEYWORD_MAP',
+        title: 'Nhận diện sách Kỹ năng / Tâm lý qua từ khóa tiêu đề',
+        description: 'Gán thể loại Kỹ năng/Tâm lý khi tiêu đề chứa từ khóa kỹ năng, thói quen, giao tiếp, tư duy, tâm lý',
+        targetField: 'category',
+        pattern: '(kỹ năng|thói quen|giao tiếp|tư duy|tâm lý|hạnh phúc)',
+        action: 'SET_CATEGORY',
+        value: category,
+      }, now, true, signal));
     }
   }
 
-  return newRules;
+  return rules;
 }
 
 /**
- * Trích xuất quy tắc phân biệt tập từ hành vi duyệt trùng lặp
+ * Thuật toán suy diễn quy tắc tổng quát từ cả 3 tín hiệu thực tế:
+ * 1) Bỏ qua (REJECT): tắt các quy tắc đã tạo ra thay đổi bị từ chối và bật quy tắc PRESERVE tương ứng.
+ * 2) Duyệt đề xuất AI (APPROVE): rút quy tắc từ chênh lệch gốc -> AI.
+ * 3) User tự sửa thành phương án mới (OVERRIDE): rút quy tắc ưu tiên (timestamp mới hơn) từ gốc -> phương án user sửa,
+ *    đồng thời tắt quy tắc gây đề xuất AI sai nếu AI đã bỏ sót/xóa sai.
+ */
+export function synthesizeRulesFromProposals(proposals: ProposalInputItem[]): ConsensusRule[] {
+  const resultMap = new Map<string, ConsensusRule>();
+  let seq = 0;
+  const nextNow = () => Date.now() + seq++;
+
+  const put = (rule: ConsensusRule) => {
+    const prev = resultMap.get(rule.id);
+    if (!prev || rule.updatedAt >= prev.updatedAt) {
+      resultMap.set(rule.id, rule);
+    }
+  };
+
+  for (const item of proposals) {
+    const origTitle = (item.originalTitle || '').trim();
+    const propTitle = (item.proposedTitle || '').trim();
+    const aiTitle = (item.initialAiTitle ?? item.proposedTitle ?? '').trim();
+    const origAuth = (item.originalAuthor || '').trim();
+    const propAuth = (item.proposedAuthor || '').trim();
+    const aiAuth = (item.initialAiAuthor ?? item.proposedAuthor ?? '').trim();
+
+    if (!item.selected) {
+      // Tín hiệu BỎ QUA: giữ nguyên bản gốc -> tắt quy tắc gây ra thay đổi bị từ chối
+      const now = nextNow();
+      if (hasTrailingEnglishParen(origTitle) && !hasTrailingEnglishParen(aiTitle)) {
+        put(buildRule({
+          id: 'rule_strip_english_parenthetical_titles',
+          type: 'TITLE_CLEAN_ENGLISH',
+          title: 'Loại bỏ tên tiếng Anh trong ngoặc đơn ở sách tiếng Việt',
+          description: 'Đã tạm tắt do người dùng giữ nguyên phần tên tiếng Anh trong ngoặc đơn',
+          targetField: 'title',
+          pattern: ENGLISH_PAREN_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'REJECT', origTitle));
+      }
+      if (hasAuthorPrefix(origAuth) && !hasAuthorPrefix(aiAuth)) {
+        put(buildRule({
+          id: 'rule_author_prefix_strip',
+          type: 'AUTHOR_PREFIX_STRIP',
+          title: 'Xóa danh xưng học hàm trước tên tác giả',
+          description: 'Đã tạm tắt do người dùng giữ nguyên danh xưng học hàm trước tên tác giả',
+          targetField: 'author',
+          pattern: AUTHOR_PREFIX_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'REJECT', origAuth));
+      }
+      if (hasAuthorEditorial(origAuth) && !hasAuthorEditorial(aiAuth)) {
+        put(buildRule({
+          id: 'rule_author_editorial_strip',
+          type: 'AUTHOR_EDITORIAL_STRIP',
+          title: 'Xóa vai trò phụ chú biên soạn sau tên tác giả',
+          description: 'Đã tạm tắt do người dùng giữ nguyên vai trò phụ chú biên soạn ở tác giả',
+          targetField: 'author',
+          pattern: AUTHOR_EDITORIAL_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'REJECT', origAuth));
+      }
+      if (origTitle.includes(':') && !aiTitle.includes(':')) {
+        put(buildRule({
+          id: 'rule_subtitle_preserve',
+          type: 'SUBTITLE_PRESERVE',
+          title: 'Bảo toàn phụ đề sau dấu hai chấm',
+          description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) khi chuẩn hóa tiêu đề sách',
+          targetField: 'title',
+          pattern: SUBTITLE_PATTERN,
+          action: 'PRESERVE',
+        }, now, true, 'REJECT', origTitle));
+      }
+      if (isInvertedAuthorSwap(origAuth, aiAuth)) {
+        put(buildRule({
+          id: 'rule_author_order_normalize',
+          type: 'AUTHOR_ORDER_NORMALIZE',
+          title: 'Đảo thứ tự tên tác giả dạng "Họ, Tên"',
+          description: 'Đã tạm tắt do người dùng giữ nguyên định dạng tên tác giả có dấu phẩy',
+          targetField: 'author',
+          pattern: 'AUTHOR_COMMA_INVERT',
+          action: 'NORMALIZE_AUTHOR_ORDER',
+        }, now, false, 'REJECT', origAuth));
+      }
+      continue;
+    }
+
+    const titleWasOverridden =
+      item.initialAiTitle !== undefined && propTitle !== aiTitle && propTitle !== origTitle;
+    const authorWasOverridden =
+      item.initialAiAuthor !== undefined && propAuth !== aiAuth && propAuth !== origAuth;
+    const signal: RuleSignal = titleWasOverridden || authorWasOverridden ? 'OVERRIDE' : 'APPROVE';
+    const now = nextNow();
+
+    // Nếu user tự sửa để GIỮ LẠI phần AI đã xóa (ví dụ ngoặc tiếng Anh hoặc phụ đề), đảo chiều quy tắc
+    if (titleWasOverridden) {
+      if (hasTrailingEnglishParen(origTitle) && !hasTrailingEnglishParen(aiTitle) && hasTrailingEnglishParen(propTitle)) {
+        put(buildRule({
+          id: 'rule_strip_english_parenthetical_titles',
+          type: 'TITLE_CLEAN_ENGLISH',
+          title: 'Loại bỏ tên tiếng Anh trong ngoặc đơn ở sách tiếng Việt',
+          description: 'Đã tạm tắt do người dùng tự sửa giữ lại phần tiếng Anh trong ngoặc đơn',
+          targetField: 'title',
+          pattern: ENGLISH_PAREN_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'OVERRIDE', propTitle));
+      }
+      if (origTitle.includes(':') && !aiTitle.includes(':') && propTitle.includes(':')) {
+        put(buildRule({
+          id: 'rule_subtitle_preserve',
+          type: 'SUBTITLE_PRESERVE',
+          title: 'Bảo toàn phụ đề sau dấu hai chấm',
+          description: 'Giữ nguyên phần phụ đề sau dấu hai chấm (:) khi chuẩn hóa tiêu đề sách',
+          targetField: 'title',
+          pattern: SUBTITLE_PATTERN,
+          action: 'PRESERVE',
+        }, now, true, 'OVERRIDE', propTitle));
+      }
+    }
+
+    if (authorWasOverridden) {
+      if (hasAuthorPrefix(origAuth) && !hasAuthorPrefix(aiAuth) && hasAuthorPrefix(propAuth)) {
+        put(buildRule({
+          id: 'rule_author_prefix_strip',
+          type: 'AUTHOR_PREFIX_STRIP',
+          title: 'Xóa danh xưng học hàm trước tên tác giả',
+          description: 'Đã tạm tắt do người dùng tự sửa giữ lại danh xưng học hàm',
+          targetField: 'author',
+          pattern: AUTHOR_PREFIX_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'OVERRIDE', propAuth));
+      }
+      if (hasAuthorEditorial(origAuth) && !hasAuthorEditorial(aiAuth) && hasAuthorEditorial(propAuth)) {
+        put(buildRule({
+          id: 'rule_author_editorial_strip',
+          type: 'AUTHOR_EDITORIAL_STRIP',
+          title: 'Xóa vai trò phụ chú biên soạn sau tên tác giả',
+          description: 'Đã tạm tắt do người dùng tự sửa giữ lại vai trò biên soạn',
+          targetField: 'author',
+          pattern: AUTHOR_EDITORIAL_PATTERN,
+          action: 'STRIP',
+        }, now, false, 'OVERRIDE', propAuth));
+      }
+    }
+
+    const inferred = inferGeneralRulesFromChange(
+      origTitle,
+      propTitle,
+      origAuth,
+      propAuth,
+      signal,
+      now,
+      item.category,
+    );
+    inferred.forEach(put);
+  }
+
+  return Array.from(resultMap.values());
+}
+
+/**
+ * Trích xuất quy tắc phân biệt (MARK_DISTINCT) khi user chọn giữ nhiều cuốn không trùng.
  */
 export function synthesizeRulesFromDuplicateReview(keptBooks: BookRecord[]): ConsensusRule[] {
   const newRules: ConsensusRule[] = [];
   if (keptBooks.length < 2) return newRules;
+  const editionRe = createSafeRegex(EDITION_YEAR_PATTERN);
+  const now = Date.now();
 
-  // Kiểm tra xem các cuốn được giữ lại có phân biệt bằng số tập không
+  let addedVolume = false;
+  let addedEdition = false;
+
   for (let i = 0; i < keptBooks.length; i++) {
     for (let j = i + 1; j < keptBooks.length; j++) {
       const b1 = keptBooks[i];
@@ -354,8 +867,9 @@ export function synthesizeRulesFromDuplicateReview(keptBooks: BookRecord[]): Con
       const vol1 = canonicalizeVolume(b1.title);
       const vol2 = canonicalizeVolume(b2.title);
 
-      if (vol1 && vol2 && vol1 !== vol2) {
-        newRules.push({
+      if (!addedVolume && vol1 && vol2 && vol1 !== vol2) {
+        addedVolume = true;
+        newRules.push(buildRule({
           id: 'rule_volume_disambiguation',
           type: 'VOLUME_DISAMBIGUATION',
           title: 'Phân biệt các tập độc lập của cùng bộ sách',
@@ -363,12 +877,24 @@ export function synthesizeRulesFromDuplicateReview(keptBooks: BookRecord[]): Con
           targetField: 'pair',
           pattern: 'SAME_TITLE_DIFFERENT_VOLUME',
           action: 'MARK_DISTINCT',
-          source: 'USER_LOCAL',
-          voteCount: 1,
-          confidenceRate: 0.99,
-          updatedAt: Date.now(),
-        });
-        break;
+        }, now, true, 'DUPLICATE_KEEP', `${b1.title} ≠ ${b2.title}`));
+      }
+
+      if (!addedEdition && editionRe) {
+        const m1 = b1.title.match(editionRe)?.[0]?.toLowerCase() || '';
+        const m2 = b2.title.match(editionRe)?.[0]?.toLowerCase() || '';
+        if (m1 && m2 && m1 !== m2) {
+          addedEdition = true;
+          newRules.push(buildRule({
+            id: 'rule_edition_disambiguation',
+            type: 'DUPLICATE_EQUIVALENT_CLEAN',
+            title: 'Phân biệt các ấn bản / năm tái bản khác nhau',
+            description: 'Giữ riêng biệt khi hai cuốn sách ghi rõ ấn bản hoặc năm xuất bản khác nhau trong tựa đề',
+            targetField: 'pair',
+            pattern: 'SAME_TITLE_DIFFERENT_EDITION',
+            action: 'MARK_DISTINCT',
+          }, now + 1, true, 'DUPLICATE_KEEP', `${b1.title} ≠ ${b2.title}`));
+        }
       }
     }
   }
@@ -377,279 +903,411 @@ export function synthesizeRulesFromDuplicateReview(keptBooks: BookRecord[]): Con
 }
 
 /**
- * Ghi nhận các đề xuất được duyệt, tổng hợp quy tắc và nạp nóng vào bộ nhớ ngay lập tức (Hot Reload).
- * Đồng thời đẩy ngầm vào Google Sheet __CONFIG__ nếu có thông tin kết nối.
+ * Trích xuất quy tắc làm sạch / tương đương từ hành động gộp trùng (bản giữ vs các bản bị loại).
  */
-export function recordApprovedProposalsAndHotReload(
-  proposals: ProposalInputItem[],
-  sheetContext?: { accessToken?: string; spreadsheetId?: string }
+export function synthesizeRulesFromDuplicateMerge(
+  keptBook: BookRecord,
+  removedBooks: BookRecord[],
 ): ConsensusRule[] {
-  const synthesized = synthesizeRulesFromProposals(proposals);
-  if (synthesized.length === 0) return getActiveLearnedRules();
-
-  const currentRules = getActiveLearnedRules();
-  const ruleMap = new Map<string, ConsensusRule>();
-
-  for (const r of currentRules) {
-    ruleMap.set(r.id, r);
-  }
-
-  for (const newR of synthesized) {
-    const existing = ruleMap.get(newR.id);
-    if (existing) {
-      const updated: ConsensusRule = {
-        ...existing,
-        voteCount: (existing.voteCount || 0) + 1,
-        confidenceRate: Math.min(0.99, (existing.confidenceRate || 0.9) + 0.01),
-        updatedAt: Date.now(),
-      };
-      ruleMap.set(newR.id, updated);
-      // Ghi nhận vào delta chờ flush lên Cloud
-      pendingSessionRuleVotes.set(newR.id, { rule: updated, voteDelta: (pendingSessionRuleVotes.get(newR.id)?.voteDelta || 0) + 1 });
-    } else {
-      ruleMap.set(newR.id, newR);
-      pendingSessionRuleVotes.set(newR.id, { rule: newR, voteDelta: 1 });
+  const resultMap = new Map<string, ConsensusRule>();
+  let seq = 0;
+  for (const removed of removedBooks) {
+    const inferred = inferGeneralRulesFromChange(
+      (removed.title || '').trim(),
+      (keptBook.title || '').trim(),
+      (removed.author || '').trim(),
+      (keptBook.author || '').trim(),
+      'DUPLICATE_MERGE',
+      Date.now() + seq++,
+    );
+    for (const rule of inferred) {
+      resultMap.set(rule.id, rule);
     }
   }
+  return Array.from(resultMap.values());
+}
 
-  const updatedRulesList = Array.from(ruleMap.values());
-  // 1. Lưu tức thì vào LocalStorage (< 2ms)
-  saveLearnedRulesLocally(updatedRulesList);
+function commitRulesLocallyAndQueue(
+  synthesized: ConsensusRule[],
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): { rules: ConsensusRule[]; learnedCount: number } {
+  if (synthesized.length === 0) {
+    return { rules: getActiveLearnedRules(), learnedCount: 0 };
+  }
+  const mergedAll = mergeRulesByLatestUpdatedAt(getAllKnownRules(), synthesized);
+  saveLearnedRulesLocally(mergedAll);
+  enqueuePendingRuleUpdates(synthesized);
 
-  // 2. Đẩy ngầm vào Google Sheet __CONFIG__ nếu có kết nối
   if (sheetContext?.accessToken && sheetContext?.spreadsheetId) {
-    syncLearnedRulesToSheetConfig(sheetContext.accessToken, sheetContext.spreadsheetId, updatedRulesList).catch((e) => {
+    syncLearnedRulesToSheetConfig(sheetContext.accessToken, sheetContext.spreadsheetId, mergedAll).catch((e) => {
       log.warn('[CurationLearning] Lưu rules ngầm lên Sheet Config có cảnh báo:', e);
     });
   }
 
-  log.info(`[CurationLearning] Đã đúc kết và nạp nóng ${synthesized.length} quy tắc mới vào bộ nhớ!`);
-  return updatedRulesList;
+  log.info(`[CurationLearning] Đã cập nhật và nạp nóng ${synthesized.length} quy tắc cộng đồng.`);
+  return { rules: getActiveLearnedRules(), learnedCount: synthesized.length };
 }
 
 /**
- * Ghi nhận các sách giữ lại trong duyệt trùng lặp, tổng hợp quy tắc phân biệt tập và nạp nóng.
+ * Ghi nhận đầy đủ 3 tín hiệu (duyệt AI, bỏ qua, tự sửa), nạp nóng cục bộ và đưa vào hàng đợi đồng bộ Cloud.
  */
+export function recordApprovedProposalsAndHotReload(
+  proposals: ProposalInputItem[],
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): ConsensusRule[] {
+  const synthesized = synthesizeRulesFromProposals(proposals);
+  return commitRulesLocallyAndQueue(synthesized, sheetContext).rules;
+}
+
+export function recordApprovedProposalsWithCount(
+  proposals: ProposalInputItem[],
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): { rules: ConsensusRule[]; learnedCount: number } {
+  const synthesized = synthesizeRulesFromProposals(proposals);
+  return commitRulesLocallyAndQueue(synthesized, sheetContext);
+}
+
 export function recordKeptDuplicatesAndHotReload(
   keptBooks: BookRecord[],
-  sheetContext?: { accessToken?: string; spreadsheetId?: string }
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
 ): ConsensusRule[] {
   const synthesized = synthesizeRulesFromDuplicateReview(keptBooks);
-  if (synthesized.length === 0) return getActiveLearnedRules();
+  return commitRulesLocallyAndQueue(synthesized, sheetContext).rules;
+}
 
-  const currentRules = getActiveLearnedRules();
-  const ruleMap = new Map<string, ConsensusRule>();
-
-  for (const r of currentRules) {
-    ruleMap.set(r.id, r);
-  }
-
-  for (const newR of synthesized) {
-    const existing = ruleMap.get(newR.id);
-    if (existing) {
-      const updated: ConsensusRule = {
-        ...existing,
-        voteCount: (existing.voteCount || 0) + 1,
-        confidenceRate: Math.min(0.99, (existing.confidenceRate || 0.9) + 0.01),
-        updatedAt: Date.now(),
-      };
-      ruleMap.set(newR.id, updated);
-      pendingSessionRuleVotes.set(newR.id, { rule: updated, voteDelta: (pendingSessionRuleVotes.get(newR.id)?.voteDelta || 0) + 1 });
-    } else {
-      ruleMap.set(newR.id, newR);
-      pendingSessionRuleVotes.set(newR.id, { rule: newR, voteDelta: 1 });
-    }
-  }
-
-  const updatedRulesList = Array.from(ruleMap.values());
-  saveLearnedRulesLocally(updatedRulesList);
-
-  if (sheetContext?.accessToken && sheetContext?.spreadsheetId) {
-    syncLearnedRulesToSheetConfig(sheetContext.accessToken, sheetContext.spreadsheetId, updatedRulesList).catch(() => {});
-  }
-
-  return updatedRulesList;
+export function recordMergedDuplicatesAndHotReload(
+  keptBook: BookRecord,
+  removedBooks: BookRecord[],
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): { rules: ConsensusRule[]; learnedCount: number } {
+  const synthesized = synthesizeRulesFromDuplicateMerge(keptBook, removedBooks);
+  return commitRulesLocallyAndQueue(synthesized, sheetContext);
 }
 
 /**
- * Gửi đóng góp các quy tắc đã tích lũy lên Cloud Firestore.
- * CHỈ GỌI 1 LẦN DUY NHẤT KHI KẾT THÚC TOÀN BỘ QUY TRÌNH CHẠY (End-of-Run Batching).
+ * Đẩy các quy tắc đang chờ lên Cloud Firestore bằng runTransaction nguyên tử (hợp nhất theo updatedAt mới nhất).
+ * Giữ hàng đợi bền vững trong localStorage nếu offline hoặc lỗi mạng.
  */
 export async function flushSessionContributionsToCloud(): Promise<boolean> {
-  if (pendingSessionRuleVotes.size === 0) {
-    return true;
-  }
+  const pending = readPendingRuleUpdates();
+  if (pending.size === 0) return true;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
 
   try {
-    const { doc, getDoc, setDoc, getSharedFirestore, isDeviceOffline } =
+    const { doc, runTransaction, getSharedFirestore, isDeviceOffline } =
       await loadCommunityFirestoreDependencies();
     if (isDeviceOffline()) return false;
-    const docRef = doc(getSharedFirestore(), CLOUD_COMMUNITY_DOC_PATH);
-    const existingSnap = await getDoc(docRef);
 
-    let cloudRulesMap = new Map<string, ConsensusRule>();
+    const db = getSharedFirestore();
+    const docRef = doc(db, CLOUD_COMMUNITY_DOC_PATH);
+    const pendingList = Array.from(pending.values());
 
-    if (existingSnap.exists()) {
-      const data = existingSnap.data();
-      if (Array.isArray(data.rules)) {
-        for (const r of data.rules) {
-          if (r && r.id) {
-            cloudRulesMap.set(r.id, r);
+    let syncedRules: ConsensusRule[] = [];
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      const existingCloudRules: ConsensusRule[] = [];
+      let prevUpdatedAt = 0;
+
+      if (snap.exists()) {
+        const data = snap.data();
+        if (typeof data.updatedAt === 'number') prevUpdatedAt = data.updatedAt;
+        if (Array.isArray(data.rules)) {
+          for (const r of data.rules) {
+            if (isSafeLearnedRule(r)) existingCloudRules.push(sanitizeRule(r));
           }
         }
-      }
-    } else {
-      // Khởi tạo từ default baseline nếu doc chưa tồn tại
-      for (const r of DEFAULT_BASELINE_RULES) {
-        cloudRulesMap.set(r.id, r);
-      }
-    }
-
-    // Áp dụng các delta từ phiên làm việc này
-    for (const [ruleId, delta] of pendingSessionRuleVotes.entries()) {
-      const existing = cloudRulesMap.get(ruleId);
-      if (existing) {
-        cloudRulesMap.set(ruleId, {
-          ...existing,
-          voteCount: (existing.voteCount || 0) + delta.voteDelta,
-          confidenceRate: Math.min(0.99, (existing.confidenceRate || 0.9) + 0.005 * delta.voteDelta),
-          updatedAt: Date.now(),
-        });
       } else {
-        cloudRulesMap.set(ruleId, {
-          ...delta.rule,
-          source: 'COMMUNITY',
-          voteCount: (delta.rule.voteCount || 1) + delta.voteDelta,
-          updatedAt: Date.now(),
-        });
+        existingCloudRules.push(...DEFAULT_BASELINE_RULES.map(sanitizeRule));
+      }
+
+      const merged = mergeRulesByLatestUpdatedAt(existingCloudRules, pendingList).map((rule) => ({
+        ...rule,
+        source: 'COMMUNITY' as const,
+      }));
+      const nextUpdatedAt = Math.max(Date.now(), prevUpdatedAt + 1);
+      syncedRules = merged;
+
+      tx.set(docRef, {
+        rules: merged,
+        totalRules: merged.length,
+        updatedAt: nextUpdatedAt,
+        version: CURRENT_APP_VERSION,
+      });
+    });
+
+    // Chỉ xóa các mục đã gửi đúng phiên bản updatedAt
+    const latestPending = readPendingRuleUpdates();
+    for (const [id, sentRule] of pending.entries()) {
+      const current = latestPending.get(id);
+      if (current && current.updatedAt <= sentRule.updatedAt) {
+        latestPending.delete(id);
       }
     }
+    writePendingRuleUpdates(latestPending);
 
-    const payload = {
-      rules: Array.from(cloudRulesMap.values()),
-      totalRules: cloudRulesMap.size,
-      updatedAt: Date.now(),
-      version: CURRENT_APP_VERSION,
-    };
+    if (syncedRules.length > 0) {
+      saveLearnedRulesLocally(mergeRulesByLatestUpdatedAt(getAllKnownRules(), syncedRules));
+    }
 
-    await setDoc(docRef, payload, { merge: true });
-    log.info(`[CurationLearning] Đã gửi đóng góp ${pendingSessionRuleVotes.size} quy tắc lên Cloud Firestore thành công!`);
-
-    // Xóa hàng đợi delta sau khi gửi thành công
-    pendingSessionRuleVotes.clear();
+    log.info(`[CurationLearning] Đã đồng bộ transaction ${pendingList.length} quy tắc lên community_knowledge.`);
     return true;
   } catch (err) {
-    log.warn('[CurationLearning] flushSessionContributionsToCloud lỗi mạng/quyền (sẽ thử lại sau):', err);
+    log.warn('[CurationLearning] flushSessionContributionsToCloud lỗi (đã giữ hàng đợi offline):', err);
     return false;
   }
 }
 
 /**
- * Tải quy tắc cộng đồng khi tính năng AI cần sử dụng chúng, tối đa một lần mỗi phiên.
+ * Tải quy tắc cộng đồng mới nhất từ Cloud Firestore (1 getDoc duy nhất, tiết kiệm quota).
  */
-export async function syncStartupCloudRulesOnce(onDemand = false): Promise<void> {
-  if (
-    !onDemand ||
-    hasCheckedCloudRulesThisSession ||
-    (typeof navigator !== 'undefined' && !navigator.onLine)
-  ) {
-    return;
+export async function refreshCloudRulesNow(): Promise<{
+  updated: boolean;
+  count: number;
+  error?: string;
+}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { updated: false, count: getActiveLearnedRules().length, error: 'Đang ngoại tuyến.' };
   }
-  hasCheckedCloudRulesThisSession = true;
-
   try {
+    // Đẩy các quy tắc đang chờ trước nếu có
+    if (readPendingRuleUpdates().size > 0) {
+      await flushSessionContributionsToCloud().catch(() => false);
+    }
     const { doc, getDoc, getSharedFirestore, isDeviceOffline } =
       await loadCommunityFirestoreDependencies();
-    if (isDeviceOffline()) return;
+    if (isDeviceOffline()) {
+      return { updated: false, count: getActiveLearnedRules().length, error: 'Thiết bị ngoại tuyến.' };
+    }
     const docRef = doc(getSharedFirestore(), CLOUD_COMMUNITY_DOC_PATH);
     const snap = await getDoc(docRef);
 
     if (snap.exists()) {
       const data = snap.data();
       if (Array.isArray(data.rules) && data.rules.length > 0) {
-        const cloudRules: ConsensusRule[] = data.rules;
-        const localRules = getActiveLearnedRules();
-        const mergedMap = new Map<string, ConsensusRule>();
-
-        // Nạp cloud rules
-        for (const cr of cloudRules) {
-          if (cr && cr.id) {
-            mergedMap.set(cr.id, cr);
-          }
-        }
-
-        // Hợp nhất với local rules (giữ voteCount cao nhất)
-        for (const lr of localRules) {
-          if (lr && lr.id) {
-            const existing = mergedMap.get(lr.id);
-            if (!existing || (lr.voteCount || 0) > (existing.voteCount || 0)) {
-              mergedMap.set(lr.id, lr);
-            }
-          }
-        }
-
-        const mergedList = Array.from(mergedMap.values());
-        saveLearnedRulesLocally(mergedList);
-        log.info(`[CurationLearning] Đã cập nhật ${cloudRules.length} quy tắc đồng thuận từ Cloud Firestore lúc mở app.`);
+        const cloudRules = data.rules.filter(isSafeLearnedRule).map((r) => ({
+          ...sanitizeRule(r),
+          source: 'COMMUNITY' as const,
+        }));
+        const merged = mergeRulesByLatestUpdatedAt(DEFAULT_BASELINE_RULES, getAllKnownRules(), cloudRules);
+        saveLearnedRulesLocally(merged);
+        log.info(`[CurationLearning] Đã tải ${cloudRules.length} quy tắc cộng đồng từ Cloud Firestore.`);
+        return { updated: true, count: getActiveLearnedRules().length };
       }
     }
+    return { updated: false, count: getActiveLearnedRules().length };
   } catch (err) {
-    log.warn('[CurationLearning] Bỏ qua kiểm tra Cloud Rules lúc mở app (chế độ offline):', err);
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn('[CurationLearning] refreshCloudRulesNow cảnh báo:', err);
+    return { updated: false, count: getActiveLearnedRules().length, error: message };
   }
 }
 
 /**
- * Áp dụng tiền xử lý quy tắc cục bộ lên một cuốn sách trước khi cần gửi sang AI.
+ * Kiểm tra & tải quy tắc cộng đồng tối đa 1 lần mỗi phiên (khi khởi động online hoặc trước khi hiệu chỉnh / dọn trùng).
  */
-export function applyActiveRulesToBookRecord(book: BookRecord, activeRules: ConsensusRule[]): BookRecord {
-  let { title, author, category, publisher } = book;
-  title = title || '';
-  author = author || '';
+export async function syncStartupCloudRulesOnce(onDemand = false): Promise<void> {
+  if (!onDemand && hasCheckedCloudRulesThisSession) return;
+  if (hasCheckedCloudRulesThisSession) {
+    // Nếu còn delta tồn khi người dùng gọi onDemand thì vẫn thử flush
+    if (readPendingRuleUpdates().size > 0) {
+      await flushSessionContributionsToCloud().catch(() => false);
+    }
+    return;
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  hasCheckedCloudRulesThisSession = true;
+  await refreshCloudRulesNow();
+}
 
-  for (const rule of activeRules) {
-    if (rule.type === 'AUTHOR_PREFIX_STRIP' && rule.pattern) {
-      const re = createSafeRegex(rule.pattern);
-      if (re) {
-        author = author.replace(re, '').trim();
+function collapsePunctuation(value: string): string {
+  return value
+    .replace(/_/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s*([:;,.!?])/g, '$1')
+    .replace(/([:;,.!?])([^\s\d:;,.!?)\]])/g, '$1 $2')
+    .replace(/(\.{2,}|[-–—,;:.]+)\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function toVietnameseTitleCase(value: string): string {
+  const minor = new Set(['và', 'của', 'cho', 'trong', 'với', 'từ', 'về', 'hay', 'hoặc', 'là', 'ở', 'trên', 'dưới']);
+  return value
+    .toLocaleLowerCase('vi-VN')
+    .split(/\s+/)
+    .map((word, idx) => {
+      if (!word) return '';
+      if (idx > 0 && minor.has(word)) return word;
+      return word[0].toLocaleUpperCase('vi-VN') + word.slice(1);
+    })
+    .join(' ')
+    .trim();
+}
+
+function invertAuthorComma(author: string): string {
+  const parts = author.split(',');
+  if (parts.length !== 2) return author;
+  const left = parts[0].trim();
+  const right = parts[1].trim();
+  if (!left || !right) return author;
+  if (left.split(/\s+/).length > 3 || right.split(/\s+/).length > 3) return author;
+  return `${right} ${left}`;
+}
+
+/**
+ * Áp dụng các quy tắc tổng quát đang bật lên một cuốn sách (chỉ dùng trong Hiệu chỉnh & Dọn trùng lặp).
+ */
+export function applyActiveRulesToBookRecord<T extends BookRecord>(
+  book: T,
+  activeRules: ConsensusRule[],
+): T {
+  let title = (book.title || '').trim();
+  let author = (book.author || '').trim();
+  let category = book.category || 'Chung';
+  const publisher = book.publisher || '';
+
+  const enabledRules = activeRules.filter((r) => r.enabled !== false);
+  const preserveSubtitle = enabledRules.some((r) => r.id === 'rule_subtitle_preserve' && r.action === 'PRESERVE');
+
+  for (const rule of enabledRules) {
+    if (rule.targetField === 'author') {
+      if (rule.type === 'AUTHOR_PREFIX_STRIP' || rule.type === 'AUTHOR_EDITORIAL_STRIP') {
+        const re = createSafeRegex(rule.pattern);
+        if (re) author = author.replace(re, '').trim();
+      } else if (rule.action === 'NORMALIZE_AUTHOR_ORDER') {
+        author = invertAuthorComma(author);
+      } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
+        author = collapsePunctuation(author);
+      } else if (rule.action === 'STRIP') {
+        const re = createSafeRegex(rule.pattern);
+        if (re) author = author.replace(re, '').trim();
       }
-    } else if (rule.type === 'AUTHOR_EDITORIAL_STRIP' && rule.pattern) {
-      const re = createSafeRegex(rule.pattern);
-      if (re) {
-        author = author.replace(re, '').trim();
+    } else if (rule.targetField === 'title') {
+      if (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP') {
+        const candidate = (() => {
+          const re = createSafeRegex(rule.pattern);
+          if (!re) return title;
+          let next = title;
+          const passes = rule.type === 'TITLE_TAG_STRIP' ? 3 : 1;
+          for (let i = 0; i < passes; i += 1) {
+            const stripped = next.replace(re, '').trim();
+            if (stripped === next || !stripped) break;
+            next = stripped;
+          }
+          return next;
+        })();
+        // Nếu có quy tắc bảo toàn phụ đề và phép xóa làm mất dấu ":", giữ nguyên gốc
+        if (candidate && !(preserveSubtitle && title.includes(':') && !candidate.includes(':'))) {
+          title = candidate;
+        }
+      } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
+        title = collapsePunctuation(title);
+      } else if (rule.action === 'TITLE_CASE' && isAllUpperOrLower(title)) {
+        title = toVietnameseTitleCase(title);
       }
-    } else if (rule.type === 'CATEGORY_KEYWORD_MAP' && rule.pattern && rule.value) {
+    } else if (rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value) {
       if (!category || category === 'Chung') {
         const re = createSafeRegex(rule.pattern);
-        if (re) {
-          if (re.test(title)) {
-            category = rule.value;
-          }
+        if (re && re.test(title)) {
+          category = rule.value;
         }
-      }
-    } else if (rule.type === 'TITLE_CLEAN_ENGLISH' || rule.id === 'rule_strip_english_parenthetical_titles') {
-      const re = createSafeRegex(rule.pattern || '\\s*\\([^)]*[A-Za-z]{3,}[^)]*\\)$');
-      if (re) {
-        title = title.replace(re, '').trim();
       }
     }
   }
 
   return {
     ...book,
-    title,
-    author,
+    title: title || book.title,
+    author: author || book.author,
     category,
     publisher,
   };
 }
 
 /**
- * Định dạng danh sách quy tắc thành đoạn chỉ dẫn súc tích nạp vào System Instruction của Gemini
+ * Bảo vệ kết quả đề xuất AI khỏi đi ngược quy tắc bảo toàn hoặc quy tắc bị tắt (ví dụ giữ lại phụ đề / ngoặc tiếng Anh).
+ */
+export function guardAiProposalWithRules(
+  original: { title: string; author: string },
+  proposed: { title: string; author: string },
+  allRules: ConsensusRule[],
+): { title: string; author: string } {
+  const byId = new Map(allRules.map((r) => [r.id, r]));
+  let title = proposed.title;
+  let author = proposed.author;
+
+  const preserveSubtitle = byId.get('rule_subtitle_preserve');
+  if ((!preserveSubtitle || preserveSubtitle.enabled !== false) && original.title.includes(':') && !title.includes(':')) {
+    title = original.title;
+  }
+
+  const engRule = byId.get('rule_strip_english_parenthetical_titles');
+  if (engRule && engRule.enabled === false && hasTrailingEnglishParen(original.title) && !hasTrailingEnglishParen(title)) {
+    title = original.title;
+  }
+
+  const prefixRule = byId.get('rule_author_prefix_strip');
+  if (prefixRule && prefixRule.enabled === false && hasAuthorPrefix(original.author) && !hasAuthorPrefix(author)) {
+    author = original.author;
+  }
+
+  const editorialRule = byId.get('rule_author_editorial_strip');
+  if (editorialRule && editorialRule.enabled === false && hasAuthorEditorial(original.author) && !hasAuthorEditorial(author)) {
+    author = original.author;
+  }
+
+  return { title, author };
+}
+
+/**
+ * Kiểm tra xem một cặp sách có được quy tắc MARK_DISTINCT cộng đồng bảo vệ không gộp trùng hay không.
+ */
+export function shouldRulesMarkPairDistinct(
+  bookA: Pick<BookRecord, 'title' | 'author'>,
+  bookB: Pick<BookRecord, 'title' | 'author'>,
+  activeRules: ConsensusRule[],
+): boolean {
+  const enabledRules = activeRules.filter((r) => r.enabled !== false && r.action === 'MARK_DISTINCT');
+  for (const rule of enabledRules) {
+    if (rule.pattern === 'SAME_TITLE_DIFFERENT_VOLUME') {
+      const volA = canonicalizeVolume(bookA.title || '');
+      const volB = canonicalizeVolume(bookB.title || '');
+      if (volA && volB && volA !== volB) return true;
+    } else if (rule.pattern === 'SAME_TITLE_DIFFERENT_EDITION') {
+      const editionRe = createSafeRegex(EDITION_YEAR_PATTERN);
+      if (editionRe) {
+        const mA = (bookA.title || '').match(editionRe)?.[0]?.toLowerCase() || '';
+        const mB = (bookB.title || '').match(editionRe)?.[0]?.toLowerCase() || '';
+        if (mA && mB && mA !== mB) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Định dạng danh sách quy tắc thành đoạn chỉ dẫn súc tích nạp vào System Instruction của Gemini.
  */
 export function formatRulesForGeminiPrompt(activeRules: ConsensusRule[]): string {
-  if (!activeRules || activeRules.length === 0) return '';
-  const topRules = activeRules.slice(0, 5);
-  const bulletLines = topRules.map((r) => `- ${r.description}`);
-  return `\nQUY TẮC ĐỒNG THUẬN CỘNG ĐỒNG BẮT BUỘC TUÂN THỦ:\n${bulletLines.join('\n')}\n`;
+  const enabled = activeRules.filter((r) => r.enabled !== false);
+  const disabled = activeRules.filter((r) => r.enabled === false);
+  const lines: string[] = [];
+
+  for (const r of enabled.slice(0, 8)) {
+    lines.push(`- ${r.description}`);
+  }
+  for (const r of disabled.slice(0, 4)) {
+    if (r.type === 'TITLE_CLEAN_ENGLISH') {
+      lines.push('- KHÔNG xóa phần tên tiếng Anh trong ngoặc đơn của tên sách.');
+    } else if (r.type === 'AUTHOR_PREFIX_STRIP') {
+      lines.push('- KHÔNG xóa danh xưng học hàm trước tên tác giả.');
+    } else if (r.type === 'AUTHOR_EDITORIAL_STRIP') {
+      lines.push('- KHÔNG xóa vai trò phụ chú biên soạn trong ngoặc đơn ở tác giả.');
+    } else if (r.type === 'AUTHOR_ORDER_NORMALIZE') {
+      lines.push('- GIỮ NGUYÊN thứ tự tên tác giả có dấu phẩy.');
+    }
+  }
+
+  if (lines.length === 0) return '';
+  return `\nQUY TẮC CHUNG CỘNG ĐỒNG BẮT BUỘC TUÂN THỦ:\n${lines.join('\n')}\n`;
 }

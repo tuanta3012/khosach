@@ -1408,9 +1408,10 @@ async function processChunk(
   }).join(', ');
 
   // Tự động nạp nóng bộ quy tắc đã học và áp dụng tiền xử lý tại máy
-  const activeRules = getActiveLearnedRules();
+  const allRules = getActiveLearnedRules({ includeDisabled: true });
+  const activeRules = allRules.filter((r) => r.enabled !== false);
   const preprocessedBooks = books.map((b) => applyActiveRulesToBookRecord(b, activeRules));
-  const dynamicRulesText = formatRulesForGeminiPrompt(activeRules);
+  const dynamicRulesText = formatRulesForGeminiPrompt(allRules);
 
   const cleanInput = preprocessedBooks.map((b, idx) => ({
     stt: idx + 1,
@@ -1902,8 +1903,8 @@ async function reclassifyCategoryChunk(
   if (!books || books.length === 0 || stopSignal?.current) return [];
 
   await syncStartupCloudRulesOnce(true);
-  const activeRules = getActiveLearnedRules();
-  const dynamicRulesText = formatRulesForGeminiPrompt(activeRules);
+  const allRules = getActiveLearnedRules({ includeDisabled: true });
+  const dynamicRulesText = formatRulesForGeminiPrompt(allRules);
 
   const cleanInput = books.map((b, idx) => ({
     stt: idx + 1,

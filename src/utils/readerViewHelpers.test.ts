@@ -15,6 +15,7 @@ import {
   isTransientOnlineTtsPlaybackError,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
+  resolveMonotonicOnlinePlaybackState,
   resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
   updateOnlinePlaybackMsPerCharacter,
@@ -399,6 +400,80 @@ test('findNextNonEmptyPreparedUnit skips punctuation-only adjacent units instead
     prepareUnit: async (source) => ({ source, chunks: [] }),
   });
   assert.equal(exhausted, null);
+});
+
+test('resolveMonotonicOnlinePlaybackState prevents backward jumps within active chunk and resets on next chunk', () => {
+  const first = resolveMonotonicOnlinePlaybackState({
+    previousLock: null,
+    positionKey: 'epub:1:100:1100',
+    currentTimeSec: 12,
+    durationSec: 15,
+    estimatedDurationSec: 30,
+    chunkStartOffset: 100,
+    chunkEndOffset: 1100,
+  });
+  assert.equal(first.currentTimeSec, 12);
+  assert.equal(first.durationSec, 30);
+  assert.equal(first.fraction, 0.4);
+  assert.equal(first.spokenOffset, 500);
+
+  // Backward stale poll or split-half currentTime reset must NOT jump position backward
+  const staleBackward = resolveMonotonicOnlinePlaybackState({
+    previousLock: first.nextLock,
+    positionKey: 'epub:1:100:1100',
+    currentTimeSec: 2,
+    durationSec: 10,
+    estimatedDurationSec: 30,
+    chunkStartOffset: 100,
+    chunkEndOffset: 1100,
+  });
+  assert.equal(staleBackward.currentTimeSec, 12);
+  assert.equal(staleBackward.durationSec, 30);
+  assert.equal(staleBackward.fraction, 0.4);
+  assert.equal(staleBackward.spokenOffset, 500);
+
+  // Actual duration exceeding estimate expands duration smoothly without exceeding 0.98 before completion
+  const overrun = resolveMonotonicOnlinePlaybackState({
+    previousLock: staleBackward.nextLock,
+    positionKey: 'epub:1:100:1100',
+    currentTimeSec: 35,
+    durationSec: 35,
+    estimatedDurationSec: 30,
+    chunkStartOffset: 100,
+    chunkEndOffset: 1100,
+  });
+  assert.equal(overrun.currentTimeSec, 35);
+  assert.equal(overrun.durationSec, 35);
+  assert.equal(overrun.fraction, 0.98);
+  assert.equal(overrun.spokenOffset, 1080);
+
+  // Completion snaps cleanly to endOffset
+  const completed = resolveMonotonicOnlinePlaybackState({
+    previousLock: overrun.nextLock,
+    positionKey: 'epub:1:100:1100',
+    currentTimeSec: 35,
+    durationSec: 35,
+    estimatedDurationSec: 30,
+    chunkStartOffset: 100,
+    chunkEndOffset: 1100,
+    streamCompleted: true,
+  });
+  assert.equal(completed.fraction, 1);
+  assert.equal(completed.spokenOffset, 1100);
+
+  // Moving to next chunk resets progress cleanly
+  const nextChunk = resolveMonotonicOnlinePlaybackState({
+    previousLock: completed.nextLock,
+    positionKey: 'epub:1:1100:2100',
+    currentTimeSec: 1,
+    durationSec: 20,
+    estimatedDurationSec: 25,
+    chunkStartOffset: 1100,
+    chunkEndOffset: 2100,
+  });
+  assert.equal(nextChunk.currentTimeSec, 1);
+  assert.equal(nextChunk.durationSec, 25);
+  assert.equal(nextChunk.spokenOffset, 1140);
 });
 
 

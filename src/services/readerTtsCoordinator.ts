@@ -48,6 +48,19 @@ export function formatTtsModelName(model?: string): string {
   return clean;
 }
 
+export function formatTtsModelShortName(model?: string): string {
+  if (!model) return '';
+  const clean = model.replace(/^models\//, '').trim();
+  const lower = clean.toLowerCase();
+  if (clean === FALLBACK_TTS_MODEL || lower.includes('flash-lite') || lower.includes('lite-tts')) {
+    return 'Lite TTS';
+  }
+  if (clean === PRIMARY_TTS_MODEL || lower.includes('flash-tts') || lower.includes('flash')) {
+    return 'Flash TTS';
+  }
+  return clean;
+}
+
 export const DIALOGUE_MODEL = 'gemini-3.5-flash-lite';
 
 export const GEMINI_35_RPM_LIMIT = 15;
@@ -1510,6 +1523,39 @@ export class TtsApiCoordinator {
           hasPendingDispatch = true;
         }
         const availability = this.getKeyPoolAvailability(uniqueKeys, model, effectiveTokens, now);
+        if (modelIndex < models.length - 1 && availability.availableKeysCount === 0) {
+          const hasRpdDrainOnModel = uniqueKeys.some((key) =>
+            this.isChannelRpdBlocked(key, model, now),
+          );
+          if (hasRpdDrainOnModel) {
+            const nextModel = models[modelIndex + 1];
+            const nextLimits = getModelLimits(nextModel);
+            const nextTokens = Math.min(Math.max(1, estimatedTokens), nextLimits.tpmLimit);
+            const nextAvail = this.getKeyPoolAvailability(uniqueKeys, nextModel, nextTokens, now);
+            const hasIdleEligibleKeyOnCurrent = eligibleKeys.some((key) => {
+              if (roundFailed.has(key)) return false;
+              const state = this.getChannelState(key, model, now);
+              return state.inFlight < limits.maxInFlightPerKey && state.cooldownUntil <= now;
+            });
+            if (!hasIdleEligibleKeyOnCurrent && nextAvail.availableKeysCount > 0) {
+              if (hasPendingDispatch) {
+                adjustPendingDispatch(-1);
+                hasPendingDispatch = false;
+              }
+              this.onEvent?.('quota.no-key-available', {
+                requestId,
+                model,
+                reason: 'primary-rpd-draining-fallback',
+                totalKeys: uniqueKeys.length,
+                availableKeysCount: 0,
+                keyStates: this.getQuotaSummary(uniqueKeys, model, now),
+              });
+              fallbackReason = 'primary-model-rpd-draining';
+              shouldTryFallback = true;
+              break;
+            }
+          }
+        }
         let slot: ApiKeySlot | null;
         try {
           slot = await this.acquireKeySlot(
@@ -1573,7 +1619,33 @@ export class TtsApiCoordinator {
           const failureKind = this.reportKeyFailure(key, model, error, this.now(), requestId);
           if (failureKind === 'RPD') {
             permanentlyExcluded.add(key);
-            this.updateModelRpdBlock(model, uniqueKeys, this.now(), requestId);
+            const rpdNow = this.now();
+            this.updateModelRpdBlock(model, uniqueKeys, rpdNow, requestId);
+            if (modelIndex < models.length - 1) {
+              const hasIdlePrimaryKey = uniqueKeys.some((candidate) => {
+                if (
+                  excludedKeys.has(candidate) ||
+                  permanentlyExcluded.has(candidate) ||
+                  roundFailed.has(candidate) ||
+                  this.isChannelRpdBlocked(candidate, model, rpdNow)
+                ) {
+                  return false;
+                }
+                const candidateState = this.getChannelState(candidate, model, rpdNow);
+                return (
+                  candidateState.inFlight < limits.maxInFlightPerKey &&
+                  candidateState.cooldownUntil <= rpdNow
+                );
+              });
+              const nextModel = models[modelIndex + 1];
+              const nextLimits = getModelLimits(nextModel);
+              const nextTokens = Math.min(Math.max(1, estimatedTokens), nextLimits.tpmLimit);
+              const nextAvail = this.getKeyPoolAvailability(uniqueKeys, nextModel, nextTokens, rpdNow);
+              if (!hasIdlePrimaryKey && nextAvail.availableKeysCount > 0) {
+                fallbackReason = 'primary-model-rpd-draining';
+                shouldTryFallback = true;
+              }
+            }
           }
           if (failureKind === 'NON_RETRYABLE') {
             throw error;

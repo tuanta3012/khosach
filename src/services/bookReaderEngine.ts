@@ -2870,26 +2870,53 @@ class EpubReaderEngine implements BookReaderEngine {
           point = indexed.points[index] || null;
         }
         let locator = sourceLocator;
-        if (point) {
+        let resolvedCfi = false;
+        const tryBuildCfi = (candidate: TextPoint | null): string | null => {
+          if (!candidate) return null;
           try {
             const range = document.createRange();
-            range.setStart(point.node, point.offset);
+            range.setStart(candidate.node, candidate.offset);
             range.collapse(true);
-            const nextCfi = cfiFromRange(range);
-            if (nextCfi) locator = nextCfi;
+            return cfiFromRange(range) || null;
           } catch {
-            locator = sourceLocator;
+            return null;
+          }
+        };
+        const directCfi = tryBuildCfi(point);
+        if (directCfi) {
+          locator = directCfi;
+          resolvedCfi = true;
+        } else {
+          for (let delta = 1; delta <= 64; delta += 1) {
+            const forward = pointIndex + delta < indexed.points.length
+              ? tryBuildCfi(indexed.points[pointIndex + delta] || null)
+              : null;
+            if (forward) {
+              locator = forward;
+              resolvedCfi = true;
+              break;
+            }
+            const backward = pointIndex - delta >= 0
+              ? tryBuildCfi(indexed.points[pointIndex - delta] || null)
+              : null;
+            if (backward) {
+              locator = backward;
+              resolvedCfi = true;
+              break;
+            }
           }
         }
         let progress = (sectionIndex + Math.min(1, offset / Math.max(1, text.length))) /
           Math.max(1, this.spineCount);
-        try {
-          if (this.book?.locations.length()) {
-            const percentage = this.book.locations.percentageFromCfi(locator);
-            if (Number.isFinite(percentage)) progress = percentage;
+        if (resolvedCfi) {
+          try {
+            if (this.book?.locations.length()) {
+              const percentage = this.book.locations.percentageFromCfi(locator);
+              if (Number.isFinite(percentage)) progress = percentage;
+            }
+          } catch (error) {
+            log.warn('[Reader] Không thể tính tiến độ CFI cho TTS:', error);
           }
-        } catch (error) {
-          log.warn('[Reader] Không thể tính tiến độ CFI cho TTS:', error);
         }
         return {
           locator,

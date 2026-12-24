@@ -106,6 +106,8 @@ export interface PackagedAudioChunk {
   sizeBytes: number;
   audioFormat: AudioBookAudioFormat;
   fallbackReason?: string;
+  queueWaitMs?: number;
+  encodeDurationMs?: number;
 }
 
 export interface AudioCompressor {
@@ -158,6 +160,129 @@ export function base64ToUint8Array(base64: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+const WORKER_BASE64_THRESHOLD_BYTES = 512 * 1024;
+let sharedPackagerWorker: Worker | null | undefined;
+let workerRequestCounter = 0;
+const pendingWorkerRequests = new Map<
+  number,
+  { resolve: (value: unknown) => void; reject: (reason?: unknown) => void }
+>();
+
+function getPackagerWorker(): Worker | null {
+  if (sharedPackagerWorker !== undefined) return sharedPackagerWorker;
+  if (typeof Worker === 'undefined' || typeof window === 'undefined') {
+    sharedPackagerWorker = null;
+    return null;
+  }
+  try {
+    const worker = new Worker(new URL('./audioPackager.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    worker.onmessage = (event: MessageEvent<{
+      id: number;
+      ok: boolean;
+      type?: 'encodeBase64' | 'decodeBase64';
+      base64?: string;
+      buffer?: ArrayBuffer;
+      error?: string;
+    }>) => {
+      const msg = event.data;
+      const pending = pendingWorkerRequests.get(msg.id);
+      if (!pending) return;
+      pendingWorkerRequests.delete(msg.id);
+      if (!msg.ok) {
+        pending.reject(new Error(msg.error || 'AudioPackager worker error.'));
+        return;
+      }
+      if (msg.type === 'encodeBase64') {
+        pending.resolve(msg.base64 ?? '');
+      } else if (msg.type === 'decodeBase64' && msg.buffer) {
+        pending.resolve(new Uint8Array(msg.buffer));
+      } else {
+        pending.reject(new Error('Invalid AudioPackager worker response.'));
+      }
+    };
+    worker.onerror = (err) => {
+      log.warn('[AudioPackager] Worker gặp lỗi, quay về luồng chính:', err);
+      for (const [, pending] of pendingWorkerRequests) {
+        pending.reject(new Error('AudioPackager worker crashed.'));
+      }
+      pendingWorkerRequests.clear();
+      try {
+        worker.terminate();
+      } catch {
+        // ignore terminate errors
+      }
+      sharedPackagerWorker = null;
+    };
+    sharedPackagerWorker = worker;
+  } catch {
+    sharedPackagerWorker = null;
+  }
+  return sharedPackagerWorker;
+}
+
+export async function encodeBytesToBase64Async(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (bytes.byteLength < WORKER_BASE64_THRESHOLD_BYTES) {
+    return uint8ArrayToBase64(bytes);
+  }
+  const worker = getPackagerWorker();
+  if (!worker) {
+    return uint8ArrayToBase64(bytes);
+  }
+  const id = ++workerRequestCounter;
+  const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  try {
+    const task = new Promise<string>((resolve, reject) => {
+      pendingWorkerRequests.set(id, {
+        resolve: (value) => resolve(value as string),
+        reject,
+      });
+      worker.postMessage({ id, type: 'encodeBase64', buffer: copy }, [copy]);
+    });
+    return await awaitWithAbortSignal(task, signal);
+  } catch (error) {
+    pendingWorkerRequests.delete(id);
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      throw error;
+    }
+    return uint8ArrayToBase64(bytes);
+  }
+}
+
+export async function decodeBase64ToBytesAsync(
+  base64: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (base64.length < WORKER_BASE64_THRESHOLD_BYTES) {
+    return base64ToUint8Array(base64);
+  }
+  const worker = getPackagerWorker();
+  if (!worker) {
+    return base64ToUint8Array(base64);
+  }
+  const id = ++workerRequestCounter;
+  try {
+    const task = new Promise<Uint8Array>((resolve, reject) => {
+      pendingWorkerRequests.set(id, {
+        resolve: (value) => resolve(value as Uint8Array),
+        reject,
+      });
+      worker.postMessage({ id, type: 'decodeBase64', base64 });
+    });
+    return await awaitWithAbortSignal(task, signal);
+  } catch (error) {
+    pendingWorkerRequests.delete(id);
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      throw error;
+    }
+    return base64ToUint8Array(base64);
+  }
 }
 
 function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -532,7 +657,7 @@ class AndroidAudioCompressor implements AudioCompressor {
     }
   }
 
-  private buildPackagedChunk(
+  private async buildPackagedChunk(
     res: {
       compressed: boolean;
       base64?: string;
@@ -547,7 +672,8 @@ class AndroidAudioCompressor implements AudioCompressor {
     fallbackSampleRate: number,
     fallbackBitrateKbps: number,
     fallbackDurationMs: number,
-  ): PackagedAudioChunk {
+    timing?: { queueWaitMs?: number; encodeDurationMs?: number; signal?: AbortSignal },
+  ): Promise<PackagedAudioChunk> {
     if (!res.compressed || !res.base64) {
       throw new Error(res.reason || `Android MediaCodec không trả về dữ liệu ${codec.toUpperCase()}.`);
     }
@@ -555,7 +681,7 @@ class AndroidAudioCompressor implements AudioCompressor {
     if ((res.extension || '').toLowerCase() !== expectedExt) {
       throw new Error(`Định dạng đầu ra ${codec.toUpperCase()} không hợp lệ: ${res.extension || 'không xác định'}.`);
     }
-    const bytes = base64ToUint8Array(res.base64);
+    const bytes = await decodeBase64ToBytesAsync(res.base64, timing?.signal);
     if (codec === 'opus') {
       if (bytes.byteLength < 28 || readAscii(bytes, 0, 4) !== 'OggS') {
         throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp Ogg Opus hợp lệ.');
@@ -576,6 +702,8 @@ class AndroidAudioCompressor implements AudioCompressor {
       extension: expectedExt,
       durationMs,
       sizeBytes: bytes.byteLength,
+      ...(timing?.queueWaitMs !== undefined ? { queueWaitMs: timing.queueWaitMs } : {}),
+      ...(timing?.encodeDurationMs !== undefined ? { encodeDurationMs: timing.encodeDurationMs } : {}),
       audioFormat: {
         container: expectedExt,
         mimeType,
@@ -613,7 +741,7 @@ class AndroidAudioCompressor implements AudioCompressor {
           targetBitrateKbps: input.targetBitrateKbps,
         });
       }
-      const wavBase64 = uint8ArrayToBase64(input.wavBytes);
+      const wavBase64 = await encodeBytesToBase64Async(input.wavBytes, input.signal);
       if (input.wavBytes.byteLength > 2 * 1024 * 1024) {
         await yieldToUi();
       }
@@ -628,6 +756,7 @@ class AndroidAudioCompressor implements AudioCompressor {
         };
         input.signal?.addEventListener('abort', onOpusAbort, { once: true });
         try {
+          const nativeOpusStartedAt = Date.now();
           const res = await awaitWithAbortSignal(EbookFolderPicker.compressAudioToOpus({
             requestId: opusRequestId,
             base64: wavBase64,
@@ -639,14 +768,15 @@ class AndroidAudioCompressor implements AudioCompressor {
           if (input.signal?.aborted) {
             throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
           }
-          const packagedOpus = this.buildPackagedChunk(
+          const opusElapsedMs = Date.now() - nativeOpusStartedAt;
+          const packagedOpus = await this.buildPackagedChunk(
             res,
             'opus',
             input.sampleRate,
             input.targetBitrateKbps,
             input.durationMs,
+            { queueWaitMs, encodeDurationMs: Date.now() - compressionStartedAt, signal: input.signal },
           );
-          const opusElapsedMs = Date.now() - compressionStartedAt;
           if (opusElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
             log.tts('audiobook.compress.native.slow', {
               codec: 'opus',
@@ -694,14 +824,15 @@ class AndroidAudioCompressor implements AudioCompressor {
         if (input.signal?.aborted) {
           throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
         }
-        const packagedAac = this.buildPackagedChunk(
+        const aacElapsedMs = Date.now() - aacStartedAt;
+        const packagedAac = await this.buildPackagedChunk(
           res,
           'aac',
           input.sampleRate,
           aacBitrateKbps,
           input.durationMs,
+          { queueWaitMs, encodeDurationMs: Date.now() - compressionStartedAt, signal: input.signal },
         );
-        const aacElapsedMs = Date.now() - aacStartedAt;
         if (aacElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
           log.tts('audiobook.compress.native.slow', {
             codec: 'aac',
@@ -832,7 +963,7 @@ export class AudioPackager {
     }
 
     if (normalized.isPcmWav) {
-      const wavBase64 = uint8ArrayToBase64(normalized.wavBytes);
+      const wavBase64 = await encodeBytesToBase64Async(normalized.wavBytes, options?.signal);
       const effectiveBitrateKbps = Math.round((normalized.sampleRate * 16) / 1000);
       return {
         blob: new Blob(
@@ -858,7 +989,7 @@ export class AudioPackager {
 
     const extension = sourceExt;
     const mimeType = sourceBlob.type || (extension === 'ogg' ? 'audio/ogg' : 'audio/wav');
-    const base64 = uint8ArrayToBase64(rawBytes);
+    const base64 = await encodeBytesToBase64Async(rawBytes, options?.signal);
     const effectiveDurationMs =
       normalized.durationMs > 0
         ? normalized.durationMs

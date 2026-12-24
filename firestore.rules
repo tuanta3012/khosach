@@ -18,10 +18,6 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
-    function isCommunityRulesAdmin() {
-      return isSignedIn() && request.auth.token.admin == true;
-    }
-
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -186,10 +182,13 @@ service cloud.firestore {
         && data.keys().hasOnly(['rules', 'totalRules', 'updatedAt', 'version'])
         && data.rules is list
         && data.rules.size() <= 500
+        && (data.rules.size() == 0 || data.rules[0] is map)
         && data.totalRules is number
         && data.totalRules >= 0
         && data.totalRules <= 500
+        && data.totalRules == data.rules.size()
         && data.updatedAt is number
+        && data.updatedAt > 0
         && (!('version' in data) || (data.version is string && data.version.size() <= 32));
     }
 
@@ -218,13 +217,19 @@ service cloud.firestore {
       );
     }
 
-    // Bảng quy tắc đồng thuận cộng đồng: chỉ tài khoản có custom claim admin mới được ghi.
+    // Bảng quy tắc cộng đồng: mọi user đăng nhập đều được đóng góp trực tiếp có kiểm tra cấu trúc và chống xóa trắng.
     match /community_knowledge/{docId} {
       allow list: if false;
       allow get: if docId == 'consensus_rules_v1';
-      allow create, update: if isCommunityRulesAdmin()
+      allow create: if isSignedIn()
         && docId == 'consensus_rules_v1'
-        && isValidConsensusRegistry(request.resource.data);
+        && isValidConsensusRegistry(incoming());
+      allow update: if isSignedIn()
+        && docId == 'consensus_rules_v1'
+        && isValidConsensusRegistry(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['rules', 'totalRules', 'updatedAt', 'version'])
+        && incoming().rules.size() >= existing().rules.size()
+        && incoming().updatedAt >= existing().updatedAt;
       allow delete: if false;
     }
 

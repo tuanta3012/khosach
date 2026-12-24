@@ -134,7 +134,6 @@ import {
   markAiFieldsComplete,
 } from './utils/normalizationProgress';
 import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
-import { isMeaningfulChange } from './utils/fuzzyMatcher';
 import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
 import {
   loadPendingTitleAuthorProposalsForCollection,
@@ -144,7 +143,12 @@ import {
   upsertPendingTitleAuthorProposals,
 } from './utils/pendingReviewStorage';
 import { checkAndHandleFirstLaunch } from './utils/cleanSlateService';
-import { syncStartupCloudRulesOnce } from './services/curationLearningService';
+import {
+  applyActiveRulesToBookRecord,
+  getActiveLearnedRules,
+  guardAiProposalWithRules,
+  syncStartupCloudRulesOnce,
+} from './services/curationLearningService';
 import { 
   consumeAssignedFileForMember, 
   publishAssignedFilesForMembers,
@@ -186,6 +190,7 @@ import {
   mergeSyncedZLibraryQuota,
   mergeSyncedZLibraryTaste,
   normalizePath,
+  pruneTombstonedEbooks,
   reconcileEbookPairs,
   saveCachedEbookLibrary,
   saveEbookLibrary,
@@ -250,6 +255,7 @@ import {
   subscribeEbookBookmarksWindow,
   subscribeUserSyncState,
 } from './services/firestoreStateSyncService';
+import { reconnectFirestoreNetwork } from './services/firebaseDb';
 
 const BACKGROUND_SYNC_COOLDOWN_MS = 30 * 60 * 1000;
 const WORKSPACE_LINK_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -450,11 +456,17 @@ export default function App() {
     const folderUri = selection.folderUri || '';
     const updateTask = ebookMutationQueueRef.current.then(async () => {
       const existingLibrary = await loadCurrentDeviceEbookLibrary(folderUri).catch(() => null);
+      const resolvedDeletedBooks = patch.deletedBooks ?? existingLibrary?.deletedBooks;
       const baseBooks = existingLibrary?.books.length ? existingLibrary.books : ebookBooksRef.current;
-      const filteredBooks = patch.removeBooksByPath && patch.removeBooksByPath.size > 0
+      const explicitlyFilteredBooks = patch.removeBooksByPath && patch.removeBooksByPath.size > 0
         ? baseBooks.filter((book) => !patch.removeBooksByPath!.has(normalizePath(book.filePath)))
         : baseBooks;
-      const resolvedDeletedBooks = patch.deletedBooks ?? existingLibrary?.deletedBooks;
+      const prunedResult = pruneTombstonedEbooks(explicitlyFilteredBooks, resolvedDeletedBooks);
+      const filteredBooks = prunedResult.books;
+      const removedAnyBooks =
+        filteredBooks.length !== baseBooks.length ||
+        pruneTombstonedEbooks(ebookBooksRef.current, resolvedDeletedBooks).removedPaths.length > 0 ||
+        Boolean(patch.removeBooksByPath && patch.removeBooksByPath.size > 0 && ebookBooksRef.current.some((book) => patch.removeBooksByPath!.has(normalizePath(book.filePath))));
       const mergedRecent = patch.recentEbooks
         ? mergeSyncedRecentEbooks(existingLibrary?.recentEbooks, patch.recentEbooks, {
             deletedBooks: resolvedDeletedBooks,
@@ -472,6 +484,7 @@ export default function App() {
         patch.blockedFiles ||
         patch.ignoredDuplicatePairs ||
         patch.deletedBooks ||
+        removedAnyBooks ||
         (patch.removeBooksByPath && patch.removeBooksByPath.size > 0) ||
         recentApplied.patches.size > 0,
       );
@@ -498,12 +511,13 @@ export default function App() {
           recentEbooks: mergedRecent,
         },
       );
-      if ((patch.removeBooksByPath && patch.removeBooksByPath.size > 0) || recentApplied.patches.size > 0) {
-        ebookBooksRef.current = savedLibrary.books;
-        setEbookBooks(savedLibrary.books);
+      if (removedAnyBooks || (patch.removeBooksByPath && patch.removeBooksByPath.size > 0) || recentApplied.patches.size > 0) {
+        const finalPruned = pruneTombstonedEbooks(savedLibrary.books, resolvedDeletedBooks).books;
+        ebookBooksRef.current = finalPruned;
+        setEbookBooks(finalPruned);
         const selectionKey = selection.folderUri || selection.folderName;
-        if (selectionKey) saveCachedEbookLibrary(selectionKey, savedLibrary.books);
-        if (recentApplied.patches.size > 0) {
+        if (selectionKey) saveCachedEbookLibrary(selectionKey, finalPruned);
+        if (recentApplied.patches.size > 0 || removedAnyBooks) {
           notifyReaderRecentUpdated();
         }
       }
@@ -1152,22 +1166,22 @@ export default function App() {
               uri: selection.folderUri,
               relativePaths: pathsToRead,
             });
-            let metadataFailures = 0;
+            let metadataWarnings = 0;
             for (const item of extracted.items) {
               if (item.metadata) sourceMetadataByPath[item.relativePath] = item.metadata;
               if (item.modifiedAt) {
                 fileModifiedAt[`${folderName}/${item.relativePath}`] = item.modifiedAt;
               }
-              if (item.error) {
-                metadataFailures++;
-                log.warn(`[EpubMetadata] Không đọc được metadata ${item.relativePath}: ${item.error}`);
+              if (item.warning) {
+                metadataWarnings++;
+                log.debug(`[EpubMetadata] Fallback tên tệp cho ${item.relativePath}: ${item.warning}`);
+              } else if (item.error) {
+                metadataWarnings++;
+                log.warn(`[EpubMetadata] Không đọc được metadata nhúng ${item.relativePath}: ${item.error}`);
               }
             }
-            if (metadataFailures > 0) {
-              showToast(
-                `Không đọc được metadata nhúng của ${metadataFailures} EPUB; các tệp này vẫn được nạp để hiệu chỉnh sau.`,
-                'warning',
-              );
+            if (metadataWarnings > 0) {
+              log.info(`[EpubMetadata] Đã nạp ${metadataWarnings} tệp EPUB bằng metadata dự phòng từ tên tệp.`);
             }
           } finally {
             if (metadataProgressListener) {
@@ -1483,10 +1497,10 @@ export default function App() {
     firstLaunchGateRef.current = gate;
   }, []);
 
-  // Tự động kiểm tra và cập nhật quy tắc đồng thuận từ Cloud Firestore khi đang ở chế độ Online
+  // Tự động kiểm tra và cập nhật quy tắc cộng đồng từ Cloud Firestore khi đang ở chế độ Online
   useEffect(() => {
     if (appMode !== 'online') return;
-    syncStartupCloudRulesOnce().catch((err) => {
+    syncStartupCloudRulesOnce(true).catch((err) => {
       log.warn('[CurationLearning] Startup cloud sync silent warning:', err);
     });
   }, [appMode]);
@@ -1700,6 +1714,7 @@ export default function App() {
     if (recentEbooks.items.length > 0) {
       queueUserSyncStatePatch({ recentEbooks });
     }
+    notifyReaderRecentUpdated();
   }, [persistEbookWritebackPatches, readerFile]);
   const handleAudioBookStatusChanged = useCallback(async (ebookId: string, hasAudioBook: boolean) => {
     if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
@@ -1872,6 +1887,40 @@ export default function App() {
     });
   }, [showToast]);
 
+  const handleEnsureEbookFolder = useCallback(async (): Promise<LocalEbookSelection | null> => {
+    const existingSelection = loadLocalEbookSelection();
+    if (existingSelection.folderUri) return existingSelection;
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+      showToast('Hãy chọn thư mục ebook trong Cài đặt trước khi tải sách.', 'warning');
+      return null;
+    }
+    try {
+      const picked = await EbookFolderPicker.ensureDefaultEbooksFolder();
+      if (picked.cancelled || !picked.uri) return null;
+      const contents = await EbookFolderPicker.listEbooks({ uri: picked.uri });
+      const nextSelection: LocalEbookSelection = {
+        folderName: contents.folderName || picked.folderName || 'eBooks',
+        fileNames: Array.isArray(contents.files) ? contents.files : [],
+        folderUri: picked.uri,
+      };
+      saveLocalEbookSelection(nextSelection);
+      saveLocalEbookLastScanAt(0);
+      await refreshEbookLibrary(true, nextSelection, contents);
+      showToast(
+        picked.reused
+          ? `Đã tự gắn lại thư mục "${nextSelection.folderName}" và bật đồng bộ.`
+          : `Đã gắn thư mục "${nextSelection.folderName}" và bật đồng bộ.`,
+        'success',
+      );
+      return nextSelection;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error('[EbookLibrary] Không thể tự tạo/gắn thư mục eBooks:', error);
+      showToast(`Không thể tự gắn thư mục eBooks: ${message}`, 'error');
+      return null;
+    }
+  }, [refreshEbookLibrary, showToast]);
+
   const handleRegisterDownloadedEbook = useCallback(async (payload: {
     fileName: string;
     relativePath: string;
@@ -1880,8 +1929,15 @@ export default function App() {
   }): Promise<EbookRecord | null> => {
     const selection = loadLocalEbookSelection();
     const folderUri = selection.folderUri || '';
-    const relPath = payload.relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const rawRelPath = payload.relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const folderPrefix = selection.folderName ? `${selection.folderName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/` : '';
+    const relPath =
+      folderPrefix && rawRelPath.toLocaleLowerCase().startsWith(folderPrefix.toLocaleLowerCase())
+        ? rawRelPath.slice(folderPrefix.length)
+        : rawRelPath;
     const normalizedRel = normalizePath(relPath);
+    const normalizedFormat: EbookRecord['format'] =
+      String(payload.item.format || '').trim().toLowerCase() === 'pdf' ? 'pdf' : 'epub';
     const now = Date.now();
     let savedRecord: EbookRecord | null = null;
 
@@ -1899,10 +1955,11 @@ export default function App() {
           summary: existingSnapshot.summary || payload.item.description,
           cover_url: existingSnapshot.cover_url || payload.item.coverUrl,
           filePath: relPath,
-          format: payload.item.format,
+          format: normalizedFormat,
           externalSourceId: payload.item.externalSourceId,
           fileAvailable: true,
           fileModifiedAt: payload.modifiedAt || existingSnapshot.fileModifiedAt || now,
+          lastOpenedAt: Math.max(existingSnapshot.lastOpenedAt || 0, now),
           updated_at: now,
         }
       : {
@@ -1915,8 +1972,9 @@ export default function App() {
           ...(payload.item.coverUrl ? { cover_url: payload.item.coverUrl } : {}),
           created_at: now,
           updated_at: now,
+          lastOpenedAt: now,
           filePath: relPath,
-          format: payload.item.format,
+          format: normalizedFormat,
           externalSourceId: payload.item.externalSourceId,
           fileAvailable: true,
           fileModifiedAt: payload.modifiedAt || now,
@@ -1925,7 +1983,18 @@ export default function App() {
     const selectionKey = folderUri || selection.folderName;
 
     const task = ebookMutationQueueRef.current.then(async () => {
-      const currentEbooks = ebookBooksRef.current;
+      let existingLibrary: EbookLibraryFile | null = null;
+      if (folderUri) {
+        try {
+          existingLibrary = await loadCurrentDeviceEbookLibrary(folderUri);
+        } catch (error) {
+          log.warn('[ZLibrary] Không thể đọc JSON thiết bị trước khi thêm sách mới:', error);
+        }
+      }
+      const currentEbooks =
+        existingLibrary && existingLibrary.books.length > 0
+          ? existingLibrary.books
+          : ebookBooksRef.current;
       const existing = currentEbooks.find((ebook) =>
         ebook.id === optimisticRecord.id ||
         normalizePath(ebook.filePath) === normalizedRel ||
@@ -1934,7 +2003,41 @@ export default function App() {
       const nextList = existing
         ? currentEbooks.map((ebook) => (ebook.id === existing.id ? { ...existing, ...optimisticRecord, id: existing.id } : ebook))
         : [optimisticRecord, ...currentEbooks];
-      const savedLibrary = await saveEbookLibrary(folderUri, nextList);
+
+      const nextBlockedFiles = existingLibrary?.blockedFiles
+        ? existingLibrary.blockedFiles.filter((path) => normalizePath(path) !== normalizedRel)
+        : undefined;
+      const nextKnownFilePaths = Array.from(new Set([
+        ...(existingLibrary?.knownFilePaths || []),
+        relPath,
+      ]));
+      let tombstoneRemoved = false;
+      const nextDeletedBooks = existingLibrary?.deletedBooks
+        ? Object.fromEntries(
+            Object.entries(existingLibrary.deletedBooks).filter(([key]) => {
+              const keep = normalizePath(key) !== normalizedRel;
+              if (!keep) tombstoneRemoved = true;
+              return keep;
+            }),
+          )
+        : undefined;
+
+      const remoteState = getKnownRemoteSyncState();
+      const nextRecentEbooks = buildSyncedRecentEbooksFromBooks(nextList, {
+        existing: remoteState?.recentEbooks,
+        deletedBooks: nextDeletedBooks ?? remoteState?.libraryCuration?.deletedBooks,
+        updatedAt: now,
+      });
+
+      const savedLibrary = await saveEbookLibrary(
+        folderUri,
+        nextList,
+        nextBlockedFiles,
+        existingLibrary?.ignoredDuplicatePairs,
+        nextKnownFilePaths,
+        nextDeletedBooks,
+        nextRecentEbooks.items.length > 0 ? { recentEbooks: nextRecentEbooks } : undefined,
+      );
       const registeredRecord = savedLibrary.books.find((ebook) =>
         normalizePath(ebook.filePath) === normalizedRel ||
         ebook.externalSourceId === payload.item.externalSourceId,
@@ -1942,10 +2045,38 @@ export default function App() {
       if (!registeredRecord) {
         throw new Error('Không tìm thấy ebook vừa tải trong dữ liệu thư viện đã lưu.');
       }
+
+      const latestSelection = loadLocalEbookSelection();
+      const alreadyListed = latestSelection.fileNames.some(
+        (name) => normalizePath(name) === normalizedRel,
+      );
+      if (!alreadyListed) {
+        const nextSelection: LocalEbookSelection = {
+          ...latestSelection,
+          fileNames: [...latestSelection.fileNames, relPath],
+        };
+        saveLocalEbookSelection(nextSelection);
+        setAttachedEbookSelection(nextSelection);
+      }
+
       ebookBooksRef.current = savedLibrary.books;
       setEbookBooks(savedLibrary.books);
       if (selectionKey) saveCachedEbookLibrary(selectionKey, savedLibrary.books);
+      if (tombstoneRemoved) {
+        queueUserSyncStatePatch({
+          libraryCuration: {
+            updatedAt: now,
+            blockedFiles: nextBlockedFiles || [],
+            ignoredDuplicatePairs: existingLibrary?.ignoredDuplicatePairs || [],
+            deletedBooks: nextDeletedBooks || {},
+          },
+          ...(nextRecentEbooks.items.length > 0 ? { recentEbooks: nextRecentEbooks } : {}),
+        });
+      } else if (nextRecentEbooks.items.length > 0) {
+        queueUserSyncStatePatch({ recentEbooks: nextRecentEbooks });
+      }
       recordLibraryTabInteraction('ebook', now);
+      notifyReaderRecentUpdated();
       savedRecord = registeredRecord;
     });
 
@@ -2616,6 +2747,15 @@ export default function App() {
                 curationChanged = true;
               }
             }
+            // Luôn kiểm tra và gỡ khỏi danh sách hiển thị mọi sách đã khớp tombstone (kể cả khi tombstone đã có sẵn trong JSON cục bộ)
+            const prunedInMemory = pruneTombstonedEbooks(ebookBooksRef.current, mergedDeleted);
+            const prunedInLib = existingLib ? pruneTombstonedEbooks(existingLib.books, mergedDeleted) : { books: [], removedPaths: [] };
+            for (const p of [...prunedInMemory.removedPaths, ...prunedInLib.removedPaths]) {
+              removeBooksByPath.add(p);
+            }
+            if (prunedInMemory.removedPaths.length > 0 || prunedInLib.removedPaths.length > 0) {
+              curationChanged = true;
+            }
             const nextBlocked = Array.from(
               new Set([...(existingLib?.blockedFiles || []), ...(remoteState.libraryCuration!.blockedFiles || [])]),
             );
@@ -2628,6 +2768,13 @@ export default function App() {
             if (nextBlocked.length !== (existingLib?.blockedFiles || []).length) curationChanged = true;
             if (nextIgnored.length !== (existingLib?.ignoredDuplicatePairs || []).length) curationChanged = true;
             if (curationChanged) {
+              if (prunedInMemory.removedPaths.length > 0) {
+                ebookBooksRef.current = prunedInMemory.books;
+                setEbookBooks(prunedInMemory.books);
+                const selectionKey = selection.folderUri || selection.folderName;
+                if (selectionKey) saveCachedEbookLibrary(selectionKey, prunedInMemory.books);
+                notifyReaderRecentUpdated();
+              }
               await persistLibraryGlobalStateToDeviceJson({
                 deletedBooks: mergedDeleted,
                 blockedFiles: nextBlocked,
@@ -3309,9 +3456,13 @@ export default function App() {
         void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
         void flushPendingLibraryJsonProgressSync();
         void flushPendingFirestoreProgressSync();
+        void flushPendingFirestoreStateSync();
       },
       onForeground: () => {
-        void flushPendingFirestoreProgressSync().catch(() => {});
+        void reconnectFirestoreNetwork().finally(() => {
+          void flushPendingFirestoreProgressSync().catch(() => {});
+          void flushPendingFirestoreStateSync().catch(() => {});
+        });
         if (isBatchTaskActiveRef.current || activeSyncPromiseRef.current) {
           log.info('[AppLifecycle] Đang chạy tác vụ hàng loạt, bỏ qua đồng bộ ngầm khi quay lại app.');
           return;
@@ -3630,31 +3781,34 @@ export default function App() {
             const chunkUpdates: BookRecord[] = [];
             const chunkProposals: TitleAuthorProposal[] = [];
 
+            const allRulesForAuto = getActiveLearnedRules({ includeDisabled: true });
+            const activeRulesForAuto = allRulesForAuto.filter((r) => r.enabled !== false);
             for (const found of normalizedChunk) {
               const orig = bookById.get(found.id);
               if (!orig) continue;
 
-              const normTitle = (found.title || orig.title).trim();
-              const normAuthor = (found.author || orig.author || '').trim();
-              const origTitleTrim = (orig.title || '').trim();
-              const origAuthorTrim = (orig.author || '').trim();
-
-              const titleMeaningfullyChanged = fieldsForCurrentBatch.includes('title') &&
-                isMeaningfulChange(origTitleTrim, normTitle, false);
-              const authorMeaningfullyChanged = fieldsForCurrentBatch.includes('author') &&
-                isMeaningfulChange(origAuthorTrim, normAuthor, true);
-
+              const ruleCleaned = applyActiveRulesToBookRecord(orig, activeRulesForAuto);
+              const guardedAi = guardAiProposalWithRules(
+                { title: (orig.title || '').trim(), author: (orig.author || '').trim() },
+                {
+                  title: (found.title || ruleCleaned.title || orig.title).trim(),
+                  author: (found.author || ruleCleaned.author || orig.author || '').trim(),
+                },
+                allRulesForAuto,
+              );
+              const normTitle = guardedAi.title;
+              const normAuthor = guardedAi.author;
               const nextTitle = !fieldsForCurrentBatch.includes('title')
                 ? orig.title
-                : (titleMeaningfullyChanged ? orig.title : (normTitle || orig.title));
+                : (normTitle || ruleCleaned.title || orig.title);
               const nextAuthor = !fieldsForCurrentBatch.includes('author')
                 ? orig.author
-                : (authorMeaningfullyChanged ? orig.author : (normAuthor || orig.author?.trim() || 'NONE'));
+                : (normAuthor || ruleCleaned.author || orig.author?.trim() || 'NONE');
               const nextPublisher = fieldsForCurrentBatch.includes('publisher')
                 ? resolveMetadataText(found.publisher, orig.publisher)
                 : (orig.publisher || '');
               const nextCategory = fieldsForCurrentBatch.includes('category')
-                ? resolveMetadataCategory(found.category, orig.category)
+                ? resolveMetadataCategory(found.category, ruleCleaned.category || orig.category)
                 : (orig.category || 'Chung');
               const nextSummary = fieldsForCurrentBatch.includes('summary')
                 ? resolveMetadataText(found.summary, orig.summary)
@@ -3670,8 +3824,6 @@ export default function App() {
               const hasValidExistingCover = Boolean(existingCover && existingCover.toUpperCase() !== 'NONE');
 
               const completedFields = fieldsForCurrentBatch.filter((field) =>
-                !(field === 'title' && titleMeaningfullyChanged) &&
-                !(field === 'author' && authorMeaningfullyChanged) &&
                 !(field === 'cover_url' && !hasValidExistingCover),
               );
               const updatedBook: BookRecord = markAiFieldsComplete({
@@ -3686,32 +3838,8 @@ export default function App() {
                 updated_at: Date.now(),
               }, completedFields);
 
-              if (titleMeaningfullyChanged || authorMeaningfullyChanged) {
-                pendingProposalBookIds.add(orig.id);
-                chunkProposals.push({
-                  bookId: orig.id,
-                  collection: 'paper',
-                  originalTitle: orig.title,
-                  proposedTitle: normTitle,
-                  titleChanged: titleMeaningfullyChanged,
-                  originalAuthor: orig.author,
-                  proposedAuthor: normAuthor,
-                  authorChanged: authorMeaningfullyChanged,
-                  category: nextCategory,
-                  publisher: nextPublisher,
-                  summary: nextSummary,
-                  cover_url: hasValidExistingCover ? existingCover : '',
-                  sources: found.sources || [],
-                  selected: true,
-                });
-              }
-
               if (fieldsForCurrentBatch.includes('cover_url') && !hasValidExistingCover) {
-                booksNeedingCoverMap.set(orig.id, {
-                  ...updatedBook,
-                  title: normTitle || nextTitle,
-                  author: normAuthor || nextAuthor,
-                });
+                booksNeedingCoverMap.set(orig.id, updatedBook);
               }
               chunkUpdates.push(updatedBook);
             }
@@ -3980,30 +4108,39 @@ export default function App() {
               const currentById = new Map(ebookBooksRef.current.map((ebook) => [ebook.id, ebook]));
               const updates: EbookRecord[] = [];
               const proposals: TitleAuthorProposal[] = [];
+              const allRulesForEbookAuto = getActiveLearnedRules({ includeDisabled: true });
+              const activeRulesForEbookAuto = allRulesForEbookAuto.filter((r) => r.enabled !== false);
               for (const found of normalizedChunk) {
                 const original = currentById.get(found.id);
                 if (!original) continue;
-                const proposedTitle = (found.title || original.title).trim();
-                const proposedAuthor = (found.author || original.author || '').trim();
-                const titleChanged = fieldsForCurrentBatch.includes('title') &&
-                  isMeaningfulChange(original.title, proposedTitle, false);
-                const authorChanged = fieldsForCurrentBatch.includes('author') &&
-                  isMeaningfulChange(original.author, proposedAuthor, true);
+                const ruleCleaned = applyActiveRulesToBookRecord(original, activeRulesForEbookAuto);
+                const guardedAi = guardAiProposalWithRules(
+                  { title: (original.title || '').trim(), author: (original.author || '').trim() },
+                  {
+                    title: (found.title || ruleCleaned.title || original.title).trim(),
+                    author: (found.author || ruleCleaned.author || original.author || '').trim(),
+                  },
+                  allRulesForEbookAuto,
+                );
+                const proposedTitle = guardedAi.title;
+                const proposedAuthor = guardedAi.author;
                 const existingCover = (original.cover_url || '').trim();
                 const hasValidExistingCover = Boolean(
                   existingCover && existingCover.toUpperCase() !== 'NONE',
                 );
                 const completedFields = fieldsForCurrentBatch.filter((field) =>
-                  !(field === 'title' && titleChanged) &&
-                  !(field === 'author' && authorChanged) &&
                   !(field === 'cover_url' && !hasValidExistingCover),
                 );
                 const updated: EbookRecord = markAiFieldsComplete({
                   ...original,
-                  title: titleChanged ? original.title : proposedTitle || original.title,
-                  author: authorChanged ? original.author : proposedAuthor || original.author || 'NONE',
+                  title: fieldsForCurrentBatch.includes('title')
+                    ? (proposedTitle || ruleCleaned.title || original.title)
+                    : original.title,
+                  author: fieldsForCurrentBatch.includes('author')
+                    ? (proposedAuthor || ruleCleaned.author || original.author || 'NONE')
+                    : original.author,
                   category: fieldsForCurrentBatch.includes('category')
-                    ? resolveMetadataCategory(found.category, original.category)
+                    ? resolveMetadataCategory(found.category, ruleCleaned.category || original.category)
                     : original.category,
                   publisher: fieldsForCurrentBatch.includes('publisher')
                     ? resolveMetadataText(found.publisher, original.publisher)
@@ -4021,25 +4158,6 @@ export default function App() {
                   ...(found.originalTitle ? { originalTitle: String(found.originalTitle).trim() } : {}),
                   ...(found.isbn ? { isbn: String(found.isbn).trim() } : {}),
                 });
-                if (titleChanged || authorChanged) {
-                  pendingProposalBookIds.add(original.id);
-                  proposals.push({
-                    bookId: original.id,
-                    collection: 'ebook',
-                    originalTitle: original.title,
-                    proposedTitle,
-                    titleChanged,
-                    originalAuthor: original.author,
-                    proposedAuthor,
-                    authorChanged,
-                    category: updated.category || 'Chung',
-                    publisher: updated.publisher || '',
-                    summary: updated.summary || '',
-                    cover_url: updated.cover_url || '',
-                    sources: found.sources || [],
-                    selected: true,
-                  });
-                }
                 if (
                   fieldsForCurrentBatch.includes('cover_url') &&
                   (!cover || cover.toUpperCase() === 'NONE')
@@ -5229,6 +5347,7 @@ export default function App() {
               setIsSettingsModalOpen(true);
             }}
             onOpenEbookReader={handleOpenEbookReader}
+            onEnsureEbookFolder={handleEnsureEbookFolder}
             onRegisterDownloadedEbook={handleRegisterDownloadedEbook}
             userRole={currentUser?.userRole}
             appMode={appMode}

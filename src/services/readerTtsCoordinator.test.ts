@@ -13,6 +13,7 @@ import {
   TTS_TPM_LIMIT,
   ORDERED_TTS_MODELS,
   formatTtsModelName,
+  formatTtsModelShortName,
   TtsApiCoordinator,
   classifyTtsApiError,
   getModelLimits,
@@ -924,6 +925,13 @@ test('formats TTS model names cleanly for display', () => {
   assert.equal(formatTtsModelName('models/gemini-3.8-flash-tts'), '3.8 Flash TTS');
   assert.equal(formatTtsModelName(''), '');
   assert.equal(formatTtsModelName('unknown-model'), 'unknown-model');
+
+  assert.equal(formatTtsModelShortName('gemini-3.8-flash-tts'), 'Flash TTS');
+  assert.equal(formatTtsModelShortName('gemini-3.8-flash-lite-tts'), 'Lite TTS');
+  assert.equal(formatTtsModelShortName('models/gemini-3.8-flash-tts'), 'Flash TTS');
+  assert.equal(formatTtsModelShortName('models/gemini-3.8-flash-lite-tts'), 'Lite TTS');
+  assert.equal(formatTtsModelShortName(''), '');
+  assert.equal(formatTtsModelShortName('custom-model'), 'custom-model');
 });
 
 test('falls back from 3.8 flash to 3.8 flash lite on RPD errors', async () => {
@@ -1375,3 +1383,60 @@ test('skips DISPATCH_JITTER sleep for priority playback while enforcing it for p
   assert.equal(sleepCalls.length, 1);
   assert.ok(sleepCalls[0] >= DISPATCH_JITTER_MIN_MS && sleepCalls[0] <= DISPATCH_JITTER_MAX_MS);
 });
+
+test('fails over immediately to fallback when primary hits RPD and only busy key remains', async () => {
+  let now = Date.parse('2026-12-10T10:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    random: () => 0.5,
+  });
+
+  // Key k1 is busy in-flight on primary; k2 hits 429 RPD -> should immediately switch to fallback
+  let releaseBusyKey!: () => void;
+  let busyPromise!: Promise<unknown>;
+  const busyStarted = new Promise<void>((resolve) => {
+    busyPromise = coordinator.executeAcrossModels({
+      keys: ['k1', 'k2'],
+      models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+      estimatedTokens: 500,
+      execute: async (key, model) => {
+        if (key === 'k1' && model === PRIMARY_TTS_MODEL) {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseBusyKey = done;
+          });
+          return 'primary-busy-done';
+        }
+        return `${key}:${model}`;
+      },
+    });
+  });
+  await busyStarted;
+
+  const events: string[] = [];
+  const res = await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 500,
+    execute: async (key, model) => {
+      events.push(`${key}:${model}`);
+      if (model === PRIMARY_TTS_MODEL) {
+        throw classifyTtsApiError(429, { error: 'Quota exceeded for requests per day', failureKind: 'RPD' });
+      }
+      return 'fallback-ok';
+    },
+  });
+
+  assert.equal(res.model, FALLBACK_TTS_MODEL);
+  assert.equal(res.result, 'fallback-ok');
+  assert.ok(events.includes(`k2:${PRIMARY_TTS_MODEL}`));
+  assert.ok(events.some((entry) => entry.endsWith(`:${FALLBACK_TTS_MODEL}`)));
+  releaseBusyKey();
+  await busyPromise;
+});
+
+

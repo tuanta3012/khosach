@@ -1550,6 +1550,43 @@ export function getTombstonedLocalFilesToDelete(
   return result;
 }
 
+export function pruneTombstonedEbooks(
+  books: EbookRecord[],
+  deletedBooks?: Record<string, DeletedEbookTombstone>,
+): { books: EbookRecord[]; removedPaths: string[] } {
+  if (!deletedBooks || Object.keys(deletedBooks).length === 0 || books.length === 0) {
+    return { books, removedPaths: [] };
+  }
+  const tombstonesByNormPath = new Map<string, DeletedEbookTombstone>();
+  for (const [key, tomb] of Object.entries(deletedBooks)) {
+    if (!tomb) continue;
+    const keys = [normalizePath(key), normalizePath(tomb.filePath || '')].filter(Boolean);
+    for (const normKey of keys) {
+      const prev = tombstonesByNormPath.get(normKey);
+      if (!prev || tomb.deletedAt > prev.deletedAt) {
+        tombstonesByNormPath.set(normKey, tomb);
+      }
+    }
+  }
+  if (tombstonesByNormPath.size === 0) {
+    return { books, removedPaths: [] };
+  }
+
+  const kept: EbookRecord[] = [];
+  const removedPaths: string[] = [];
+  for (const book of books) {
+    const norm = normalizePath(book.filePath);
+    const tombstone = tombstonesByNormPath.get(norm) || deletedBooks[book.filePath];
+    const metaTime = book.metadataUpdatedAt ?? book.updated_at ?? book.created_at ?? 0;
+    if (tombstone && metaTime <= tombstone.deletedAt) {
+      removedPaths.push(norm);
+      continue;
+    }
+    kept.push(book);
+  }
+  return { books: kept, removedPaths };
+}
+
 export function canSafelyDeleteLegacyLibraryFile(
   legacyLib: EbookLibraryFile,
   currentDeviceLib: EbookLibraryFile,

@@ -1091,6 +1091,10 @@ export async function groupDuplicateBooksAsync(
   ignoredPairSignatures?: Set<string> | string[],
   compareKeepPreference?: (left: BookRecord, right: BookRecord) => number,
   excludedBookIds: ReadonlySet<string> | string[] = [],
+  options?: {
+    normalizeBook?: (book: BookRecord) => BookRecord;
+    shouldMarkDistinct?: (left: BookRecord, right: BookRecord) => boolean;
+  },
 ): Promise<DuplicateGroup[]> {
   const groups: DuplicateGroup[] = [];
   const visited = new Set<string>();
@@ -1098,9 +1102,12 @@ export async function groupDuplicateBooksAsync(
     ? excludedBookIds
     : new Set(excludedBookIds);
   const candidates = books.filter((book) => !isDuplicateProtectedBook(book, excludedIds));
+  const normalizedCandidates = options?.normalizeBook
+    ? candidates.map((book) => options.normalizeBook!(book))
+    : candidates;
   const total = candidates.length;
   const candidatesByToken = new Map<string, number[]>();
-  const titleTokens = candidates.map((book) => {
+  const titleTokens = normalizedCandidates.map((book) => {
     const cleanTitle = normalizeForComparison(extractBookMetadata(book.title || '').cleanTitle);
     const tokens = new Set(
       cleanTitle.split(/\s+/).filter((token) => token.length >= 3),
@@ -1110,9 +1117,9 @@ export async function groupDuplicateBooksAsync(
   });
   titleTokens.forEach((tokens, index) => {
     for (const token of tokens) {
-      const candidates = candidatesByToken.get(token) || [];
-      candidates.push(index);
-      candidatesByToken.set(token, candidates);
+      const candidatesForToken = candidatesByToken.get(token) || [];
+      candidatesForToken.push(index);
+      candidatesByToken.set(token, candidatesForToken);
     }
   });
   const ignoredSet = ignoredPairSignatures
@@ -1132,6 +1139,7 @@ export async function groupDuplicateBooksAsync(
     }
 
     const book = candidates[i];
+    const normBook = normalizedCandidates[i];
     if (visited.has(book.id)) continue;
 
     const dupBooks: BookRecord[] = [book];
@@ -1146,14 +1154,17 @@ export async function groupDuplicateBooksAsync(
 
     for (const j of candidateIndexes) {
       const other = candidates[j];
+      const normOther = normalizedCandidates[j];
       if (visited.has(other.id)) continue;
 
       // Nếu cặp sách này đã được người dùng xác nhận giữ lại (đánh dấu không trùng) -> Bỏ qua
       if (isPairIgnored(book, other, ignoredSet)) continue;
+      // Tôn trọng quy tắc cộng đồng phân biệt tác phẩm (khác tập / ấn bản...)
+      if (options?.shouldMarkDistinct?.(book, other)) continue;
 
       const res = isTrueDuplicate(
-        { title: book.title, author: book.author, publisher: book.publisher },
-        { title: other.title, author: other.author, publisher: other.publisher }
+        { title: normBook.title, author: normBook.author, publisher: normBook.publisher },
+        { title: normOther.title, author: normOther.author, publisher: normOther.publisher },
       );
 
       if (res.isDuplicate) {

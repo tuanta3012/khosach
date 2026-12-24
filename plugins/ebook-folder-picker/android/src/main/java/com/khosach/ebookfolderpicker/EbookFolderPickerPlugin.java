@@ -2,12 +2,14 @@ package com.khosach.ebookfolderpicker;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.UriPermission;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Process;
 import android.database.Cursor;
 import android.provider.DocumentsContract;
@@ -22,6 +24,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import android.content.res.AssetFileDescriptor;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -33,6 +36,7 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -42,6 +46,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -53,6 +58,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -61,6 +68,7 @@ import java.util.zip.ZipOutputStream;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
 import javax.xml.transform.OutputKeys;
 import javax.xml.transform.Transformer;
 import javax.xml.transform.TransformerFactory;
@@ -158,6 +166,85 @@ public class EbookFolderPickerPlugin extends Plugin {
             call.resolve(response);
         } catch (Exception error) {
             call.reject("Không thể lưu quyền truy cập thư mục ebook.", error);
+        }
+    }
+
+    @PluginMethod
+    public void ensureDefaultEbooksFolder(PluginCall call) {
+        try {
+            // 1. Ưu tiên tái sử dụng quyền SAF đã cấp trước đó cho thư mục "eBooks" (hoặc thư mục hợp lệ bất kỳ)
+            Uri fallbackUri = null;
+            String fallbackName = null;
+            List<UriPermission> persisted = getContext().getContentResolver().getPersistedUriPermissions();
+            if (persisted != null) {
+                for (UriPermission perm : persisted) {
+                    if (perm == null || !perm.isReadPermission() || !perm.isWritePermission()) continue;
+                    Uri candidateUri = perm.getUri();
+                    if (candidateUri == null) continue;
+                    try {
+                        DocumentFile dir = DocumentFile.fromTreeUri(getContext(), candidateUri);
+                        if (dir == null || !dir.isDirectory() || !dir.canWrite()) continue;
+                        String dirName = dir.getName() == null ? "eBooks" : dir.getName();
+                        if ("eBooks".equalsIgnoreCase(dirName)) {
+                            JSObject response = new JSObject();
+                            response.put("uri", candidateUri.toString());
+                            response.put("folderName", dirName);
+                            response.put("reused", true);
+                            call.resolve(response);
+                            return;
+                        }
+                        if (fallbackUri == null) {
+                            fallbackUri = candidateUri;
+                            fallbackName = dirName;
+                        }
+                    } catch (Exception ignored) {
+                        // Ignore stale persisted URI permissions.
+                    }
+                }
+            }
+            if (fallbackUri != null) {
+                JSObject response = new JSObject();
+                response.put("uri", fallbackUri.toString());
+                response.put("folderName", fallbackName == null ? "eBooks" : fallbackName);
+                response.put("reused", true);
+                call.resolve(response);
+                return;
+            }
+
+            // 2. Tạo sẵn thư mục "eBooks" trên bộ nhớ chính nếu hệ điều hành cho phép
+            boolean defaultFolderReady = false;
+            try {
+                File mainStorage = Environment.getExternalStorageDirectory();
+                if (mainStorage != null) {
+                    File ebooksDir = new File(mainStorage, "eBooks");
+                    defaultFolderReady = ebooksDir.exists() || ebooksDir.mkdirs();
+                }
+            } catch (Exception ignored) {
+                // Scoped Storage on Android 11+ may restrict direct mkdirs without SAF permission.
+            }
+
+            // 3. Mở bộ chọn SAF định hướng sẵn vào primary:eBooks (hoặc gốc bộ nhớ chính) để cấp quyền bền vững 1 lần
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION |
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            );
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    String initialDocId = defaultFolderReady ? "primary:eBooks" : "primary:";
+                    Uri initialUri = DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        initialDocId
+                    );
+                    intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri);
+                } catch (Exception ignored) {
+                    // Fallback to system default location if initial URI is unsupported.
+                }
+            }
+            startActivityForResult(call, intent, "pickFolderResult");
+        } catch (Exception error) {
+            call.reject("Không thể tự tạo hoặc gắn thư mục eBooks trên thiết bị.", error);
         }
     }
 
@@ -551,10 +638,11 @@ public class EbookFolderPickerPlugin extends Plugin {
         if (temporaryUri == null) {
             throw new IllegalStateException("Không thể tạo tệp tạm: " + tmpName);
         }
-        try (OutputStream output = resolver.openOutputStream(temporaryUri, "wt")) {
-            if (output == null) {
+        try (OutputStream rawOutput = resolver.openOutputStream(temporaryUri, "wt")) {
+            if (rawOutput == null) {
                 throw new IllegalStateException("Không thể mở luồng ghi tệp tạm: " + tmpName);
             }
+            BufferedOutputStream output = new BufferedOutputStream(rawOutput, 128 * 1024);
             output.write(payload);
             output.flush();
         } catch (Exception writeError) {
@@ -885,6 +973,64 @@ public class EbookFolderPickerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void writeAudioBookFiles(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String rawBookDir = call.getString("bookDir");
+        JSArray files = call.getArray("files");
+        if (uriValue == null || uriValue.isEmpty() || files == null) {
+            call.reject("Thiếu thông tin thư mục hoặc danh sách tệp AudioBook.");
+            return;
+        }
+
+        audioBookIoExecutor.execute(() -> {
+            try {
+                String bookDir = validateAudioBookSegment(rawBookDir, "tên thư mục AudioBook");
+                Uri treeUri = Uri.parse(uriValue);
+                int writtenCount = 0;
+                long totalBytes = 0L;
+
+                synchronized (getFolderMutationLock(uriValue)) {
+                    for (int i = 0; i < files.length(); i++) {
+                        org.json.JSONObject item = files.optJSONObject(i);
+                        if (item == null) continue;
+                        String rawFileName = item.optString("fileName", "");
+                        String content = item.optString("content", null);
+                        if (rawFileName.isEmpty() || content == null) continue;
+                        String encoding = item.optString("encoding", "utf8");
+                        String mimeType = item.optString("mimeType", "");
+                        String fileName = validateAudioBookSegment(rawFileName, "tên tệp AudioBook");
+                        byte[] payload = "base64".equalsIgnoreCase(encoding)
+                            ? Base64.decode(content, Base64.DEFAULT)
+                            : content.getBytes(StandardCharsets.UTF_8);
+                        String resolvedMime = !mimeType.trim().isEmpty()
+                            ? mimeType.trim()
+                            : inferAudioBookMimeType(fileName);
+                        try {
+                            writeDocumentBytesAtomicCached(uriValue, treeUri, bookDir, fileName, resolvedMime, payload);
+                        } catch (Exception firstError) {
+                            invalidateAudioBookCache(uriValue, bookDir);
+                            writeDocumentBytesAtomicCached(uriValue, treeUri, bookDir, fileName, resolvedMime, payload);
+                        }
+                        writtenCount++;
+                        totalBytes += payload.length;
+                    }
+                }
+
+                JSObject response = new JSObject();
+                response.put("written", writtenCount);
+                response.put("totalBytes", totalBytes);
+                call.resolve(response);
+            } catch (Exception error) {
+                String reason = error.getMessage();
+                if (reason == null || reason.trim().isEmpty()) {
+                    reason = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể lưu lô tệp AudioBook: " + reason, error);
+            }
+        });
+    }
+
+    @PluginMethod
     public void deleteAudioBookPackage(PluginCall call) {
         String uriValue = call.getString("uri");
         String rawBookDir = call.getString("bookDir");
@@ -1143,12 +1289,23 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS);
                     boolean configured = false;
-                    try {
-                        format.setInteger(MediaFormat.KEY_COMPLEXITY, 2);
-                        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                        configured = true;
-                    } catch (Exception complexityIgnored) {
-                        encoder.reset();
+                    int[] complexityAttempts = new int[] { 0, 2 };
+                    for (int complexity : complexityAttempts) {
+                        try {
+                            MediaFormat attemptFormat = MediaFormat.createAudioFormat(
+                                MediaFormat.MIMETYPE_AUDIO_OPUS,
+                                sampleRate,
+                                1
+                            );
+                            attemptFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000);
+                            attemptFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536);
+                            attemptFormat.setInteger(MediaFormat.KEY_COMPLEXITY, complexity);
+                            encoder.configure(attemptFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                            configured = true;
+                            break;
+                        } catch (Exception complexityIgnored) {
+                            encoder.reset();
+                        }
                     }
                     if (!configured) {
                         MediaFormat fallbackFormat = MediaFormat.createAudioFormat(
@@ -1210,7 +1367,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     boolean madeProgress = false;
 
-                    for (int feedIter = 0; !inputDone && feedIter < 32; feedIter++) {
+                    for (int feedIter = 0; !inputDone && feedIter < 64; feedIter++) {
                         ensureAudioCompressionActive(cancellation);
                         int inputIndex = encoder.dequeueInputBuffer(0);
                         if (inputIndex < 0) {
@@ -1259,7 +1416,7 @@ public class EbookFolderPickerPlugin extends Plugin {
 
                     while (!outputDone) {
                         ensureAudioCompressionActive(cancellation);
-                        long drainTimeoutUs = !madeProgress ? 1_000L : 0L;
+                        long drainTimeoutUs = !madeProgress ? 500L : 0L;
                         int outputIndex = encoder.dequeueOutputBuffer(bufferInfo, drainTimeoutUs);
                         if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                             break;
@@ -1668,48 +1825,131 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
     }
 
+    private static String normalizeZipEntryPath(String rawPath) {
+        if (rawPath == null) return "";
+        String normalized = rawPath.replace('\\', '/').trim();
+        while (normalized.startsWith("./")) {
+            normalized = normalized.substring(2);
+        }
+        while (normalized.startsWith("/")) {
+            normalized = normalized.substring(1);
+        }
+        return normalized;
+    }
+
+    private static String safeUrlDecodePath(String path) {
+        if (path == null || !path.contains("%")) return path;
+        try {
+            return URLDecoder.decode(path.replace("+", "%2B"), StandardCharsets.UTF_8.name());
+        } catch (Exception ignored) {
+            return path;
+        }
+    }
+
+    private static boolean zipPathsMatch(String entryName, String targetPath) {
+        if (entryName == null || targetPath == null) return false;
+        String normEntry = normalizeZipEntryPath(entryName);
+        String normTarget = normalizeZipEntryPath(targetPath);
+        if (normEntry.equalsIgnoreCase(normTarget)) return true;
+        String decodedEntry = normalizeZipEntryPath(safeUrlDecodePath(normEntry));
+        String decodedTarget = normalizeZipEntryPath(safeUrlDecodePath(normTarget));
+        return decodedEntry.equalsIgnoreCase(decodedTarget);
+    }
+
+    private static boolean isUnsafeRelativePath(String path) {
+        return path.isEmpty() || path.contains("../") || path.equals("..");
+    }
+
     private String findOpfPath(Uri fileUri) throws Exception {
         byte[] containerBytes = null;
+        String fallbackOpfEntry = null;
         InputStream input = getContext().getContentResolver().openInputStream(fileUri);
         if (input == null) throw new IllegalStateException("Không thể đọc EPUB.");
         try (ZipInputStream zip = new ZipInputStream(input)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
-                if ("META-INF/container.xml".equals(entry.getName())) {
+                String normName = normalizeZipEntryPath(entry.getName());
+                if ("META-INF/container.xml".equalsIgnoreCase(normName)) {
                     containerBytes = readAllBytes(zip);
                     break;
                 }
+                if (fallbackOpfEntry == null && normName.toLowerCase(Locale.ROOT).endsWith(".opf")) {
+                    fallbackOpfEntry = entry.getName();
+                }
             }
         }
-        return parseOpfPath(containerBytes);
+        if (containerBytes != null) {
+            try {
+                return parseOpfPath(containerBytes);
+            } catch (Exception ignored) {
+                if (fallbackOpfEntry != null) return fallbackOpfEntry;
+            }
+        }
+        if (fallbackOpfEntry != null) return fallbackOpfEntry;
+        throw new IllegalStateException("Không tìm thấy đường dẫn OPF trong EPUB.");
     }
 
     private static String findOpfPath(ZipFile zip) throws Exception {
-        ZipEntry container = zip.getEntry("META-INF/container.xml");
-        if (container == null) throw new IllegalStateException("EPUB thiếu META-INF/container.xml.");
-        try (InputStream input = zip.getInputStream(container)) {
-            return parseOpfPath(readAllBytes(input));
+        ZipEntry container = findZipEntryIgnoreCase(zip, "META-INF/container.xml");
+        if (container != null) {
+            try (InputStream input = zip.getInputStream(container)) {
+                return parseOpfPath(readAllBytes(input));
+            } catch (Exception ignored) {
+                // Fall through to scanning for .opf entries
+            }
         }
+        Enumeration<? extends ZipEntry> entries = zip.entries();
+        while (entries.hasMoreElements()) {
+            ZipEntry candidate = entries.nextElement();
+            if (!candidate.isDirectory() && candidate.getName().toLowerCase(Locale.ROOT).endsWith(".opf")) {
+                return candidate.getName();
+            }
+        }
+        throw new IllegalStateException("EPUB thiếu META-INF/container.xml và tệp OPF.");
+    }
+
+    private static ZipEntry findZipEntryIgnoreCase(ZipFile zip, String targetPath) {
+        ZipEntry direct = zip.getEntry(targetPath);
+        if (direct != null) return direct;
+        Enumeration<? extends ZipEntry> entries = zip.entries();
+        while (entries.hasMoreElements()) {
+            ZipEntry candidate = entries.nextElement();
+            if (zipPathsMatch(candidate.getName(), targetPath)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     private static String parseOpfPath(byte[] containerBytes) throws Exception {
-        if (containerBytes == null) {
+        if (containerBytes == null || containerBytes.length == 0) {
             throw new IllegalStateException("Không tìm thấy META-INF/container.xml trong EPUB.");
         }
-        Document container = parseXml(containerBytes);
-        NodeList rootfiles = container.getElementsByTagNameNS("*", "rootfile");
-        if (rootfiles.getLength() == 0) throw new IllegalStateException("container.xml không khai báo OPF.");
-        String path = ((Element) rootfiles.item(0)).getAttribute("full-path").trim();
-        if (
-            path.isEmpty() ||
-            path.startsWith("/") ||
-            path.contains("../") ||
-            path.equals("..") ||
-            path.contains("\\")
-        ) {
+        String rawPath = "";
+        try {
+            Document container = parseXml(containerBytes);
+            NodeList rootfiles = container.getElementsByTagNameNS("*", "rootfile");
+            if (rootfiles.getLength() == 0) {
+                rootfiles = container.getElementsByTagName("rootfile");
+            }
+            if (rootfiles.getLength() > 0) {
+                rawPath = ((Element) rootfiles.item(0)).getAttribute("full-path");
+            }
+        } catch (Exception xmlErr) {
+            // Lenient regex fallback for malformed container.xml
+            String text = new String(stripUtf8Bom(containerBytes), StandardCharsets.UTF_8);
+            Matcher matcher = Pattern
+                .compile("full-path\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
+                .matcher(text);
+            if (matcher.find()) {
+                rawPath = unescapeXmlEntities(matcher.group(1));
+            }
+        }
+        String normalized = normalizeZipEntryPath(safeUrlDecodePath(rawPath));
+        if (isUnsafeRelativePath(normalized)) {
             throw new IllegalStateException("Đường dẫn OPF trong container.xml không hợp lệ.");
         }
-        return path;
+        return normalized;
     }
 
     private byte[] readZipEntry(Uri fileUri, String entryName) throws Exception {
@@ -1718,40 +1958,206 @@ public class EbookFolderPickerPlugin extends Plugin {
         try (ZipInputStream zip = new ZipInputStream(input)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
-                if (entryName.equals(entry.getName())) return readAllBytes(zip);
+                if (zipPathsMatch(entry.getName(), entryName)) return readAllBytes(zip);
             }
         }
         throw new IllegalStateException("Không tìm thấy OPF trong EPUB.");
     }
 
     private JSObject readEpubMetadata(Uri fileUri) throws Exception {
+        return readEpubMetadata(fileUri, null);
+    }
+
+    private JSObject readEpubMetadata(Uri fileUri, String relativePath) throws Exception {
         String opfPath = null;
+        byte[] fallbackOpfBytes = null;
+        byte[] fallbackXmlMetadataBytes = null;
+        byte[] matchedOpfBytes = null;
         InputStream input = getContext().getContentResolver().openInputStream(fileUri);
         if (input == null) throw new IllegalStateException("Không thể đọc EPUB.");
         try (ZipInputStream zip = new ZipInputStream(input)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
-                if ("META-INF/container.xml".equals(entry.getName())) {
-                    opfPath = parseOpfPath(readAllBytes(zip));
-                } else if (opfPath != null && opfPath.equals(entry.getName())) {
-                    return epubMetadataToJson(parseXml(readAllBytes(zip)));
+                if (entry.isDirectory()) continue;
+                String rawName = entry.getName();
+                String normName = normalizeZipEntryPath(rawName);
+                String lowerName = normName.toLowerCase(Locale.ROOT);
+                if ("meta-inf/container.xml".equals(lowerName)) {
+                    try {
+                        opfPath = parseOpfPath(readAllBytes(zip));
+                    } catch (Exception ignored) {
+                        opfPath = null;
+                    }
+                } else if (opfPath != null && zipPathsMatch(normName, opfPath)) {
+                    matchedOpfBytes = readAllBytes(zip);
+                    break;
+                } else if (lowerName.endsWith(".opf")) {
+                    byte[] opfBytes = readAllBytes(zip);
+                    if (fallbackOpfBytes == null) {
+                        fallbackOpfBytes = opfBytes;
+                    }
+                    if (opfPath != null && zipPathsMatch(normName, opfPath)) {
+                        matchedOpfBytes = opfBytes;
+                        break;
+                    }
+                } else if (
+                    fallbackOpfBytes == null &&
+                    fallbackXmlMetadataBytes == null &&
+                    (lowerName.endsWith(".xml") || lowerName.endsWith(".ncx")) &&
+                    !lowerName.startsWith("meta-inf/") &&
+                    entry.getSize() <= 256 * 1024
+                ) {
+                    byte[] candidate = readAllBytes(zip);
+                    if (candidate.length <= 256 * 1024) {
+                        String snippet = new String(candidate, 0, Math.min(candidate.length, 4096), StandardCharsets.UTF_8)
+                            .toLowerCase(Locale.ROOT);
+                        if (
+                            snippet.contains("<package") ||
+                            (snippet.contains("<metadata") && (snippet.contains("dc:title") || snippet.contains("dc:creator")))
+                        ) {
+                            fallbackXmlMetadataBytes = candidate;
+                        }
+                    }
                 }
             }
         }
-        if (opfPath == null) throw new IllegalStateException("Không tìm thấy đường dẫn OPF trong EPUB.");
-        return epubMetadataToJson(parseXml(readZipEntry(fileUri, opfPath)));
+
+        byte[] opfBytesToParse = matchedOpfBytes;
+        if (opfBytesToParse == null && opfPath != null) {
+            try {
+                opfBytesToParse = readZipEntry(fileUri, opfPath);
+            } catch (Exception ignored) {
+                opfBytesToParse = null;
+            }
+        }
+        if (opfBytesToParse == null) {
+            opfBytesToParse = fallbackOpfBytes != null ? fallbackOpfBytes : fallbackXmlMetadataBytes;
+        }
+
+        JSObject metadata = new JSObject();
+        if (opfBytesToParse != null && opfBytesToParse.length > 0) {
+            try {
+                metadata = epubMetadataToJson(parseXml(opfBytesToParse));
+            } catch (Exception xmlErr) {
+                metadata = extractEpubMetadataLenient(opfBytesToParse);
+            }
+        }
+        applyFilenameMetadataFallback(metadata, relativePath);
+        return metadata;
+    }
+
+    private static byte[] stripUtf8Bom(byte[] bytes) {
+        if (
+            bytes != null &&
+            bytes.length >= 3 &&
+            (bytes[0] & 0xFF) == 0xEF &&
+            (bytes[1] & 0xFF) == 0xBB &&
+            (bytes[2] & 0xFF) == 0xBF
+        ) {
+            return Arrays.copyOfRange(bytes, 3, bytes.length);
+        }
+        return bytes == null ? new byte[0] : bytes;
+    }
+
+    private static void safeSetFeature(DocumentBuilderFactory factory, String feature, boolean value) {
+        try {
+            factory.setFeature(feature, value);
+        } catch (ParserConfigurationException | UnsupportedOperationException | IllegalArgumentException ignored) {
+            // Android's built-in Harmony XML parser may reject optional JAXP features.
+        }
     }
 
     private static Document parseXml(byte[] bytes) throws Exception {
+        byte[] cleanBytes = stripUtf8Bom(bytes);
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
         factory.setNamespaceAware(true);
-        factory.setXIncludeAware(false);
-        factory.setExpandEntityReferences(false);
-        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        try {
+            factory.setXIncludeAware(false);
+        } catch (UnsupportedOperationException | IllegalArgumentException ignored) {
+            // Harmony/Android XML parser throws "Unknown/0.0" on setXIncludeAware(false).
+        }
+        try {
+            factory.setExpandEntityReferences(false);
+        } catch (UnsupportedOperationException | IllegalArgumentException ignored) {
+            // Ignore when unsupported by Android XML implementation.
+        }
+        safeSetFeature(factory, "http://apache.org/xml/features/disallow-doctype-decl", true);
+        safeSetFeature(factory, "http://xml.org/sax/features/external-general-entities", false);
+        safeSetFeature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
         DocumentBuilder builder = factory.newDocumentBuilder();
-        return builder.parse(new java.io.ByteArrayInputStream(bytes));
+        return builder.parse(new java.io.ByteArrayInputStream(cleanBytes));
+    }
+
+    private static String unescapeXmlEntities(String input) {
+        if (input == null || input.isEmpty()) return "";
+        return input
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&#34;", "\"")
+            .trim();
+    }
+
+    private static String extractFirstTagValue(String xml, String localTagName) {
+        Pattern pattern = Pattern.compile(
+            "<(?:[a-zA-Z0-9_-]+:)?" + Pattern.quote(localTagName) + "(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[a-zA-Z0-9_-]+:)?" + Pattern.quote(localTagName) + ">",
+            Pattern.CASE_INSENSITIVE
+        );
+        Matcher matcher = pattern.matcher(xml);
+        while (matcher.find()) {
+            String cleaned = unescapeXmlEntities(matcher.group(1).replaceAll("<[^>]+>", " ").replaceAll("\\s+", " "));
+            if (!cleaned.isEmpty()) return cleaned;
+        }
+        return "";
+    }
+
+    private static JSObject extractEpubMetadataLenient(byte[] bytes) {
+        JSObject metadata = new JSObject();
+        String xml = new String(stripUtf8Bom(bytes), StandardCharsets.UTF_8);
+        putIfPresent(metadata, "title", extractFirstTagValue(xml, "title"));
+        putIfPresent(metadata, "author", extractFirstTagValue(xml, "creator"));
+        putIfPresent(metadata, "publisher", extractFirstTagValue(xml, "publisher"));
+        putIfPresent(metadata, "category", extractFirstTagValue(xml, "subject"));
+        putIfPresent(metadata, "summary", extractFirstTagValue(xml, "description"));
+        Matcher coverMatcher = Pattern
+            .compile("khosach:cover-url[\"'][^>]*content\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
+            .matcher(xml);
+        if (coverMatcher.find()) {
+            putIfPresent(metadata, "coverUrl", unescapeXmlEntities(coverMatcher.group(1)));
+        }
+        return metadata;
+    }
+
+    private static void applyFilenameMetadataFallback(JSObject metadata, String relativePath) {
+        if (relativePath == null || relativePath.trim().isEmpty()) return;
+        String currentTitle = metadata.getString("title", "");
+        String currentAuthor = metadata.getString("author", "");
+        if (!currentTitle.trim().isEmpty() && !currentAuthor.trim().isEmpty()) return;
+
+        String baseName = relativePath.replace('\\', '/');
+        int slashIdx = baseName.lastIndexOf('/');
+        if (slashIdx >= 0) baseName = baseName.substring(slashIdx + 1);
+        baseName = baseName.replaceFirst("(?i)\\.(epub|pdf)$", "");
+        baseName = baseName.replaceFirst("(?i)\\s*\\((z-lib\\.org|z-library|zlib|libgen[^)]*)\\)\\s*$", "");
+        baseName = baseName.replace('_', ' ').replaceAll("\\s+", " ").trim();
+        if (baseName.isEmpty()) return;
+
+        String fallbackTitle = baseName;
+        String fallbackAuthor = "";
+        int sepIdx = baseName.lastIndexOf(" - ");
+        if (sepIdx > 0 && sepIdx < baseName.length() - 3) {
+            fallbackTitle = baseName.substring(0, sepIdx).trim();
+            fallbackAuthor = baseName.substring(sepIdx + 3).trim();
+        }
+        if (currentTitle.trim().isEmpty() && !fallbackTitle.isEmpty()) {
+            metadata.put("title", fallbackTitle);
+        }
+        if (currentAuthor.trim().isEmpty() && !fallbackAuthor.isEmpty()) {
+            metadata.put("author", fallbackAuthor);
+        }
     }
 
     private static JSObject epubMetadataToJson(Document packageDocument) {
@@ -2350,11 +2756,14 @@ public class EbookFolderPickerPlugin extends Plugin {
                             fileUri = file.getUri();
                         }
                         synchronized (getFolderMutationLock(uriValue)) {
-                            result.put("metadata", readEpubMetadata(fileUri));
+                            result.put("metadata", readEpubMetadata(fileUri, relativePath));
                         }
                     } catch (Exception error) {
-                        result.put("error", error.getMessage() == null
-                            ? "Không thể đọc metadata EPUB."
+                        JSObject fallbackMetadata = new JSObject();
+                        applyFilenameMetadataFallback(fallbackMetadata, relativePath);
+                        result.put("metadata", fallbackMetadata);
+                        result.put("warning", error.getMessage() == null
+                            ? "Không thể đọc metadata nhúng; đã dùng tên tệp mặc định."
                             : error.getMessage());
                     }
                     results.add(result);

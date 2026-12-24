@@ -38,7 +38,7 @@ import {
   type PrimaryLibraryTab,
 } from "../utils/bookSort";
 import { getAudioBookCleanupDaysRemaining } from "../services/audioBookCleanupService";
-import { hasAttachedEbookLibrary, loadLocalEbookSelection } from "../utils/localEbookStorage";
+import { hasAttachedEbookLibrary, loadLocalEbookSelection, type LocalEbookSelection } from "../utils/localEbookStorage";
 import {
   buildCanonicalReaderProgressKey,
   loadReaderProgressRecentTimes,
@@ -100,6 +100,7 @@ interface BookTableViewProps {
   onOpenSettingsKey?: () => void;
   onOpenSettings?: () => void;
   onOpenEbookReader?: (ebook: EbookRecord) => void;
+  onEnsureEbookFolder?: () => Promise<LocalEbookSelection | null>;
   onRegisterDownloadedEbook?: (payload: {
     fileName: string;
     relativePath: string;
@@ -152,6 +153,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   onOpenSettingsKey,
   onOpenSettings,
   onOpenEbookReader,
+  onEnsureEbookFolder,
   onRegisterDownloadedEbook,
   onBatchDeleteBooks,
   userRole,
@@ -1161,6 +1163,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                   localBooks={books}
                   onOpenSettings={onOpenSettings}
                   onOpenEbookReader={onOpenEbookReader}
+                  onEnsureEbookFolder={onEnsureEbookFolder}
                   onRegisterDownloadedEbook={onRegisterDownloadedEbook}
                   searchFilterQuery={globalFilter}
                   viewMode={viewMode}
@@ -1174,6 +1177,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     localBooks={books}
                     onOpenSettings={onOpenSettings}
                     onOpenEbookReader={onOpenEbookReader}
+                    onEnsureEbookFolder={onEnsureEbookFolder}
                     onRegisterDownloadedEbook={onRegisterDownloadedEbook}
                   />
                 )}
@@ -1641,6 +1645,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               localBooks={books}
               onOpenSettings={onOpenSettings}
               onOpenEbookReader={onOpenEbookReader}
+              onEnsureEbookFolder={onEnsureEbookFolder}
               onRegisterDownloadedEbook={onRegisterDownloadedEbook}
             />
           )}

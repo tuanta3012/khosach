@@ -5,6 +5,7 @@ export interface PickedEbookFolder {
   cancelled?: boolean;
   uri?: string;
   folderName?: string;
+  reused?: boolean;
 }
 
 export interface EbookFolderContents {
@@ -27,6 +28,7 @@ export interface EpubMetadataReadResult {
   metadata?: EpubMetadata;
   modifiedAt?: number;
   error?: string;
+  warning?: string;
 }
 
 export interface EbookFolderScanProgress {
@@ -87,6 +89,7 @@ export interface EbookDeleteResult {
 
 export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
+  ensureDefaultEbooksFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
   readEpubMetadata(options: { uri: string; relativePaths: string[] }): Promise<{ items: EpubMetadataReadResult[] }>;
   writeEpubMetadata(options: {
@@ -124,6 +127,16 @@ export interface EbookFolderPickerPlugin {
     encoding?: 'utf8' | 'base64';
     mimeType?: string;
   }): Promise<{ written: boolean; sizeBytes: number }>;
+  writeAudioBookFiles(options: {
+    uri: string;
+    bookDir: string;
+    files: Array<{
+      fileName: string;
+      content: string;
+      encoding?: 'utf8' | 'base64';
+      mimeType?: string;
+    }>;
+  }): Promise<{ written: number; totalBytes: number }>;
   deleteAudioBookFile(options: {
     uri: string;
     bookDir: string;
@@ -404,6 +417,7 @@ export interface BackgroundReaderAudioPlugin {
 
 export interface ScreenAwakePlugin {
   setEnabled(options: { enabled: boolean }): Promise<void>;
+  setBrightness(options: { brightness: number }): Promise<void>;
 }
 
 export const EbookFolderPicker = registerPlugin<EbookFolderPickerPlugin>('EbookFolderPicker');

@@ -38,7 +38,7 @@ import {
   type ZLibraryBookItem,
   type ZLibraryConfig,
 } from '../services/zlibraryService';
-import { loadLocalEbookSelection } from '../utils/localEbookStorage';
+import { loadLocalEbookSelection, type LocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
 import { log } from '../utils/logger';
 import { BookCover } from './BookCover';
@@ -52,6 +52,7 @@ interface ZLibrarySearchSectionProps {
   localBooks: BookRecord[];
   onOpenSettings?: () => void;
   onOpenEbookReader?: (ebook: EbookRecord) => void;
+  onEnsureEbookFolder?: () => Promise<LocalEbookSelection | null>;
   onRegisterDownloadedEbook?: (payload: {
     fileName: string;
     relativePath: string;
@@ -356,6 +357,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   localBooks,
   onOpenSettings,
   onOpenEbookReader,
+  onEnsureEbookFolder,
   onRegisterDownloadedEbook,
 }) => {
   const { showToast } = useToast();
@@ -552,12 +554,20 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       return;
     }
 
-    const selection = loadLocalEbookSelection();
+    let selection = loadLocalEbookSelection();
     if (!selection.folderUri) {
-      showToast('Hãy chọn thư mục ebook trong Cài đặt trước khi tải sách.', 'warning');
-      onOpenSettings?.();
-      return;
+      if (onEnsureEbookFolder) {
+        const ensured = await onEnsureEbookFolder();
+        if (!ensured?.folderUri) return;
+        selection = ensured;
+      } else {
+        showToast('Hãy chọn thư mục ebook trong Cài đặt trước khi tải sách.', 'warning');
+        onOpenSettings?.();
+        return;
+      }
     }
+    const targetFolderUri = selection.folderUri;
+    if (!targetFolderUri) return;
 
     const downloadRequestId = `zlib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     setDownloadStates((prev) => ({
@@ -570,7 +580,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       const saved = await downloadZLibraryBookToFolder({
         config: latestConfig,
         item,
-        folderUri: selection.folderUri,
+        folderUri: targetFolderUri,
         requestId: downloadRequestId,
         onAccountSwitch: (account) => {
           showToast(`Hết lượt TK cũ, đã chuyển sang ${account.email || `ID ${account.remixUserId}`}.`, 'info');
@@ -668,7 +678,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         'error',
       );
     }
-  }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
+  }, [onEnsureEbookFolder, onOpenSettings, onRegisterDownloadedEbook, showToast]);
 
   const handleOpenMatched = useCallback((ebookId?: string) => {
     if (!ebookId) return;
@@ -688,7 +698,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   return (
     <section
       aria-label="Kết quả tìm kiếm Z-Library"
-      className="mt-3 w-full min-w-0 space-y-2.5 border-t border-slate-200 pt-3"
+      className="mt-3 w-full min-w-0 space-y-2.5 border-t border-slate-200 pt-3 pb-4 first:mt-0 first:border-t-0 first:pt-0.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -697,13 +707,17 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           {config.preferVietnamese !== false && (
             <span className="text-[10.5px] font-semibold text-[#0284C7]">· Ưu tiên Tiếng Việt</span>
           )}
-          {hasSearched && !isSearching && !searchError && (
+          {isSearching && visibleResults.length === 0 ? (
+            <span className="text-[11px] font-medium text-slate-500">
+              · Đang tìm “{trimmedQuery}”…
+            </span>
+          ) : hasSearched && !isSearching && !searchError ? (
             <span className="text-[11px] font-medium tabular-nums text-slate-500">
               · {visibleResults.length} sách chưa có ebook
               {hiddenEbookCount > 0 ? ` (đã ẩn ${hiddenEbookCount} đã có)` : ''}
               {totalCount > dedupedResults.length ? ` / ${totalCount}` : ''}
             </span>
-          )}
+          ) : null}
         </div>
 
         <button
@@ -765,6 +779,35 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
             </button>
           )}
         </div>
+      )}
+
+      {isSearching && visibleResults.length === 0 && (
+        isGrid ? (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 sm:gap-3">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-white border border-slate-200/90 rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
+              >
+                <div className="aspect-[3/4] w-full bg-slate-200 rounded-xl" />
+                <div className="h-3 bg-slate-200 rounded-sm w-4/5" />
+                <div className="h-2.5 bg-slate-100 rounded-sm w-3/5" />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {Array.from({ length: 5 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="bg-white border border-slate-200/90 rounded-xl px-3 py-2.5 space-y-1.5 animate-pulse"
+              >
+                <div className="h-3.5 bg-slate-200 rounded-sm w-3/4" />
+                <div className="h-2.5 bg-slate-100 rounded-sm w-1/2" />
+              </div>
+            ))}
+          </div>
+        )
       )}
 
       {hasSearched && !isSearching && !searchError && visibleResults.length === 0 && (

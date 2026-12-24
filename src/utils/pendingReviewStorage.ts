@@ -9,10 +9,13 @@ export interface TitleAuthorProposal {
   collection?: PendingReviewCollection;
   originalTitle: string;
   proposedTitle: string;
+  initialAiTitle?: string;
   titleManuallyEdited?: boolean;
   titleChanged: boolean;
   originalAuthor: string;
   proposedAuthor: string;
+  initialAiAuthor?: string;
+  authorManuallyEdited?: boolean;
   authorChanged: boolean;
   category: string;
   publisher: string;

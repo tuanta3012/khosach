@@ -194,6 +194,95 @@ export function updateOnlinePlaybackMsPerCharacter(
   return prior * 0.7 + sample * 0.3;
 }
 
+export interface OnlineChunkProgressLock {
+  positionKey: string;
+  maxCurrentTimeSec: number;
+  maxFraction: number;
+  maxOffset: number;
+  stableDurationSec: number;
+}
+
+export function resolveMonotonicOnlinePlaybackState(params: {
+  previousLock: OnlineChunkProgressLock | null;
+  positionKey: string;
+  currentTimeSec: number;
+  durationSec: number;
+  estimatedDurationSec?: number;
+  chunkStartOffset: number;
+  chunkEndOffset: number;
+  streamCompleted?: boolean;
+}): {
+  currentTimeSec: number;
+  durationSec: number;
+  fraction: number;
+  spokenOffset: number;
+  nextLock: OnlineChunkProgressLock;
+} {
+  const {
+    previousLock,
+    positionKey,
+    currentTimeSec,
+    durationSec,
+    estimatedDurationSec,
+    chunkStartOffset,
+    chunkEndOffset,
+    streamCompleted = false,
+  } = params;
+
+  const sameChunk = Boolean(previousLock && positionKey && previousLock.positionKey === positionKey);
+  const safeCurrentTime = Number.isFinite(currentTimeSec) ? Math.max(0, currentTimeSec) : 0;
+  const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1;
+  const safeEstimate =
+    estimatedDurationSec !== undefined && Number.isFinite(estimatedDurationSec) && estimatedDurationSec > 0
+      ? estimatedDurationSec
+      : undefined;
+
+  const clampedCurrentTime = sameChunk
+    ? Math.max(previousLock!.maxCurrentTimeSec, safeCurrentTime)
+    : safeCurrentTime;
+
+  const resolvedDuration = streamCompleted
+    ? Math.max(safeDuration, clampedCurrentTime, 1)
+    : Math.max(
+        sameChunk ? previousLock!.stableDurationSec : 0,
+        safeEstimate ?? safeDuration,
+        clampedCurrentTime,
+        1,
+      );
+
+  const rawFraction = streamCompleted
+    ? 1
+    : Math.min(0.98, estimateOnlinePlaybackFraction(clampedCurrentTime, resolvedDuration));
+  const fraction = streamCompleted
+    ? 1
+    : sameChunk
+      ? Math.min(0.98, Math.max(previousLock!.maxFraction, rawFraction))
+      : rawFraction;
+
+  const start = Number.isFinite(chunkStartOffset) ? Math.max(0, chunkStartOffset) : 0;
+  const end = Number.isFinite(chunkEndOffset) ? Math.max(start, chunkEndOffset) : start;
+  const rawOffset = Math.min(end, Math.max(start, Math.round(start + (end - start) * fraction)));
+  const spokenOffset = streamCompleted
+    ? end
+    : sameChunk
+      ? Math.min(end, Math.max(previousLock!.maxOffset, rawOffset))
+      : rawOffset;
+
+  return {
+    currentTimeSec: streamCompleted ? resolvedDuration : Math.min(resolvedDuration, clampedCurrentTime),
+    durationSec: resolvedDuration,
+    fraction,
+    spokenOffset,
+    nextLock: {
+      positionKey,
+      maxCurrentTimeSec: streamCompleted ? resolvedDuration : clampedCurrentTime,
+      maxFraction: fraction,
+      maxOffset: spokenOffset,
+      stableDurationSec: resolvedDuration,
+    },
+  };
+}
+
 export type OnlineSyncAction =
   | { action: 'keep'; reason: 'within-active-chunk' }
   | { action: 'jump-chunk'; cursor: { unitIndex: number; chunkIndex: number } }

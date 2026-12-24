@@ -68,10 +68,17 @@ import {
 import { getAccessToken } from '../services/googleAuthService';
 import { saveAllLocalBooks, resolveNormalizeFields } from '../utils/localBooksStorage';
 import {
-  recordApprovedProposalsAndHotReload,
+  applyActiveRulesToBookRecord,
+  getActiveLearnedRules,
+  guardAiProposalWithRules,
+  recordApprovedProposalsWithCount,
   recordKeptDuplicatesAndHotReload,
+  recordMergedDuplicatesAndHotReload,
+  shouldRulesMarkPairDistinct,
+  syncStartupCloudRulesOnce,
   flushSessionContributionsToCloud,
 } from '../services/curationLearningService';
+import { CommunityRulesPanel } from './CommunityRulesPanel';
 import { downloadLogs } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
@@ -734,15 +741,24 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
       const safeUpdatedList: BookRecord[] = [];
       const chunkProposals: TitleAuthorProposal[] = [];
+      const allRulesForManual = getActiveLearnedRules({ includeDisabled: true });
       for (const normItem of normalizedChunk) {
         if (normItem.sourceWarning) sourceLookupWarningsRef.current.add(normItem.sourceWarning);
         const orig = localPendingById.get(normItem.id);
         if (!orig) continue;
 
-        const normTitleTrim = String(normItem.title || orig.title).trim();
         const origTitleTrim = (orig.title || '').trim();
-        const normAuthorTrim = String(normItem.author || '').trim();
         const origAuthorTrim = (orig.author || '').trim();
+        const guardedAi = guardAiProposalWithRules(
+          { title: origTitleTrim, author: origAuthorTrim },
+          {
+            title: String(normItem.title || orig.title).trim(),
+            author: String(normItem.author || '').trim(),
+          },
+          allRulesForManual,
+        );
+        const normTitleTrim = guardedAi.title;
+        const normAuthorTrim = guardedAi.author;
 
         const titleMeaningfullyChanged = fieldsForCurrentBatch.includes('title') &&
           isMeaningfulChange(origTitleTrim, normTitleTrim, false);
@@ -808,9 +824,11 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             collection: maintenanceTarget,
             originalTitle: orig.title,
             proposedTitle: normTitleTrim,
+            initialAiTitle: normTitleTrim,
             titleChanged: titleMeaningfullyChanged,
             originalAuthor: orig.author,
             proposedAuthor: normAuthorTrim,
+            initialAiAuthor: normAuthorTrim,
             authorChanged: authorMeaningfullyChanged,
             category: enrichedCategory,
             publisher: enrichedPublisher,
@@ -1081,7 +1099,12 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setReviewProposals((prev) => {
       if (!prev) return null;
       const copy = [...prev];
-      copy[index] = { ...copy[index], proposedAuthor: newAuthor, authorChanged: true };
+      copy[index] = {
+        ...copy[index],
+        proposedAuthor: newAuthor,
+        authorManuallyEdited: true,
+        authorChanged: true,
+      };
       return copy;
     });
   };
@@ -1159,21 +1182,27 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       await onBatchUpdateBooks(updatedList, {
         approvedProposalIds: selectedOnes.map((proposal) => proposal.bookId),
       });
-      showToast(`Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`, 'success');
 
-      // Tự động đúc kết quy tắc, lưu kép LocalStorage + Sheet Config để nạp nóng cho lượt AI tiếp theo
-      if (maintenanceTarget === 'paper') {
-        getAccessToken().then((token) => {
-          recordApprovedProposalsAndHotReload(selectedOnes, {
-            accessToken: token || undefined,
-            spreadsheetId: spreadsheetInfo?.id || undefined,
-          });
-          flushSessionContributionsToCloud().catch(() => {});
-        }).catch(() => {
-          recordApprovedProposalsAndHotReload(selectedOnes);
-          flushSessionContributionsToCloud().catch(() => {});
-        });
-      }
+      // Ghi nhận đầy đủ 3 tín hiệu (duyệt AI, bỏ qua, tự sửa) cho cả sách giấy và ebook rồi đồng bộ cộng đồng
+      const reviewBatchForLearning = reviewProposals.filter((p) => currentBookIds.has(p.bookId));
+      let learnedCount = 0;
+      const sheetContext = maintenanceTarget === 'paper'
+        ? await getAccessToken()
+            .then((token) => ({
+              accessToken: token || undefined,
+              spreadsheetId: spreadsheetInfo?.id || undefined,
+            }))
+            .catch(() => undefined)
+        : undefined;
+      learnedCount = recordApprovedProposalsWithCount(reviewBatchForLearning, sheetContext).learnedCount;
+      flushSessionContributionsToCloud().catch(() => {});
+
+      showToast(
+        learnedCount > 0
+          ? `Đã áp dụng ${selectedOnes.length} cuốn & cập nhật ${learnedCount} quy tắc cộng đồng!`
+          : `Đã áp dụng tên & tác giả cho ${selectedOnes.length} cuốn!`,
+        'success',
+      );
 
       removePendingTitleAuthorProposalsForCollection(
         [...selectedOnes.map((proposal) => proposal.bookId), ...staleSelectedIds],
@@ -1224,7 +1253,12 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
       setPendingReviewCount(pendingReviewAccumulatorRef.current.length);
       showToast('Đã giữ nguyên tên sách & tác giả gốc.', 'info');
-      if (maintenanceTarget === 'paper') {
+      if (proposals.length > 0) {
+        const rejectedBatch = proposals.map((p) => ({ ...p, selected: false }));
+        const { learnedCount } = recordApprovedProposalsWithCount(rejectedBatch);
+        if (learnedCount > 0) {
+          showToast(`Đã ghi nhớ ${learnedCount} quy tắc bảo toàn từ việc bỏ qua đề xuất.`, 'info');
+        }
         flushSessionContributionsToCloud().catch(() => {});
       }
     } catch (error) {
@@ -1286,7 +1320,12 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setIsDeduplicating(true);
     setDedupProgress({ percent: 0, current: 0, total: books.length });
     setDedupScannedCount(0);
+    setBatchDeleteFailures([]);
+    setDuplicateCleanupError('');
     try {
+      await syncStartupCloudRulesOnce(true).catch(() => undefined);
+      const activeRules = getActiveLearnedRules();
+
       let ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
       if (maintenanceTarget === 'ebook') {
         const selection = loadLocalEbookSelection();
@@ -1317,21 +1356,95 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             .map((ebook) => ebook.pairedBookId)
             .filter((bookId): bookId is string => Boolean(bookId))
           : [],
+        {
+          normalizeBook: (book) => applyActiveRulesToBookRecord(book, activeRules),
+          shouldMarkDistinct: (left, right) => shouldRulesMarkPairDistinct(left, right, activeRules),
+        },
       );
       setDedupScannedCount(books.length);
-      if (groups.length > 0) {
-        const selections: Record<string, string[]> = {};
-        groups.forEach((g) => {
-          selections[g.id] = [g.books[0].id];
-        });
-        setDuplicateGroups(groups);
-        setSelectedKeepIds(selections);
-      } else {
+      if (groups.length === 0) {
         showToast('Kho sách sạch sẽ, không có sách trùng!', 'success');
+        return;
+      }
+
+      // Tự động dọn trùng lặp trực tiếp không cần duyệt theo quy tắc chung của cộng đồng
+      const idsToDelete: string[] = [];
+      const keepMap: Record<string, string[]> = {};
+      for (const group of groups) {
+        const kept = group.books[0];
+        const removed = group.books.slice(1);
+        keepMap[group.id] = [kept.id];
+        removed.forEach((book) => idsToDelete.push(book.id));
+        if (removed.length > 0) {
+          recordMergedDuplicatesAndHotReload(kept, removed);
+        }
+      }
+      flushSessionContributionsToCloud().catch(() => {});
+
+      if (maintenanceTarget === 'ebook' && !onBatchDeleteBooks) {
+        throw new Error('Không thể xóa EPUB vì thao tác xóa file và bản ghi chưa được kết nối.');
+      }
+
+      let deletionResult: {
+        deletedIds: string[];
+        failures: BookDeleteFailure[];
+        syncError?: string;
+        pending?: boolean;
+      } = {
+        deletedIds: idsToDelete,
+        failures: [],
+      };
+      if (onBatchDeleteBooks) {
+        setBatchDeleteProgress({
+          phase: 'deleting',
+          completed: 0,
+          total: idsToDelete.length,
+        });
+        deletionResult = await onBatchDeleteBooks(
+          idsToDelete,
+          setBatchDeleteProgress,
+          { deletePairedRecords: false },
+        );
+      } else {
+        const deleteSet = new Set(idsToDelete);
+        const remainingBooks = books.filter((b) => !deleteSet.has(b.id));
+        saveAllLocalBooks(remainingBooks);
+        if (onBatchUpdateBooks) {
+          await onBatchUpdateBooks(remainingBooks);
+        }
+      }
+
+      if (deletionResult.failures.length > 0 || deletionResult.syncError) {
+        setBatchDeleteFailures(deletionResult.failures);
+        const failedIds = new Set(deletionResult.failures.map((f) => f.id));
+        const retryGroups = groups
+          .map((group) => ({
+            ...group,
+            books: group.books.filter((b) => failedIds.has(b.id) || keepMap[group.id]?.includes(b.id)),
+          }))
+          .filter((group) => group.books.length > 1 && group.books.some((b) => failedIds.has(b.id)));
+        if (retryGroups.length > 0) {
+          setDuplicateGroups(retryGroups);
+          setSelectedKeepIds(keepMap);
+        }
+        showToast(
+          `Đã tự dọn ${deletionResult.deletedIds.length} cuốn trùng; ${deletionResult.failures.length} cuốn chưa xóa được.`,
+          'warning',
+          8000,
+        );
+      } else {
+        setDuplicateGroups(null);
+        showToast(
+          deletionResult.pending
+            ? `Đã tự động gửi lệnh gộp ${deletionResult.deletedIds.length} cuốn trùng (${groups.length} nhóm).`
+            : `Đã tự động dọn ${deletionResult.deletedIds.length} cuốn trùng (${groups.length} nhóm) theo quy tắc cộng đồng!`,
+          deletionResult.pending ? 'info' : 'success',
+        );
       }
     } catch (err: any) {
       showToast(`Lỗi: ${err.message}`, 'error');
     } finally {
+      setBatchDeleteProgress(null);
       setIsDeduplicating(false);
       setDedupProgress(null);
     }
@@ -1488,13 +1601,18 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         // Nếu người dùng chọn giữ từ 2 cuốn trở lên trong nhóm này:
         // Đánh dấu các cặp trong nhóm này là KHÔNG TRÙNG LẶP để không bao giờ bị lọc lại
         if (keptBooks.length > 1) {
-          if (maintenanceTarget === 'paper') keptBooksForLearning.push(keptBooks);
+          keptBooksForLearning.push(keptBooks);
 
           for (let i = 0; i < keptBooks.length; i++) {
             for (let j = i + 1; j < keptBooks.length; j++) {
               const sigs = getBookPairSignatures(keptBooks[i], keptBooks[j]);
               newIgnoredSignatures.push(...sigs);
             }
+          }
+        } else if (keptBooks.length === 1) {
+          const removedBooks = group.books.filter((b) => !keepIds.has(b.id));
+          if (removedBooks.length > 0) {
+            recordMergedDuplicatesAndHotReload(keptBooks[0], removedBooks);
           }
         }
 
@@ -1531,7 +1649,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             recordKeptDuplicatesAndHotReload(keptBooks);
           }
         }
-        if (paperIgnoredSignaturesToSync.length > 0) {
+        if (maintenanceTarget === 'paper' && paperIgnoredSignaturesToSync.length > 0) {
           try {
             const savedSheetRaw = localStorage.getItem('library_spreadsheet_info_v2');
             if (savedSheetRaw) {
@@ -1549,9 +1667,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             );
           }
         }
-        if (maintenanceTarget === 'paper') {
-          await flushSessionContributionsToCloud().catch(() => {});
-        }
+        await flushSessionContributionsToCloud().catch(() => {});
       };
 
       if (idsToDelete.size === 0) {
@@ -2465,6 +2581,9 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* BẢNG XEM NHANH QUY TẮC CỘNG ĐỒNG */}
+            <CommunityRulesPanel showToast={showToast} />
 
             {/* XÓA DỮ LIỆU SÁCH GIẤY TRÊN MÁY */}
             {maintenanceTarget === 'paper' && (

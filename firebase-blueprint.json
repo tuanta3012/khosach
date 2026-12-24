@@ -27,14 +27,15 @@
     },
     "ConsensusRulesRegistry": {
       "title": "ConsensusRulesRegistry",
-      "description": "Bảng quy tắc đồng thuận cộng đồng tinh gọn cho chuẩn hóa và dọn dẹp sách",
+      "description": "Bảng quy tắc tổng quát cộng đồng (tối đa 500 quy tắc) cho chuẩn hóa và dọn trùng lặp sách, áp dụng ngay theo updatedAt mới nhất",
       "type": "object",
       "properties": {
-        "rules": { "type": "array" },
-        "totalRules": { "type": "number" },
-        "version": { "type": "string" },
+        "rules": { "type": "array", "description": "Danh sách quy tắc tổng quát (tối đa 500 phần tử map)" },
+        "totalRules": { "type": "number", "description": "Phải bằng chính xác rules.size()" },
+        "version": { "type": "string", "maxLength": 32 },
         "updatedAt": { "type": "number" }
-      }
+      },
+      "required": ["rules", "totalRules", "updatedAt"]
     },
     "AssignedShare": {
       "title": "AssignedShare",

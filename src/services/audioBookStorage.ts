@@ -89,11 +89,19 @@ function shouldUseAndroidSaf(folderUri?: string): folderUri is string {
   );
 }
 
+export interface AudioBookBatchWriteEntry {
+  fileName: string;
+  content: string;
+  encoding: 'utf8' | 'base64';
+  mimeType: string;
+}
+
 export interface AudioBookStorageBackend {
   readTextFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<string | null>;
   writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void>;
   readBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<{ blob: Blob; base64?: string; mimeType: string } | null>;
   writeBinaryFile(folderUri: string | undefined, bookDir: string, fileName: string, base64: string, mimeType: string): Promise<void>;
+  writeFilesBatch?(folderUri: string | undefined, bookDir: string, files: AudioBookBatchWriteEntry[]): Promise<void>;
   scanPackages(folderUri: string | undefined, bookDirs: string[]): Promise<AudioBookPackageScan[]>;
   scanAllPackages?(folderUri: string | undefined): Promise<AudioBookPackageScan[]>;
   deleteFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<void>;
@@ -244,6 +252,62 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
       tx.objectStore(IDB_STORE).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Không thể lưu chunk audio cục bộ.'));
+    });
+  }
+
+  async writeFilesBatch(
+    folderUri: string | undefined,
+    bookDir: string,
+    files: AudioBookBatchWriteEntry[],
+  ): Promise<void> {
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      const only = files[0];
+      if (only.encoding === 'base64') {
+        await this.writeBinaryFile(folderUri, bookDir, only.fileName, only.content, only.mimeType);
+      } else {
+        await this.writeTextFile(folderUri, bookDir, only.fileName, only.content);
+      }
+      return;
+    }
+
+    if (shouldUseAndroidSaf(folderUri)) {
+      if (typeof EbookFolderPicker.writeAudioBookFiles === 'function') {
+        await EbookFolderPicker.writeAudioBookFiles({
+          uri: folderUri,
+          bookDir,
+          files,
+        });
+        return;
+      }
+      for (const file of files) {
+        if (file.encoding === 'base64') {
+          await this.writeBinaryFile(folderUri, bookDir, file.fileName, file.content, file.mimeType);
+        } else {
+          await this.writeTextFile(folderUri, bookDir, file.fileName, file.content);
+        }
+      }
+      return;
+    }
+
+    const db = await openAudioBookDb();
+    const now = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      for (const file of files) {
+        store.put({
+          storageKey: makeIdbKey(folderUri, bookDir, file.fileName),
+          bookDir: `${folderUri || 'local'}::${bookDir}`,
+          fileName: file.fileName,
+          encoding: file.encoding,
+          mimeType: file.mimeType,
+          content: file.content,
+          updatedAt: now,
+        } satisfies StoredIdbRecord);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Không thể lưu lô tệp AudioBook cục bộ.'));
     });
   }
 

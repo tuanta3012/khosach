@@ -407,14 +407,26 @@ export interface GoogleGisTokenResponse {
   error_description?: string;
 }
 
-export type RuleType = 
+export type RuleType =
   | 'VOLUME_DISAMBIGUATION'
   | 'AUTHOR_PREFIX_STRIP'
   | 'AUTHOR_EDITORIAL_STRIP'
   | 'TITLE_NORMALIZATION'
   | 'SUBTITLE_PRESERVE'
   | 'CATEGORY_KEYWORD_MAP'
-  | 'TITLE_CLEAN_ENGLISH';
+  | 'TITLE_CLEAN_ENGLISH'
+  | 'TITLE_TAG_STRIP'
+  | 'TITLE_PUNCTUATION_CLEAN'
+  | 'AUTHOR_ORDER_NORMALIZE'
+  | 'DUPLICATE_EQUIVALENT_CLEAN'
+  | 'PRESERVE_PATTERN';
+
+export type RuleSignal =
+  | 'APPROVE'
+  | 'REJECT'
+  | 'OVERRIDE'
+  | 'DUPLICATE_KEEP'
+  | 'DUPLICATE_MERGE';
 
 export interface ConsensusRule {
   id: string;
@@ -423,12 +435,24 @@ export interface ConsensusRule {
   description: string;
   targetField: 'title' | 'author' | 'category' | 'publisher' | 'pair';
   pattern: string;
-  action: 'STRIP' | 'REPLACE' | 'MARK_DISTINCT' | 'SET_CATEGORY' | 'TITLE_CASE' | 'PRESERVE';
+  action:
+    | 'STRIP'
+    | 'REPLACE'
+    | 'MARK_DISTINCT'
+    | 'SET_CATEGORY'
+    | 'TITLE_CASE'
+    | 'PRESERVE'
+    | 'NORMALIZE_AUTHOR_ORDER'
+    | 'COLLAPSE_PUNCTUATION'
+    | 'MERGE_EQUIVALENT';
   value?: string;
   source: 'COMMUNITY' | 'USER_LOCAL';
   voteCount: number;
   confidenceRate: number;
   updatedAt: number;
+  enabled?: boolean;
+  lastSignal?: RuleSignal;
+  example?: string;
 }
 
 export type EpubGenreId =

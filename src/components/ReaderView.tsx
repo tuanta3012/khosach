@@ -4,7 +4,6 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import {
   ArrowLeft,
-  Bookmark,
   BookOpen,
   Check,
   ChevronLeft,
@@ -13,12 +12,13 @@ import {
   Download,
   HardDriveDownload,
   Headphones,
+  Lightbulb,
+  LightbulbOff,
   List,
   LoaderCircle,
   Minus,
   Moon,
   Pause,
-  Pencil,
   Plus,
   Play,
   RotateCcw,
@@ -30,6 +30,7 @@ import {
 import {
   BackgroundReaderAudio,
   EbookFolderPicker,
+  ScreenAwake,
   type BackgroundReaderPlaybackState,
 } from '@khosach/ebook-folder-picker';
 import {
@@ -65,7 +66,6 @@ import {
   loadLocalReaderPrefs,
   saveLocalReaderPrefs,
 } from '../services/firestoreStateSyncService';
-import { mergeEbookBookmarks } from '../services/ebookLibraryService';
 import { loadLocalEbookSelection } from '../utils/localEbookStorage';
 import type { EbookBookmark, EbookRecord, SyncedReaderPrefs } from '../types';
 import { isBookProgressCompleted, recordLibraryTabInteraction } from '../utils/bookSort';
@@ -93,7 +93,7 @@ import { hasSpeakableCharacters } from '../services/textSanitizer';
 import {
   FALLBACK_TTS_MODEL,
   isAbortLikeError,
-  formatTtsModelName,
+  formatTtsModelShortName,
   PRIMARY_TTS_MODEL,
   getModelWorkerCount,
 } from '../services/readerTtsCoordinator';
@@ -123,6 +123,7 @@ import {
   type AudioBookInspectionResult,
   type AudioBookManifest,
   type AudioBookVoiceConfig,
+  type ViewportManifestAnchor,
 } from '../services/audioBookService';
 import {
   AUDIOBOOK_COMPRESSION_PRESETS,
@@ -148,8 +149,10 @@ import {
   isCopyrightFallbackAbort,
   isTransientOnlineTtsPlaybackError,
   resolveNativeActivePlaybackSnapshot,
+  resolveMonotonicOnlinePlaybackState,
   resolveOnlineSyncAction,
   updateOnlinePlaybackMsPerCharacter,
+  type OnlineChunkProgressLock,
   type OnlineChunkSourceSpan,
 } from '../utils/readerViewHelpers';
 import {
@@ -277,13 +280,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   folderUri,
   bookId,
   initialBookProgress,
-  initialBookmarks,
   category,
   onClose,
   onReaderOpened,
   onAudioBookStatusChanged,
   onEbookCompleted,
-  onBookmarksChanged,
   onReaderPrefsChanged,
   onTtsPrefsChanged,
 }) => {
@@ -386,9 +387,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const ttsCursorRef = useRef({ unitIndex: 0, chunkIndex: 0 });
   const onlinePositionSyncRevisionRef = useRef(0);
   const activeOnlinePositionKeyRef = useRef('');
+  const onlineChunkProgressLockRef = useRef<OnlineChunkProgressLock | null>(null);
   const onlinePlaybackMsPerCharacterRef = useRef(75);
-  const nextStreamPrefetchGenerationRef = useRef(0);
-  const nextStreamPrefetchingRef = useRef(false);
   const ttsNavigationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const offlineManifestRef = useRef<AudioBookManifest | null>(null);
   const offlineScriptsRef = useRef<string[] | null>(null);
@@ -457,11 +457,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [fontSize, setFontSize] = useState(initialReaderPrefs.fontSize);
   const [pdfZoom, setPdfZoom] = useState(initialReaderPrefs.pdfZoom);
   pdfZoomRef.current = pdfZoom;
-  const [bookmarks, setBookmarks] = useState<EbookBookmark[]>(() => initialBookmarks || []);
-  const [bookmarksOpen, setBookmarksOpen] = useState(false);
-  const [bookmarkNoteDraft, setBookmarkNoteDraft] = useState('');
-  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
-  const [editingBookmarkNote, setEditingBookmarkNote] = useState('');
+  const [screenDimmed, setScreenDimmed] = useState(false);
+  const wasScreenDimmedRef = useRef(false);
+  const [activeOnlineTtsModel, setActiveOnlineTtsModel] = useState('');
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -560,6 +558,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   });
   useKeepScreenAwake(true);
 
+  useEffect(() => {
+    const canAdjustBrightness = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    if (screenDimmed) {
+      wasScreenDimmedRef.current = true;
+      if (canAdjustBrightness) {
+        void ScreenAwake.setBrightness({ brightness: 0 }).catch(() => undefined);
+      }
+      return;
+    }
+    if (wasScreenDimmedRef.current) {
+      wasScreenDimmedRef.current = false;
+      if (canAdjustBrightness) {
+        void ScreenAwake.setBrightness({ brightness: -1 }).catch(() => undefined);
+      }
+    }
+  }, [screenDimmed]);
+
+  useEffect(() => {
+    return () => {
+      if (
+        wasScreenDimmedRef.current &&
+        Capacitor.isNativePlatform() &&
+        Capacitor.getPlatform() === 'android'
+      ) {
+        wasScreenDimmedRef.current = false;
+        void ScreenAwake.setBrightness({ brightness: -1 }).catch(() => undefined);
+      }
+    };
+  }, []);
+
   const isProgrammaticNavigationActive = () =>
     programmaticNavDepthRef.current > 0 || Date.now() < programmaticNavUntilRef.current;
 
@@ -655,8 +683,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const clearPrefetchedStream = () => {
-    nextStreamPrefetchGenerationRef.current += 1;
-    nextStreamPrefetchingRef.current = false;
     const prefetched = prefetchedAudioRef.current;
     prefetchedAudioRef.current = null;
     if (!prefetched) return;
@@ -705,6 +731,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     currentChunkDownloadRef.current = false;
     onlinePositionSyncRevisionRef.current += 1;
     activeOnlinePositionKeyRef.current = '';
+    onlineChunkProgressLockRef.current = null;
     pauseAfterCurrentChunkDownloadRef.current = false;
     allowTtsPrefetchRef.current = false;
     pausedAudioStaleRef.current = false;
@@ -722,6 +749,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       playbackProgressRef.current = null;
       setPlaybackProgress(null);
       setTtsChunkLabel('');
+      setActiveOnlineTtsModel('');
     }
     ttsChunkProgressIdRef.current += 1;
     setTtsNextChunkProgress(null);
@@ -2015,112 +2043,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onReaderPrefsChanged?.(savedPrefs);
   };
 
-  useEffect(() => {
-    if (!initialBookmarks || initialBookmarks.length === 0) return;
-    setBookmarks((prev) => mergeEbookBookmarks(prev, initialBookmarks));
-  }, [initialBookmarks]);
-
-  const activeBookmarks = useMemo(
-    () =>
-      bookmarks
-        .filter((item) => !item.deleted && Boolean(item.locator))
-        .sort((a, b) => (a.progress ?? 0) - (b.progress ?? 0) || b.createdAt - a.createdAt),
-    [bookmarks],
-  );
-
-  const isCurrentLocatorBookmarked = useMemo(
-    () => Boolean(location.locator && activeBookmarks.some((item) => item.locator === location.locator)),
-    [activeBookmarks, location.locator],
-  );
-
-  const commitBookmarks = (nextList: EbookBookmark[], updatedAt = Date.now()) => {
-    setBookmarks(nextList);
-    if (bookId) {
-      void onBookmarksChanged?.(bookId, nextList, updatedAt).catch((err) => {
-        log.warn('[Reader] Không thể lưu dấu trang:', err);
-      });
-    }
-  };
-
-  const handleSaveCurrentBookmark = () => {
-    const currentLocator = (latestLocationRef.current?.locator || location.locator || '').trim();
-    if (!currentLocator) return;
-    const now = Date.now();
-    const noteText = bookmarkNoteDraft.trim().slice(0, 500);
-    const currentProgress = Math.min(1, Math.max(0, latestLocationRef.current?.progress ?? location.progress ?? 0));
-    const currentLoc = latestLocationRef.current || location;
-    const selectedChapterLabel = selectedTocLocator
-      ? contents.find((item) => item.locator === selectedTocLocator)?.label
-      : undefined;
-    const pageLabel =
-      typeof currentLoc.current === 'number' && typeof currentLoc.total === 'number' && currentLoc.total > 0
-        ? `Trang ${currentLoc.current}/${currentLoc.total}`
-        : undefined;
-    const currentLabel = (
-      selectedChapterLabel ||
-      pageLabel ||
-      `Vị trí ${Math.round(currentProgress * 100)}%`
-    ).trim().slice(0, 120);
-    const existing = bookmarks.find((item) => !item.deleted && item.locator === currentLocator);
-    const nextList = existing
-      ? bookmarks.map((item) =>
-          item.id === existing.id
-            ? {
-                ...item,
-                label: currentLabel,
-                progress: currentProgress,
-                ...(noteText ? { note: noteText } : {}),
-                updatedAt: now,
-              }
-            : item,
-        )
-      : [
-          ...bookmarks,
-          {
-            id: `bm_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-            locator: currentLocator,
-            label: currentLabel,
-            ...(noteText ? { note: noteText } : {}),
-            progress: currentProgress,
-            createdAt: now,
-            updatedAt: now,
-          },
-        ];
-    setBookmarkNoteDraft('');
-    commitBookmarks(nextList, now);
-  };
-
-  const handleDeleteBookmark = (bookmarkId: string) => {
-    const now = Date.now();
-    const nextList = bookmarks.map((item) =>
-      item.id === bookmarkId
-        ? { ...item, deleted: true, updatedAt: now }
-        : item,
-    );
-    if (editingBookmarkId === bookmarkId) {
-      setEditingBookmarkId(null);
-      setEditingBookmarkNote('');
-    }
-    commitBookmarks(nextList, now);
-  };
-
-  const handleSaveEditedBookmarkNote = (bookmarkId: string) => {
-    const now = Date.now();
-    const noteText = editingBookmarkNote.trim().slice(0, 500);
-    const nextList = bookmarks.map((item) =>
-      item.id === bookmarkId
-        ? {
-            ...item,
-            note: noteText || undefined,
-            updatedAt: now,
-          }
-        : item,
-    );
-    setEditingBookmarkId(null);
-    setEditingBookmarkNote('');
-    commitBookmarks(nextList, now);
-  };
-
   const adjustTextSize = (direction: -1 | 1) => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -2563,83 +2485,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   };
 
-  const prefetchNextOnlineChunk = async (
-    cursor: { unitIndex: number; chunkIndex: number },
-    afterPlaybackId: string,
-    signal: AbortSignal,
-    bookTitle: string,
-  ): Promise<void> => {
-    if (
-      !isNativeBackgroundAudio ||
-      !afterPlaybackId ||
-      signal.aborted ||
-      prefetchedAudioRef.current ||
-      nextStreamPrefetchingRef.current
-    ) {
-      return;
-    }
-
-    const generation = ++nextStreamPrefetchGenerationRef.current;
-    nextStreamPrefetchingRef.current = true;
-    try {
-      const next = await getAdjacentChunk(cursor, 1);
-      if (
-        !next ||
-        signal.aborted ||
-        generation !== nextStreamPrefetchGenerationRef.current ||
-        prefetchedAudioRef.current
-      ) {
-        return;
-      }
-
-      const nextUnit = ttsUnitsRef.current[next.cursor.unitIndex];
-      if (!nextUnit) return;
-      const label = `Đoạn ${next.cursor.chunkIndex + 1}/${nextUnit.chunks.length}`;
-      const key = getAudioKey(next.chunk);
-      const entry = getChunkAudio(
-        next.chunk,
-        signal,
-        label,
-        next.cursor.chunkIndex,
-        {
-          playbackId: createPlaybackUuid(),
-          afterPlaybackId,
-          bookTitle,
-          showAsNextChunk: true,
-        },
-      );
-      const prefetched = { key, ...entry };
-      prefetchedAudioRef.current = prefetched;
-      log.tts('stream.playback.prefetch-next', {
-        afterPlaybackId,
-        playbackId: entry.preAssignedPlaybackId,
-        chunkIndex: next.cursor.chunkIndex,
-        textCharacters: next.chunk.text.length,
-      });
-      void entry.promise.catch((error: unknown) => {
-        if (
-          generation !== nextStreamPrefetchGenerationRef.current ||
-          prefetchedAudioRef.current !== prefetched
-        ) {
-          return;
-        }
-        prefetchedAudioRef.current = null;
-        setTtsNextChunkProgress(null);
-        log.warn('[Reader TTS] Không thể tải trước đoạn online tiếp theo:', error);
-      });
-    } catch (error) {
-      if (generation === nextStreamPrefetchGenerationRef.current && !signal.aborted) {
-        log.warn('[Reader TTS] Không thể chuẩn bị đoạn online tiếp theo:', error);
-      }
-    } finally {
-      if (generation === nextStreamPrefetchGenerationRef.current) {
-        nextStreamPrefetchingRef.current = false;
-      }
-    }
-  };
-
   const saveTtsPosition = async (chunk: PreparedReaderChunk) => {
     activeOnlinePositionKeyRef.current = `${chunk.unitId}:${chunk.startOffset}:${chunk.endOffset}`;
+    onlineChunkProgressLockRef.current = null;
     onlinePositionSyncRevisionRef.current += 1;
     playbackProgressSyncAtRef.current = 0;
     const nextPosition = { locator: chunk.locator, progress: chunk.progress, current: chunk.current, total: chunk.total };
@@ -2791,8 +2639,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
 
-    const displayDuration = streamDurationEstimateSec ?? duration;
-    const clampedTime = Math.min(displayDuration, Math.max(0, currentTime));
+    const isOnlineStream = streamDurationEstimateSec !== undefined;
+    const onlineMonotonic = isOnlineStream && chunk && unit
+      ? resolveMonotonicOnlinePlaybackState({
+          previousLock: onlineChunkProgressLockRef.current,
+          positionKey,
+          currentTimeSec: currentTime,
+          durationSec: duration,
+          estimatedDurationSec: streamDurationEstimateSec,
+          chunkStartOffset: chunk.startOffset,
+          chunkEndOffset: chunk.endOffset,
+          streamCompleted,
+        })
+      : null;
+    if (onlineMonotonic) {
+      onlineChunkProgressLockRef.current = onlineMonotonic.nextLock;
+    }
+
+    const displayDuration = onlineMonotonic ? onlineMonotonic.durationSec : (streamDurationEstimateSec ?? duration);
+    const clampedTime = onlineMonotonic
+      ? onlineMonotonic.currentTimeSec
+      : Math.min(displayDuration, Math.max(0, currentTime));
     const chunkIndex = offlineChunk?.index ??
       (streamDurationEstimateSec !== undefined ? ttsCursorRef.current.chunkIndex : undefined);
     const prevUi = playbackProgressRef.current;
@@ -2818,9 +2685,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const measuredFraction = streamDurationEstimateSec !== undefined
       ? estimateOnlinePlaybackFraction(clampedTime, displayDuration)
       : estimateOnlinePlaybackFraction(clampedTime, duration);
-    const fraction = streamDurationEstimateSec !== undefined && !streamCompleted
-      ? Math.min(0.98, measuredFraction)
-      : measuredFraction;
+    const fraction = onlineMonotonic
+      ? onlineMonotonic.fraction
+      : (streamDurationEstimateSec !== undefined && !streamCompleted
+          ? Math.min(0.98, measuredFraction)
+          : measuredFraction);
     if (offlineChunk) {
       if (now - lastProgressSaveAtRef.current >= 2500 && latestLocationRef.current && positionRestoreSettledRef.current) {
         lastProgressSaveAtRef.current = now;
@@ -2868,14 +2737,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!chunk || !unit) {
       return;
     }
-    const spokenOffset = copyrightRewrite
-      ? Math.min(chunk.endOffset, Math.max(chunk.startOffset,
-          Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction)))
-      : Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
+    const spokenOffset = onlineMonotonic
+      ? onlineMonotonic.spokenOffset
+      : copyrightRewrite
+        ? Math.min(chunk.endOffset, Math.max(chunk.startOffset,
+            Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction)))
+        : Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
     if (
       lastSyncedOffsetRef.current >= 0 &&
-      Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 120 &&
-      fraction < 0.96 &&
+      (spokenOffset < lastSyncedOffsetRef.current ||
+        (Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 120 && fraction < 0.96)) &&
       !streamCompleted
     ) {
       return;
@@ -2896,12 +2767,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         return;
       }
+      const isChapterStartFallback =
+        spokenOffset > chunk.startOffset + 64 &&
+        pos.locator === unit.source.locator;
+      const previousLocation = latestLocationRef.current;
+      const mergedLocation: ReaderLocation = {
+        ...pos,
+        current: pos.current ?? previousLocation?.current,
+        total: pos.total ?? previousLocation?.total,
+        progress:
+          previousLocation &&
+          Number.isFinite(previousLocation.progress) &&
+          pos.progress < previousLocation.progress &&
+          previousLocation.progress - pos.progress < 0.15
+            ? previousLocation.progress
+            : pos.progress,
+      };
       const nextTts = { locator: pos.locator, offset: pos.resumeOffset ?? spokenOffset };
       ttsPositionRef.current = nextTts;
-      latestLocationRef.current = pos;
-      setLocation(pos);
+      latestLocationRef.current = mergedLocation;
+      setLocation(mergedLocation);
 
-      if (typeof document === 'undefined' || !document.hidden) {
+      if (!isChapterStartFallback && (typeof document === 'undefined' || !document.hidden)) {
         const unitFraction = pos.locatorProgress ?? (spokenOffset / Math.max(1, unit.source.text.length));
         void runProgrammaticNavigation(async () => {
           if (positionSyncRevision !== onlinePositionSyncRevisionRef.current) return;
@@ -3414,7 +3301,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
 
     if (streamResult.kind === 'native-stream') {
+      const firstHalfPlaybackId = streamResult.playbackId;
       let activePlaybackId = streamResult.playbackId;
+      let completedPrefixDurationSec = 0;
       let chainedSecondHalfId: string | null = null;
       let secondHalfPromise: Promise<{ playbackId: string; queued: boolean; targetNotActive?: boolean }> | null = null;
       const observedDurationByPlaybackId = new Map<string, number>();
@@ -3424,6 +3313,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           playbackId,
           Math.max(observedDurationByPlaybackId.get(playbackId) || 0, duration),
         );
+      };
+      const switchToSecondHalf = (nextPlaybackId: string) => {
+        if (activePlaybackId === firstHalfPlaybackId) {
+          completedPrefixDurationSec = Math.max(
+            completedPrefixDurationSec,
+            observedDurationByPlaybackId.get(firstHalfPlaybackId) || 0,
+          );
+        }
+        activePlaybackId = nextPlaybackId;
+        nativePlaybackIdRef.current = activePlaybackId;
+        context.onPlaybackIdAssigned?.(activePlaybackId);
+        if (activeNativePlaybackRef.current) {
+          activeNativePlaybackRef.current.playbackId = activePlaybackId;
+          activeNativePlaybackRef.current.sawPlaying = true;
+        }
       };
       const totalObservedDuration = () =>
         Array.from(observedDurationByPlaybackId.values()).reduce((total, value) => total + value, 0);
@@ -3494,13 +3398,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const secondRes = await secondHalfPromise;
               if (settled || signal.aborted) return;
               if (secondRes.queued) {
-                activePlaybackId = secondRes.playbackId;
-                nativePlaybackIdRef.current = activePlaybackId;
-                context.onPlaybackIdAssigned?.(activePlaybackId);
-                if (activeNativePlaybackRef.current) {
-                  activeNativePlaybackRef.current.playbackId = activePlaybackId;
-                  activeNativePlaybackRef.current.sawPlaying = true;
-                }
+                switchToSecondHalf(secondRes.playbackId);
                 secondHalfPromise = null;
                 return;
               }
@@ -3509,13 +3407,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 if (streamResult.prepareSecondHalf) {
                   const directSecond = await streamResult.prepareSecondHalf();
                   if (settled || signal.aborted) return;
-                  activePlaybackId = directSecond.playbackId;
-                  nativePlaybackIdRef.current = activePlaybackId;
-                  context.onPlaybackIdAssigned?.(activePlaybackId);
-                  if (activeNativePlaybackRef.current) {
-                    activeNativePlaybackRef.current.playbackId = activePlaybackId;
-                    activeNativePlaybackRef.current.sawPlaying = true;
-                  }
+                  switchToSecondHalf(directSecond.playbackId);
                   return;
                 }
               }
@@ -3546,13 +3438,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             .then((liveState) => {
               if (settled || signal.aborted || !liveState) return;
               if (chainedSecondHalfId && liveState.playbackId === chainedSecondHalfId) {
-                activePlaybackId = chainedSecondHalfId;
-                nativePlaybackIdRef.current = activePlaybackId;
-                context.onPlaybackIdAssigned?.(activePlaybackId);
-                if (activeNativePlaybackRef.current) {
-                  activeNativePlaybackRef.current.playbackId = activePlaybackId;
-                  activeNativePlaybackRef.current.sawPlaying = true;
-                }
+                switchToSecondHalf(chainedSecondHalfId);
                 chainedSecondHalfId = null;
                 secondHalfPromise = null;
               }
@@ -3589,8 +3475,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 ) {
                   lastProgressEventAt = Date.now();
                   void syncLivePlaybackPosition(
-                    liveState.currentTime,
-                    liveState.duration,
+                    completedPrefixDurationSec + liveState.currentTime,
+                    completedPrefixDurationSec + liveState.duration,
                     context.chunk,
                     context.unit,
                     undefined,
@@ -3614,8 +3500,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   activeNativePlaybackRef.current.sawPlaying = true;
                 }
                 void syncLivePlaybackPosition(
-                  event.currentTime,
-                  event.duration,
+                  completedPrefixDurationSec + event.currentTime,
+                  completedPrefixDurationSec + event.duration,
                   context.chunk,
                   context.unit,
                   undefined,
@@ -3625,13 +3511,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }),
               await BackgroundReaderAudio.addListener('queuedAudioStarted', (event) => {
                 if (chainedSecondHalfId && event.playbackId === chainedSecondHalfId && event.afterPlaybackId === activePlaybackId) {
-                  activePlaybackId = chainedSecondHalfId;
-                  nativePlaybackIdRef.current = activePlaybackId;
-                  context.onPlaybackIdAssigned?.(activePlaybackId);
-                  if (activeNativePlaybackRef.current) {
-                    activeNativePlaybackRef.current.playbackId = activePlaybackId;
-                    activeNativePlaybackRef.current.sawPlaying = true;
-                  }
+                  switchToSecondHalf(chainedSecondHalfId);
                   chainedSecondHalfId = null;
                   secondHalfPromise = null;
                   return;
@@ -3688,7 +3568,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     // Web progressive AudioContext PCM stream playback
-    const playWebHandle = async (handle: WebPcmStreamHandle): Promise<number> => {
+    const playWebHandle = async (handle: WebPcmStreamHandle, prefixDurationSec = 0): Promise<number> => {
       speechStreamRef.current = handle;
       return await new Promise<number>((resolve, reject) => {
         let settled = false;
@@ -3714,8 +3594,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         void handle.play({
           onProgress: (currentTime, duration) => {
             void syncLivePlaybackPosition(
-              currentTime,
-              duration,
+              prefixDurationSec + currentTime,
+              prefixDurationSec + duration,
               context.chunk,
               context.unit,
               undefined,
@@ -3732,13 +3612,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const secondHalfPromise = streamResult.openSecondHalf
       ? streamResult.openSecondHalf().catch((err) => err)
       : null;
-    const firstHalfDuration = await playWebHandle(streamResult.handle);
+    const firstHalfDuration = await playWebHandle(streamResult.handle, 0);
     if (signal.aborted) return firstHalfDuration;
     if (secondHalfPromise) {
       const secondOutcome = await secondHalfPromise;
       if (secondOutcome instanceof Error) throw secondOutcome;
       if (signal.aborted) return firstHalfDuration;
-      return firstHalfDuration + await playWebHandle(secondOutcome);
+      return firstHalfDuration + await playWebHandle(secondOutcome, firstHalfDuration);
     }
     return firstHalfDuration;
   };
@@ -3791,6 +3671,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     playbackProgressSyncAtRef.current = 0;
     nativePlaybackIdRef.current = initialPlaybackId;
     lastNativeQueueSyncCountRef.current = manifest.completedChunks;
+    setActiveOnlineTtsModel('');
     updateTtsPlayerState('playing', 'Đang phát AudioBook offline.');
 
     if (
@@ -4010,6 +3891,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 0,
               );
               if (ttsPlayerStatusRef.current !== 'playing') {
+                setActiveOnlineTtsModel('');
                 updateTtsPlayerState('playing', 'Đang phát AudioBook offline.');
               }
               persistCurrentProgressImmediate({
@@ -4567,12 +4449,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         pausedAudioStaleRef.current = false;
-        updateTtsPlayerState('playing', `Đang phát trực tiếp · ${streamedResult.model}`);
+        const shortModelLabel = formatTtsModelShortName(streamedResult.model);
+        setActiveOnlineTtsModel(shortModelLabel);
+        updateTtsPlayerState(
+          'playing',
+          shortModelLabel ? `Đang phát trực tiếp · ${shortModelLabel}` : 'Đang phát trực tiếp',
+        );
         const rewriteLengthRatio = streamedResult.rewriteTextLengthRatio ?? 1;
         const estimatedDurationSec = estimateOnlinePlaybackDurationSec(
           chunk.text.length * rewriteLengthRatio,
           onlinePlaybackMsPerCharacterRef.current,
         );
+        // Online streaming gọi TTS tuần tự từng đoạn: nghe hết đoạn hiện tại mới gọi TTS đoạn kế tiếp
         const actualDurationSec = await playOnlineStreamSession(streamedResult, controller.signal, {
           subtitle: label,
           chunk,
@@ -4580,14 +4468,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           estimatedDurationSec,
           onPlaybackIdAssigned: (assignedId) => {
             currentPlaybackId = assignedId;
-          },
-          onNativePlaybackStarted: (playbackId) => {
-            if (
-              streamedResult.kind === 'native-stream' &&
-              !streamedResult.prepareSecondHalf
-            ) {
-              void prefetchNextOnlineChunk(cursor, playbackId, controller.signal, bookTitle);
-            }
           },
         });
         if (controller.signal.aborted) return;
@@ -4634,6 +4514,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           if (isNativeBackgroundAudio) {
             void BackgroundReaderAudio.stopSession().catch(() => undefined);
           }
+          setActiveOnlineTtsModel('');
           updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
           return;
         }
@@ -4654,6 +4535,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (isNativeBackgroundAudio) {
           void BackgroundReaderAudio.stopSession().catch(() => undefined);
         }
+        setActiveOnlineTtsModel('');
         updateTtsPlayerState('error', message);
       }
     } finally {
@@ -4769,6 +4651,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       clearPersistedNativeAudioPosition();
       persistCurrentProgressImmediate(null);
       setTtsChunkLabel('');
+      setActiveOnlineTtsModel('');
     }
     pausedAudioStaleRef.current = false;
 
@@ -5799,17 +5682,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }));
 
     let startFromChunkIndex: number | undefined = undefined;
+    let startFromAnchor: ViewportManifestAnchor | null = null;
     if (downloadPrioritizeCurrent) {
       if (offlineChunkIndexRef.current > 0) {
         startFromChunkIndex = offlineChunkIndexRef.current;
-      } else if (engineRef.current?.getCurrentAnchorPosition && offlineManifestRef.current) {
+      } else if (engineRef.current?.getCurrentAnchorPosition) {
         try {
           const anchor = await engineRef.current.getCurrentAnchorPosition();
           if (anchor) {
-            const scripts = await ensureOfflineScriptsLoaded(offlineManifestRef.current).catch(() => null);
-            const mapped = mapViewportAnchorToManifestChunk(offlineManifestRef.current, anchor, scripts || []);
-            if (mapped) {
-              startFromChunkIndex = mapped.chunk.index;
+            if (offlineManifestRef.current) {
+              const scripts = await ensureOfflineScriptsLoaded(offlineManifestRef.current).catch(() => null);
+              const mapped = mapViewportAnchorToManifestChunk(offlineManifestRef.current, anchor, scripts || []);
+              if (mapped) {
+                startFromChunkIndex = mapped.chunk.index;
+              }
+            } else {
+              startFromAnchor = anchor;
             }
           }
         } catch {}
@@ -5859,7 +5747,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         compressionMode: audioBookCompressionMode,
         existingManifest: offlineManifestRef.current,
         signal: controller.signal,
-        startFromChunkIndex,
+        startFromChunkIndex: downloadPrioritizeCurrent ? startFromChunkIndex : 0,
+        startFromAnchor: downloadPrioritizeCurrent ? startFromAnchor : null,
+        onlyFromCurrentPosition: downloadPrioritizeCurrent,
         maxConcurrency: getModelWorkerCount(
           PRIMARY_TTS_MODEL,
           getEffectiveGeminiKeys().length,
@@ -6663,154 +6553,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
               <div className="ml-auto flex items-center gap-1">
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setContentsOpen(false);
-                      setBookmarksOpen((prev) => !prev);
-                    }}
-                    aria-label="Dấu trang và ghi chú"
-                    title="Dấu trang & ghi chú"
-                    aria-expanded={bookmarksOpen}
-                    className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border transition ${
-                      isCurrentLocatorBookmarked
-                        ? 'border-amber-300 bg-amber-50 text-amber-600'
-                        : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <Bookmark className={`h-4 w-4 ${isCurrentLocatorBookmarked ? 'fill-amber-500 text-amber-600' : ''}`} />
-                  </button>
-                  {bookmarksOpen && (
-                    <>
-                      <button
-                        type="button"
-                        aria-label="Đóng danh sách dấu trang"
-                        className="fixed inset-0 z-30 cursor-default bg-slate-900/20"
-                        onClick={() => setBookmarksOpen(false)}
-                      />
-                      <div className="fixed inset-x-3 top-28 z-40 max-h-[65dvh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-3 text-slate-900 shadow-2xl sm:inset-x-auto sm:right-4 sm:w-80">
-                        <div className="mb-2 flex items-center justify-between">
-                          <span className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                            Dấu trang ({activeBookmarks.length})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setBookmarksOpen(false)}
-                            aria-label="Đóng"
-                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </div>
-                        <div className="mb-3 flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={bookmarkNoteDraft}
-                            onChange={(e) => setBookmarkNoteDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleSaveCurrentBookmark();
-                            }}
-                            placeholder="Ghi chú ngắn (tùy chọn)..."
-                            maxLength={200}
-                            className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleSaveCurrentBookmark}
-                            disabled={!location.locator}
-                            className="flex h-9 shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                          >
-                            <Bookmark className="h-3.5 w-3.5" />
-                            <span>{isCurrentLocatorBookmarked ? 'Cập nhật' : 'Lưu'}</span>
-                          </button>
-                        </div>
-                        {activeBookmarks.length === 0 ? (
-                          <p className="py-4 text-center text-xs text-slate-500">
-                            Chưa có dấu trang nào trong sách này.
-                          </p>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {activeBookmarks.map((bm) => (
-                              <div
-                                key={bm.id}
-                                className="rounded-xl border border-slate-100 bg-slate-50/80 p-2"
-                              >
-                                <div className="flex items-start justify-between gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setBookmarksOpen(false);
-                                      void runEngineAction((engine) => engine.goTo(bm.locator));
-                                    }}
-                                    className="min-w-0 flex-1 text-left"
-                                  >
-                                    <span className="block truncate text-xs font-semibold text-slate-800">
-                                      {bm.label}
-                                    </span>
-                                    {typeof bm.progress === 'number' && (
-                                      <span className="text-[11px] tabular-nums text-sky-700">
-                                        {Math.round(bm.progress * 100)}%
-                                      </span>
-                                    )}
-                                  </button>
-                                  <div className="flex shrink-0 items-center gap-0.5">
-                                    <button
-                                      type="button"
-                                      aria-label="Sửa ghi chú"
-                                      onClick={() => {
-                                        setEditingBookmarkId(bm.id);
-                                        setEditingBookmarkNote(bm.note || '');
-                                      }}
-                                      className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-white hover:text-sky-700"
-                                    >
-                                      <Pencil className="h-3.5 w-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label="Xóa dấu trang"
-                                      onClick={() => handleDeleteBookmark(bm.id)}
-                                      className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-white hover:text-rose-600"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                                {editingBookmarkId === bm.id ? (
-                                  <div className="mt-1.5 flex items-center gap-1">
-                                    <input
-                                      type="text"
-                                      value={editingBookmarkNote}
-                                      onChange={(e) => setEditingBookmarkNote(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') handleSaveEditedBookmarkNote(bm.id);
-                                      }}
-                                      maxLength={200}
-                                      className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs outline-none focus:border-sky-500"
-                                      placeholder="Nhập ghi chú..."
-                                    />
-                                    <button
-                                      type="button"
-                                      aria-label="Lưu ghi chú"
-                                      onClick={() => handleSaveEditedBookmarkNote(bm.id)}
-                                      className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-600 text-white"
-                                    >
-                                      <Check className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                ) : bm.note ? (
-                                  <p className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-snug text-slate-600">
-                                    {bm.note}
-                                  </p>
-                                ) : null}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContentsOpen(false);
+                    setScreenDimmed((prev) => !prev);
+                  }}
+                  aria-label={screenDimmed ? 'Bật lại đèn màn hình' : 'Tắt đèn màn hình để nghe'}
+                  title={screenDimmed ? 'Bật đèn màn hình' : 'Tắt đèn màn hình (chế độ nghe)'}
+                  aria-pressed={screenDimmed}
+                  className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border transition ${
+                    screenDimmed
+                      ? 'border-amber-300 bg-amber-50 text-amber-600'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {screenDimmed ? <LightbulbOff className="h-4 w-4" /> : <Lightbulb className="h-4 w-4" />}
+                </button>
                 <button
                   type="button"
                   onClick={openTtsSettings}
@@ -7025,9 +6784,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   aria-label="Mở bảng điều khiển nghe sách"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-bold text-slate-800">
-                      {ttsChunkLabel || 'AudioBook'}
-                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <p className="truncate text-xs font-bold text-slate-800">
+                        {ttsChunkLabel || 'AudioBook'}
+                      </p>
+                      {activeOnlineTtsModel && (
+                        <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
+                          {activeOnlineTtsModel}
+                        </span>
+                      )}
+                    </div>
                     {playbackProgress && playbackProgress.duration > 0 && (
                       <p className="text-[10px] font-medium tabular-nums text-slate-500">
                         {formatAudioTime(playbackProgress.currentTime)} / {formatAudioTime(playbackProgress.duration)}
@@ -7056,7 +6822,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <span className="truncate">
                         {isPausingAudioBook
                           ? `Đang tạm dừng AudioBook · ${displayCompletedChunks}/${displayTotalChunks}`
-                          : `Đang tải AudioBook · ${displayCompletedChunks}/${displayTotalChunks} (${displayPercent}%)${audioBookDownload.currentModel ? ` · ${formatTtsModelName(audioBookDownload.currentModel)}` : ''}`}
+                          : `Đang tải AudioBook · ${displayCompletedChunks}/${displayTotalChunks} (${displayPercent}%)${audioBookDownload.currentModel ? ` · ${formatTtsModelShortName(audioBookDownload.currentModel)}` : ''}`}
                       </span>
                       <span className="shrink-0 font-semibold text-sky-700">
                         {etaLabel || 'Đang ước lượng…'}
@@ -7113,9 +6879,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         : <Play className="h-4 w-4 fill-current" />}
                   </button>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-bold text-slate-800">
-                      {ttsChunkLabel || (audioBookAvailability === 'complete' ? 'Nghe AudioBook Offline' : 'Đọc sách thành tiếng')}
-                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <p className="truncate text-xs font-bold text-slate-800">
+                        {ttsChunkLabel || (audioBookAvailability === 'complete' ? 'Nghe AudioBook Offline' : 'Đọc sách thành tiếng')}
+                      </p>
+                      {activeOnlineTtsModel && (
+                        <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                          {activeOnlineTtsModel}
+                        </span>
+                      )}
+                    </div>
                     <p
                       role="status"
                       className={`truncate text-[11px] ${
@@ -7837,7 +7610,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           audioBookDownload.currentModel ||
           activeManifest?.chunks.filter((c) => c.status === 'done' && c.modelUsed).pop()?.modelUsed ||
           (isDownloadingAudioBook ? PRIMARY_TTS_MODEL : undefined);
-        const displayedModelName = formatTtsModelName(displayedRawModel);
+        const displayedModelName = formatTtsModelShortName(displayedRawModel);
         const isPaused400AudioBook =
           audioBookDownload.state === 'paused_needs_retry' ||
           Boolean(activeManifest?.chunks.some((c) => c.status === 'paused_400'));
@@ -7975,37 +7748,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 </div>
 
-                {audioBookAvailability !== 'complete' && offlineChunkIndexRef.current > 0 && (
-                  <div className="flex min-h-[52px] items-center justify-between gap-3 py-2.5">
-                    <div className="min-w-0">
-                      <span className={`block text-[11px] font-medium ${sheetPalette.muted}`}>Điểm bắt đầu</span>
-                      <span className={`block truncate text-xs font-semibold tabular-nums ${sheetPalette.text}`}>
-                        {downloadPrioritizeCurrent ? `Đoạn ${offlineChunkIndexRef.current + 1}` : 'Đoạn 1 (từ đầu)'}
+                {audioBookAvailability !== 'complete' && (
+                  <label className="flex min-h-[48px] cursor-pointer touch-manipulation items-start gap-3 py-2.5">
+                    <input
+                      type="checkbox"
+                      checked={downloadPrioritizeCurrent}
+                      disabled={isDownloadingAudioBook}
+                      onChange={(event) => setDownloadPrioritizeCurrent(event.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-[#0284C7] disabled:opacity-60"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className={`block text-xs font-bold leading-snug ${sheetPalette.text}`}>
+                        Tải từ vị trí hiện tại đến hết sách
                       </span>
-                    </div>
-                    <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${sheetPalette.segmentBg}`}>
-                      <button
-                        type="button"
-                        disabled={isDownloadingAudioBook}
-                        onClick={() => setDownloadPrioritizeCurrent(true)}
-                        className={`min-h-9 rounded-lg px-2.5 text-[11px] font-bold transition disabled:opacity-60 ${
-                          downloadPrioritizeCurrent ? sheetPalette.segmentActive : sheetPalette.segmentIdle
-                        }`}
-                      >
-                        Đang đọc
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isDownloadingAudioBook}
-                        onClick={() => setDownloadPrioritizeCurrent(false)}
-                        className={`min-h-9 rounded-lg px-2.5 text-[11px] font-bold transition disabled:opacity-60 ${
-                          !downloadPrioritizeCurrent ? sheetPalette.segmentActive : sheetPalette.segmentIdle
-                        }`}
-                      >
-                        Từ đầu
-                      </button>
-                    </div>
-                  </div>
+                      <span className={`mt-0.5 block text-[11px] leading-snug tabular-nums ${sheetPalette.muted}`}>
+                        {downloadPrioritizeCurrent
+                          ? offlineChunkIndexRef.current > 0
+                            ? `Bắt đầu từ đoạn ${offlineChunkIndexRef.current + 1} đến hết sách`
+                            : 'Tự lấy vị trí đang đọc và tải đến hết sách'
+                          : 'Bỏ chọn: tải đầy đủ từ đầu sách (đoạn 1)'}
+                      </span>
+                    </span>
+                  </label>
                 )}
 
                 <div className="py-3">
@@ -8221,6 +7985,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         );
       })()}
+      {screenDimmed && (
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label="Chạm vào màn hình để bật lại đèn"
+          onClick={() => setScreenDimmed(false)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              setScreenDimmed(false);
+            }
+          }}
+          className="fixed inset-0 z-[200] flex cursor-pointer touch-manipulation select-none flex-col items-center justify-center gap-2 bg-black text-white/15"
+        >
+          <Lightbulb className="h-6 w-6" />
+          <span className="text-xs font-medium">Chạm để bật đèn</span>
+        </div>
+      )}
     </section>
   );
 };

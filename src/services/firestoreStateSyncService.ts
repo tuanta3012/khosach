@@ -38,7 +38,13 @@ import {
   normalizeSyncedZLibraryQuota,
   normalizeSyncedZLibraryTaste,
 } from './ebookLibraryService';
-import { getSharedFirestore, isDeviceOffline } from './firebaseDb';
+import {
+  computeExponentialBackoffMs,
+  createResilientFirestoreSubscription,
+  getSharedFirestore,
+  isDeviceOffline,
+  isTransientFirestoreTransportError,
+} from './firebaseDb';
 import {
   computeProgressBookKey,
   handleFirestoreError,
@@ -108,6 +114,8 @@ const pendingBookmarksByKey = new Map<string, PendingBookmarksEntry>();
 const knownRemoteBookmarksByKey = new Map<string, RemoteEbookBookmarksDoc>();
 let knownRemoteSyncState: RemoteUserSyncStateDoc | null = null;
 let syncStateDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let flushStateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let flushStateRetryAttempt = 0;
 let flushStateInFlightPromise: Promise<void> | null = null;
 
 function sanitizeDeviceId(raw?: string): string | undefined {
@@ -116,16 +124,7 @@ function sanitizeDeviceId(raw?: string): string | undefined {
 }
 
 function isNetworkOrOfflineError(error: unknown): boolean {
-  if (isDeviceOffline()) return true;
-  const message = error instanceof Error ? error.message : String(error);
-  const code = typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code?: unknown }).code)
-    : '';
-  return (
-    code === 'unavailable' ||
-    code === 'failed-precondition' ||
-    /offline|unavailable|network|failed to fetch|timed out|client is offline/i.test(message)
-  );
+  return isTransientFirestoreTransportError(error);
 }
 
 function isPermissionDeniedError(error: unknown): boolean {
@@ -429,30 +428,36 @@ export function subscribeUserSyncState(
   }
   const path = `users/${cleanUid}/preferences/sync_state`;
   const docRef = doc(getSharedFirestore(), 'users', cleanUid, 'preferences', 'sync_state');
-  return onSnapshot(
-    docRef,
-    (snapshot) => {
-      if (!snapshot.exists()) {
-        knownRemoteSyncState = null;
-        onState(null);
-        return;
-      }
-      const parsed = parseRemoteSyncStateDoc(snapshot.data());
-      knownRemoteSyncState = parsed;
-      onState(parsed);
-    },
-    (error) => {
-      if (isPermissionDeniedError(error)) {
-        void handleFirestoreError(error, OperationType.GET, path).catch((wrappedErr) => {
-          onError?.(wrappedErr);
-        });
-        return;
-      }
-      if (!isNetworkOrOfflineError(error)) {
-        log.warn('[FirestoreState] Lỗi lắng nghe sync_state:', error);
-      }
-      onError?.(error);
-    },
+  return createResilientFirestoreSubscription(
+    ({ onHealthy, onTransientError }) =>
+      onSnapshot(
+        docRef,
+        (snapshot) => {
+          onHealthy();
+          if (!snapshot.exists()) {
+            knownRemoteSyncState = null;
+            onState(null);
+            return;
+          }
+          const parsed = parseRemoteSyncStateDoc(snapshot.data());
+          knownRemoteSyncState = parsed;
+          onState(parsed);
+        },
+        (error) => {
+          if (isPermissionDeniedError(error)) {
+            void handleFirestoreError(error, OperationType.GET, path).catch((wrappedErr) => {
+              onError?.(wrappedErr);
+            });
+            return;
+          }
+          if (onTransientError(error)) {
+            return;
+          }
+          log.warn('[FirestoreState] Lỗi lắng nghe sync_state:', error);
+          onError?.(error);
+        },
+      ),
+    { label: 'sync_state' },
   );
 }
 
@@ -472,31 +477,37 @@ export function subscribeEbookBookmarksWindow(
     orderBy('updatedAtMs', 'desc'),
     limit(windowLimit),
   );
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const docs: RemoteEbookBookmarksDoc[] = [];
-      snapshot.forEach((docSnap) => {
-        const parsed = parseRemoteBookmarksDoc(docSnap.data());
-        if (parsed) {
-          knownRemoteBookmarksByKey.set(parsed.bookKey, parsed);
-          docs.push(parsed);
-        }
-      });
-      onDocs(docs);
-    },
-    (error) => {
-      if (isPermissionDeniedError(error)) {
-        void handleFirestoreError(error, OperationType.LIST, path).catch((wrappedErr) => {
-          onError?.(wrappedErr);
-        });
-        return;
-      }
-      if (!isNetworkOrOfflineError(error)) {
-        log.warn('[FirestoreState] Lỗi lắng nghe ebook_bookmarks:', error);
-      }
-      onError?.(error);
-    },
+  return createResilientFirestoreSubscription(
+    ({ onHealthy, onTransientError }) =>
+      onSnapshot(
+        q,
+        (snapshot) => {
+          onHealthy();
+          const docs: RemoteEbookBookmarksDoc[] = [];
+          snapshot.forEach((docSnap) => {
+            const parsed = parseRemoteBookmarksDoc(docSnap.data());
+            if (parsed) {
+              knownRemoteBookmarksByKey.set(parsed.bookKey, parsed);
+              docs.push(parsed);
+            }
+          });
+          onDocs(docs);
+        },
+        (error) => {
+          if (isPermissionDeniedError(error)) {
+            void handleFirestoreError(error, OperationType.LIST, path).catch((wrappedErr) => {
+              onError?.(wrappedErr);
+            });
+            return;
+          }
+          if (onTransientError(error)) {
+            return;
+          }
+          log.warn('[FirestoreState] Lỗi lắng nghe ebook_bookmarks:', error);
+          onError?.(error);
+        },
+      ),
+    { label: 'ebook_bookmarks' },
   );
 }
 
@@ -730,12 +741,40 @@ async function flushPendingBookmarks(userId: string, deviceId?: string): Promise
   }
 }
 
+function scheduleFlushStateRetry(): void {
+  const hasPending =
+    Object.keys(pendingStatePatch).length > 0 || pendingBookmarksByKey.size > 0;
+  if (flushStateRetryTimer !== null || !hasPending) return;
+  const delayMs = computeExponentialBackoffMs(flushStateRetryAttempt, {
+    baseMs: 3_000,
+    maxMs: 60_000,
+  });
+  flushStateRetryAttempt += 1;
+  flushStateRetryTimer = setTimeout(() => {
+    flushStateRetryTimer = null;
+    const stillPending =
+      Object.keys(pendingStatePatch).length > 0 || pendingBookmarksByKey.size > 0;
+    if (stillPending && !isDeviceOffline()) {
+      void flushPendingFirestoreStateSync();
+    }
+  }, delayMs);
+}
+
+function clearFlushStateRetryTimer(): void {
+  if (flushStateRetryTimer !== null) {
+    clearTimeout(flushStateRetryTimer);
+    flushStateRetryTimer = null;
+  }
+  flushStateRetryAttempt = 0;
+}
+
 export async function flushPendingFirestoreStateSync(): Promise<void> {
   if (syncStateDebounceTimer !== null) {
     clearTimeout(syncStateDebounceTimer);
     syncStateDebounceTimer = null;
   }
   if (Object.keys(pendingStatePatch).length === 0 && pendingBookmarksByKey.size === 0) {
+    clearFlushStateRetryTimer();
     return;
   }
   if (isDeviceOffline()) return;
@@ -743,6 +782,7 @@ export async function flushPendingFirestoreStateSync(): Promise<void> {
   if (flushStateInFlightPromise) {
     await flushStateInFlightPromise;
     if (Object.keys(pendingStatePatch).length === 0 && pendingBookmarksByKey.size === 0) {
+      clearFlushStateRetryTimer();
       return;
     }
   }
@@ -755,6 +795,11 @@ export async function flushPendingFirestoreStateSync(): Promise<void> {
     await flushPendingSyncStateDoc(user.uid, deviceId);
     await flushPendingBookmarks(user.uid, deviceId);
     savePersistedQueue();
+    if (Object.keys(pendingStatePatch).length === 0 && pendingBookmarksByKey.size === 0) {
+      clearFlushStateRetryTimer();
+    } else {
+      scheduleFlushStateRetry();
+    }
   })().finally(() => {
     if (flushStateInFlightPromise === run) {
       flushStateInFlightPromise = null;
@@ -872,6 +917,7 @@ export function resetFirestoreStateSyncMemoryForTest(): void {
     clearTimeout(syncStateDebounceTimer);
     syncStateDebounceTimer = null;
   }
+  clearFlushStateRetryTimer();
   pendingStatePatch = {};
   pendingBookmarksByKey.clear();
   knownRemoteBookmarksByKey.clear();
