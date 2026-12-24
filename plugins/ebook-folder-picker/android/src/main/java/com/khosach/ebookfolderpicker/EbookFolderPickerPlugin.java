@@ -104,8 +104,8 @@ public class EbookFolderPickerPlugin extends Plugin {
     private final Map<String, Uri> resolvedEbookUrisByKey = new ConcurrentHashMap<>();
     private final Map<String, Uri> audioBookDirUriCache = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Uri>> audioBookFileUriCache = new ConcurrentHashMap<>();
-    private String lastScannedTreeUri;
-    private Map<String, Uri> scannedEbookUrisByPath = Collections.emptyMap();
+    private volatile String lastScannedTreeUri;
+    private volatile Map<String, Uri> scannedEbookUrisByPath = Collections.emptyMap();
 
     private Object getFolderMutationLock(String uriValue) {
         return folderMutationLocks.computeIfAbsent(uriValue, ignored -> new Object());
@@ -1670,6 +1670,9 @@ public class EbookFolderPickerPlugin extends Plugin {
     private void invalidateCachedEbookUri(String treeUri, DocumentFile root, String relativePath) {
         String cachePath = normalizeRelativeCachePath(root, relativePath).toLowerCase(Locale.ROOT);
         resolvedEbookUrisByKey.remove(treeUri + "|" + cachePath);
+        if (lastScannedTreeUri != null && lastScannedTreeUri.equals(treeUri)) {
+            scannedEbookUrisByPath.remove(cachePath);
+        }
     }
 
     private Uri resolveEbookUriByTreeWalk(Uri treeUri, DocumentFile root, String relativePath) {
@@ -2479,17 +2482,37 @@ public class EbookFolderPickerPlugin extends Plugin {
                             }
 
                             Uri scannedUri = getScannedEbookUri(uriValue, root, relativePath);
-                            boolean deleted = scannedUri != null &&
-                                DocumentsContract.deleteDocument(getContext().getContentResolver(), scannedUri);
+                            boolean deleted = false;
+                            if (scannedUri != null) {
+                                try {
+                                    deleted = DocumentsContract.deleteDocument(
+                                        getContext().getContentResolver(),
+                                        scannedUri
+                                    );
+                                } catch (Exception staleUriError) {
+                                    android.util.Log.w(
+                                        "EbookFolderPicker",
+                                        "Stale scanned URI during deleteEbooks; verifying by path: " + relativePath,
+                                        staleUriError
+                                    );
+                                }
+                            }
                             if (!deleted) {
                                 DocumentFile target = findDocumentByRelativePath(root, relativePath);
-                                if (target == null || !target.isFile() || !isSupportedEbook(target.getName())) {
-                                    throw new IllegalStateException("Không tìm thấy tệp ebook trong thư mục đã chọn.");
+                                if (target == null || !target.exists()) {
+                                    // Tệp đã không còn tồn tại trên bộ nhớ (đã xóa trước đó hoặc qua đồng bộ ngoài)
+                                    invalidateCachedEbookUri(uriValue, root, relativePath);
+                                    deletedPaths.add(relativePath);
+                                    continue;
+                                }
+                                if (!target.isFile() || !isSupportedEbook(target.getName())) {
+                                    throw new IllegalStateException("Không tìm thấy tệp ebook hợp lệ trong thư mục đã chọn.");
                                 }
                                 if (!target.delete()) {
                                     throw new IllegalStateException("Thiết bị lưu trữ không cho phép xóa tệp ebook.");
                                 }
                             }
+                            invalidateCachedEbookUri(uriValue, root, relativePath);
                             deletedPaths.add(relativePath);
                         } catch (Exception error) {
                             String reason = error.getMessage();
@@ -2529,40 +2552,20 @@ public class EbookFolderPickerPlugin extends Plugin {
                 if (root == null || !root.isDirectory()) {
                     throw new IllegalStateException("Không thể mở thư mục ebook đã chọn.");
                 }
-                Uri scannedUri = getScannedEbookUri(uriValue, root, relativePath);
-                DocumentFile target = null;
-                if (scannedUri != null) {
-                    try {
-                        DocumentFile cachedTarget = DocumentFile.fromSingleUri(getContext(), scannedUri);
-                        if (cachedTarget != null && cachedTarget.exists() && cachedTarget.isFile()) {
-                            target = cachedTarget;
-                        }
-                    } catch (Exception cacheError) {
-                        android.util.Log.w(
-                            "EbookFolderPicker",
-                            "Không dùng được URI EPUB đã quét; sẽ tìm lại theo đường dẫn.",
-                            cacheError
-                        );
-                    }
-                }
-                if (target == null) {
-                    android.util.Log.w(
-                        "EbookFolderPicker",
-                        "Không có URI EPUB hợp lệ trong cache; tìm theo đường dẫn: " + relativePath
-                    );
-                    target = findDocumentByRelativePath(root, relativePath);
-                }
-                if (target == null || !target.isFile() || !isSupportedEbook(target.getName())) {
-                    throw new IllegalStateException("Không tìm thấy tệp ebook trong thư mục đã chọn.");
-                }
                 synchronized (getFolderMutationLock(uriValue)) {
                     DocumentFile latestTarget = findDocumentByRelativePath(root, relativePath);
-                    if (latestTarget == null || !latestTarget.isFile() || !isSupportedEbook(latestTarget.getName())) {
+                    if (latestTarget == null || !latestTarget.exists()) {
+                        invalidateCachedEbookUri(uriValue, root, relativePath);
+                        call.resolve();
+                        return;
+                    }
+                    if (!latestTarget.isFile() || !isSupportedEbook(latestTarget.getName())) {
                         throw new IllegalStateException("Không tìm thấy tệp ebook trong thư mục đã chọn.");
                     }
                     if (!latestTarget.delete()) {
                         throw new IllegalStateException("Thiết bị lưu trữ không cho phép xóa tệp ebook.");
                     }
+                    invalidateCachedEbookUri(uriValue, root, relativePath);
                 }
                 call.resolve();
             } catch (Exception error) {
@@ -2715,7 +2718,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                 response.put("files", JSArray.from(filePaths.toArray(new String[0])));
                 response.put("modifiedAt", modifiedAt);
                 lastScannedTreeUri = treeUri.toString();
-                scannedEbookUrisByPath = scannedUris;
+                scannedEbookUrisByPath = new ConcurrentHashMap<>(scannedUris);
                 call.resolve(response);
             } catch (Exception error) {
                 call.reject("Không thể đọc danh sách ebook trong thư mục.", error);

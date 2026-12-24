@@ -760,6 +760,69 @@ export function saveCachedEbookLibrary(selectionKey: string, books: EbookRecord[
   }
 }
 
+const ebookLibraryQueuesByFolder = new Map<string, Promise<void>>();
+
+/**
+ * Chuỗi hóa mọi thao tác đọc-sửa-ghi file ebook-library_<device>.json theo từng folderUri,
+ * ngăn các luồng (xóa, quét, cập nhật tiến độ, đồng bộ Cloud, cài đặt) ghi đè chéo nhau.
+ */
+export async function enqueueEbookLibraryOperation<T>(
+  folderUri: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const queueKey = folderUri || '__local_web_library__';
+  const previous = ebookLibraryQueuesByFolder.get(queueKey) ?? Promise.resolve();
+  let resolveResult!: (value: T) => void;
+  let rejectResult!: (reason?: unknown) => void;
+  const resultPromise = new Promise<T>((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+
+  const nextTail = previous
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        const result = await operation();
+        resolveResult(result);
+      } catch (error) {
+        rejectResult(error);
+      }
+    });
+
+  const cleanedTail = nextTail.finally(() => {
+    if (ebookLibraryQueuesByFolder.get(queueKey) === cleanedTail) {
+      ebookLibraryQueuesByFolder.delete(queueKey);
+    }
+  });
+  ebookLibraryQueuesByFolder.set(queueKey, cleanedTail);
+  return resultPromise;
+}
+
+export function mergeDeletedBookTombstones(
+  ...sources: Array<Record<string, DeletedEbookTombstone> | undefined>
+): Record<string, DeletedEbookTombstone> {
+  const merged: Record<string, DeletedEbookTombstone> = {};
+  for (const source of sources) {
+    if (!source) continue;
+    for (const [rawKey, tomb] of Object.entries(source)) {
+      if (!tomb || typeof tomb.deletedAt !== 'number' || !Number.isFinite(tomb.deletedAt)) continue;
+      const filePath = (tomb.filePath || rawKey).trim();
+      const norm = normalizePath(filePath);
+      if (!norm) continue;
+      const existing = merged[norm];
+      if (!existing || tomb.deletedAt > existing.deletedAt) {
+        merged[norm] = {
+          filePath,
+          deletedAt: tomb.deletedAt,
+          ...(tomb.deletedBy ? { deletedBy: tomb.deletedBy } : {}),
+        };
+      }
+    }
+  }
+  return merged;
+}
+
 export interface MergedEbookLibraryDetails extends MergedEbookLibraryResult {
   hasLegacyFile: boolean;
   legacyLibrary: EbookLibraryFile | null;
@@ -1012,7 +1075,9 @@ export async function saveEbookLibrary(
       ? options.fileName
       : deviceIdentity.libraryFileName;
   const resolvedKnownFilePaths = knownFilePaths ?? existingLibrary?.knownFilePaths;
-  const resolvedDeletedBooks = deletedBooks ?? existingLibrary?.deletedBooks;
+  const resolvedDeletedBooks = mergeDeletedBookTombstones(
+    deletedBooks ?? existingLibrary?.deletedBooks,
+  );
   const resolvedReaderPrefs = options?.readerPrefs ?? existingLibrary?.readerPrefs;
   const resolvedTtsPrefs = options?.ttsPrefs ?? existingLibrary?.ttsPrefs;
   const resolvedZLibraryQuota = options?.zlibraryQuota ?? existingLibrary?.zlibraryQuota;
@@ -1135,11 +1200,12 @@ export function mergeScannedEbookFiles(
   const scannedByNormalizedPath = new Map(
     Array.from(relativePaths, (path) => [normalizePath(path), path] as const),
   );
+  const tombstonesByNormPath = mergeDeletedBookTombstones(options?.deletedBooks);
   const next = new Map<string, EbookRecord>();
 
   for (const book of existingBooks) {
     const bookNormPath = normalizePath(book.filePath);
-    const tombstone = options?.deletedBooks?.[bookNormPath] || options?.deletedBooks?.[book.filePath];
+    const tombstone = tombstonesByNormPath[bookNormPath] || options?.deletedBooks?.[book.filePath];
     const metaTime = book.metadataUpdatedAt ?? book.updated_at ?? book.created_at ?? 0;
     if (tombstone && metaTime <= tombstone.deletedAt) {
       continue;
@@ -1263,7 +1329,7 @@ export function mergeScannedEbookFiles(
 
   for (const filePath of relativePaths) {
     const pathKey = normalizePath(filePath);
-    const tombstone = options?.deletedBooks?.[pathKey] || options?.deletedBooks?.[filePath];
+    const tombstone = tombstonesByNormPath[pathKey] || options?.deletedBooks?.[filePath];
     if (tombstone) {
       continue;
     }
@@ -1405,7 +1471,8 @@ export function mergeEbookLibrarySnapshots(
   for (const snap of snapshots) {
     if (snap.library.deletedBooks) {
       for (const [path, tomb] of Object.entries(snap.library.deletedBooks)) {
-        const norm = normalizePath(path);
+        const norm = normalizePath(tomb.filePath || path);
+        if (!norm) continue;
         const existing = allTombstones[norm];
         if (!existing || tomb.deletedAt > existing.deletedAt) {
           allTombstones[norm] = tomb;
@@ -1539,10 +1606,11 @@ export function getTombstonedLocalFilesToDelete(
   );
   const activeNormalizedPaths = new Set(afterScanBooks.map((b) => normalizePath(b.filePath)));
 
+  const tombstonesByNormPath = mergeDeletedBookTombstones(deletedBooks);
   const result: string[] = [];
   for (const relPath of scannedRelative) {
     const norm = normalizePath(relPath);
-    const tombstone = deletedBooks[norm] || deletedBooks[relPath];
+    const tombstone = tombstonesByNormPath[norm] || deletedBooks[relPath];
     if (tombstone && !activeNormalizedPaths.has(norm)) {
       result.push(relPath);
     }

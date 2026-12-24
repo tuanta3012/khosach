@@ -15,12 +15,14 @@ import {
   areSyncedRecentEbooksEqual,
   buildSyncedRecentEbooksFromBooks,
   canSafelyDeleteLegacyLibraryFile,
+  enqueueEbookLibraryOperation,
   getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
   getTombstonedLocalFilesToDelete,
   isEpubMetadataComplete,
   loadCachedEbookLibrary,
   loadEbookLibrary,
+  mergeDeletedBookTombstones,
   mergeEbookBookmarks,
   mergeEbookLibrarySnapshots,
   mergeEbookRecords,
@@ -1491,5 +1493,86 @@ test('pruneTombstonedEbooks removes matching tombstoned books regardless of slas
   assert.deepEqual(result.removedPaths, ['sub/deleted_book.epub']);
 });
 
+test('enqueueEbookLibraryOperation serializes concurrent read-modify-write operations so deletions are never overwritten', async () => {
+  localStorage.clear();
+  const initialBooks = [
+    ebook({ id: 'keep', title: 'Keep', filePath: 'Keep.epub' }),
+    ebook({ id: 'del', title: 'To Delete', filePath: 'ToDelete.epub' }),
+  ];
+  await saveEbookLibrary('content://lock-folder', initialBooks, [], []);
 
+  const events: string[] = [];
+  const p1 = enqueueEbookLibraryOperation('content://lock-folder', async () => {
+    events.push('delete-start');
+    const lib = await loadEbookLibrary('content://lock-folder');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const nextDeleted = mergeDeletedBookTombstones(lib.deletedBooks, {
+      'todelete.epub': { filePath: 'ToDelete.epub', deletedAt: 5000, deletedBy: 'dev1' },
+    });
+    await saveEbookLibrary(
+      'content://lock-folder',
+      lib.books.filter((b) => b.filePath !== 'ToDelete.epub'),
+      lib.blockedFiles,
+      lib.ignoredDuplicatePairs,
+      lib.knownFilePaths,
+      nextDeleted,
+    );
+    events.push('delete-end');
+  });
+
+  const p2 = enqueueEbookLibraryOperation('content://lock-folder', async () => {
+    events.push('progress-start');
+    const lib = await loadEbookLibrary('content://lock-folder');
+    const updatedBooks = lib.books.map((b) =>
+      b.filePath === 'Keep.epub' ? { ...b, lastProgress: 0.5, lastReaderUpdatedAt: 6000 } : b,
+    );
+    await saveEbookLibrary(
+      'content://lock-folder',
+      updatedBooks,
+      lib.blockedFiles,
+      lib.ignoredDuplicatePairs,
+      lib.knownFilePaths,
+      lib.deletedBooks,
+    );
+    events.push('progress-end');
+  });
+
+  await Promise.all([p1, p2]);
+  assert.deepEqual(events, ['delete-start', 'delete-end', 'progress-start', 'progress-end']);
+
+  const finalLib = await loadEbookLibrary('content://lock-folder');
+  assert.deepEqual(finalLib.books.map((b) => b.id), ['keep']);
+  assert.equal(finalLib.books[0]?.lastProgress, 0.5);
+  assert.equal(finalLib.deletedBooks?.['todelete.epub']?.deletedAt, 5000);
+});
+
+test('mergeDeletedBookTombstones normalizes casing and slashes and keeps newest deletedAt across devices', () => {
+  const merged = mergeDeletedBookTombstones(
+    {
+      'Sub\\Book One.epub': { filePath: 'Sub\\Book One.epub', deletedAt: 2000, deletedBy: 'devA' },
+      'other.epub': { filePath: 'Other.epub', deletedAt: 3000, deletedBy: 'devA' },
+    },
+    {
+      'sub/book one.epub': { filePath: 'Sub/Book One.epub', deletedAt: 7000, deletedBy: 'devB' },
+    },
+  );
+  assert.deepEqual(Object.keys(merged).sort(), ['other.epub', 'sub/book one.epub']);
+  assert.equal(merged['sub/book one.epub']?.deletedAt, 7000);
+  assert.equal(merged['sub/book one.epub']?.deletedBy, 'devB');
+
+  const scanned = mergeScannedEbookFiles(
+    [ebook({ id: 'keep', filePath: 'Keep.epub' })],
+    ['Library/Keep.epub', 'Library/Sub/Book One.epub'],
+    'Library',
+    [],
+    {},
+    { 'Library/Sub/Book One.epub': 4000 },
+    { deletedBooks: merged },
+  );
+  assert.deepEqual(scanned.map((b) => b.filePath), ['Keep.epub']);
+  assert.deepEqual(
+    getTombstonedLocalFilesToDelete(merged, ['Library/Keep.epub', 'Library/Sub/Book One.epub'], 'Library', scanned),
+    ['Sub/Book One.epub'],
+  );
+});
 

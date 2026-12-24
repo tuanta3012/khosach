@@ -1,7 +1,9 @@
 import { log } from './logger';
 import {
+  enqueueEbookLibraryOperation,
   loadCurrentDeviceEbookLibrary,
   normalizePath,
+  pruneTombstonedEbooks,
   saveEbookLibrary,
 } from '../services/ebookLibraryService';
 
@@ -111,84 +113,88 @@ const libraryProgressQueueByFolder = new Map<string, Promise<void>>();
 
 function enqueueFolderLibraryProgressFlush(folderUri: string): Promise<void> {
   const existingQueue = libraryProgressQueueByFolder.get(folderUri) || Promise.resolve();
-  const nextTask = existingQueue.then(async () => {
-    const pendingForFolder = pendingLibraryProgressByFolder.get(folderUri);
-    if (!pendingForFolder || pendingForFolder.size === 0) return;
+  const nextTask = existingQueue.then(() =>
+    enqueueEbookLibraryOperation(folderUri, async () => {
+      const pendingForFolder = pendingLibraryProgressByFolder.get(folderUri);
+      if (!pendingForFolder || pendingForFolder.size === 0) return;
 
-    const batch = new Map(pendingForFolder);
-    pendingForFolder.clear();
-    if (pendingForFolder.size === 0) {
-      pendingLibraryProgressByFolder.delete(folderUri);
-    }
+      const batch = new Map(pendingForFolder);
+      pendingForFolder.clear();
+      if (pendingForFolder.size === 0) {
+        pendingLibraryProgressByFolder.delete(folderUri);
+      }
 
-    const library = await loadCurrentDeviceEbookLibrary(folderUri);
-    let dirty = false;
-    for (const [filePath, updates] of batch.entries()) {
-      const targetNorm = normalizePath(filePath);
-      const bookIndex = library.books.findIndex((b) => {
-        const bookNorm = normalizePath(b.filePath);
-        return bookNorm === targetNorm || targetNorm.endsWith(`/${bookNorm}`);
-      });
-      if (bookIndex < 0) continue;
-      const book = library.books[bookIndex];
-      library.books[bookIndex] = {
-        ...book,
-        ...(updates.lastOpenedAt !== undefined ? { lastOpenedAt: updates.lastOpenedAt } : {}),
-        ...(updates.locator !== undefined ? { lastLocator: updates.locator } : {}),
-        ...(updates.progress !== undefined ? { lastProgress: updates.progress } : {}),
-        ...(updates.tts ? {
-          lastTtsLocator: updates.tts.locator,
-          lastTtsOffset: updates.tts.offset,
-        } : {}),
-        ...(updates.audio
-          ? {
-              lastAudioChunkIndex: updates.audio.chunkIndex,
-              lastAudioTimeSec: updates.audio.timeSec,
-              ...(updates.audio.durationSec !== undefined
-                ? { lastAudioDurationSec: updates.audio.durationSec }
-                : {}),
-            }
-          : updates.audio === null
+      const library = await loadCurrentDeviceEbookLibrary(folderUri);
+      const prunedLibrary = pruneTombstonedEbooks(library.books, library.deletedBooks);
+      const workingBooks = [...prunedLibrary.books];
+      let dirty = prunedLibrary.removedPaths.length > 0;
+      for (const [filePath, updates] of batch.entries()) {
+        const targetNorm = normalizePath(filePath);
+        const bookIndex = workingBooks.findIndex((b) => {
+          const bookNorm = normalizePath(b.filePath);
+          return bookNorm === targetNorm || targetNorm.endsWith(`/${bookNorm}`);
+        });
+        if (bookIndex < 0) continue;
+        const book = workingBooks[bookIndex];
+        workingBooks[bookIndex] = {
+          ...book,
+          ...(updates.lastOpenedAt !== undefined ? { lastOpenedAt: updates.lastOpenedAt } : {}),
+          ...(updates.locator !== undefined ? { lastLocator: updates.locator } : {}),
+          ...(updates.progress !== undefined ? { lastProgress: updates.progress } : {}),
+          ...(updates.tts ? {
+            lastTtsLocator: updates.tts.locator,
+            lastTtsOffset: updates.tts.offset,
+          } : {}),
+          ...(updates.audio
             ? {
-                lastAudioChunkIndex: undefined,
-                lastAudioTimeSec: undefined,
-                lastAudioDurationSec: undefined,
-              }
-            : {}),
-        ...(updates.isCompleted === true
-          ? (() => {
-              const resolvedCompletedAt =
-                updates.completedAt ?? book.completedAt ?? updates.updatedAt ?? Date.now();
-              const shouldScheduleCleanup =
-                book.hasAudioBook === true && !book.audioBookCleanupScheduledAt;
-              return {
-                isCompleted: true,
-                completedAt: resolvedCompletedAt,
-                ...(shouldScheduleCleanup
-                  ? {
-                      audioBookCleanupScheduledAt:
-                        resolvedCompletedAt + 7 * 24 * 60 * 60 * 1000,
-                      audioBookCleanedAt: undefined,
-                    }
+                lastAudioChunkIndex: updates.audio.chunkIndex,
+                lastAudioTimeSec: updates.audio.timeSec,
+                ...(updates.audio.durationSec !== undefined
+                  ? { lastAudioDurationSec: updates.audio.durationSec }
                   : {}),
-              };
-            })()
-          : {}),
-        ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
-      };
-      dirty = true;
-    }
-    if (dirty) {
-      await saveEbookLibrary(
-        folderUri,
-        library.books,
-        library.blockedFiles,
-        library.ignoredDuplicatePairs,
-        library.knownFilePaths,
-        library.deletedBooks,
-      );
-    }
-  }).catch((error) => {
+              }
+            : updates.audio === null
+              ? {
+                  lastAudioChunkIndex: undefined,
+                  lastAudioTimeSec: undefined,
+                  lastAudioDurationSec: undefined,
+                }
+              : {}),
+          ...(updates.isCompleted === true
+            ? (() => {
+                const resolvedCompletedAt =
+                  updates.completedAt ?? book.completedAt ?? updates.updatedAt ?? Date.now();
+                const shouldScheduleCleanup =
+                  book.hasAudioBook === true && !book.audioBookCleanupScheduledAt;
+                return {
+                  isCompleted: true,
+                  completedAt: resolvedCompletedAt,
+                  ...(shouldScheduleCleanup
+                    ? {
+                        audioBookCleanupScheduledAt:
+                          resolvedCompletedAt + 7 * 24 * 60 * 60 * 1000,
+                        audioBookCleanedAt: undefined,
+                      }
+                    : {}),
+                };
+              })()
+            : {}),
+          ...(updates.updatedAt !== undefined ? { lastReaderUpdatedAt: updates.updatedAt } : {}),
+        };
+        dirty = true;
+      }
+      if (dirty) {
+        await saveEbookLibrary(
+          folderUri,
+          workingBooks,
+          library.blockedFiles,
+          library.ignoredDuplicatePairs,
+          library.knownFilePaths,
+          library.deletedBooks,
+        );
+      }
+    }),
+  ).catch((error) => {
     log.warn('[ReaderProgress] Không thể lưu tiến độ đọc vào device JSON:', error);
   });
   libraryProgressQueueByFolder.set(folderUri, nextTask);

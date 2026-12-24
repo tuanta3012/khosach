@@ -28,6 +28,7 @@ import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { loadAudioBookCompressionMode, normalizeAudioBookCompressionMode } from './audioPackager';
 import {
   areSyncedRecentEbooksEqual,
+  mergeDeletedBookTombstones,
   mergeEbookBookmarks,
   mergeSyncedRecentEbooks,
   normalizeBookmarksList,
@@ -63,9 +64,9 @@ const FIRESTORE_STATE_DEBOUNCE_MS = 2_500;
 const USER_ID_MAX_LEN = 128;
 const DEVICE_ID_MAX_LEN = 64;
 const MAX_BOOKMARKS_PER_BOOK = 100;
-const MAX_DELETED_TOMBSTONES = 150;
-const MAX_BLOCKED_FILES = 150;
-const MAX_IGNORED_PAIRS = 150;
+const MAX_DELETED_TOMBSTONES = 1000;
+const MAX_BLOCKED_FILES = 300;
+const MAX_IGNORED_PAIRS = 300;
 const BOOKMARKS_WINDOW_LIMIT = 100;
 
 export interface RemoteUserSyncStateDoc {
@@ -94,6 +95,7 @@ interface PendingStatePatch {
   zlibraryQuota?: SyncedZLibraryQuotaState;
   zlibraryTaste?: SyncedZLibraryTasteState;
   libraryCuration?: SyncedLibraryCurationState;
+  clearDeletedPaths?: string[];
   recentEbooks?: SyncedRecentEbooksState;
 }
 
@@ -250,25 +252,28 @@ export function normalizeSyncedLibraryCuration(raw: unknown): SyncedLibraryCurat
   const record = raw as Record<string, unknown>;
   const deletedBooks: Record<string, DeletedEbookTombstone> = {};
   if (record.deletedBooks && typeof record.deletedBooks === 'object' && !Array.isArray(record.deletedBooks)) {
-    const entries = Object.entries(record.deletedBooks as Record<string, unknown>)
-      .map(([id, val]) => {
-        if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
-        const item = val as Record<string, unknown>;
-        if (typeof item.filePath !== 'string' || !item.filePath.trim()) return null;
-        const deletedAt = typeof item.deletedAt === 'number' && Number.isFinite(item.deletedAt) ? item.deletedAt : 0;
-        if (deletedAt <= 0) return null;
-        return [
-          id.slice(0, 128),
-          {
-            filePath: item.filePath.trim().slice(0, 512),
-            deletedAt,
-            ...(typeof item.deletedBy === 'string' && item.deletedBy.trim()
-              ? { deletedBy: item.deletedBy.trim().slice(0, 64) }
-              : {}),
-          } as DeletedEbookTombstone,
-        ] as const;
-      })
-      .filter((entry): entry is readonly [string, DeletedEbookTombstone] => entry !== null)
+    const mergedByNorm = new Map<string, DeletedEbookTombstone>();
+    for (const [id, val] of Object.entries(record.deletedBooks as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const item = val as Record<string, unknown>;
+      if (typeof item.filePath !== 'string' || !item.filePath.trim()) continue;
+      const deletedAt = typeof item.deletedAt === 'number' && Number.isFinite(item.deletedAt) ? item.deletedAt : 0;
+      if (deletedAt <= 0) continue;
+      const filePath = item.filePath.trim().slice(0, 512);
+      const normKey = (normalizePath(filePath) || normalizePath(id) || id.trim()).slice(0, 512);
+      if (!normKey) continue;
+      const prev = mergedByNorm.get(normKey);
+      if (!prev || deletedAt > prev.deletedAt) {
+        mergedByNorm.set(normKey, {
+          filePath,
+          deletedAt,
+          ...(typeof item.deletedBy === 'string' && item.deletedBy.trim()
+            ? { deletedBy: item.deletedBy.trim().slice(0, 64) }
+            : {}),
+        });
+      }
+    }
+    const entries = Array.from(mergedByNorm.entries())
       .sort((a, b) => b[1].deletedAt - a[1].deletedAt)
       .slice(0, MAX_DELETED_TOMBSTONES);
     for (const [id, tombstone] of entries) {
@@ -297,6 +302,77 @@ export function normalizeSyncedLibraryCuration(raw: unknown): SyncedLibraryCurat
     ? Math.max(0, record.updatedAt)
     : 0;
   return { deletedBooks, blockedFiles, ignoredDuplicatePairs, updatedAt };
+}
+
+export function mergeSyncedLibraryCuration(
+  base?: SyncedLibraryCurationState,
+  incoming?: SyncedLibraryCurationState,
+  options?: { clearDeletedPaths?: readonly string[] },
+): SyncedLibraryCurationState | undefined {
+  if (!base && !incoming && (!options?.clearDeletedPaths || options.clearDeletedPaths.length === 0)) {
+    return undefined;
+  }
+  const mergedDeleted = mergeDeletedBookTombstones(base?.deletedBooks, incoming?.deletedBooks);
+  const clearSet = new Set(
+    (options?.clearDeletedPaths || []).map(normalizePath).filter(Boolean),
+  );
+  if (clearSet.size > 0) {
+    for (const path of clearSet) {
+      delete mergedDeleted[path];
+    }
+  }
+  const deletedEntries = Object.entries(mergedDeleted)
+    .sort((a, b) => b[1].deletedAt - a[1].deletedAt)
+    .slice(0, MAX_DELETED_TOMBSTONES);
+  const boundedDeleted: Record<string, DeletedEbookTombstone> = {};
+  for (const [key, tomb] of deletedEntries) {
+    boundedDeleted[key] = tomb;
+  }
+  const mergedBlocked = Array.from(
+    new Set([
+      ...(base?.blockedFiles || []),
+      ...(incoming?.blockedFiles || []),
+    ].map(normalizePath).filter((p) => Boolean(p) && !boundedDeleted[p])),
+  ).slice(0, MAX_BLOCKED_FILES);
+  const mergedIgnored = Array.from(
+    new Set([
+      ...(base?.ignoredDuplicatePairs || []),
+      ...(incoming?.ignoredDuplicatePairs || []),
+    ].map((pair) => pair.trim()).filter(Boolean)),
+  ).slice(0, MAX_IGNORED_PAIRS);
+  return {
+    deletedBooks: boundedDeleted,
+    blockedFiles: mergedBlocked,
+    ignoredDuplicatePairs: mergedIgnored,
+    updatedAt: Math.max(base?.updatedAt || 0, incoming?.updatedAt || 0),
+  };
+}
+
+export function areSyncedLibraryCurationsEqual(
+  left?: SyncedLibraryCurationState,
+  right?: SyncedLibraryCurationState,
+): boolean {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  const lDeleted = Object.entries(left.deletedBooks || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const rDeleted = Object.entries(right.deletedBooks || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  if (lDeleted.length !== rDeleted.length) return false;
+  for (let i = 0; i < lDeleted.length; i += 1) {
+    if (
+      lDeleted[i][0] !== rDeleted[i][0] ||
+      lDeleted[i][1].deletedAt !== rDeleted[i][1].deletedAt ||
+      lDeleted[i][1].filePath !== rDeleted[i][1].filePath
+    ) {
+      return false;
+    }
+  }
+  if (left.blockedFiles.length !== right.blockedFiles.length) return false;
+  const rBlocked = new Set(right.blockedFiles);
+  if (left.blockedFiles.some((p) => !rBlocked.has(p))) return false;
+  if (left.ignoredDuplicatePairs.length !== right.ignoredDuplicatePairs.length) return false;
+  const rIgnored = new Set(right.ignoredDuplicatePairs);
+  if (left.ignoredDuplicatePairs.some((p) => !rIgnored.has(p))) return false;
+  return true;
 }
 
 export function buildSyncedLibraryCuration(params: {
@@ -334,6 +410,13 @@ function loadPersistedQueue(): void {
         ...(parsed.statePatch.zlibraryTaste ? { zlibraryTaste: normalizeSyncedZLibraryTaste(parsed.statePatch.zlibraryTaste) } : {}),
         ...(parsed.statePatch.libraryCuration
           ? { libraryCuration: normalizeSyncedLibraryCuration(parsed.statePatch.libraryCuration) }
+          : {}),
+        ...(Array.isArray(parsed.statePatch.clearDeletedPaths)
+          ? {
+              clearDeletedPaths: Array.from(
+                new Set(parsed.statePatch.clearDeletedPaths.map(normalizePath).filter(Boolean)),
+              ),
+            }
           : {}),
         ...(parsed.statePatch.recentEbooks
           ? { recentEbooks: normalizeSyncedRecentEbooks(parsed.statePatch.recentEbooks) }
@@ -590,16 +673,29 @@ async function flushPendingSyncStateDoc(userId: string, deviceId?: string): Prom
       fieldsToWrite.zlibraryTaste = normalized;
     }
   }
-  if (patchSnapshot.libraryCuration) {
-    const normalized = normalizeSyncedLibraryCuration(patchSnapshot.libraryCuration);
-    if (normalized && (!existing?.libraryCuration || normalized.updatedAt >= existing.libraryCuration.updatedAt)) {
-      fieldsToWrite.libraryCuration = normalized;
+  let mergedCurationForFlush: SyncedLibraryCurationState | undefined = existing?.libraryCuration;
+  if (patchSnapshot.libraryCuration || (patchSnapshot.clearDeletedPaths && patchSnapshot.clearDeletedPaths.length > 0)) {
+    const normalized = patchSnapshot.libraryCuration
+      ? normalizeSyncedLibraryCuration(patchSnapshot.libraryCuration)
+      : undefined;
+    const clearPaths = patchSnapshot.clearDeletedPaths;
+    const mergedCuration = mergeSyncedLibraryCuration(existing?.libraryCuration, normalized, {
+      clearDeletedPaths: clearPaths,
+    });
+    if (mergedCuration && (!existing?.libraryCuration || !areSyncedLibraryCurationsEqual(mergedCuration, existing.libraryCuration))) {
+      mergedCuration.updatedAt = Math.max(
+        mergedCuration.updatedAt || 0,
+        existing?.libraryCuration?.updatedAt || 0,
+        normalized?.updatedAt || 0,
+        Date.now(),
+      );
+      fieldsToWrite.libraryCuration = mergedCuration;
+      mergedCurationForFlush = mergedCuration;
     }
   }
   if (patchSnapshot.recentEbooks) {
     const effectiveDeletedBooks: Record<string, DeletedEbookTombstone> = {
-      ...(existing?.libraryCuration?.deletedBooks || {}),
-      ...((fieldsToWrite.libraryCuration as SyncedLibraryCurationState | undefined)?.deletedBooks || {}),
+      ...(mergedCurationForFlush?.deletedBooks || {}),
     };
     const normalizedPatch = normalizeSyncedRecentEbooks(patchSnapshot.recentEbooks, {
       deletedBooks: effectiveDeletedBooks,
@@ -855,10 +951,37 @@ export function queueUserSyncStatePatch(
       changed = true;
     }
   }
-  if (patch.libraryCuration) {
-    const normalized = normalizeSyncedLibraryCuration(patch.libraryCuration);
-    if (normalized) {
-      pendingStatePatch = { ...pendingStatePatch, libraryCuration: normalized };
+  const incomingClearPaths = Array.isArray(patch.clearDeletedPaths)
+    ? patch.clearDeletedPaths.map(normalizePath).filter(Boolean)
+    : [];
+  const normalizedIncomingCuration = patch.libraryCuration
+    ? normalizeSyncedLibraryCuration(patch.libraryCuration)
+    : undefined;
+  if (normalizedIncomingCuration || incomingClearPaths.length > 0) {
+    const incomingDeletedSet = new Set(Object.keys(normalizedIncomingCuration?.deletedBooks || {}));
+    const nextClearPaths = Array.from(
+      new Set([
+        ...(pendingStatePatch.clearDeletedPaths || []).filter((p) => !incomingDeletedSet.has(p)),
+        ...incomingClearPaths,
+      ]),
+    );
+    const mergedPendingCuration = mergeSyncedLibraryCuration(
+      pendingStatePatch.libraryCuration,
+      normalizedIncomingCuration,
+      { clearDeletedPaths: incomingClearPaths },
+    );
+    if (mergedPendingCuration) {
+      pendingStatePatch = {
+        ...pendingStatePatch,
+        libraryCuration: mergedPendingCuration,
+        ...(nextClearPaths.length > 0 ? { clearDeletedPaths: nextClearPaths } : {}),
+      };
+      if (nextClearPaths.length === 0) {
+        delete pendingStatePatch.clearDeletedPaths;
+      }
+      changed = true;
+    } else if (nextClearPaths.length > 0) {
+      pendingStatePatch = { ...pendingStatePatch, clearDeletedPaths: nextClearPaths };
       changed = true;
     }
   }
@@ -867,6 +990,9 @@ export function queueUserSyncStatePatch(
       ...(knownRemoteSyncState?.libraryCuration?.deletedBooks || {}),
       ...(pendingStatePatch.libraryCuration?.deletedBooks || {}),
     };
+    for (const cleared of pendingStatePatch.clearDeletedPaths || []) {
+      delete effectiveDeletedBooks[cleared];
+    }
     const normalized = normalizeSyncedRecentEbooks(patch.recentEbooks, {
       deletedBooks: effectiveDeletedBooks,
     });

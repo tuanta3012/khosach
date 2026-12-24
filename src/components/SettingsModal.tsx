@@ -90,7 +90,13 @@ import {
 import {
   isSupportedEbookFileName,
 } from '../utils/ebookMatcher';
-import { loadEbookLibrary, saveEbookLibrary } from '../services/ebookLibraryService';
+import {
+  enqueueEbookLibraryOperation,
+  loadCurrentDeviceEbookLibrary,
+  loadEbookLibrary,
+  pruneTombstonedEbooks,
+  saveEbookLibrary,
+} from '../services/ebookLibraryService';
 import {
   clearPendingTitleAuthorProposals,
   loadPendingTitleAuthorProposalsForCollection,
@@ -1329,19 +1335,33 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       let ignoredPairs = getLocalIgnoredDuplicatePairs(maintenanceTarget);
       if (maintenanceTarget === 'ebook') {
         const selection = loadLocalEbookSelection();
-        const library = await loadEbookLibrary(selection.folderUri || '');
+        const folderUri = selection.folderUri || '';
+        const mergedLibrary = await loadEbookLibrary(folderUri);
         ignoredPairs = Array.from(new Set([
           ...ignoredPairs,
-          ...library.ignoredDuplicatePairs,
+          ...mergedLibrary.ignoredDuplicatePairs,
         ]));
-        if (ignoredPairs.some((pair) => !library.ignoredDuplicatePairs.includes(pair))) {
-          await saveEbookLibrary(
-            selection.folderUri || '',
-            library.books,
-            library.blockedFiles,
-            ignoredPairs,
-          );
-        }
+        await enqueueEbookLibraryOperation(folderUri, async () => {
+          const deviceLibrary = await loadCurrentDeviceEbookLibrary(folderUri);
+          const mergedDevicePairs = Array.from(new Set([
+            ...deviceLibrary.ignoredDuplicatePairs,
+            ...ignoredPairs,
+          ]));
+          if (mergedDevicePairs.some((pair) => !deviceLibrary.ignoredDuplicatePairs.includes(pair))) {
+            const prunedBooks = pruneTombstonedEbooks(
+              deviceLibrary.books,
+              deviceLibrary.deletedBooks,
+            ).books;
+            await saveEbookLibrary(
+              folderUri,
+              prunedBooks,
+              deviceLibrary.blockedFiles,
+              mergedDevicePairs,
+              deviceLibrary.knownFilePaths,
+              deviceLibrary.deletedBooks,
+            );
+          }
+        });
       }
       const groups = await groupDuplicateBooksAsync(
         books,
@@ -1673,15 +1693,22 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       if (idsToDelete.size === 0) {
         if (maintenanceTarget === 'ebook' && ignoredEbookPairsToAdd.length > 0) {
           const selection = loadLocalEbookSelection();
-          void (async () => {
-            const library = await loadEbookLibrary(selection.folderUri || '');
+          const folderUri = selection.folderUri || '';
+          void enqueueEbookLibraryOperation(folderUri, async () => {
+            const deviceLibrary = await loadCurrentDeviceEbookLibrary(folderUri);
+            const prunedBooks = pruneTombstonedEbooks(
+              deviceLibrary.books,
+              deviceLibrary.deletedBooks,
+            ).books;
             await saveEbookLibrary(
-              selection.folderUri || '',
-              library.books,
-              library.blockedFiles,
-              Array.from(new Set([...library.ignoredDuplicatePairs, ...ignoredEbookPairsToAdd])),
+              folderUri,
+              prunedBooks,
+              deviceLibrary.blockedFiles,
+              Array.from(new Set([...deviceLibrary.ignoredDuplicatePairs, ...ignoredEbookPairsToAdd])),
+              deviceLibrary.knownFilePaths,
+              deviceLibrary.deletedBooks,
             );
-          })().catch((error) => {
+          }).catch((error) => {
             log.error('[DuplicateCleanup] Không thể lưu dấu ebook không trùng lặp:', error);
             showToast(
               `Đã ghi nhớ lựa chọn cục bộ nhưng chưa cập nhật được JSON ebook: ${error instanceof Error ? error.message : String(error)}`,
