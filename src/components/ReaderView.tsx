@@ -137,6 +137,7 @@ import {
 import { log } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
+  AUTO_LIGHTS_OUT_IDLE_MS,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
   createChunkNavigationCoordinator,
@@ -153,6 +154,7 @@ import {
   resolveNativeActivePlaybackSnapshot,
   resolveMonotonicOnlinePlaybackState,
   resolveOnlineSyncAction,
+  shouldArmAutoLightsOutTimer,
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
   type OnlineChunkSourceSpan,
@@ -462,6 +464,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   pdfZoomRef.current = pdfZoom;
   const [screenDimmed, setScreenDimmed] = useState(false);
   const wasScreenDimmedRef = useRef(false);
+  const autoLightsOutTimerRef = useRef<number | null>(null);
+  const autoLightsOutArmedRef = useRef(false);
+  const lastAutoLightsOutActivityAtRef = useRef(0);
+  const notifyAutoLightsOutUserActivityRef = useRef<(force?: boolean) => void>(() => {});
   const [activeOnlineTtsModel, setActiveOnlineTtsModel] = useState('');
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
@@ -480,6 +486,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [manualVoiceLocked, setManualVoiceLocked] = useState(false);
   const [activeVoiceRole, setActiveVoiceRole] = useState<TtsVoiceRole>('narratorVoice');
   const voicePreviewActiveRef = useRef(false);
+  const [isVoicePreviewing, setIsVoicePreviewing] = useState(false);
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
   const [textReadingFallbackNotice, setTextReadingFallbackNotice] = useState<string | null>(null);
@@ -638,6 +645,77 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     };
   }, []);
+
+  const isAutoLightsOutArmed = shouldArmAutoLightsOutTimer({
+    readerStatus: status,
+    ttsPlayerStatus,
+    isVoicePreviewActive: isVoicePreviewing,
+    screenDimmed,
+    isOverlayOpen: ttsSettingsOpen || audioBookSheetOpen || contentsOpen,
+  });
+  autoLightsOutArmedRef.current = isAutoLightsOutArmed;
+
+  useEffect(() => {
+    const clearAutoDimTimer = () => {
+      if (autoLightsOutTimerRef.current !== null) {
+        window.clearTimeout(autoLightsOutTimerRef.current);
+        autoLightsOutTimerRef.current = null;
+      }
+    };
+
+    const scheduleAutoDim = (force = false) => {
+      if (!autoLightsOutArmedRef.current) {
+        clearAutoDimTimer();
+        return;
+      }
+      const now = Date.now();
+      if (!force && autoLightsOutTimerRef.current !== null && now - lastAutoLightsOutActivityAtRef.current < 250) {
+        return;
+      }
+      lastAutoLightsOutActivityAtRef.current = now;
+      clearAutoDimTimer();
+      autoLightsOutTimerRef.current = window.setTimeout(() => {
+        autoLightsOutTimerRef.current = null;
+        if (
+          !autoLightsOutArmedRef.current ||
+          voicePreviewActiveRef.current ||
+          (ttsPlayerStatusRef.current !== 'playing' && ttsPlayerStatusRef.current !== 'loading')
+        ) {
+          return;
+        }
+        setContentsOpen(false);
+        setScreenDimmed(true);
+      }, AUTO_LIGHTS_OUT_IDLE_MS);
+    };
+
+    notifyAutoLightsOutUserActivityRef.current = scheduleAutoDim;
+
+    if (!isAutoLightsOutArmed) {
+      clearAutoDimTimer();
+      return () => {
+        clearAutoDimTimer();
+      };
+    }
+
+    scheduleAutoDim(true);
+    const handleWindowActivity = () => {
+      scheduleAutoDim(false);
+    };
+    window.addEventListener('pointerdown', handleWindowActivity, { capture: true, passive: true });
+    window.addEventListener('touchstart', handleWindowActivity, { capture: true, passive: true });
+    window.addEventListener('touchmove', handleWindowActivity, { capture: true, passive: true });
+    window.addEventListener('wheel', handleWindowActivity, { capture: true, passive: true });
+    window.addEventListener('keydown', handleWindowActivity, { capture: true, passive: true });
+
+    return () => {
+      clearAutoDimTimer();
+      window.removeEventListener('pointerdown', handleWindowActivity, { capture: true });
+      window.removeEventListener('touchstart', handleWindowActivity, { capture: true });
+      window.removeEventListener('touchmove', handleWindowActivity, { capture: true });
+      window.removeEventListener('wheel', handleWindowActivity, { capture: true });
+      window.removeEventListener('keydown', handleWindowActivity, { capture: true });
+    };
+  }, [isAutoLightsOutArmed]);
 
   const isProgrammaticNavigationActive = () =>
     programmaticNavDepthRef.current > 0 || Date.now() < programmaticNavUntilRef.current;
@@ -1070,7 +1148,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     };
 
-    const handleReaderUserScrollActivity = (source: 'gesture' | 'scroll' = 'scroll') => {
+    const handleReaderUserScrollActivity = (source: 'gesture' | 'scroll' | 'touch' = 'scroll') => {
+      notifyAutoLightsOutUserActivityRef.current(false);
+      if (source === 'touch') {
+        return;
+      }
       const now = Date.now();
       if (now < controlsTransitionUntilRef.current) {
         return;
@@ -5575,6 +5657,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (ttsPlayerStatusRef.current === 'loading' || ttsPlayerStatusRef.current === 'playing') {
       cancelTtsSession(false, 'idle', 'Đã dừng nghe thử.');
       voicePreviewActiveRef.current = false;
+      setIsVoicePreviewing(false);
       return;
     }
     const effectiveLang = resolveEffectiveLanguageCode(
@@ -5588,6 +5671,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
         ];
     voicePreviewActiveRef.current = true;
+    setIsVoicePreviewing(true);
     log.tts('voice-preview.start', {
       format,
       narratorVoice: previewVoice,
@@ -5649,6 +5733,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
     } finally {
       voicePreviewActiveRef.current = false;
+      setIsVoicePreviewing(false);
       if (speechAbortRef.current === controller) speechAbortRef.current = null;
     }
   };
@@ -5656,6 +5741,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const stopVoicePreview = (message = '') => {
     if (!voicePreviewActiveRef.current) return;
     voicePreviewActiveRef.current = false;
+    setIsVoicePreviewing(false);
     cancelTtsSession(false, 'idle', message);
   };
 

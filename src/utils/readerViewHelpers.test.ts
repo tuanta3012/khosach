@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUTO_LIGHTS_OUT_IDLE_MS,
   capturePdfPageViewportAlignment,
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
@@ -20,6 +21,7 @@ import {
   resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
   resolvePdfPageScrollPosition,
+  shouldArmAutoLightsOutTimer,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
@@ -536,4 +538,85 @@ test('PDF viewport alignment preserves exact zoomed X/Y crop coordinates across 
     pagePaddingPx: 16,
   });
   assert.deepEqual(nextUnzoomed, { left: 0, top: 1096 });
+});
+
+test('shouldArmAutoLightsOutTimer activates only for active non-preview listening with 15s idle threshold', () => {
+  assert.equal(AUTO_LIGHTS_OUT_IDLE_MS, 15_000);
+
+  // Armed for both active playback and loading transitions (online streaming or offline audiobook)
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'loading',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+    }),
+    true,
+  );
+
+  // Disabled when paused, idle, finished, error, voice previewing, modal open, or already dimmed
+  for (const ttsPlayerStatus of ['idle', 'paused', 'finished', 'error'] as const) {
+    assert.equal(
+      shouldArmAutoLightsOutTimer({
+        readerStatus: 'ready',
+        ttsPlayerStatus,
+        isVoicePreviewActive: false,
+        screenDimmed: false,
+        isOverlayOpen: false,
+      }),
+      false,
+    );
+  }
+
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: true,
+      screenDimmed: false,
+      isOverlayOpen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: false,
+      screenDimmed: true,
+      isOverlayOpen: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'loading',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+    }),
+    false,
+  );
 });

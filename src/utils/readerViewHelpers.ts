@@ -665,3 +665,19 @@ export function resolvePdfPageScrollPosition(params: {
 
   return { left, top };
 }
+
+export const AUTO_LIGHTS_OUT_IDLE_MS = 15_000;
+
+export function shouldArmAutoLightsOutTimer(params: {
+  readerStatus: 'loading' | 'ready' | 'error';
+  ttsPlayerStatus: 'idle' | 'loading' | 'playing' | 'paused' | 'finished' | 'error';
+  isVoicePreviewActive: boolean;
+  screenDimmed: boolean;
+  isOverlayOpen: boolean;
+}): boolean {
+  if (params.readerStatus !== 'ready') return false;
+  if (params.screenDimmed) return false;
+  if (params.isVoicePreviewActive) return false;
+  if (params.isOverlayOpen) return false;
+  return params.ttsPlayerStatus === 'playing' || params.ttsPlayerStatus === 'loading';
+}

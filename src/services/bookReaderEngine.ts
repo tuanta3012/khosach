@@ -174,7 +174,7 @@ export function createBookReaderEngine(
   canvas: HTMLCanvasElement,
   onLocationChange: (location: ReaderLocation) => void,
   onReaderTapAction: (action: ReaderTapAction) => void,
-  onUserActivity?: (source?: 'gesture' | 'scroll') => void,
+  onUserActivity?: (source?: 'gesture' | 'scroll' | 'touch') => void,
 ): BookReaderEngine {
   if (format === 'epub') {
     return new EpubReaderEngine(container, onLocationChange, onReaderTapAction, onUserActivity);
@@ -532,7 +532,7 @@ class EpubReaderEngine implements BookReaderEngine {
     private readonly container: HTMLElement,
     private readonly onLocationChange: (location: ReaderLocation) => void,
     private readonly onTapNavigation: (action: ReaderTapAction) => void,
-    private readonly onUserActivity?: (source?: 'gesture' | 'scroll') => void,
+    private readonly onUserActivity?: (source?: 'gesture' | 'scroll' | 'touch') => void,
   ) {}
 
   private getGeneratedProgress(locator: string): number | null {
@@ -761,6 +761,7 @@ class EpubReaderEngine implements BookReaderEngine {
           const onTouchStart = (event: TouchEvent) => {
             const touch = event.touches[0];
             touchStart = touch ? { x: touch.clientX, y: touch.clientY } : null;
+            this.onUserActivity?.('touch');
           };
           const onTouchMove = (event: TouchEvent) => {
             const touch = event.touches[0];
@@ -776,6 +777,7 @@ class EpubReaderEngine implements BookReaderEngine {
           };
           const onPointerDown = (event: PointerEvent) => {
             pointerStart = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+            this.onUserActivity?.('touch');
           };
           const onPointerMove = (event: PointerEvent) => {
             if (!pointerStart || event.pointerId !== pointerStart.pointerId) return;
@@ -793,6 +795,9 @@ class EpubReaderEngine implements BookReaderEngine {
           const onWheel = () => {
             markGestureActivity();
           };
+          const onKeyDown = () => {
+            this.onUserActivity?.('touch');
+          };
 
           contentDocument.addEventListener('touchstart', onTouchStart, { passive: true });
           contentDocument.addEventListener('touchmove', onTouchMove, { passive: true });
@@ -803,6 +808,7 @@ class EpubReaderEngine implements BookReaderEngine {
           contentDocument.addEventListener('pointerup', onPointerEnd, { passive: true });
           contentDocument.addEventListener('pointercancel', onPointerEnd, { passive: true });
           contentDocument.addEventListener('wheel', onWheel, { passive: true });
+          contentDocument.addEventListener('keydown', onKeyDown, { passive: true });
 
           this.contentActivityCleanups.set(contentDocument, () => {
             contentDocument.removeEventListener('touchstart', onTouchStart);
@@ -814,6 +820,7 @@ class EpubReaderEngine implements BookReaderEngine {
             contentDocument.removeEventListener('pointerup', onPointerEnd);
             contentDocument.removeEventListener('pointercancel', onPointerEnd);
             contentDocument.removeEventListener('wheel', onWheel);
+            contentDocument.removeEventListener('keydown', onKeyDown);
           });
         }
       }
