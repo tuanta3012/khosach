@@ -47,6 +47,7 @@ import { ZLibraryBookDetailModal, type ItemDownloadState } from './ZLibraryBookD
 interface ZLibrarySearchSectionProps {
   query: string;
   viewMode: 'list' | 'grid' | 'chart';
+  autoSearch?: boolean;
   localEbooks: EbookRecord[];
   localBooks: BookRecord[];
   onOpenSettings?: () => void;
@@ -350,6 +351,7 @@ SearchResultCard.displayName = 'SearchResultCard';
 export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   query,
   viewMode,
+  autoSearch = false,
   localEbooks,
   localBooks,
   onOpenSettings,
@@ -452,7 +454,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     }
 
     try {
-      log.info('[ZLibrary] Tìm kiếm thủ công:', {
+      log.info('[ZLibrary] Tìm kiếm:', {
         query: cleanQuery,
         page: targetPage,
         preferVietnamese: latestConfig.preferVietnamese !== false,
@@ -505,6 +507,14 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     void executeSearch(1);
   }, [executeSearch]);
 
+  useEffect(() => {
+    if (!autoSearch || trimmedQuery.length < 2 || viewMode === 'chart') return;
+    const timeoutId = window.setTimeout(() => {
+      void executeSearch(1);
+    }, 500);
+    return () => window.clearTimeout(timeoutId);
+  }, [autoSearch, executeSearch, trimmedQuery, viewMode]);
+
   const handleLoadMore = useCallback(() => {
     if (isLoadingMore || isSearching || !hasMore) return;
     void executeSearch(page + 1);
@@ -555,6 +565,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       [item.externalSourceId]: { status: 'downloading', requestId: downloadRequestId, percent: 0 },
     }));
 
+    let fileDownloaded = false;
     try {
       const saved = await downloadZLibraryBookToFolder({
         config: latestConfig,
@@ -585,41 +596,28 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           });
         },
       });
+      fileDownloaded = true;
 
+      const registeredEbook = onRegisterDownloadedEbook
+        ? await onRegisterDownloadedEbook({
+            fileName: saved.fileName,
+            relativePath: saved.relativePath,
+            modifiedAt: saved.modifiedAt,
+            item,
+          })
+        : null;
+      if (onRegisterDownloadedEbook && !registeredEbook?.id) {
+        throw new Error('Tệp đã tải nhưng chưa được đăng ký vào thư viện ebook.');
+      }
       setDownloadStates((prev) => ({
         ...prev,
         [item.externalSourceId]: {
           status: 'done',
           percent: 100,
+          ...(registeredEbook?.id ? { savedEbookId: registeredEbook.id } : {}),
         },
       }));
       showToast(`Đã tải "${item.title}" (${item.format.toUpperCase()}) thành công.`, 'success');
-
-      if (onRegisterDownloadedEbook) {
-        void onRegisterDownloadedEbook({
-          fileName: saved.fileName,
-          relativePath: saved.relativePath,
-          modifiedAt: saved.modifiedAt,
-          item,
-        })
-          .then((registeredEbook) => {
-            if (!registeredEbook?.id) return;
-            setDownloadStates((prev) => {
-              const current = prev[item.externalSourceId];
-              if (!current || current.status !== 'done') return prev;
-              return {
-                ...prev,
-                [item.externalSourceId]: {
-                  ...current,
-                  savedEbookId: registeredEbook.id,
-                },
-              };
-            });
-          })
-          .catch((registerError) => {
-            log.warn('[ZLibrary] Cập nhật kho ebook nền sau khi tải thất bại:', registerError);
-          });
-      }
 
       // Refresh quota silently for the account that actually completed the download
       const usedAccountId = saved.usedAccountId || latestConfig.remixUserId;
@@ -652,7 +650,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         });
         return;
       }
-      log.warn('[ZLibrary] Tải sách thất bại:', {
+      log.warn(fileDownloaded ? '[ZLibrary] Đã tải tệp nhưng đăng ký ebook thất bại:' : '[ZLibrary] Tải sách thất bại:', {
         externalSourceId: item.externalSourceId,
         error,
       });
@@ -660,10 +658,15 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         ...prev,
         [item.externalSourceId]: {
           status: 'error',
-          error: message,
+          error: fileDownloaded ? `Đã tải tệp nhưng chưa thêm được vào kho ebook: ${message}` : message,
         },
       }));
-      showToast(`Không tải được "${item.title}": ${message}`, 'error');
+      showToast(
+        fileDownloaded
+          ? `Đã tải "${item.title}" nhưng chưa thêm được vào kho Ebook: ${message}`
+          : `Không tải được "${item.title}": ${message}`,
+        'error',
+      );
     }
   }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
 

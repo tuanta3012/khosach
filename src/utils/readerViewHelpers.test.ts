@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
+  estimateOnlinePlaybackDurationSec,
+  estimateOnlinePlaybackFraction,
   findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
@@ -15,6 +17,7 @@ import {
   READER_TAP_JITTER_THRESHOLD_PX,
   resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
+  updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
 import { CopyrightRetryFailedError } from '../services/readerTtsService';
@@ -44,6 +47,18 @@ test('formatAudioTime formats non-negative finite durations cleanly', () => {
   assert.equal(formatAudioTime(65), '1:05');
   assert.equal(formatAudioTime(-5), '0:00');
   assert.equal(formatAudioTime(Number.NaN), '0:00');
+});
+
+test('online streaming progress uses a stable estimated duration and learns from completed audio', () => {
+  const estimate = estimateOnlinePlaybackDurationSec(1_000);
+  assert.equal(estimate, 75);
+  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
+  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
+  assert.equal(estimateOnlinePlaybackFraction(Number.NaN, estimate), 0);
+  assert.equal(
+    updateOnlinePlaybackMsPerCharacter(75, 60, 1_000),
+    70.5,
+  );
 });
 
 test('pre-queued playback treats loading as pending, not already finished', () => {

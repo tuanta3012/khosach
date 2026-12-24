@@ -83,7 +83,7 @@ public class EbookFolderPickerPlugin extends Plugin {
     private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService metadataWritebackExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService audioBookIoExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService audioCompressionExecutor = Executors.newSingleThreadExecutor(runnable -> {
+    private final ExecutorService audioCompressionExecutor = Executors.newFixedThreadPool(2, runnable -> {
         Thread thread = new Thread(runnable, "khosach-audio-codec");
         thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
         return thread;

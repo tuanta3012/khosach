@@ -1155,15 +1155,29 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         >
           {viewMode !== 'chart' ? (
             selectedCategory === 'RECOMMENDED' ? (
-              <ZLibraryRecommendationsSection
-                localEbooks={ebooks}
-                localBooks={books}
-                onOpenSettings={onOpenSettings}
-                onOpenEbookReader={onOpenEbookReader}
-                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
-                searchFilterQuery={globalFilter}
-                viewMode={viewMode}
-              />
+              <>
+                <ZLibraryRecommendationsSection
+                  localEbooks={ebooks}
+                  localBooks={books}
+                  onOpenSettings={onOpenSettings}
+                  onOpenEbookReader={onOpenEbookReader}
+                  onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+                  searchFilterQuery={globalFilter}
+                  viewMode={viewMode}
+                />
+                {!IS_BUILD_AAB && (
+                  <ZLibrarySearchSection
+                    query={globalFilter}
+                    viewMode={viewMode}
+                    autoSearch
+                    localEbooks={ebooks}
+                    localBooks={books}
+                    onOpenSettings={onOpenSettings}
+                    onOpenEbookReader={onOpenEbookReader}
+                    onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+                  />
+                )}
+              </>
             ) : (
               <div className="space-y-2.5 pb-2">
               {isMultiSelectMode && (

@@ -205,7 +205,8 @@ export function getModelWorkerCount(model: string, configuredKeysCount: number):
     return Math.min(keyCount, Math.max(3, Math.ceil(keyCount * 0.6)));
   }
   if (model === PRIMARY_TTS_MODEL || model === FALLBACK_TTS_MODEL) {
-    return Math.min(keyCount, Math.max(2, Math.floor(keyCount / 2)));
+    if (keyCount <= 2) return keyCount;
+    return Math.min(5, keyCount);
   }
   return keyCount;
 }

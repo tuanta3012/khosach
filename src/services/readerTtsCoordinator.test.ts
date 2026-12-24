@@ -70,8 +70,8 @@ test('does not enforce any local RPD counter across 15+ requests when RPM/TPM ar
 
 test('scales request workers for N=1, N=3, and N=8 key pools', () => {
   assert.deepEqual(
-    [1, 3, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
-    [1, 2, 4],
+    [1, 2, 3, 6, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
+    [1, 2, 3, 5, 5],
   );
   assert.deepEqual(
     [1, 3, 8].map((count) => getModelWorkerCount(DIALOGUE_MODEL, count)),

@@ -2546,6 +2546,7 @@ export async function runAudioBookDownload(
         chunk.status !== 'skipped_400' &&
         (chunk.status !== 'done' || !chunk.filePath),
       );
+    pendingEntries.sort((a, b) => a.index - b.index);
 
     if (
       typeof params.startFromChunkIndex === 'number' &&
@@ -2581,7 +2582,6 @@ export async function runAudioBookDownload(
         requestedConcurrency,
         Math.max(1, effectiveKeyCount),
         getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount),
-        2,
       ),
     );
     const workerLimit = ocrProducerDone
@@ -2643,7 +2643,7 @@ export async function runAudioBookDownload(
     const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 12_000;
     const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 90_000;
     const MANIFEST_CHECKPOINT_BATCH_COUNT = 4;
-    const MAX_IN_FLIGHT_POST_PROCESS = 2;
+    const MAX_IN_FLIGHT_POST_PROCESS = 6;
     let postProcessInFlight = 0;
     const postProcessWaiters: Array<() => void> = [];
     const postProcessTasks = new Set<Promise<void>>();
@@ -2996,7 +2996,7 @@ export async function runAudioBookDownload(
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          // Chờ slot nén/ghi (tối đa 2 blob WAV cùng lúc trong RAM) rồi giao hậu xử lý chạy song song
+          // Chờ slot nén/ghi (tối đa 6 blob WAV cùng lúc trong RAM) rồi giao hậu xử lý chạy song song
           // để worker lập tức gọi TTS đoạn tiếp theo thay vì chờ nén + ghi đĩa (~18-25s/đoạn).
           await waitForPostProcessSlot();
           if (params.signal.aborted || workersController.signal.aborted) {

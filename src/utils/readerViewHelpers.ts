@@ -152,6 +152,48 @@ export interface OnlinePreparedUnitLike {
   chunks: OnlinePreparedChunkLike[];
 }
 
+export const DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER = 75;
+
+export function estimateOnlinePlaybackDurationSec(
+  textLength: number,
+  millisecondsPerCharacter = DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER,
+): number {
+  if (!Number.isFinite(textLength) || textLength <= 0) return 1;
+  const rate = Number.isFinite(millisecondsPerCharacter)
+    ? Math.max(35, Math.min(300, millisecondsPerCharacter))
+    : DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
+  return Math.max(1, (textLength * rate) / 1000);
+}
+
+export function estimateOnlinePlaybackFraction(currentTimeSec: number, durationSec: number): number {
+  if (!Number.isFinite(currentTimeSec) || !Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  return Math.min(1, Math.max(0, currentTimeSec / durationSec));
+}
+
+export function updateOnlinePlaybackMsPerCharacter(
+  previousRate: number,
+  actualDurationSec: number,
+  sourceTextLength: number,
+  rewriteTextLengthRatio = 1,
+): number {
+  if (
+    !Number.isFinite(actualDurationSec) ||
+    actualDurationSec <= 0 ||
+    !Number.isFinite(sourceTextLength) ||
+    sourceTextLength <= 0
+  ) {
+    return previousRate;
+  }
+  const ratio = Number.isFinite(rewriteTextLengthRatio)
+    ? Math.max(0.2, Math.min(3, rewriteTextLengthRatio))
+    : 1;
+  const sample = Math.max(35, Math.min(300, (actualDurationSec * 1000) / (sourceTextLength * ratio)));
+  const prior = Number.isFinite(previousRate)
+    ? Math.max(35, Math.min(300, previousRate))
+    : DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
+  return prior * 0.7 + sample * 0.3;
+}
+
 export type OnlineSyncAction =
   | { action: 'keep'; reason: 'within-active-chunk' }
   | { action: 'jump-chunk'; cursor: { unitIndex: number; chunkIndex: number } }

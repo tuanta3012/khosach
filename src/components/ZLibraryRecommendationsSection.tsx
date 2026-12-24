@@ -227,6 +227,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   localEbooks,
   localBooks,
   onOpenSettings,
+  onOpenEbookReader,
   onRegisterDownloadedEbook,
   searchFilterQuery = '',
   viewMode = 'grid',
@@ -524,6 +525,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       [item.externalSourceId]: { status: 'downloading', requestId: downloadRequestId, percent: 0 },
     }));
 
+    let fileDownloaded = false;
     try {
       const saved = await downloadZLibraryBookToFolder({
         config: latestConfig,
@@ -554,40 +556,28 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
           });
         },
       });
+      fileDownloaded = true;
 
+      const registeredEbook = onRegisterDownloadedEbook
+        ? await onRegisterDownloadedEbook({
+            fileName: saved.fileName,
+            relativePath: saved.relativePath,
+            modifiedAt: saved.modifiedAt,
+            item,
+          })
+        : null;
+      if (onRegisterDownloadedEbook && !registeredEbook?.id) {
+        throw new Error('Tệp đã tải nhưng chưa được đăng ký vào thư viện ebook.');
+      }
       setDownloadStates((prev) => ({
         ...prev,
         [item.externalSourceId]: {
           status: 'done',
           percent: 100,
+          ...(registeredEbook?.id ? { savedEbookId: registeredEbook.id } : {}),
         },
       }));
       showToast(`Đã tải "${item.title}" thành công.`, 'success');
-
-      if (onRegisterDownloadedEbook) {
-        void onRegisterDownloadedEbook({
-          fileName: saved.fileName,
-          relativePath: saved.relativePath,
-          modifiedAt: saved.modifiedAt,
-          item,
-        }).then((registeredEbook) => {
-          if (!registeredEbook?.id) return;
-          setDownloadStates((prev) => {
-            const current = prev[item.externalSourceId];
-            if (!current || current.status !== 'done') return prev;
-            return {
-              ...prev,
-              [item.externalSourceId]: {
-                ...current,
-                savedEbookId: registeredEbook.id,
-              },
-            };
-          });
-        }).catch((registerError) => {
-          log.warn('[ZLibraryRecommendations] Không thể cập nhật kho ebook sau khi tải:', registerError);
-          showToast('Đã tải sách nhưng chưa cập nhật kho ebook. Hãy quét lại thư mục.', 'warning');
-        });
-      }
 
       // Refresh quota silently for the account that actually completed the download
       const usedAccountId = saved.usedAccountId || latestConfig.remixUserId;
@@ -620,14 +610,22 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         });
         return;
       }
+      log.warn(fileDownloaded
+        ? '[ZLibraryRecommendations] Đã tải tệp nhưng đăng ký ebook thất bại:'
+        : '[ZLibraryRecommendations] Tải sách thất bại:', err);
       setDownloadStates((prev) => ({
         ...prev,
         [item.externalSourceId]: {
           status: 'error',
-          error: msg,
+          error: fileDownloaded ? `Đã tải tệp nhưng chưa thêm được vào kho ebook: ${msg}` : msg,
         },
       }));
-      showToast(`Lỗi tải sách: ${msg}`, 'error');
+      showToast(
+        fileDownloaded
+          ? `Đã tải "${item.title}" nhưng chưa thêm được vào kho Ebook: ${msg}`
+          : `Lỗi tải sách: ${msg}`,
+        'error',
+      );
     }
   }, [onOpenSettings, onRegisterDownloadedEbook, showToast]);
 
@@ -823,6 +821,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         localEbooks={localEbooks}
         localBooks={localBooks}
         onOpenSettings={onOpenSettings}
+        onOpenEbookReader={onOpenEbookReader}
         onDownload={handleDownload}
         onCancelDownload={handleCancelDownload}
         onDismiss={handleDismissBook}

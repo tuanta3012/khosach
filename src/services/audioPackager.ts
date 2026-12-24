@@ -473,7 +473,7 @@ export function normalizeWavBytesToCompactMono(
   return { isPcmWav: true, isWavContainer: true, channels: 1, ...normalized };
 }
 
-const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 1;
+const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 2;
 
 function yieldToUi(): Promise<void> {
   return new Promise<void>((resolve) => {

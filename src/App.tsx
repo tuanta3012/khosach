@@ -1922,17 +1922,8 @@ export default function App() {
           fileModifiedAt: payload.modifiedAt || now,
         };
 
-    const optimisticList = existingSnapshot
-      ? currentEbooksSnapshot.map((ebook) => (ebook.id === existingSnapshot.id ? optimisticRecord : ebook))
-      : [optimisticRecord, ...currentEbooksSnapshot];
-    ebookBooksRef.current = optimisticList;
-    setEbookBooks(optimisticList);
     const selectionKey = folderUri || selection.folderName;
-    if (selectionKey) saveCachedEbookLibrary(selectionKey, optimisticList);
-    savedRecord = optimisticRecord;
-    recordLibraryTabInteraction('ebook', now);
 
-    // Chạy nền việc ghi ebook_library.json và đồng bộ lại thư mục để không chặn thông báo tải thành công 100%
     const task = ebookMutationQueueRef.current.then(async () => {
       const currentEbooks = ebookBooksRef.current;
       const existing = currentEbooks.find((ebook) =>
@@ -1944,18 +1935,27 @@ export default function App() {
         ? currentEbooks.map((ebook) => (ebook.id === existing.id ? { ...existing, ...optimisticRecord, id: existing.id } : ebook))
         : [optimisticRecord, ...currentEbooks];
       const savedLibrary = await saveEbookLibrary(folderUri, nextList);
+      const registeredRecord = savedLibrary.books.find((ebook) =>
+        normalizePath(ebook.filePath) === normalizedRel ||
+        ebook.externalSourceId === payload.item.externalSourceId,
+      );
+      if (!registeredRecord) {
+        throw new Error('Không tìm thấy ebook vừa tải trong dữ liệu thư viện đã lưu.');
+      }
       ebookBooksRef.current = savedLibrary.books;
       setEbookBooks(savedLibrary.books);
       if (selectionKey) saveCachedEbookLibrary(selectionKey, savedLibrary.books);
-      await refreshEbookLibrary(true, undefined, undefined, undefined, { silentWhenUnchanged: true });
+      recordLibraryTabInteraction('ebook', now);
+      savedRecord = registeredRecord;
     });
 
     ebookMutationQueueRef.current = task.then(
       () => undefined,
       (error) => {
-        log.warn('[ZLibrary] Không thể cập nhật JSON kho ebook nền sau khi tải:', error);
+        log.warn('[ZLibrary] Không thể cập nhật JSON kho ebook sau khi tải:', error);
       },
     );
+    await task;
     return savedRecord;
   }, []);
   const autoNormalizeAttemptsRef = useRef(new Set<string>());
