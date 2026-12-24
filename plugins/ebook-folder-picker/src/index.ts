@@ -418,6 +418,7 @@ export interface BackgroundReaderAudioPlugin {
 export interface ScreenAwakePlugin {
   setEnabled(options: { enabled: boolean }): Promise<void>;
   setBrightness(options: { brightness: number }): Promise<void>;
+  setLightsOut(options: { enabled: boolean }): Promise<void>;
 }
 
 export const EbookFolderPicker = registerPlugin<EbookFolderPickerPlugin>('EbookFolderPicker');

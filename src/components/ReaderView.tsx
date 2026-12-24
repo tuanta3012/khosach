@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   ArrowLeft,
   BookOpen,
@@ -560,19 +562,59 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => {
     const canAdjustBrightness = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    const restoreNativeBars = () => {
+      void ScreenAwake.setBrightness({ brightness: -1 }).catch(() => undefined);
+      void ScreenAwake.setLightsOut({ enabled: false })
+        .catch(() => undefined)
+        .finally(() => {
+          void StatusBar.show().catch(() => undefined);
+          void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined);
+          void StatusBar.setBackgroundColor({ color: '#2b170e' }).catch(() => undefined);
+          void StatusBar.setStyle({ style: Style.Dark }).catch(() => undefined);
+        });
+    };
+
     if (screenDimmed) {
       wasScreenDimmedRef.current = true;
+      const prevHtmlBg = document.documentElement.style.backgroundColor;
+      const prevBodyBg = document.body.style.backgroundColor;
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      const prevThemeColor = themeMeta?.getAttribute('content') ?? null;
+      document.documentElement.style.backgroundColor = '#000000';
+      document.body.style.backgroundColor = '#000000';
+      if (themeMeta) themeMeta.setAttribute('content', '#000000');
+
       if (canAdjustBrightness) {
         void ScreenAwake.setBrightness({ brightness: 0 }).catch(() => undefined);
+        void ScreenAwake.setLightsOut({ enabled: true }).catch(() => {
+          void StatusBar.setBackgroundColor({ color: '#000000' }).catch(() => undefined);
+          void StatusBar.hide().catch(() => undefined);
+        });
       }
-      return;
+
+      return () => {
+        document.documentElement.style.backgroundColor = prevHtmlBg;
+        document.body.style.backgroundColor = prevBodyBg;
+        if (themeMeta && prevThemeColor !== null) {
+          themeMeta.setAttribute('content', prevThemeColor);
+        }
+      };
     }
+
     if (wasScreenDimmedRef.current) {
       wasScreenDimmedRef.current = false;
       if (canAdjustBrightness) {
-        void ScreenAwake.setBrightness({ brightness: -1 }).catch(() => undefined);
+        restoreNativeBars();
       }
     }
+  }, [screenDimmed]);
+
+  useEffect(() => {
+    if (!screenDimmed) return;
+    return registerBackButtonHandler(() => {
+      setScreenDimmed(false);
+      return true;
+    });
   }, [screenDimmed]);
 
   useEffect(() => {
@@ -584,6 +626,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         wasScreenDimmedRef.current = false;
         void ScreenAwake.setBrightness({ brightness: -1 }).catch(() => undefined);
+        void ScreenAwake.setLightsOut({ enabled: false })
+          .catch(() => undefined)
+          .finally(() => {
+            void StatusBar.show().catch(() => undefined);
+            void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined);
+            void StatusBar.setBackgroundColor({ color: '#2b170e' }).catch(() => undefined);
+            void StatusBar.setStyle({ style: Style.Dark }).catch(() => undefined);
+          });
       }
     };
   }, []);
@@ -7985,24 +8035,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         );
       })()}
-      {screenDimmed && (
-        <div
-          role="button"
-          tabIndex={0}
-          aria-label="Chạm vào màn hình để bật lại đèn"
-          onClick={() => setScreenDimmed(false)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              setScreenDimmed(false);
-            }
-          }}
-          className="fixed inset-0 z-[200] flex cursor-pointer touch-manipulation select-none flex-col items-center justify-center gap-2 bg-black text-white/15"
-        >
-          <Lightbulb className="h-6 w-6" />
-          <span className="text-xs font-medium">Chạm để bật đèn</span>
-        </div>
-      )}
+      {screenDimmed &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label="Chạm vào màn hình để bật lại đèn"
+            onClick={() => setScreenDimmed(false)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                setScreenDimmed(false);
+              }
+            }}
+            className="fixed inset-0 z-[9999] flex cursor-pointer touch-manipulation select-none flex-col items-center justify-center gap-2 bg-[#000000] text-white/15"
+          >
+            <Lightbulb className="h-6 w-6" />
+            <span className="text-xs font-medium">Chạm để bật đèn</span>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 };
