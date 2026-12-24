@@ -249,28 +249,67 @@ async function waitForAbortableDelay(ms: number, abortSignal?: AbortSignal): Pro
   });
 }
 
-async function awaitWithAbortSignal<T>(promise: Promise<T>, abortSignal?: AbortSignal): Promise<T> {
-  if (!abortSignal) return promise;
+async function awaitWithAbortSignal<T>(
+  promise: Promise<T>,
+  abortSignal?: AbortSignal,
+  timeoutMs?: number,
+  timeoutMessage = 'Lỗi mạng: Quá thời gian phản hồi (timeout).',
+): Promise<T> {
   const createAbortError = () => {
     const error = new Error('CLIENT_ABORTED') as Error & { laneReleasePromise: Promise<T> };
     error.name = 'AbortError';
     error.laneReleasePromise = promise;
     return error;
   };
-  if (abortSignal.aborted) throw createAbortError();
+  if (abortSignal?.aborted) throw createAbortError();
+  if (!abortSignal && (!timeoutMs || timeoutMs <= 0)) return promise;
+
   return new Promise<T>((resolve, reject) => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      abortSignal?.removeEventListener('abort', onAbort);
+    };
+
     const onAbort = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(createAbortError());
     };
-    const cleanup = () => abortSignal.removeEventListener('abort', onAbort);
-    abortSignal.addEventListener('abort', onAbort, { once: true });
+
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (timeoutMs && timeoutMs > 0) {
+      timerId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const timeoutError = new Error(timeoutMessage);
+        timeoutError.name = 'TimeoutError';
+        (timeoutError as { status?: number }).status = 408;
+        (timeoutError as Error & { laneReleasePromise: Promise<T> }).laneReleasePromise = promise;
+        reject(timeoutError);
+      }, timeoutMs);
+    }
+
     promise.then(
       (value) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve(value);
       },
       (error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(error);
       },
@@ -595,17 +634,22 @@ async function callNativeApkGeminiHttp(params: {
 
   let nativeResp: Awaited<ReturnType<typeof CapacitorHttp.post>>;
   try {
-    nativeResp = await awaitWithAbortSignal(CapacitorHttp.post({
-      url: endpoint,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-goog-api-key': cleanKey,
-      },
-      data: bodyObj,
-      connectTimeout,
-      readTimeout,
-    }), params.abortSignal);
+    nativeResp = await awaitWithAbortSignal(
+      CapacitorHttp.post({
+        url: endpoint,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-goog-api-key': cleanKey,
+        },
+        data: bodyObj,
+        connectTimeout,
+        readTimeout,
+      }),
+      params.abortSignal,
+      readTimeout + 3_000,
+      `Quá thời gian phản hồi từ Gemini API (${Math.round((readTimeout + 3000) / 1000)}s timeout).`,
+    );
   } catch (nativeErr) {
     if (params.abortSignal?.aborted) {
       throw nativeErr;

@@ -4017,7 +4017,7 @@ async function postReaderApi(
   const isSegmentPath = path.endsWith('/segment');
   const isGeneratePath = path.endsWith('/generate');
   const isTextGenerationPath = isSegmentPath || isGeneratePath;
-  const requestTimeoutMs = isTextGenerationPath ? 60_000 : 90_000;
+  const requestTimeoutMs = isTextGenerationPath ? 60_000 : 75_000;
   beginNetworkTransfer();
   recordNetworkActivity();
   try {
@@ -4059,13 +4059,18 @@ async function postReaderApi(
           generation_config: { speech_config: safeBody.speechConfig },
         };
       }
-      const response = await awaitWithAbortSignal(CapacitorHttp.post({
-        url,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        data: nativeData,
-        connectTimeout: 18_000,
-        readTimeout: requestTimeoutMs,
-      }), signal);
+      const response = await awaitWithTimeoutAndAbort(
+        CapacitorHttp.post({
+          url,
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          data: nativeData,
+          connectTimeout: 18_000,
+          readTimeout: requestTimeoutMs,
+        }),
+        requestTimeoutMs + 3_000,
+        `Quá thời gian phản hồi từ máy chủ Gemini (${Math.round((requestTimeoutMs + 3000) / 1000)}s timeout).`,
+        signal,
+      );
       if (!response || !Number.isFinite(Number(response.status))) {
         throw new Error('Gemini TTS trả về phản hồi native rỗng.');
       }
@@ -4089,13 +4094,18 @@ async function postReaderApi(
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (serverKey) requestBody.keySlotIndex = resolveServerKeySlot(apiKey);
       else if (apiKey.trim()) headers['x-gemini-api-key'] = apiKey.trim();
-      const response = await awaitWithAbortSignal(CapacitorHttp.post({
-        url: `${apiBase}${path}`,
-        headers,
-        data: requestBody,
-        connectTimeout: 18_000,
-        readTimeout: requestTimeoutMs,
-      }), signal);
+      const response = await awaitWithTimeoutAndAbort(
+        CapacitorHttp.post({
+          url: `${apiBase}${path}`,
+          headers,
+          data: requestBody,
+          connectTimeout: 18_000,
+          readTimeout: requestTimeoutMs,
+        }),
+        requestTimeoutMs + 3_000,
+        `Quá thời gian phản hồi từ máy chủ Gemini proxy (${Math.round((requestTimeoutMs + 3000) / 1000)}s timeout).`,
+        signal,
+      );
       if (!response || !Number.isFinite(Number(response.status))) {
         throw new Error('Gemini TTS proxy trả về phản hồi native rỗng.');
       }
@@ -4304,6 +4314,72 @@ function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pro
         resolve(value);
       },
       (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function awaitWithTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError'));
+  }
+  const laneReleasePromise = promise.then(() => undefined, () => undefined);
+  return new Promise<T>((resolve, reject) => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const error = new Error('Đã hủy yêu cầu đọc sách.');
+      error.name = 'AbortError';
+      (error as Error & { laneReleasePromise: Promise<void> }).laneReleasePromise = laneReleasePromise;
+      reject(error);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (timeoutMs > 0) {
+      timerId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const timeoutError = new Error(timeoutMessage);
+        timeoutError.name = 'TimeoutError';
+        (timeoutError as { status?: number }).status = 408;
+        (timeoutError as Error & { laneReleasePromise: Promise<void> }).laneReleasePromise = laneReleasePromise;
+        reject(timeoutError);
+      }, timeoutMs);
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(error);
       },

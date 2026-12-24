@@ -89,6 +89,19 @@ function shouldUseAndroidSaf(folderUri?: string): folderUri is string {
   );
 }
 
+let safWriteQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Tuần tự hóa các tác vụ ghi/xóa trên Android Storage Access Framework (SAF).
+ * Tránh xung đột khóa tệp / luồng trong ContentResolver của Android khi nhiều worker ghi đồng thời.
+ */
+export function enqueueSafWrite<T>(task: () => Promise<T>): Promise<T> {
+  const current = safWriteQueue;
+  const promise = current.catch(() => {}).then(task);
+  safWriteQueue = promise.catch(() => {});
+  return promise;
+}
+
 export interface AudioBookBatchWriteEntry {
   fileName: string;
   content: string;
@@ -134,14 +147,16 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
 
   async writeTextFile(folderUri: string | undefined, bookDir: string, fileName: string, text: string): Promise<void> {
     if (shouldUseAndroidSaf(folderUri)) {
-      await EbookFolderPicker.writeAudioBookFile({
-        uri: folderUri,
-        bookDir,
-        fileName,
-        content: text,
-        encoding: 'utf8',
-        mimeType: 'application/json',
-      });
+      await enqueueSafWrite(() =>
+        EbookFolderPicker.writeAudioBookFile({
+          uri: folderUri,
+          bookDir,
+          fileName,
+          content: text,
+          encoding: 'utf8',
+          mimeType: 'application/json',
+        }),
+      );
       return;
     }
 
@@ -226,14 +241,16 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
     mimeType: string,
   ): Promise<void> {
     if (shouldUseAndroidSaf(folderUri)) {
-      await EbookFolderPicker.writeAudioBookFile({
-        uri: folderUri,
-        bookDir,
-        fileName,
-        content: base64,
-        encoding: 'base64',
-        mimeType,
-      });
+      await enqueueSafWrite(() =>
+        EbookFolderPicker.writeAudioBookFile({
+          uri: folderUri,
+          bookDir,
+          fileName,
+          content: base64,
+          encoding: 'base64',
+          mimeType,
+        }),
+      );
       return;
     }
 
@@ -273,11 +290,13 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
 
     if (shouldUseAndroidSaf(folderUri)) {
       if (typeof EbookFolderPicker.writeAudioBookFiles === 'function') {
-        await EbookFolderPicker.writeAudioBookFiles({
-          uri: folderUri,
-          bookDir,
-          files,
-        });
+        await enqueueSafWrite(() =>
+          EbookFolderPicker.writeAudioBookFiles({
+            uri: folderUri,
+            bookDir,
+            files,
+          }),
+        );
         return;
       }
       for (const file of files) {
@@ -413,7 +432,9 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
 
   async deleteFile(folderUri: string | undefined, bookDir: string, fileName: string): Promise<void> {
     if (shouldUseAndroidSaf(folderUri)) {
-      await EbookFolderPicker.deleteAudioBookFile({ uri: folderUri, bookDir, fileName });
+      await enqueueSafWrite(() =>
+        EbookFolderPicker.deleteAudioBookFile({ uri: folderUri, bookDir, fileName }),
+      );
       return;
     }
 
@@ -428,10 +449,12 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
 
   async deletePackage(folderUri: string | undefined, bookDir: string): Promise<void> {
     if (shouldUseAndroidSaf(folderUri)) {
-      await EbookFolderPicker.deleteAudioBookPackage({
-        uri: folderUri,
-        bookDir,
-      });
+      await enqueueSafWrite(() =>
+        EbookFolderPicker.deleteAudioBookPackage({
+          uri: folderUri,
+          bookDir,
+        }),
+      );
       return;
     }
 

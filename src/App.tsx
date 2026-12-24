@@ -1195,13 +1195,13 @@ export default function App() {
         if (pendingWritebackIds.length > 0) {
           void writeBackCompletedEbookIds(pendingWritebackIds);
         }
-        if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
+        if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
           showToast(
             `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
             'success',
           );
         }
-        if (reconciled.conflictCount > 0 && (!isQuietAutoCheck || commitResult.ebooksChanged || changedPapers.length > 0)) {
+        if (!isQuietAutoCheck && reconciled.conflictCount > 0) {
           showToast(
             `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
             'warning',
@@ -1557,13 +1557,13 @@ export default function App() {
         }
       }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      if (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0) {
+      if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
         showToast(
           `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
           'success',
         );
       }
-      if (reconciled.conflictCount > 0 && (!isQuietAutoCheck || commitResult.ebooksChanged || changedPapers.length > 0)) {
+      if (!isQuietAutoCheck && reconciled.conflictCount > 0) {
         showToast(
           `Có ${reconciled.conflictCount} cặp đã Đã AI nhưng metadata khác nhau; cần rà soát thủ công, chưa ghi đè.`,
           'warning',

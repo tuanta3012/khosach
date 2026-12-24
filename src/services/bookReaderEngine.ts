@@ -258,6 +258,20 @@ function resolveEpubTocTarget(
         normalizedItemHref.endsWith(`/${strippedHrefPath}`) ||
         strippedHrefPath.endsWith(`/${normalizedItemHref}`);
     });
+
+    if (!section) {
+      const pathWithoutExt = strippedHrefPath.replace(/\.[^/.]+$/, '');
+      const baseName = pathWithoutExt.split('/').pop() || '';
+      if (baseName) {
+        const escapedBase = baseName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const splitPrefixRegex = new RegExp(`(^|/)${escapedBase}(?:_split|_part|\\.)[0-9a-z_-]*\\.[^/.]+$`, 'i');
+        section = spine.find((item) => {
+          if (!item.href) return false;
+          const normalizedItemHref = normalizeEpubPath(item.href);
+          return splitPrefixRegex.test(normalizedItemHref);
+        });
+      }
+    }
   }
 
   if (!section && !hrefPath && fragment) {
