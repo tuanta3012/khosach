@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { EbookRecord } from '../types';
 import type { AudioBookStorageBackend } from './audioBookStorage';
-import { reconcileEbookAudioBookStatus } from './audioBookService';
+import {
+  getAudioBookRangeSummary,
+  reconcileEbookAudioBookStatus,
+  type AudioBookManifest,
+} from './audioBookService';
 
 function ebook(overrides: Partial<EbookRecord> = {}): EbookRecord {
   return {
@@ -207,4 +211,101 @@ test('reconcileEbookAudioBookStatus matches NFC/NFD filenames and picks best com
   const result = await reconcileEbookAudioBookStatus([book], 'content://folder', storage, 'phone01');
   assert.equal(result[0].hasAudioBook, true);
   assert.equal(result[0].audioBookLocalStatus, 'ready');
+});
+
+function makeManifest(
+  totalChunks: number,
+  doneIndices: number[],
+  extra: Partial<AudioBookManifest> = {},
+): AudioBookManifest {
+  const doneSet = new Set(doneIndices);
+  return {
+    version: 1,
+    bookId: 'eb-range',
+    bookTitle: 'Range Book',
+    sourceFilePath: 'Range.epub',
+    bookDir: 'range_dir',
+    voiceConfig: {
+      mode: 'single',
+      singleVoice: 'Kore',
+      narratorVoice: 'Kore',
+      characterVoice: 'Puck',
+      stylePreset: 'storytelling',
+    },
+    totalChunks,
+    completedChunks: doneIndices.length,
+    avgChunkDurationMs: 1000,
+    audioFormat: { container: 'ogg', codec: 'opus', bitrateKbps: 32, mimeType: 'audio/ogg', channels: 1, sampleRate: 24000 },
+    createdAt: 1000,
+    updatedAt: 2000,
+    chunks: Array.from({ length: totalChunks }, (_, index) => ({
+      index,
+      spineIndex: 0,
+      chapterIndex: 0,
+      chapterTitle: 'Ch 1',
+      cfiOrAnchor: `epubcfi(/6/2!/4/${index})`,
+      charStart: index * 100,
+      charEnd: (index + 1) * 100,
+      chapterTextLength: totalChunks * 100,
+      status: doneSet.has(index) ? 'done' : 'pending',
+      filePath: doneSet.has(index) ? `chunk_${index}.ogg` : '',
+      durationMs: doneSet.has(index) ? 1000 : 0,
+    })),
+    ...extra,
+  };
+}
+
+test('getAudioBookRangeSummary tracks explicit partial range progress and completion', () => {
+  const inProgress = makeManifest(10, [4, 5, 6], {
+    onlyFromCurrentPosition: true,
+    downloadStartChunkIndex: 4,
+  });
+  const s1 = getAudioBookRangeSummary(inProgress);
+  assert.equal(s1.isPartialFromPosition, true);
+  assert.equal(s1.startIndex, 4);
+  assert.equal(s1.rangeTotal, 6);
+  assert.equal(s1.rangeCompleted, 3);
+  assert.equal(s1.remainingInRange, 3);
+  assert.equal(s1.rangePercent, 50);
+  assert.equal(s1.startPercent, 40);
+  assert.equal(s1.completedPercent, 30);
+  assert.equal(s1.isRangeComplete, false);
+  assert.equal(s1.isEffectiveComplete, false);
+
+  const completedTail = makeManifest(10, [4, 5, 6, 7, 8, 9], {
+    onlyFromCurrentPosition: true,
+    downloadStartChunkIndex: 4,
+  });
+  const s2 = getAudioBookRangeSummary(completedTail);
+  assert.equal(s2.isPartialFromPosition, true);
+  assert.equal(s2.rangeCompleted, 6);
+  assert.equal(s2.rangeTotal, 6);
+  assert.equal(s2.remainingInRange, 0);
+  assert.equal(s2.rangePercent, 100);
+  assert.equal(s2.startPercent, 40);
+  assert.equal(s2.completedPercent, 60);
+  assert.equal(s2.isRangeComplete, true);
+  assert.equal(s2.isFullComplete, false);
+  assert.equal(s2.isEffectiveComplete, true);
+});
+
+test('getAudioBookRangeSummary infers mid-book start for legacy manifests without metadata', () => {
+  const legacyPartial = makeManifest(10, [5, 6, 7, 8, 9]);
+  const summary = getAudioBookRangeSummary(legacyPartial);
+  assert.equal(summary.isPartialFromPosition, true);
+  assert.equal(summary.startIndex, 5);
+  assert.equal(summary.rangeTotal, 5);
+  assert.equal(summary.rangeCompleted, 5);
+  assert.equal(summary.rangePercent, 100);
+  assert.equal(summary.isRangeComplete, true);
+});
+
+test('getAudioBookRangeSummary reports full completion when all chunks are done', () => {
+  const full = makeManifest(4, [0, 1, 2, 3]);
+  const summary = getAudioBookRangeSummary(full);
+  assert.equal(summary.isPartialFromPosition, false);
+  assert.equal(summary.isFullComplete, true);
+  assert.equal(summary.isRangeComplete, false);
+  assert.equal(summary.isEffectiveComplete, true);
+  assert.equal(summary.rangePercent, 100);
 });

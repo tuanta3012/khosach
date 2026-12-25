@@ -1,6 +1,12 @@
 import type { ReaderFormat } from '../services/bookReaderEngine';
 import { isCopyrightRecitationError } from '../services/readerTtsCoordinator';
 import { CopyrightRetryFailedError } from '../services/readerTtsService';
+import {
+  type BookLanguageCode,
+  type LanguageOverrideMode,
+  resolveEffectiveLanguageCode,
+} from './languageDetection';
+import { shouldTranslateForeignToVietnamese } from '../services/ttsTranslationService';
 
 export function getReaderErrorMessage(error: unknown, format: ReaderFormat): string {
   const detail = error instanceof Error ? error.message : 'Lỗi không xác định.';
@@ -170,6 +176,21 @@ export function estimateOnlinePlaybackFraction(currentTimeSec: number, durationS
   return Math.min(1, Math.max(0, currentTimeSec / durationSec));
 }
 
+export function resolveEffectiveOnlineTextLengthRatio(
+  translationLengthRatio = 1,
+  rewriteTextLengthRatio = 1,
+): number {
+  const trRatio =
+    Number.isFinite(translationLengthRatio) && translationLengthRatio > 0
+      ? Math.max(0.25, Math.min(8, translationLengthRatio))
+      : 1;
+  const rwRatio =
+    Number.isFinite(rewriteTextLengthRatio) && rewriteTextLengthRatio > 0
+      ? Math.max(0.2, Math.min(3, rewriteTextLengthRatio))
+      : 1;
+  return Math.max(0.2, Math.min(8, trRatio * rwRatio));
+}
+
 export function updateOnlinePlaybackMsPerCharacter(
   previousRate: number,
   actualDurationSec: number,
@@ -185,7 +206,7 @@ export function updateOnlinePlaybackMsPerCharacter(
     return previousRate;
   }
   const ratio = Number.isFinite(rewriteTextLengthRatio)
-    ? Math.max(0.2, Math.min(3, rewriteTextLengthRatio))
+    ? Math.max(0.2, Math.min(8, rewriteTextLengthRatio))
     : 1;
   const sample = Math.max(35, Math.min(300, (actualDurationSec * 1000) / (sourceTextLength * ratio)));
   const prior = Number.isFinite(previousRate)
@@ -668,13 +689,81 @@ export function resolvePdfPageScrollPosition(params: {
 
 export const AUTO_LIGHTS_OUT_IDLE_MS = 15_000;
 
+export interface ManifestLanguageCompatibilityInput {
+  sourceLanguage?: BookLanguageCode;
+  voiceConfig?: { languageCode?: BookLanguageCode };
+  chunks?: Array<{ translatedFromSource?: boolean }>;
+}
+
+export function doesOfflineManifestMatchActiveLanguage(
+  manifest: ManifestLanguageCompatibilityInput | null | undefined,
+  detectedBookLanguage: BookLanguageCode,
+  languageOverride?: LanguageOverrideMode | null,
+): boolean {
+  if (!manifest || !manifest.chunks?.length) return false;
+  const manifestLang = manifest.voiceConfig?.languageCode || 'vi';
+  const effectiveLang = resolveEffectiveLanguageCode(
+    detectedBookLanguage,
+    languageOverride ?? undefined,
+  );
+  return manifestLang === effectiveLang;
+}
+
+export function isOfflineManifestTranslatedForeignToVi(
+  manifest: ManifestLanguageCompatibilityInput | null | undefined,
+  detectedBookLanguage: BookLanguageCode,
+): boolean {
+  if (!manifest) return false;
+  const manifestLang = manifest.voiceConfig?.languageCode || 'vi';
+  if (manifestLang !== 'vi') return false;
+  if (manifest.chunks?.some((chunk) => Boolean(chunk.translatedFromSource))) {
+    return true;
+  }
+  const sourceLang =
+    manifest.sourceLanguage && manifest.sourceLanguage !== 'vi'
+      ? manifest.sourceLanguage
+      : detectedBookLanguage;
+  return Boolean(sourceLang && sourceLang !== 'vi');
+}
+
+export function isForeignTranslatedVietnamesePlayback(params: {
+  playbackMode: 'online' | 'offline' | null;
+  detectedBookLanguage: BookLanguageCode;
+  languageOverride?: LanguageOverrideMode | null;
+  manifest?: ManifestLanguageCompatibilityInput | null;
+}): boolean {
+  if (params.playbackMode === 'offline') {
+    if (!params.manifest) {
+      return shouldTranslateForeignToVietnamese(params.detectedBookLanguage, params.languageOverride);
+    }
+    return isOfflineManifestTranslatedForeignToVi(params.manifest, params.detectedBookLanguage);
+  }
+  if (params.playbackMode === 'online') {
+    return shouldTranslateForeignToVietnamese(params.detectedBookLanguage, params.languageOverride);
+  }
+  const effectiveLang = resolveEffectiveLanguageCode(
+    params.detectedBookLanguage,
+    params.languageOverride ?? undefined,
+  );
+  if (
+    params.manifest &&
+    params.manifest.chunks?.length &&
+    (params.manifest.voiceConfig?.languageCode || 'vi') === effectiveLang
+  ) {
+    return isOfflineManifestTranslatedForeignToVi(params.manifest, params.detectedBookLanguage);
+  }
+  return shouldTranslateForeignToVietnamese(params.detectedBookLanguage, params.languageOverride);
+}
+
 export function shouldArmAutoLightsOutTimer(params: {
   readerStatus: 'loading' | 'ready' | 'error';
   ttsPlayerStatus: 'idle' | 'loading' | 'playing' | 'paused' | 'finished' | 'error';
   isVoicePreviewActive: boolean;
   screenDimmed: boolean;
   isOverlayOpen: boolean;
+  disableAutoLightsOut?: boolean;
 }): boolean {
+  if (params.disableAutoLightsOut) return false;
   if (params.readerStatus !== 'ready') return false;
   if (params.screenDimmed) return false;
   if (params.isVoicePreviewActive) return false;

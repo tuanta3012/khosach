@@ -19,7 +19,7 @@ import {
   FileText,
   FolderOpen,
   Headphones,
-  CheckCircle2,
+  Check,
   CloudDownload,
   AlertTriangle,
 } from "lucide-react";
@@ -45,7 +45,12 @@ import {
 } from "../utils/readerProgressStorage";
 import { useToast } from "../context/ToastContext";
 import { CategoryBubbleChart } from "./CategoryBubbleChart";
-import { SortSelectDropdown, BookSortOption } from "./SortSelectDropdown";
+import {
+  SortSelectDropdown,
+  BOOK_SORT_STORAGE_KEY,
+  normalizeBookSortOption,
+  type BookSortOption,
+} from "./SortSelectDropdown";
 import { BookCover } from "./BookCover";
 import { registerBackButtonHandler } from "../services/backButtonService";
 import {
@@ -364,12 +369,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     };
   };
 
-  // Sắp xếp
+  // Sắp xếp (khôi phục tiêu chí của phiên mở app cuối cùng)
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
     try {
-      return (localStorage.getItem("book_library_sort_by") as BookSortOption) || "newest";
+      return normalizeBookSortOption(localStorage.getItem(BOOK_SORT_STORAGE_KEY));
     } catch {
-      return "newest";
+      return 'recent';
     }
   });
   const [randomSortCycle, setRandomSortCycle] = useState(0);
@@ -377,10 +382,11 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
   const previousRandomOrderRef = useRef<string[]>([]);
 
   const handleSortChange = (newSort: BookSortOption) => {
-    setSortBy(newSort);
-    if (newSort === 'random') setRandomSortCycle((cycle) => cycle + 1);
+    const normalized = normalizeBookSortOption(newSort);
+    setSortBy(normalized);
+    if (normalized === 'random') setRandomSortCycle((cycle) => cycle + 1);
     try {
-      localStorage.setItem("book_library_sort_by", newSort);
+      localStorage.setItem(BOOK_SORT_STORAGE_KEY, normalized);
     } catch {}
   };
 
@@ -1409,9 +1415,12 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                             : null;
                           return (
                             <>
-                              <span className="inline-flex items-center gap-0.5 ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 align-middle">
-                                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                                Hoàn thành
+                              <span
+                                title="Đã hoàn thành"
+                                aria-label="Đã hoàn thành"
+                                className="inline-flex h-4 w-4 items-center justify-center ml-1.5 rounded-full bg-emerald-600 text-white align-middle"
+                              >
+                                <Check className="h-2.5 w-2.5 stroke-[3]" />
                               </span>
                               {cleanupDaysLeft !== null && (
                                 <span

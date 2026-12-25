@@ -8,7 +8,9 @@ import {
   Shuffle,
 } from 'lucide-react';
 
-export type BookSortOption = 'newest' | 'recent' | 'random' | 'title_asc' | 'oldest' | 'title_desc';
+export type BookSortOption = 'recent' | 'random' | 'newest' | 'oldest' | 'title_asc' | 'title_desc';
+
+export const BOOK_SORT_STORAGE_KEY = 'book_library_sort_by';
 
 interface SortSelectDropdownProps {
   value: BookSortOption;
@@ -21,13 +23,20 @@ export const SORT_OPTIONS: {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'newest', label: 'Mới nhất', icon: Clock },
   { id: 'recent', label: 'Recent', icon: History },
   { id: 'random', label: 'Ngẫu nhiên', icon: Shuffle },
-  { id: 'title_asc', label: 'A → Z', icon: ArrowDownAZ },
+  { id: 'newest', label: 'Mới nhất', icon: Clock },
   { id: 'oldest', label: 'Cũ nhất', icon: History },
+  { id: 'title_asc', label: 'A → Z', icon: ArrowDownAZ },
   { id: 'title_desc', label: 'Z → A', icon: ArrowUpZA },
 ];
+
+export function normalizeBookSortOption(raw: string | null | undefined): BookSortOption {
+  if (raw && SORT_OPTIONS.some((opt) => opt.id === raw)) {
+    return raw as BookSortOption;
+  }
+  return 'recent';
+}
 
 export const SortSelectDropdown: React.FC<SortSelectDropdownProps> = ({
   value,

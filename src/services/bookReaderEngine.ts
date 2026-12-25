@@ -29,6 +29,7 @@ import {
   type PdfPageViewportAlignment,
 } from '../utils/readerViewHelpers';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
+import { isTrailingAppendixSection } from '../utils/bookSort';
 import {
   computePdfBufferFingerprint,
   detectPdfPageNeedsOcr,
@@ -64,6 +65,7 @@ export interface ReaderLocation {
   total?: number;
   resumeOffset?: number;
   locatorProgress?: number;
+  isLastContentPage?: boolean;
 }
 
 export interface ReaderTextUnit {
@@ -514,6 +516,8 @@ class EpubReaderEngine implements BookReaderEngine {
   private theme: ReaderTheme = 'light';
   private destroyed = false;
   private spineCount = 0;
+  private lastContentSpineIndex = 0;
+  private lastContentSpineResolved = false;
   private spineItems: Array<{ href?: string; index?: number }> = [];
   private opfPath = '';
   private guideTypesByHref = new Map<string, string[]>();
@@ -525,7 +529,14 @@ class EpubReaderEngine implements BookReaderEngine {
   private lastLayoutWidth = 0;
   private cancelActivePin: (() => void) | null = null;
   private maskedContainer: HTMLElement | null = null;
-  private latestStartLocation: { cfi: string; index: number } | null = null;
+  private latestStartLocation: {
+    cfi: string;
+    index: number;
+    displayedPage: number;
+    displayedTotal: number;
+    endIndex: number;
+    atEnd: boolean;
+  } | null = null;
   private locationsGenerationTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly appliedDocumentThemes = new WeakMap<Document, ReaderTheme>();
   private readonly indexedDocumentCache = new WeakMap<Document, {
@@ -570,6 +581,8 @@ class EpubReaderEngine implements BookReaderEngine {
     book.spine.each((item: { href?: string; index?: number }) => spineItems.push(item));
     this.spineItems = spineItems;
     this.spineCount = spineItems.length;
+    this.lastContentSpineIndex = Math.max(0, spineItems.length - 1);
+    this.lastContentSpineResolved = false;
     this.sectionEvaluations.clear();
 
     const containerPackagePath =
@@ -663,28 +676,53 @@ class EpubReaderEngine implements BookReaderEngine {
     });
     this.patchContinuousManager();
     rendition.on('relocated', (location: {
+      atEnd?: boolean;
       start: {
         cfi: string;
         index: number;
         percentage?: number;
         displayed: { page: number; total: number };
       };
+      end?: {
+        index: number;
+        displayed?: { page: number; total: number };
+      };
     }) => {
+      const startIndex = location.start.index;
+      const displayedPage = location.start.displayed?.page ?? 1;
+      const displayedTotal = location.start.displayed?.total ?? 1;
+      const endIndex = location.end?.index ?? startIndex;
+      const endDisplayedPage = location.end?.displayed?.page ?? displayedPage;
+      const endDisplayedTotal = location.end?.displayed?.total ?? displayedTotal;
+      const atEnd = Boolean(location.atEnd);
       this.latestStartLocation = {
         cfi: location.start.cfi,
-        index: location.start.index,
+        index: startIndex,
+        displayedPage,
+        displayedTotal,
+        endIndex,
+        atEnd,
       };
       const sectionCount = Math.max(this.spineCount, 1);
-      const pageProgress = location.start.displayed.total > 0
-        ? (location.start.displayed.page - 1) / location.start.displayed.total
+      const pageProgress = displayedTotal > 0
+        ? (displayedPage - 1) / displayedTotal
         : 0;
       const progress = this.getGeneratedProgress(location.start.cfi) ??
         (typeof location.start.percentage === 'number' &&
         Number.isFinite(location.start.percentage)
         ? location.start.percentage
-        : (location.start.index + pageProgress) / sectionCount);
+        : (startIndex + pageProgress) / sectionCount);
+      const isLastContentPage = this.computeIsLastContentPage({
+        startIndex,
+        displayedPage,
+        displayedTotal,
+        endIndex,
+        endDisplayedPage,
+        endDisplayedTotal,
+        atEnd,
+      });
       if (this.navigatingSuppressionDepth === 0) {
-        this.onLocationChange({ locator: location.start.cfi, progress });
+        this.onLocationChange({ locator: location.start.cfi, progress, isLastContentPage });
       }
     });
     rendition.on('removed', (section: unknown, view: { contents?: { document?: Document } }) => {
@@ -889,7 +927,17 @@ class EpubReaderEngine implements BookReaderEngine {
               ? this.getGeneratedProgress(latestLocation.cfi)
               : null;
             if (latestLocation && progress !== null) {
-              this.onLocationChange({ locator: latestLocation.cfi, progress });
+              this.onLocationChange({
+                locator: latestLocation.cfi,
+                progress,
+                isLastContentPage: this.computeIsLastContentPage({
+                  startIndex: latestLocation.index,
+                  displayedPage: latestLocation.displayedPage,
+                  displayedTotal: latestLocation.displayedTotal,
+                  endIndex: latestLocation.endIndex,
+                  atEnd: latestLocation.atEnd,
+                }),
+              });
             }
             void rendition.reportLocation();
           })
@@ -897,6 +945,95 @@ class EpubReaderEngine implements BookReaderEngine {
             log.warn('[Reader] Không thể tạo chỉ mục tiến độ EPUB:', error);
           });
       }, 250);
+    }
+
+    // Resolve the last main-content spine section (excluding trailing appendix/back-matter)
+    // in the background so opening stays instant.
+    void this.resolveLastContentSpineIndex();
+  }
+
+  private computeIsLastContentPage(params: {
+    startIndex: number;
+    displayedPage: number;
+    displayedTotal: number;
+    endIndex: number;
+    endDisplayedPage?: number;
+    endDisplayedTotal?: number;
+    atEnd: boolean;
+  }): boolean {
+    if (this.spineCount <= 0) return false;
+    const lastIdx = this.lastContentSpineIndex;
+    if (params.startIndex > lastIdx) return true;
+    if (params.endIndex > lastIdx) return true;
+    if (params.atEnd) return true;
+    if (params.startIndex === lastIdx && params.displayedTotal > 0 && params.displayedPage >= params.displayedTotal) {
+      return true;
+    }
+    if (
+      params.endIndex === lastIdx &&
+      typeof params.endDisplayedTotal === 'number' &&
+      params.endDisplayedTotal > 0 &&
+      typeof params.endDisplayedPage === 'number' &&
+      params.endDisplayedPage >= params.endDisplayedTotal
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private async resolveLastContentSpineIndex(): Promise<void> {
+    if (this.lastContentSpineResolved || this.destroyed || !this.book || this.spineCount <= 0) {
+      return;
+    }
+    let resolved = Math.max(0, this.spineCount - 1);
+    try {
+      for (let i = this.spineCount - 1; i >= 0; i -= 1) {
+        if (this.destroyed) return;
+        const section = this.spineItems[i];
+        const archiveHref = this.resolveArchivePathForSection(section?.href);
+        const tocLabel = archiveHref ? this.tocLabelsByHref.get(archiveHref) : undefined;
+        const guideTokens = archiveHref ? (this.guideTypesByHref.get(archiveHref) || []) : [];
+        const landmarkTokens = archiveHref ? (this.landmarksByHref.get(archiveHref) || []) : [];
+        const semanticTokens = [...guideTokens, ...landmarkTokens];
+
+        if (isTrailingAppendixSection({ href: archiveHref || section?.href, title: tocLabel, semanticTokens })) {
+          continue;
+        }
+        const evaluation = await this.evaluateSpineSection(i);
+        if (
+          !evaluation ||
+          evaluation.decision === 'skip' ||
+          evaluation.decision === 'part-divider' ||
+          isTrailingAppendixSection({
+            href: archiveHref || section?.href,
+            title: evaluation.title || tocLabel,
+            semanticTokens,
+          })
+        ) {
+          continue;
+        }
+        resolved = i;
+        break;
+      }
+    } catch (error) {
+      log.warn('[Reader] Không thể xác định chương nội dung chính cuối cùng:', error);
+    }
+    if (this.destroyed) return;
+    this.lastContentSpineIndex = resolved;
+    this.lastContentSpineResolved = true;
+    const latest = this.latestStartLocation;
+    if (latest && this.navigatingSuppressionDepth === 0) {
+      const progress = this.getGeneratedProgress(latest.cfi);
+      const isLastContentPage = this.computeIsLastContentPage({
+        startIndex: latest.index,
+        displayedPage: latest.displayedPage,
+        displayedTotal: latest.displayedTotal,
+        endIndex: latest.endIndex,
+        atEnd: latest.atEnd,
+      });
+      if (isLastContentPage && progress !== null) {
+        this.onLocationChange({ locator: latest.cfi, progress, isLastContentPage });
+      }
     }
   }
 
@@ -1932,11 +2069,16 @@ class EpubReaderEngine implements BookReaderEngine {
       // Keep fallback progress
     }
 
+    const isLastContentPage =
+      this.spineCount > 0 &&
+      (spineIndex > this.lastContentSpineIndex ||
+        (spineIndex === this.lastContentSpineIndex && safeOffset >= Math.max(0, indexed.text.length - 1)));
     return {
       locator,
       progress: Math.min(1, Math.max(0, progress)),
       resumeOffset: safeOffset,
       locatorProgress: Math.min(1, Math.max(0, safeOffset / Math.max(1, indexed.text.length))),
+      isLastContentPage,
     };
   }
 
@@ -3102,6 +3244,7 @@ class PdfReaderEngine implements BookReaderEngine {
       progress: (this.currentPage - 1) / Math.max(1, document.numPages - 1),
       current: this.currentPage,
       total: document.numPages,
+      isLastContentPage: document.numPages > 0 && this.currentPage >= document.numPages,
     });
   }
 
@@ -3555,6 +3698,7 @@ class PdfReaderEngine implements BookReaderEngine {
       total: document.numPages,
       resumeOffset: clampedOffset,
       locatorProgress: Math.min(1, Math.max(0, clampedOffset / effectiveLen)),
+      isLastContentPage: document.numPages > 0 && targetPage >= document.numPages,
     };
   }
 
@@ -4201,6 +4345,7 @@ class PdfReaderEngine implements BookReaderEngine {
       progress: (this.currentPage - 1) / Math.max(1, this.document.numPages - 1),
       current: this.currentPage,
       total: this.document.numPages,
+      isLastContentPage: this.document.numPages > 0 && this.currentPage >= this.document.numPages,
     });
   }
 

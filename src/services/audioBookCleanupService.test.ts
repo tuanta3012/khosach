@@ -168,3 +168,68 @@ test('processDueAudioBookCleanups keeps schedule for retry when deleting fails',
   assert.equal(result.books[0].hasAudioBook, true);
   assert.equal(result.books[0].audioBookCleanupScheduledAt, t0 - DAY_MS);
 });
+
+test('processDueAudioBookCleanups immediately cleans partial and incomplete AudioBooks on completed ebooks', async () => {
+  const t0 = 1_700_000_000_000;
+  const partialMidBook = makeEbook({
+    id: 'partial-mid',
+    title: 'Đọc dở từ giữa',
+    isCompleted: true,
+    completedAt: t0,
+    hasAudioBook: false,
+    lastAudioChunkIndex: 40,
+    lastAudioTimeSec: 12,
+  });
+  const incompleteDownload = makeEbook({
+    id: 'incomplete-dl',
+    title: 'Tải chưa xong',
+    isCompleted: true,
+    completedAt: t0,
+    hasAudioBook: false,
+  });
+  const noPackageCompleted = makeEbook({
+    id: 'no-audio',
+    title: 'Không có audiobook',
+    isCompleted: true,
+    completedAt: t0,
+    hasAudioBook: false,
+  });
+
+  const deletedDirs: string[] = [];
+  const clearedTtsIds: string[] = [];
+
+  const result = await processDueAudioBookCleanups({
+    books: [partialMidBook, incompleteDownload, noPackageCompleted],
+    folderUri: 'content://tree/ebooks',
+    now: t0,
+    resolvePackage: async (_uri, target) => {
+      if (target.bookId === 'partial-mid') {
+        return { bookDir: 'partial_mid_dir', hasPackage: true, isComplete: false };
+      }
+      if (target.bookId === 'incomplete-dl') {
+        return { bookDir: 'incomplete_dl_dir', hasPackage: true, isComplete: false };
+      }
+      return { bookDir: target.expectedBookDir, hasPackage: false, isComplete: false };
+    },
+    deletePackage: async (_uri, dir) => {
+      deletedDirs.push(dir);
+    },
+    deleteCachedManifest: () => undefined,
+    deleteTtsCache: async (ids) => {
+      clearedTtsIds.push(...ids);
+    },
+  });
+
+  assert.equal(result.changed, true);
+  assert.equal(result.cleanedPartialBooks.length, 2);
+  assert.equal(result.cleanedCompleteBooks.length, 0);
+  assert.deepEqual(deletedDirs, ['partial_mid_dir', 'incomplete_dl_dir']);
+  assert.deepEqual(clearedTtsIds, ['partial-mid', 'incomplete-dl']);
+
+  assert.equal(result.books[0].audioBookCleanedAt, t0);
+  assert.equal(result.books[0].lastAudioChunkIndex, undefined);
+  assert.equal(result.books[0].isCompleted, true);
+  assert.equal(result.books[1].audioBookCleanedAt, t0);
+  assert.equal(result.books[1].isCompleted, true);
+  assert.equal(result.books[2].audioBookCleanedAt, undefined);
+});

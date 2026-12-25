@@ -8,6 +8,7 @@ import {
   getOrderedPrimaryLibraryTabs,
   isBookProgressCompleted,
   isEbookCompleted,
+  isTrailingAppendixSection,
   readLibraryTabInteraction,
   recordLibraryTabInteraction,
   shuffleBookIds,
@@ -67,17 +68,35 @@ test('random book order preserves all ids and changes when the shuffle repeats',
   assert.notDeepEqual(nextOrder, firstOrder);
 });
 
-test('isBookProgressCompleted marks end or near-end progress as completed', () => {
+test('isBookProgressCompleted requires reaching the last content page (excluding trailing appendix)', () => {
   assert.equal(isBookProgressCompleted(0.96), false);
-  assert.equal(isBookProgressCompleted(0.97), true);
+  assert.equal(isBookProgressCompleted(0.97), false);
+  assert.equal(isBookProgressCompleted(0.994), false);
+  assert.equal(isBookProgressCompleted(0.995), true);
   assert.equal(isBookProgressCompleted(1), true);
-  assert.equal(isBookProgressCompleted(0.93, 99, 100), true);
-  assert.equal(isBookProgressCompleted(0.91, 99, 100), false);
-  assert.equal(isBookProgressCompleted(0.93, 97, 100), false);
+  assert.equal(isBookProgressCompleted(0.99, 99, 100), false);
+  assert.equal(isBookProgressCompleted(1, 100, 100), true);
+  assert.equal(isBookProgressCompleted(0.88, undefined, undefined, { isLastContentPage: true }), true);
+  assert.equal(isBookProgressCompleted(0.99, undefined, undefined, { isLastContentPage: false }), false);
   assert.equal(isBookProgressCompleted(Number.NaN), false);
   assert.equal(isEbookCompleted(ebook({ isCompleted: true })), true);
   assert.equal(isEbookCompleted(ebook({ isCompleted: false, lastProgress: 0.98 })), false);
   assert.equal(isEbookCompleted(ebook({ lastProgress: 0.4 })), false);
+});
+
+test('isTrailingAppendixSection detects trailing Vietnamese and English appendix/back-matter sections', () => {
+  assert.equal(isTrailingAppendixSection({ title: 'Phụ lục A' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Tài liệu tham khảo' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Lời cảm ơn' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Về tác giả' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Sách cùng tác giả' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Appendix 1: Notes' }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Afterword' }), true);
+  assert.equal(isTrailingAppendixSection({ href: 'OEBPS/Text/phu-luc-1.xhtml' }), true);
+  assert.equal(isTrailingAppendixSection({ href: 'OEBPS/ch99.xhtml', semanticTokens: ['doc-appendix'] }), true);
+  assert.equal(isTrailingAppendixSection({ title: 'Chương 12: Hồi kết', href: 'OEBPS/ch12.xhtml' }), false);
+  assert.equal(isTrailingAppendixSection({ title: 'Chapter 20', href: 'OEBPS/chapter20.xhtml' }), false);
+  assert.equal(isTrailingAppendixSection({ title: 'Lời mở đầu', href: 'OEBPS/preface.xhtml' }), false);
 });
 
 test('Recent pushes completed ebooks to the bottom when pushCompletedToBottom is enabled', () => {

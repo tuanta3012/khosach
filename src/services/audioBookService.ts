@@ -50,6 +50,14 @@ import {
   resolveEffectiveLanguageCode,
 } from '../utils/languageDetection';
 import {
+  getOrCreateTranslationProfile,
+  shouldTranslateForeignToVietnamese,
+  translateCleanChunkForTts,
+  type TranslateChunkResult,
+  type TranslationPhase,
+  type TranslationStyleProfile,
+} from './ttsTranslationService';
+import {
   FALLBACK_TTS_MODEL,
   PRIMARY_TTS_MODEL,
   geminiApiCoordinator,
@@ -231,6 +239,7 @@ export interface AudioBookChunkEntry {
   rewriteVersion?: number;
   textHash?: string;
   singleVoiceFallbackTried?: boolean;
+  translatedFromSource?: boolean;
   lastError?: string;
 }
 
@@ -263,6 +272,9 @@ export interface AudioBookManifest {
   pdfOcrComplete?: boolean;
   pdfOcrNextPage?: number;
   pdfOcrTotalPages?: number;
+  onlyFromCurrentPosition?: boolean;
+  downloadStartChunkIndex?: number;
+  sourceLanguage?: BookLanguageCode;
 }
 
 export type AudioBookAvailabilityStatus = 'none' | 'partial' | 'complete';
@@ -417,6 +429,110 @@ export function getAudioBookAvailability(manifest: AudioBookManifest | null): Au
   if (manifest.pdfOcrComplete === false) return 'partial';
   if (doneCount >= manifest.totalChunks) return 'complete';
   return 'partial';
+}
+
+export interface AudioBookRangeSummary {
+  isPartialFromPosition: boolean;
+  startIndex: number;
+  totalChunks: number;
+  rangeTotal: number;
+  rangeCompleted: number;
+  rangeSkipped: number;
+  remainingInRange: number;
+  rangePercent: number;
+  startPercent: number;
+  completedPercent: number;
+  isFullComplete: boolean;
+  isRangeComplete: boolean;
+  isEffectiveComplete: boolean;
+}
+
+export function getAudioBookRangeSummary(
+  manifest: AudioBookManifest | null | undefined,
+): AudioBookRangeSummary {
+  const empty: AudioBookRangeSummary = {
+    isPartialFromPosition: false,
+    startIndex: 0,
+    totalChunks: 0,
+    rangeTotal: 0,
+    rangeCompleted: 0,
+    rangeSkipped: 0,
+    remainingInRange: 0,
+    rangePercent: 0,
+    startPercent: 0,
+    completedPercent: 0,
+    isFullComplete: false,
+    isRangeComplete: false,
+    isEffectiveComplete: false,
+  };
+  if (!manifest || !Array.isArray(manifest.chunks) || manifest.chunks.length === 0) {
+    return empty;
+  }
+
+  const totalChunks = manifest.chunks.length;
+  const doneAll = manifest.chunks.filter((chunk) => chunk.status === 'done').length;
+  const ocrIncomplete = manifest.pdfOcrComplete === false;
+  const isFullComplete = !ocrIncomplete && doneAll >= totalChunks;
+
+  let isPartialFromPosition = false;
+  let startIndex = 0;
+
+  if (
+    !isFullComplete &&
+    manifest.onlyFromCurrentPosition === true &&
+    typeof manifest.downloadStartChunkIndex === 'number' &&
+    Number.isFinite(manifest.downloadStartChunkIndex)
+  ) {
+    startIndex = Math.max(0, Math.min(totalChunks - 1, Math.floor(manifest.downloadStartChunkIndex)));
+    isPartialFromPosition = startIndex > 0;
+  } else if (!isFullComplete && manifest.onlyFromCurrentPosition === undefined && doneAll > 0) {
+    // Infer start position for legacy manifests downloaded from mid-book before metadata was persisted.
+    const firstDoneIndex = manifest.chunks.findIndex((chunk) => chunk.status === 'done');
+    if (firstDoneIndex > 0) {
+      const prefixAllEmpty = manifest.chunks
+        .slice(0, firstDoneIndex)
+        .every((chunk) => chunk.status !== 'done');
+      if (prefixAllEmpty) {
+        startIndex = firstDoneIndex;
+        isPartialFromPosition = true;
+      }
+    }
+  }
+
+  const rangeChunks = manifest.chunks.slice(startIndex);
+  const rangeTotal = rangeChunks.length;
+  const rangeCompleted = rangeChunks.filter((chunk) => chunk.status === 'done').length;
+  const rangeSkipped = rangeChunks.filter((chunk) => chunk.status === 'skipped_400').length;
+  const remainingInRange = Math.max(0, rangeTotal - rangeCompleted - rangeSkipped);
+  const rangePercent = rangeTotal > 0
+    ? Math.min(100, Math.round((rangeCompleted / rangeTotal) * 100))
+    : 0;
+  const startPercent = totalChunks > 0 ? (startIndex / totalChunks) * 100 : 0;
+  const completedPercent = totalChunks > 0
+    ? Math.min(100 - startPercent, (rangeCompleted / totalChunks) * 100)
+    : 0;
+  const isRangeComplete =
+    isPartialFromPosition &&
+    !ocrIncomplete &&
+    rangeTotal > 0 &&
+    remainingInRange === 0 &&
+    rangeCompleted > 0;
+
+  return {
+    isPartialFromPosition,
+    startIndex,
+    totalChunks,
+    rangeTotal,
+    rangeCompleted,
+    rangeSkipped,
+    remainingInRange,
+    rangePercent,
+    startPercent,
+    completedPercent,
+    isFullComplete,
+    isRangeComplete,
+    isEffectiveComplete: isFullComplete || isRangeComplete,
+  };
 }
 
 export interface AudioBookLookupTarget {
@@ -715,12 +831,27 @@ export function updateMovingAvgDurationMs(
 }
 
 export function estimateRemainingDownloadMs(
-  manifest: Pick<AudioBookManifest, 'completedChunks' | 'totalChunks' | 'avgChunkDurationMs' | 'voiceConfig' | 'pdfOcrComplete'>,
+  manifest: Pick<
+    AudioBookManifest,
+    | 'completedChunks'
+    | 'totalChunks'
+    | 'avgChunkDurationMs'
+    | 'voiceConfig'
+    | 'pdfOcrComplete'
+    | 'onlyFromCurrentPosition'
+    | 'downloadStartChunkIndex'
+  > & { chunks?: AudioBookChunkEntry[] },
   recentSamplesCount = manifest.completedChunks,
   activeWorkerCount = 1,
 ): number | null {
   if (manifest.pdfOcrComplete === false) return null;
-  const remaining = Math.max(0, manifest.totalChunks - manifest.completedChunks);
+  let remaining = Math.max(0, manifest.totalChunks - manifest.completedChunks);
+  if (Array.isArray(manifest.chunks) && manifest.chunks.length > 0) {
+    const summary = getAudioBookRangeSummary(manifest as AudioBookManifest);
+    if (summary.isPartialFromPosition) {
+      remaining = summary.remainingInRange;
+    }
+  }
   if (remaining === 0) return 0;
   const baselinePerChunkMs = manifest.voiceConfig.mode === 'dialogue' ? 45_000 : 40_000;
   const effectivePerChunkMs =
@@ -1479,6 +1610,7 @@ export async function inspectAudioBookPackage(
         ...(typeof chunk.sourceEndOffset === 'number' ? { sourceEndOffset: chunk.sourceEndOffset } : {}),
         ...(typeof chunk.rewriteVersion === 'number' ? { rewriteVersion: chunk.rewriteVersion } : {}),
         ...(typeof chunk.textHash === 'string' ? { textHash: chunk.textHash } : {}),
+        ...(chunk.translatedFromSource ? { translatedFromSource: true } : {}),
         ...(typeof chunk.lastError === 'string' && status === 'paused_400' ? { lastError: chunk.lastError } : {}),
       };
     });
@@ -1491,6 +1623,9 @@ export async function inspectAudioBookPackage(
       bookTitle: parsed.bookTitle || '',
       sourceFilePath: parsed.sourceFilePath || '',
       bookDir: parsed.bookDir || bookDir,
+      ...(typeof parsed.sourceLanguage === 'string' && parsed.sourceLanguage.trim()
+        ? { sourceLanguage: parsed.sourceLanguage as BookLanguageCode }
+        : {}),
       voiceConfig: parsed.voiceConfig || {
         mode: 'single',
         singleVoice: DEFAULT_TTS_VOICE_PRESET.singleVoice,
@@ -1589,6 +1724,68 @@ export async function resolveAudioBookPackage(
     log.warn('[AudioBook] Không thể quét dự phòng gói AudioBook đa thiết bị:', error);
     return { status: 'none', bookDir: expectedDir, manifest: null };
   }
+}
+
+export interface ScannedAudioBookMatch {
+  bookDir: string;
+  hasPackage: boolean;
+  isComplete: boolean;
+  doneCount: number;
+}
+
+export async function scanAudioBookPackageMatches(
+  folderUri: string | undefined,
+  targets: readonly (AudioBookLookupTarget & { bookId: string })[],
+  storage: AudioBookStorageBackend = defaultAudioBookStorage,
+): Promise<Map<string, ScannedAudioBookMatch>> {
+  const result = new Map<string, ScannedAudioBookMatch>();
+  if (targets.length === 0) return result;
+
+  if (typeof storage.scanAllPackages === 'function') {
+    try {
+      const allScanned = await storage.scanAllPackages(folderUri);
+      const parsedPackages = allScanned
+        .map(parseScannedAudioBook)
+        .filter((item): item is ParsedScannedAudioBook => item !== null);
+      if (parsedPackages.length === 0) {
+        return result;
+      }
+      const index = buildParsedPackageIndex(parsedPackages);
+      for (const target of targets) {
+        const matched = pickBestMatchingPackage(index, target);
+        if (matched) {
+          result.set(target.bookId, {
+            bookDir: matched.bookDir,
+            hasPackage: true,
+            isComplete: matched.isComplete,
+            doneCount: matched.doneCount,
+          });
+        }
+      }
+      return result;
+    } catch (error) {
+      log.warn('[AudioBook] Không thể quét danh sách gói AudioBook để dọn dẹp:', error);
+    }
+  }
+
+  for (const target of targets) {
+    if (!target.expectedBookDir) continue;
+    const direct = await inspectAudioBookPackage(
+      folderUri,
+      target.expectedBookDir,
+      storage,
+      false,
+    );
+    if (direct.manifest) {
+      result.set(target.bookId, {
+        bookDir: direct.bookDir,
+        hasPackage: true,
+        isComplete: direct.status === 'complete',
+        doneCount: direct.manifest.completedChunks,
+      });
+    }
+  }
+  return result;
 }
 
 export async function saveAudioBookManifest(
@@ -1891,6 +2088,26 @@ export interface RunAudioBookDownloadParams {
   continueOnPaused400?: boolean;
   paused400Policy?: 'pause' | 'skip';
   preferredModels?: string[];
+  sourceLanguage?: BookLanguageCode;
+  bookCategory?: string;
+  bookAuthor?: string;
+  openingSample?: string;
+  translationProfile?: TranslationStyleProfile | null;
+  translateChunk?: (params: {
+    bookId: string;
+    sourceText: string;
+    sourceLanguage: BookLanguageCode;
+    profile?: TranslationStyleProfile | null;
+    openingSample?: string;
+    bookTitle?: string;
+    author?: string;
+    category?: string;
+    chunkIndex?: number;
+    previousTranslatedTail?: string;
+    priority?: GeminiRequestPriority;
+    signal?: AbortSignal;
+    onPhaseChange?: (phase: TranslationPhase) => void;
+  }) => Promise<TranslateChunkResult>;
 }
 
 export const MAX_AUDIOBOOK_SPLIT_DEPTH = 1;
@@ -2051,6 +2268,19 @@ export async function runAudioBookDownload(
 
     const isPdfSource = params.sourceFilePath.toLowerCase().endsWith('.pdf');
     let blueprintDetectedLanguage: BookLanguageCode | undefined;
+    let detectedSourceLanguage: BookLanguageCode | undefined =
+      params.sourceLanguage && params.sourceLanguage !== 'vi'
+        ? params.sourceLanguage
+        : manifest?.sourceLanguage && manifest.sourceLanguage !== 'vi'
+          ? manifest.sourceLanguage
+          : undefined;
+    let resolvedOpeningSample = params.openingSample || '';
+    let activeTranslationProfile: TranslationStyleProfile | null =
+      params.translationProfile || null;
+    let lastTranslatedTail = '';
+    let lastTranslatedIndex = -1;
+    let translationGate: Promise<void> = Promise.resolve();
+    const translateChunkFn = params.translateChunk || translateCleanChunkForTts;
 
     params.onProgress({
       state: 'preparing',
@@ -2071,8 +2301,21 @@ export async function runAudioBookDownload(
     const hasMatchingVoiceConfig =
       manifest && isVoiceConfigEqual(manifest.voiceConfig, params.voiceConfig);
     const hasPaused400Chunks = Boolean(manifest?.chunks.some((chunk) => chunk.status === 'paused_400'));
+    const manifestLang = manifest?.voiceConfig?.languageCode || 'vi';
+    const targetLang = params.voiceConfig.languageCode || 'vi';
+    const isLanguageSwitch = Boolean(manifest && manifestLang !== targetLang);
+    const hasSplitOrTranslatedHistory = Boolean(
+      manifest?.chunks.some((chunk) => chunk.translatedFromSource || (chunk.splitDepth ?? 0) > 0),
+    );
+    const needsFreshBlueprintForLanguageSwitch = Boolean(
+      !hasMatchingVoiceConfig &&
+      isLanguageSwitch &&
+      hasSplitOrTranslatedHistory &&
+      params.epubBuffer,
+    );
 
     const canReuseExistingBlueprint =
+      !needsFreshBlueprintForLanguageSwitch &&
       Boolean(manifest && manifest.chunks.length > 0) &&
       manifest?.chunkingPlanVersion === 2 &&
       (getAudioBookAvailability(manifest) !== 'none' || hasPaused400Chunks || Boolean(hasMatchingVoiceConfig));
@@ -2238,6 +2481,11 @@ export async function runAudioBookDownload(
           if (!manifest) {
             const resolvedVoice = resolvePdfVoiceConfig(batch.detectedLanguageSample);
             blueprintDetectedLanguage = resolvedVoice.languageCode;
+            if (batch.detectedLanguageSample) {
+              const detectedPdfLang = detectLanguageFromText(batch.detectedLanguageSample);
+              if (detectedPdfLang !== 'vi') detectedSourceLanguage = detectedPdfLang;
+              if (!resolvedOpeningSample) resolvedOpeningSample = batch.detectedLanguageSample;
+            }
             const blueprint = buildBlueprintFromChapterChunks(
               {
                 bookId: params.bookId,
@@ -2252,6 +2500,7 @@ export async function runAudioBookDownload(
             );
             manifest = {
               ...blueprint.manifest,
+              ...(detectedSourceLanguage ? { sourceLanguage: detectedSourceLanguage } : {}),
               pdfOcrComplete: batch.isLastBatch,
               pdfOcrNextPage: batch.nextPage,
               pdfOcrTotalPages: batch.totalPages,
@@ -2341,6 +2590,15 @@ export async function runAudioBookDownload(
             : 'Không tìm thấy dữ liệu EPUB đang mở để tách chương tải sách nói.',
         );
       }
+      if (manifest && needsFreshBlueprintForLanguageSwitch) {
+        for (const chunk of manifest.chunks) {
+          if (chunk.status === 'done' && chunk.filePath) {
+            await storage.deleteFile(params.folderUri, manifest.bookDir, chunk.filePath).catch(() => undefined);
+          }
+        }
+        await storage.deleteFile(params.folderUri, manifest.bookDir, AUDIOBOOK_SCRIPTS_FILE).catch(() => undefined);
+        manifest = null;
+      }
       if (isPdfSource) {
         await startRollingPdfProducer({
           startFromPage: 1,
@@ -2362,8 +2620,15 @@ export async function runAudioBookDownload(
           onSourceBufferReturned: params.onSourceBufferReturned,
         });
         blueprintDetectedLanguage = blueprint.manifest.voiceConfig.languageCode;
+        if (blueprint.detectedLanguageSample) {
+          const detectedEpubLang = detectLanguageFromText(blueprint.detectedLanguageSample);
+          if (detectedEpubLang !== 'vi') detectedSourceLanguage = detectedEpubLang;
+          if (!resolvedOpeningSample) resolvedOpeningSample = blueprint.detectedLanguageSample;
+        }
         throwIfDownloadAborted(params.signal);
-        manifest = blueprint.manifest;
+        manifest = detectedSourceLanguage
+          ? { ...blueprint.manifest, sourceLanguage: detectedSourceLanguage }
+          : blueprint.manifest;
         scripts = blueprint.scripts;
         nextOriginalChunkOrdinal = manifest.chunks.length;
         await storage.writeTextFile(
@@ -2393,6 +2658,16 @@ export async function runAudioBookDownload(
             durationMs: 0,
           };
           delete resetChunk.lastError;
+          if (isLanguageSwitch) {
+            delete resetChunk.translatedFromSource;
+            delete resetChunk.isCopyrightRewrite;
+            delete resetChunk.rewriteSourceCharStart;
+            delete resetChunk.rewriteSourceCharEnd;
+            delete resetChunk.modelUsed;
+            delete resetChunk.primaryCacheKey;
+            delete resetChunk.textHash;
+            delete resetChunk.singleVoiceFallbackTried;
+          }
           return resetChunk;
         });
         manifestMutationRevision += 1;
@@ -2467,7 +2742,12 @@ export async function runAudioBookDownload(
       const ocrIncomplete = manifest!.pdfOcrComplete === false;
       const ocrTotal = manifest!.pdfOcrTotalPages || 0;
       const ocrDone = Math.max(0, (manifest!.pdfOcrNextPage || 1) - 1);
-      const rawPercent = total > 0 ? Math.round((completed / total) * 100) : 0;
+      const rangeSummary = getAudioBookRangeSummary(manifest);
+      const rawPercent = rangeSummary.isPartialFromPosition
+        ? rangeSummary.rangePercent
+        : total > 0
+          ? Math.round((completed / total) * 100)
+          : 0;
       const percent = ocrIncomplete && ocrTotal > 0
         ? Math.min(99, Math.round((completed / Math.max(1, total)) * Math.min(1, ocrDone / ocrTotal) * 100))
         : ocrIncomplete
@@ -2561,12 +2841,56 @@ export async function runAudioBookDownload(
       }
     }
 
-    if (resolvedStartIdx !== undefined && resolvedStartIdx > 0 && pendingEntries.length > 0) {
-      const startIdx = Math.max(0, Math.min(resolvedStartIdx, manifest.chunks.length - 1));
-      const fromCurrent = pendingEntries.filter((entry) => entry.index >= startIdx);
-      if (params.onlyFromCurrentPosition) {
-        pendingEntries = fromCurrent;
-      } else {
+    if (params.onlyFromCurrentPosition) {
+      const clampedRequested =
+        resolvedStartIdx !== undefined && resolvedStartIdx > 0
+          ? Math.max(0, Math.min(resolvedStartIdx, Math.max(0, manifest.chunks.length - 1)))
+          : 0;
+      const existingStart =
+        manifest.onlyFromCurrentPosition === true &&
+        typeof manifest.downloadStartChunkIndex === 'number' &&
+        Number.isFinite(manifest.downloadStartChunkIndex)
+          ? Math.max(0, Math.min(manifest.downloadStartChunkIndex, Math.max(0, manifest.chunks.length - 1)))
+          : undefined;
+      const inferredExistingSummary =
+        existingStart === undefined && manifest.completedChunks > 0
+          ? getAudioBookRangeSummary(manifest)
+          : null;
+      const effectiveStartIdx =
+        existingStart !== undefined
+          ? (clampedRequested > 0 ? Math.min(existingStart, clampedRequested) : existingStart)
+          : inferredExistingSummary?.isPartialFromPosition
+            ? (clampedRequested > 0
+                ? Math.min(inferredExistingSummary.startIndex, clampedRequested)
+                : inferredExistingSummary.startIndex)
+            : clampedRequested;
+      const nextOnlyFromCurrent = effectiveStartIdx > 0;
+      if (
+        manifest.onlyFromCurrentPosition !== nextOnlyFromCurrent ||
+        manifest.downloadStartChunkIndex !== effectiveStartIdx
+      ) {
+        manifest.onlyFromCurrentPosition = nextOnlyFromCurrent;
+        manifest.downloadStartChunkIndex = effectiveStartIdx;
+        manifestMutationRevision += 1;
+        hasUnsavedManifestChanges = true;
+        manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
+        hasUnsavedManifestChanges = false;
+      }
+      if (effectiveStartIdx > 0 && pendingEntries.length > 0) {
+        pendingEntries = pendingEntries.filter((entry) => entry.index >= effectiveStartIdx);
+      }
+    } else {
+      if (manifest.onlyFromCurrentPosition || (manifest.downloadStartChunkIndex ?? 0) > 0) {
+        manifest.onlyFromCurrentPosition = false;
+        manifest.downloadStartChunkIndex = 0;
+        manifestMutationRevision += 1;
+        hasUnsavedManifestChanges = true;
+        manifest = await saveAudioBookManifest(params.folderUri, manifest, storage);
+        hasUnsavedManifestChanges = false;
+      }
+      if (resolvedStartIdx !== undefined && resolvedStartIdx > 0 && pendingEntries.length > 0) {
+        const startIdx = Math.max(0, Math.min(resolvedStartIdx, manifest.chunks.length - 1));
+        const fromCurrent = pendingEntries.filter((entry) => entry.index >= startIdx);
         const beforeCurrent = pendingEntries.filter((entry) => entry.index < startIdx);
         pendingEntries = [...fromCurrent, ...beforeCurrent];
       }
@@ -2858,7 +3182,8 @@ export async function runAudioBookDownload(
         const entryArrayIndex = findEntryArrayIndex(entry);
         if (entryArrayIndex < 0) continue;
 
-        const chunkText = (scripts[entryArrayIndex] || '').trim();
+        const rawChunkText = (scripts[entryArrayIndex] || '').trim();
+        let chunkText = rawChunkText;
         activeEntries.add(entry);
         const chunkStartedAt = Date.now();
         activeChunkStartedAt.set(entry, chunkStartedAt);
@@ -2866,12 +3191,17 @@ export async function runAudioBookDownload(
 
         // Dynamically pick up any voice updates saved during this session
         const rawCurrentVoiceConfig = params.getVoiceConfig ? params.getVoiceConfig() : params.voiceConfig;
-        const effectiveBlueprintLang =
-          blueprintDetectedLanguage &&
-          rawCurrentVoiceConfig.languageOverride !== 'vi' &&
-          rawCurrentVoiceConfig.languageOverride !== 'foreign'
-            ? blueprintDetectedLanguage
-            : rawCurrentVoiceConfig.languageCode || manifest!.voiceConfig.languageCode || 'vi';
+        const fallbackDetectedLang =
+          detectedSourceLanguage ||
+          (blueprintDetectedLanguage && blueprintDetectedLanguage !== 'vi' ? blueprintDetectedLanguage : undefined) ||
+          (manifest!.sourceLanguage && manifest!.sourceLanguage !== 'vi' ? manifest!.sourceLanguage : undefined) ||
+          rawCurrentVoiceConfig.languageCode ||
+          manifest!.voiceConfig.languageCode ||
+          'vi';
+        const effectiveBlueprintLang = resolveEffectiveLanguageCode(
+          fallbackDetectedLang,
+          rawCurrentVoiceConfig.languageOverride,
+        );
         const currentVoiceConfig: AudioBookVoiceConfig =
           effectiveBlueprintLang !== 'vi'
             ? {
@@ -2923,6 +3253,102 @@ export async function runAudioBookDownload(
           }
 
           const resolvedSplitDepth = entry.splitDepth ?? 0;
+          let translatedForThisChunk = Boolean(entry.translatedFromSource);
+          const effectiveSourceLang =
+            detectedSourceLanguage ||
+            manifest!.sourceLanguage ||
+            params.sourceLanguage ||
+            'vi';
+          const needsVietnameseTranslation =
+            !translatedForThisChunk &&
+            resolvedSplitDepth === 0 &&
+            shouldTranslateForeignToVietnamese(
+              effectiveSourceLang,
+              rawCurrentVoiceConfig.languageOverride,
+            );
+          if (needsVietnameseTranslation) {
+            if (!manifest!.sourceLanguage && effectiveSourceLang !== 'vi') {
+              manifest!.sourceLanguage = effectiveSourceLang;
+              manifestMutationRevision += 1;
+              hasUnsavedManifestChanges = true;
+            }
+            const sampleForProfile =
+              resolvedOpeningSample ||
+              scripts.slice(0, 3).filter(Boolean).join('\n\n').slice(0, 3500) ||
+              chunkText;
+            const translateStep = async (): Promise<TranslateChunkResult> => {
+              if (params.signal.aborted || workersController.signal.aborted) {
+                throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
+              }
+              if (
+                !params.translateChunk &&
+                (!activeTranslationProfile ||
+                  activeTranslationProfile.sourceLanguage !== effectiveSourceLang)
+              ) {
+                emitSnapshot(
+                  'downloading',
+                  currentChunkIndex(),
+                  `Đang phân tích văn phong sách · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+                  currentActiveModel,
+                );
+                activeTranslationProfile = await getOrCreateTranslationProfile({
+                  bookId: manifest!.bookId,
+                  sourceLanguage: effectiveSourceLang,
+                  openingSample: sampleForProfile,
+                  bookTitle: params.bookTitle,
+                  author: params.bookAuthor,
+                  category: params.bookCategory,
+                  priority: 'background',
+                  signal: workersController.signal,
+                });
+              }
+              const prevTail =
+                lastTranslatedIndex === entry.index - 1 && lastTranslatedTail
+                  ? lastTranslatedTail
+                  : undefined;
+              const translated = await translateChunkFn({
+                bookId: manifest!.bookId,
+                sourceText: rawChunkText,
+                sourceLanguage: effectiveSourceLang,
+                profile: activeTranslationProfile,
+                openingSample: sampleForProfile,
+                bookTitle: params.bookTitle,
+                author: params.bookAuthor,
+                category: params.bookCategory,
+                chunkIndex: entry.index,
+                previousTranslatedTail: prevTail,
+                priority: 'background',
+                signal: workersController.signal,
+                onPhaseChange: (phase) => {
+                  const statusText =
+                    phase === 'analyzing_profile'
+                      ? 'Đang phân tích văn phong sách'
+                      : phase === 'cache_hit'
+                        ? 'Dùng bản dịch đã lưu'
+                        : `Đang dịch đoạn ${entry.index + 1}/${manifest!.totalChunks}`;
+                  emitSnapshot(
+                    'downloading',
+                    currentChunkIndex(),
+                    `${statusText} · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+                    currentActiveModel,
+                  );
+                },
+              });
+              activeTranslationProfile = translated.profile;
+              lastTranslatedTail = translated.tailExcerpt;
+              lastTranslatedIndex = entry.index;
+              return translated;
+            };
+            const chained = translationGate.then(translateStep, translateStep);
+            translationGate = chained.then(
+              () => undefined,
+              () => undefined,
+            );
+            const translatedResult = await chained;
+            chunkText = translatedResult.translatedText;
+            translatedForThisChunk = true;
+          }
+
           const unitId = resolveAudioBookChunkUnitId(entry);
           const stableEntryId =
             entry.entryId ||
@@ -2939,7 +3365,10 @@ export async function runAudioBookDownload(
             splitDepth: resolvedSplitDepth,
             subIndex: entry.subIndex ?? 0,
             rewriteVersion: entry.rewriteVersion ?? 0,
-            textHash: entry.textHash || computeChunkTextHash(chunkText),
+            textHash:
+              translatedForThisChunk
+                ? computeChunkTextHash(chunkText)
+                : entry.textHash || computeChunkTextHash(chunkText),
             cachePurpose: 'online',
           };
           const liveKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
@@ -3289,6 +3718,16 @@ export async function runAudioBookDownload(
               if (halves) {
                 const [leftText, rightText] = halves;
                 const [leftEntry, rightEntry] = buildSplitChunkEntries(entry, leftText, rightText);
+                if (
+                  entry.translatedFromSource ||
+                  shouldTranslateForeignToVietnamese(
+                    detectedSourceLanguage || manifest!.sourceLanguage || params.sourceLanguage || 'vi',
+                    (params.getVoiceConfig ? params.getVoiceConfig() : params.voiceConfig).languageOverride,
+                  )
+                ) {
+                  leftEntry.translatedFromSource = true;
+                  rightEntry.translatedFromSource = true;
+                }
                 copyrightSplitCount += 1;
                 manifest!.chunks.splice(liveIdx, 1, leftEntry, rightEntry);
                 scripts.splice(liveIdx, 1, leftText, rightText);
@@ -3602,10 +4041,13 @@ export async function runAudioBookDownload(
       return manifest;
     }
 
+    const finalRangeSummary = getAudioBookRangeSummary(manifest);
     emitSnapshot(
       'completed',
       manifest.totalChunks,
-      `Đã tải hoàn tất ${manifest.totalChunks} đoạn AudioBook offline.`,
+      finalRangeSummary.isPartialFromPosition
+        ? `Đã tải hoàn tất ${finalRangeSummary.rangeCompleted}/${finalRangeSummary.rangeTotal} đoạn (từ đoạn ${finalRangeSummary.startIndex + 1} đến hết sách).`
+        : `Đã tải hoàn tất ${manifest.totalChunks} đoạn AudioBook offline.`,
     );
     return manifest;
   } finally {

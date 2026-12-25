@@ -2612,6 +2612,7 @@ export type OnlineTtsStreamResult =
       model: string;
       isCopyrightRewrite?: boolean;
       rewriteTextLengthRatio?: number;
+      translationLengthRatio?: number;
       prepareSecondHalf?: (afterPlaybackId?: string) => Promise<{
         playbackId: string;
         queued: boolean;
@@ -2624,6 +2625,7 @@ export type OnlineTtsStreamResult =
       model: string;
       isCopyrightRewrite?: boolean;
       rewriteTextLengthRatio?: number;
+      translationLengthRatio?: number;
       openSecondHalf?: () => Promise<WebPcmStreamHandle>;
     };
 
@@ -4004,7 +4006,7 @@ function resolveServerKeySlot(key: string): number {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-async function postReaderApi(
+export async function postReaderApi(
   path: string,
   body: Record<string, unknown>,
   apiKey: string,

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   AlertTriangle,
   BookOpen,
-  CheckCircle2,
+  Check,
   CloudDownload,
   FileText,
   Headphones,
@@ -212,10 +212,9 @@ export const BookCover: React.FC<BookCoverProps> = ({
         <span
           title="Đã hoàn thành"
           aria-label="Đã hoàn thành"
-          className="absolute left-1 top-1 z-20 inline-flex items-center gap-0.5 rounded-md bg-emerald-700/95 px-1.5 py-0.5 text-[9px] font-bold text-white shadow-sm"
+          className="absolute left-1 top-1 z-20 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-600/95 text-white shadow-sm"
         >
-          <CheckCircle2 className="h-2.5 w-2.5 shrink-0" />
-          Hoàn thành
+          <Check className="h-3 w-3 stroke-[3]" />
         </span>
       )}
       {showImage ? (

@@ -214,7 +214,9 @@ public class ScreenAwakePlugin extends Plugin {
 
         WindowCompat.setDecorFitsSystemWindows(window, true);
         if (hasSavedWindowState) {
-            decorView.setSystemUiVisibility(savedSystemUiVisibility);
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                decorView.setSystemUiVisibility(savedSystemUiVisibility);
+            }
             decorView.setBackground(savedDecorBackground);
             window.setStatusBarColor(savedStatusBarColor);
             window.setNavigationBarColor(savedNavigationBarColor);
@@ -231,13 +233,30 @@ public class ScreenAwakePlugin extends Plugin {
 
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
         if (controller != null) {
+            controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_DEFAULT);
             if (hasSavedWindowState) {
                 controller.setAppearanceLightStatusBars(savedLightStatusBars);
                 controller.setAppearanceLightNavigationBars(savedLightNavigationBars);
             }
             controller.show(WindowInsetsCompat.Type.systemBars());
         }
+        decorView.requestLayout();
         ViewCompat.requestApplyInsets(decorView);
+        final View contentView = activity.findViewById(android.R.id.content);
+        if (contentView != null) {
+            contentView.requestLayout();
+            ViewCompat.requestApplyInsets(contentView);
+        }
+        decorView.post(() -> {
+            if (activity.isFinishing() || lightsOutActive) return;
+            WindowCompat.setDecorFitsSystemWindows(window, true);
+            decorView.requestLayout();
+            ViewCompat.requestApplyInsets(decorView);
+            if (contentView != null) {
+                contentView.requestLayout();
+                ViewCompat.requestApplyInsets(contentView);
+            }
+        });
         hasSavedWindowState = false;
         savedDecorBackground = null;
     }

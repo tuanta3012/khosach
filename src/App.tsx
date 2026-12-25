@@ -307,6 +307,13 @@ async function cleanupDeletedBookAudioArtifacts(
     errors.push(`Cache đọc sách: ${error instanceof Error ? error.message : String(error)}`);
   }
 
+  try {
+    const { deleteTtsTranslationsForBooks } = await import('./services/ttsTranslationCache');
+    await deleteTtsTranslationsForBooks(books.map((book) => book.id));
+  } catch (error) {
+    errors.push(`Cache dịch sách nói: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   return errors;
 }
 
@@ -424,6 +431,9 @@ export default function App() {
         const patch = patches.get(book.id);
         return patch ? { ...book, ...patch } : book;
       });
+      if (patches.size > 0 || options?.recentEbooks) {
+        ebookMutationEpochRef.current += 1;
+      }
       const savedLibrary = await saveEbookLibrary(
         folderUri,
         nextBooks,
@@ -1113,9 +1123,13 @@ export default function App() {
           const activeNextBooks = filterActiveEbookRecords(
             reconciled.ebooks.map((book) => {
               const latest = latestByPath.get(normalizePath(book.filePath));
-              return latest && scanStartEpoch !== ebookMutationEpochRef.current
-                ? mergeEbookRecords(book, latest)
-                : book;
+              if (!latest) return book;
+              const shouldMerge =
+                scanStartEpoch !== ebookMutationEpochRef.current ||
+                Boolean(latest.isCompleted && !book.isCompleted) ||
+                (latest.lastReaderUpdatedAt || 0) > (book.lastReaderUpdatedAt || 0) ||
+                Boolean(latest.audioBookCleanedAt && !book.audioBookCleanedAt);
+              return shouldMerge ? mergeEbookRecords(book, latest) : book;
             }),
             effectiveDeletedBooks,
           );
@@ -1409,9 +1423,13 @@ export default function App() {
         );
         const reconciledScanned = reconciled.ebooks.map((book) => {
           const latest = latestByPath.get(normalizePath(book.filePath));
-          return latest && scanStartEpoch !== ebookMutationEpochRef.current
-            ? mergeEbookRecords(book, latest)
-            : book;
+          if (!latest) return book;
+          const shouldMerge =
+            scanStartEpoch !== ebookMutationEpochRef.current ||
+            Boolean(latest.isCompleted && !book.isCompleted) ||
+            (latest.lastReaderUpdatedAt || 0) > (book.lastReaderUpdatedAt || 0) ||
+            Boolean(latest.audioBookCleanedAt && !book.audioBookCleanedAt);
+          return shouldMerge ? mergeEbookRecords(book, latest) : book;
         });
         const extraConcurrentPaths: string[] = [];
         if (scanStartEpoch !== ebookMutationEpochRef.current) {
@@ -1838,6 +1856,7 @@ export default function App() {
   readerFileRef.current = readerFile;
   const audioBookCleanupInFlightRef = useRef(false);
   const lastAudioBookCleanupCheckAtRef = useRef(0);
+  const pendingCompletedCleanupOnExitRef = useRef(false);
 
   const runCompletedAudioBookCleanupCheck = useCallback(async (force = false) => {
     if (audioBookCleanupInFlightRef.current) return;
@@ -1852,6 +1871,7 @@ export default function App() {
       (book) =>
         book.isCompleted === true &&
         (book.hasAudioBook === true ||
+          !book.audioBookCleanedAt ||
           (typeof book.audioBookCleanupScheduledAt === 'number' && !book.audioBookCleanedAt)),
     );
     if (!hasCandidate) {
@@ -1935,10 +1955,24 @@ export default function App() {
         });
       }
       if (cleanupResult.cleanedBooks.length > 0) {
-        showToast(
-          `Đã tự động dọn AudioBook của ${cleanupResult.cleanedBooks.length} sách đã hoàn thành quá 7 ngày (vẫn giữ file EPUB).`,
-          'info',
-        );
+        const partialCount = cleanupResult.cleanedPartialBooks.length;
+        const completeCount = cleanupResult.cleanedCompleteBooks.length;
+        if (partialCount > 0 && completeCount > 0) {
+          showToast(
+            `Đã dọn ${partialCount} AudioBook dang dở và ${completeCount} AudioBook quá 7 ngày của sách đã hoàn thành (giữ EPUB).`,
+            'info',
+          );
+        } else if (partialCount > 0) {
+          showToast(
+            `Đã tự động dọn ${partialCount} AudioBook dang dở/một phần của sách đã hoàn thành (giữ EPUB).`,
+            'info',
+          );
+        } else {
+          showToast(
+            `Đã tự động dọn AudioBook của ${completeCount} sách đã hoàn thành quá 7 ngày (vẫn giữ file EPUB).`,
+            'info',
+          );
+        }
       }
     } catch (error) {
       log.warn('[AudioBookCleanup] Lỗi kiểm tra hàng chờ dọn AudioBook:', error);
@@ -1946,10 +1980,16 @@ export default function App() {
       audioBookCleanupInFlightRef.current = false;
     }
   }, [isEbookLibraryOperationCurrent, persistEbookWritebackPatches, showToast]);
+  const runCompletedAudioBookCleanupCheckRef = useRef(runCompletedAudioBookCleanupCheck);
+  useEffect(() => {
+    runCompletedAudioBookCleanupCheckRef.current = runCompletedAudioBookCleanupCheck;
+  }, [runCompletedAudioBookCleanupCheck]);
 
   useEffect(() => {
     if (!readerFile) {
-      void runCompletedAudioBookCleanupCheck(false);
+      const shouldForce = pendingCompletedCleanupOnExitRef.current;
+      pendingCompletedCleanupOnExitRef.current = false;
+      void runCompletedAudioBookCleanupCheck(shouldForce);
     }
   }, [readerFile, runCompletedAudioBookCleanupCheck]);
 
@@ -2098,17 +2138,45 @@ export default function App() {
     if (!readerFile?.ebookId || readerFile.ebookId !== ebookId) return;
     const existing = ebookBooksRef.current.find((book) => book.id === ebookId);
     const patch: Partial<EbookRecord> = { isCompleted, completedAt };
-    if (isCompleted && existing?.hasAudioBook === true && !existing.audioBookCleanupScheduledAt) {
-      patch.audioBookCleanupScheduledAt = completedAt + AUDIOBOOK_CLEANUP_DELAY_MS;
-      patch.audioBookCleanedAt = undefined;
+    if (isCompleted) {
+      pendingCompletedCleanupOnExitRef.current = true;
+      if (existing?.hasAudioBook === true && !existing.audioBookCleanupScheduledAt) {
+        patch.audioBookCleanupScheduledAt = completedAt + AUDIOBOOK_CLEANUP_DELAY_MS;
+        patch.audioBookCleanedAt = undefined;
+      }
     }
     const updatedBooks = await persistEbookWritebackPatches(
       readerFile.folderUri || '',
       ebookLibraryGenerationRef.current,
       new Map([[ebookId, patch]]),
     );
-    if (updatedBooks.find((book) => book.id === ebookId)?.isCompleted !== isCompleted) {
+    const updatedBook = updatedBooks.find((book) => book.id === ebookId);
+    if (updatedBook?.isCompleted !== isCompleted) {
       throw new Error('Không thể lưu trạng thái Hoàn thành vào JSON ebook.');
+    }
+    if (isCompleted && updatedBook) {
+      queueAudioBookStatusCloudSync({
+        relativePath: updatedBook.filePath,
+        format: updatedBook.format,
+        bookTitle: updatedBook.title,
+        hasAudioBook: Boolean(updatedBook.hasAudioBook),
+        audioBookUpdatedAt: updatedBook.audioBookUpdatedAt || completedAt,
+        audioBookUpdatedBy: updatedBook.audioBookUpdatedBy,
+        audioBookCleanupScheduledAt:
+          updatedBook.audioBookCleanupScheduledAt === undefined
+            ? undefined
+            : updatedBook.audioBookCleanupScheduledAt,
+        audioBookCleanedAt:
+          updatedBook.audioBookCleanedAt === undefined
+            ? undefined
+            : updatedBook.audioBookCleanedAt,
+        isCompleted: true,
+        completedAt: updatedBook.completedAt || completedAt,
+        lastLocator: updatedBook.lastLocator,
+        lastProgress: updatedBook.lastProgress,
+        lastReaderUpdatedAt: Math.max(updatedBook.lastReaderUpdatedAt || 0, completedAt),
+        immediate: true,
+      });
     }
   }, [persistEbookWritebackPatches, readerFile]);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
@@ -2828,6 +2896,7 @@ export default function App() {
           remoteDocs.map((doc) => [normalizePath(doc.normalizedPath), doc]),
         );
         const patches = new Map<string, Partial<EbookRecord>>();
+        let hasNewlyCompletedBook = false;
         for (const book of ebookBooksRef.current) {
           const remote = remoteByNormPath.get(normalizePath(book.filePath));
           if (!remote || remote.format !== book.format) continue;
@@ -2837,19 +2906,24 @@ export default function App() {
             libraryBook: book,
             firestoreDoc: remote,
           });
-          if (!winner || winner.source !== 'firestore') continue;
-
-          const localUpdatedAt = book.lastReaderUpdatedAt || 0;
-          const isNewer = winner.updatedAt > localUpdatedAt;
-          const newlyCompleted = Boolean(winner.isCompleted && !book.isCompleted);
+          const hasRemoteCompletion = Boolean(remote.isCompleted && !book.isCompleted);
           const remoteAudioBookNewer =
             remote.hasAudioBook !== undefined &&
             Math.max(remote.audioBookUpdatedAt || 0, remote.audioBookCleanedAt || 0) >
               Math.max(book.audioBookUpdatedAt || 0, book.audioBookCleanedAt || 0);
+          if (!winner) continue;
+          if (winner.source !== 'firestore' && !hasRemoteCompletion && !remoteAudioBookNewer) continue;
+
+          const localUpdatedAt = book.lastReaderUpdatedAt || 0;
+          const isNewer = winner.source === 'firestore' && winner.updatedAt > localUpdatedAt;
+          const newlyCompleted = Boolean((winner.isCompleted || remote.isCompleted) && !book.isCompleted);
           if (!isNewer && !newlyCompleted && !remoteAudioBookNewer) continue;
+          if (newlyCompleted) {
+            hasNewlyCompletedBook = true;
+          }
 
           patches.set(book.id, {
-            ...(isNewer || newlyCompleted
+            ...(isNewer
               ? {
                   lastLocator: winner.locator,
                   lastProgress: winner.progress,
@@ -2873,8 +2947,14 @@ export default function App() {
                           lastAudioDurationSec: undefined,
                         }
                       : {}),
-                  ...(winner.isCompleted ? { isCompleted: true } : {}),
-                  ...(winner.completedAt ? { completedAt: winner.completedAt } : {}),
+                }
+              : {}),
+            ...(newlyCompleted
+              ? {
+                  isCompleted: true,
+                  ...(winner.completedAt || remote.completedAt
+                    ? { completedAt: winner.completedAt || remote.completedAt }
+                    : {}),
                 }
               : {}),
             ...(remoteAudioBookNewer
@@ -2900,7 +2980,11 @@ export default function App() {
             selection.folderUri || '',
             ebookLibraryGenerationRef.current,
             patches,
-          ).catch((err) => {
+          ).then(() => {
+            if (hasNewlyCompletedBook) {
+              void runCompletedAudioBookCleanupCheckRef.current(true);
+            }
+          }).catch((err) => {
             log.warn('[FirestoreProgress] Không thể ghi tiến độ đồng bộ về device JSON:', err);
           });
         }

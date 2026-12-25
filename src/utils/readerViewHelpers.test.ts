@@ -5,6 +5,7 @@ import {
   capturePdfPageViewportAlignment,
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
+  doesOfflineManifestMatchActiveLanguage,
   estimateOnlinePlaybackDurationSec,
   estimateOnlinePlaybackFraction,
   findNextNonEmptyPreparedUnit,
@@ -14,9 +15,12 @@ import {
   getReaderErrorMessage,
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
+  isForeignTranslatedVietnamesePlayback,
+  isOfflineManifestTranslatedForeignToVi,
   isTransientOnlineTtsPlaybackError,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
+  resolveEffectiveOnlineTextLengthRatio,
   resolveMonotonicOnlinePlaybackState,
   resolveNativeActivePlaybackSnapshot,
   resolveOnlineSyncAction,
@@ -619,4 +623,103 @@ test('shouldArmAutoLightsOutTimer activates only for active non-preview listenin
     }),
     false,
   );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'playing',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+      disableAutoLightsOut: true,
+    }),
+    false,
+  );
+});
+
+test('doesOfflineManifestMatchActiveLanguage and isForeignTranslatedVietnamesePlayback handle VI translation and auto switching', () => {
+  const translatedManifest = {
+    sourceLanguage: 'en' as const,
+    voiceConfig: { languageCode: 'vi' as const },
+    chunks: [{ translatedFromSource: true }],
+  };
+  const nativeForeignManifest = {
+    sourceLanguage: 'en' as const,
+    voiceConfig: { languageCode: 'en' as const },
+    chunks: [{ translatedFromSource: false }],
+  };
+  const vietnameseBookManifest = {
+    sourceLanguage: 'vi' as const,
+    voiceConfig: { languageCode: 'vi' as const },
+    chunks: [{ translatedFromSource: false }],
+  };
+
+  // Switching back to auto for an English book should NOT match an offline Vietnamese translated manifest
+  assert.equal(doesOfflineManifestMatchActiveLanguage(translatedManifest, 'en', 'auto'), false);
+  assert.equal(doesOfflineManifestMatchActiveLanguage(translatedManifest, 'en', 'vi'), true);
+  assert.equal(doesOfflineManifestMatchActiveLanguage(nativeForeignManifest, 'en', 'auto'), true);
+  assert.equal(doesOfflineManifestMatchActiveLanguage(nativeForeignManifest, 'en', 'vi'), false);
+
+  assert.equal(isOfflineManifestTranslatedForeignToVi(translatedManifest, 'en'), true);
+  assert.equal(isOfflineManifestTranslatedForeignToVi(nativeForeignManifest, 'en'), false);
+  assert.equal(isOfflineManifestTranslatedForeignToVi(vietnameseBookManifest, 'vi'), false);
+
+  // Auto lights-out should be disabled during foreign->VI translated playback (online or offline)
+  assert.equal(
+    isForeignTranslatedVietnamesePlayback({
+      playbackMode: 'online',
+      detectedBookLanguage: 'zh',
+      languageOverride: 'vi',
+      manifest: null,
+    }),
+    true,
+  );
+  assert.equal(
+    isForeignTranslatedVietnamesePlayback({
+      playbackMode: 'offline',
+      detectedBookLanguage: 'en',
+      languageOverride: 'vi',
+      manifest: translatedManifest,
+    }),
+    true,
+  );
+
+  // Auto lights-out stays active when user switches back to auto (online foreign reading) or reads a Vietnamese book
+  assert.equal(
+    isForeignTranslatedVietnamesePlayback({
+      playbackMode: 'online',
+      detectedBookLanguage: 'en',
+      languageOverride: 'auto',
+      manifest: translatedManifest,
+    }),
+    false,
+  );
+  assert.equal(
+    isForeignTranslatedVietnamesePlayback({
+      playbackMode: 'offline',
+      detectedBookLanguage: 'en',
+      languageOverride: 'auto',
+      manifest: nativeForeignManifest,
+    }),
+    false,
+  );
+  assert.equal(
+    isForeignTranslatedVietnamesePlayback({
+      playbackMode: 'online',
+      detectedBookLanguage: 'vi',
+      languageOverride: 'vi',
+      manifest: null,
+    }),
+    false,
+  );
+});
+
+test('resolveEffectiveOnlineTextLengthRatio and updateOnlinePlaybackMsPerCharacter accommodate CJK-to-VI expansion', () => {
+  // 250 Chinese characters translated to ~1000 Vietnamese characters -> ratio 4.0
+  const combinedRatio = resolveEffectiveOnlineTextLengthRatio(4.0, 1.0);
+  assert.equal(combinedRatio, 4.0);
+  assert.equal(estimateOnlinePlaybackDurationSec(250 * combinedRatio, 75), 75);
+
+  // Updating msPerChar when duration matches expanded Vietnamese text keeps pacing steady
+  const updatedMsPerChar = updateOnlinePlaybackMsPerCharacter(75, 75, 250, combinedRatio);
+  assert.equal(updatedMsPerChar, 75);
 });

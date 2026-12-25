@@ -40,25 +40,83 @@ export const EBOOK_TAB_ACTIVITY_STORAGE_KEY = 'khosach_ebook_last_activity_at_v1
 
 export type PrimaryLibraryTab = 'paper' | 'ebook';
 
+const TRAILING_APPENDIX_FILE_REGEX =
+  /(?:^|[\s\-_/])(?:phu[-_]?luc|appendix|appendices|afterword|postscript|bibliography|references|glossary|index|chi[-_]?muc|chu[-_]?muc|chu[-_]?thich|chu[-_]?giai|ghi[-_]?chu|endnotes?|footnotes?|rearnotes?|notes?|tai[-_]?lieu[-_]?tham[-_]?khao|thu[-_]?muc|thuat[-_]?ngu|acknowledg(?:e)?ments?|loi[-_]?cam[-_]?on|cam[-_]?on|loi[-_]?bat|about[-_]?(?:the[-_]?)?author|ve[-_]?tac[-_]?gia|other[-_]?books|also[-_]?by|sach[-_]?cung[-_]?tac[-_]?gia|tac[-_]?pham[-_]?khac|quang[-_]?cao|promo(?:tion)?|colophon|copyright|imprint|back[-_]?cover|backmatter|errata)(?:[-_]?\d*)?$/i;
+
+const TRAILING_APPENDIX_TITLE_REGEX =
+  /^(?:phụ\s*lục|appendix|appendices|lời\s*bạt|afterword|postscript|tài\s*liệu\s*tham\s*khảo|thư\s*mục(?:\s*tham\s*khảo)?|thuật\s*ngữ|bảng\s*thuật\s*ngữ|bảng\s*tra\s*cứu|chỉ\s*mục|chú\s*mục|chú\s*thích(?:\s*cuối\s*sách)?|chú\s*giải|ghi\s*chú|notes?|endnotes?|footnotes?|bibliography|references|glossary|index|lời\s*cảm\s*ơn|lời\s*tri\s*ân|cảm\s*ơn|acknowledg(?:e)?ments?|về\s*tác\s*giả|tiểu\s*sử\s*tác\s*giả|thông\s*tin\s*tác\s*giả|about\s+(?:the\s+)?author|sách\s*cùng\s*tác\s*giả|tác\s*phẩm\s*(?:cùng\s*tác\s*giả|khác)|giới\s*thiệu\s*sách\s*khác|other\s*books(?:\s+by)?|also\s*by|quảng\s*cáo(?:\s*ebook)?|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|bản\s*quyền|colophon|copyright|imprint|bìa\s*sau|back\s*cover|đính\s*chính|errata)(?:$|\s|[:.\-–—\d])/i;
+
+const TRAILING_APPENDIX_SEMANTIC_TOKENS = new Set([
+  'appendix',
+  'doc-appendix',
+  'backmatter',
+  'doc-backmatter',
+  'afterword',
+  'doc-afterword',
+  'postscript',
+  'endnotes',
+  'doc-endnotes',
+  'footnotes',
+  'rearnotes',
+  'bibliography',
+  'doc-bibliography',
+  'glossary',
+  'doc-glossary',
+  'index',
+  'doc-index',
+  'acknowledgments',
+  'acknowledgements',
+  'doc-acknowledgments',
+  'colophon',
+  'doc-colophon',
+  'copyright-page',
+  'other-credits',
+  'errata',
+  'doc-errata',
+]);
+
+export function isTrailingAppendixSection(input: {
+  href?: string;
+  title?: string;
+  semanticTokens?: readonly string[];
+}): boolean {
+  if (input.semanticTokens?.some((token) => TRAILING_APPENDIX_SEMANTIC_TOKENS.has(token.toLowerCase()))) {
+    return true;
+  }
+  const cleanTitle = (input.title || '').normalize('NFC').trim().replace(/\s+/g, ' ');
+  if (cleanTitle && TRAILING_APPENDIX_TITLE_REGEX.test(cleanTitle)) {
+    return true;
+  }
+  const rawHref = (input.href || '').split(/[?#]/, 1)[0];
+  if (rawHref) {
+    const fileStem = rawHref.split('/').pop()?.replace(/\.[^.]+$/, '') || '';
+    if (fileStem && TRAILING_APPENDIX_FILE_REGEX.test(fileStem)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isBookProgressCompleted(
   progress: number,
   current?: number,
   total?: number,
+  options?: { isLastContentPage?: boolean },
 ): boolean {
+  if (typeof options?.isLastContentPage === 'boolean') {
+    return options.isLastContentPage;
+  }
   if (!Number.isFinite(progress)) return false;
-  if (progress >= 0.97) return true;
   if (
     typeof current === 'number' &&
     typeof total === 'number' &&
     Number.isFinite(current) &&
     Number.isFinite(total) &&
-    total > 0 &&
-    current >= total - 1 &&
-    progress >= 0.92
+    total > 0
   ) {
-    return true;
+    return current >= total;
   }
-  return false;
+  return progress >= 0.995;
 }
 
 export function isEbookCompleted(book: BookRecord): boolean {
