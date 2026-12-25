@@ -419,7 +419,8 @@ export type RuleType =
   | 'TITLE_PUNCTUATION_CLEAN'
   | 'AUTHOR_ORDER_NORMALIZE'
   | 'DUPLICATE_EQUIVALENT_CLEAN'
-  | 'PRESERVE_PATTERN';
+  | 'PRESERVE_PATTERN'
+  | 'CUSTOM_AI_RULE';
 
 export type RuleSignal =
   | 'APPROVE'
@@ -444,7 +445,8 @@ export interface ConsensusRule {
     | 'PRESERVE'
     | 'NORMALIZE_AUTHOR_ORDER'
     | 'COLLAPSE_PUNCTUATION'
-    | 'MERGE_EQUIVALENT';
+    | 'MERGE_EQUIVALENT'
+    | 'AI_GUIDELINE';
   value?: string;
   source: 'COMMUNITY' | 'USER_LOCAL';
   voteCount: number;

@@ -2723,8 +2723,12 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            {/* BẢNG XEM NHANH QUY TẮC CỘNG ĐỒNG */}
-            <CommunityRulesPanel showToast={showToast} />
+            {/* BẢNG XEM NHANH & THÊM QUY TẮC CỘNG ĐỒNG */}
+            <CommunityRulesPanel
+              showToast={showToast}
+              categories={settings.categoriesList}
+              spreadsheetId={spreadsheetInfo?.id}
+            />
 
             {/* XÓA DỮ LIỆU SÁCH GIẤY TRÊN MÁY */}
             {maintenanceTarget === 'paper' && (

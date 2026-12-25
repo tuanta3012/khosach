@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import { BookRecord, ConsensusRule, RuleSignal } from '../types';
+import { BookRecord, ConsensusRule, RuleSignal, RuleType } from '../types';
 import { extractBookMetadata, removeVietnameseTones } from '../utils/fuzzyMatcher';
 import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } from './driveSyncService';
 import { CURRENT_APP_VERSION } from '../version';
@@ -10,6 +10,7 @@ export const PENDING_RULE_UPDATES_STORAGE_KEY = 'library_pending_rule_updates_v1
 export const DISABLED_LOCAL_RULES_STORAGE_KEY = 'library_disabled_local_rules_v1';
 export const CLOUD_COMMUNITY_DOC_PATH = 'community_knowledge/consensus_rules_v1';
 export const CURATION_RULES_UPDATED_EVENT = 'khosach:curation-rules-updated';
+export const SEMANTIC_AI_GUIDELINE_PATTERN = 'SEMANTIC_AI_GUIDELINE';
 
 const MAX_CLOUD_RULES = 500;
 const MAX_PATTERN_LENGTH = 240;
@@ -199,7 +200,9 @@ export function isSafeLearnedRule(rule: unknown): rule is ConsensusRule {
   }
   const trimmedPattern = r.pattern.trim();
   if (DANGEROUS_PATTERNS.has(trimmedPattern)) return false;
-  if (
+  if (r.action === 'AI_GUIDELINE') {
+    if (r.description.trim().length === 0) return false;
+  } else if (
     r.action === 'STRIP' ||
     r.action === 'REPLACE' ||
     r.action === 'SET_CATEGORY' ||
@@ -210,7 +213,8 @@ export function isSafeLearnedRule(rule: unknown): rule is ConsensusRule {
       trimmedPattern !== 'SAME_TITLE_DIFFERENT_EDITION' &&
       trimmedPattern !== 'COLLAPSE_PUNCTUATION' &&
       trimmedPattern !== 'AUTHOR_COMMA_INVERT' &&
-      trimmedPattern !== 'TITLE_CASE_CONVERT'
+      trimmedPattern !== 'TITLE_CASE_CONVERT' &&
+      trimmedPattern !== SEMANTIC_AI_GUIDELINE_PATTERN
     ) {
       const re = createSafeRegex(trimmedPattern);
       if (!re) return false;
@@ -220,6 +224,9 @@ export function isSafeLearnedRule(rule: unknown): rule is ConsensusRule {
       } catch {
         return false;
       }
+    }
+    if (r.action === 'SET_CATEGORY' && (typeof r.value !== 'string' || r.value.trim().length === 0)) {
+      return false;
     }
   }
   if (r.example !== undefined && (typeof r.example !== 'string' || r.example.length > MAX_EXAMPLE_LENGTH)) {
@@ -1024,6 +1031,230 @@ export function recordKeptDuplicateGroupsAndHotReload(
   return commitRulesLocallyAndQueue(Array.from(resultMap.values()), sheetContext).rules;
 }
 
+export interface CustomConsensusRuleDraft {
+  id: string;
+  type: RuleType;
+  title: string;
+  description: string;
+  targetField: ConsensusRule['targetField'];
+  pattern: string;
+  action: ConsensusRule['action'];
+  value?: string;
+  example?: string;
+  executionMode: 'hybrid' | 'ai_only';
+}
+
+function hashCustomRuleSeed(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+const VALID_CUSTOM_ACTIONS = new Set<ConsensusRule['action']>([
+  'STRIP',
+  'REPLACE',
+  'MARK_DISTINCT',
+  'SET_CATEGORY',
+  'TITLE_CASE',
+  'PRESERVE',
+  'NORMALIZE_AUTHOR_ORDER',
+  'COLLAPSE_PUNCTUATION',
+  'MERGE_EQUIVALENT',
+  'AI_GUIDELINE',
+]);
+
+const VALID_TARGET_FIELDS = new Set<ConsensusRule['targetField']>([
+  'title',
+  'author',
+  'category',
+  'publisher',
+  'pair',
+]);
+
+/**
+ * Chuẩn hóa & kiểm định an toàn bản nháp quy tắc do AI phân tích từ mô tả tiếng Việt tự nhiên.
+ * Nếu mẫu regex không hợp lệ, quá rộng hoặc khớp chuỗi rỗng, tự động hạ cấp an toàn sang chế độ AI_GUIDELINE.
+ */
+export function buildSafeCustomConsensusRuleDraft(raw: {
+  id?: string;
+  title?: string;
+  description?: string;
+  targetField?: string;
+  action?: string;
+  pattern?: string;
+  value?: string;
+  example?: string;
+  fallbackPrompt?: string;
+}): CustomConsensusRuleDraft {
+  const cleanDescription = (raw.description || raw.fallbackPrompt || '').trim().slice(0, 400);
+  const cleanTitle = (raw.title || cleanDescription.split(/[.!?\n]/)[0] || 'Quy tắc hiệu chỉnh tùy chỉnh')
+    .trim()
+    .slice(0, 160);
+  const targetField: ConsensusRule['targetField'] = VALID_TARGET_FIELDS.has(
+    raw.targetField as ConsensusRule['targetField'],
+  )
+    ? (raw.targetField as ConsensusRule['targetField'])
+    : 'title';
+
+  let action: ConsensusRule['action'] = VALID_CUSTOM_ACTIONS.has(
+    raw.action as ConsensusRule['action'],
+  )
+    ? (raw.action as ConsensusRule['action'])
+    : 'AI_GUIDELINE';
+  let pattern = (raw.pattern || '').trim().slice(0, MAX_PATTERN_LENGTH);
+  let value = raw.value !== undefined && raw.value !== null ? String(raw.value).trim().slice(0, 120) : undefined;
+  const example = raw.example ? String(raw.example).trim().slice(0, MAX_EXAMPLE_LENGTH) : undefined;
+
+  if (action === 'TITLE_CASE') {
+    pattern = 'TITLE_CASE_CONVERT';
+  } else if (action === 'COLLAPSE_PUNCTUATION') {
+    pattern = 'COLLAPSE_PUNCTUATION';
+  } else if (action === 'NORMALIZE_AUTHOR_ORDER') {
+    pattern = 'AUTHOR_COMMA_INVERT';
+  } else if (action === 'MARK_DISTINCT') {
+    if (pattern !== 'SAME_TITLE_DIFFERENT_VOLUME' && pattern !== 'SAME_TITLE_DIFFERENT_EDITION') {
+      action = 'AI_GUIDELINE';
+      pattern = SEMANTIC_AI_GUIDELINE_PATTERN;
+    }
+  } else if (action === 'SET_CATEGORY') {
+    const safeRegex =
+      pattern && !DANGEROUS_PATTERNS.has(pattern) ? createSafeRegex(pattern) : null;
+    let matchesEmpty = false;
+    try {
+      matchesEmpty = Boolean(safeRegex && safeRegex.test(''));
+    } catch {
+      matchesEmpty = true;
+    }
+    if (!value || !safeRegex || matchesEmpty) {
+      action = 'AI_GUIDELINE';
+      pattern = SEMANTIC_AI_GUIDELINE_PATTERN;
+    }
+  } else if (action === 'STRIP' || action === 'REPLACE' || action === 'PRESERVE') {
+    const safeRegex =
+      pattern && !DANGEROUS_PATTERNS.has(pattern) ? createSafeRegex(pattern) : null;
+    let matchesEmpty = false;
+    try {
+      matchesEmpty = Boolean(safeRegex && safeRegex.test(''));
+    } catch {
+      matchesEmpty = true;
+    }
+    if (!safeRegex || matchesEmpty) {
+      action = 'AI_GUIDELINE';
+      pattern = SEMANTIC_AI_GUIDELINE_PATTERN;
+      if (action === 'AI_GUIDELINE') value = undefined;
+    } else if (action === 'REPLACE' && value === undefined) {
+      value = '';
+    }
+  } else {
+    action = 'AI_GUIDELINE';
+    pattern = SEMANTIC_AI_GUIDELINE_PATTERN;
+  }
+
+  const normalizedId =
+    raw.id && /^rule_custom_[a-zA-Z0-9_-]{3,110}$/.test(raw.id)
+      ? raw.id
+      : `rule_custom_${hashCustomRuleSeed(`${targetField}|${cleanTitle}|${cleanDescription}|${Date.now()}`)}`;
+
+  const executionMode: 'hybrid' | 'ai_only' =
+    action === 'AI_GUIDELINE' || pattern === SEMANTIC_AI_GUIDELINE_PATTERN
+      ? 'ai_only'
+      : 'hybrid';
+
+  return {
+    id: normalizedId,
+    type: 'CUSTOM_AI_RULE',
+    title: cleanTitle,
+    description: cleanDescription || cleanTitle,
+    targetField,
+    pattern: pattern || SEMANTIC_AI_GUIDELINE_PATTERN,
+    action,
+    ...(value !== undefined ? { value } : {}),
+    ...(example ? { example } : {}),
+    executionMode,
+  };
+}
+
+export type SaveCustomRuleSyncStatus =
+  | 'synced'
+  | 'queued_offline'
+  | 'queued_unauthenticated'
+  | 'queued_error';
+
+/**
+ * Lưu quy tắc cộng đồng tự định nghĩa vào máy, phát sự kiện nạp nóng ngay lập tức,
+ * đẩy hàng đợi lên Cloud Firestore và tùy chọn đồng bộ lên Google Sheet Config.
+ */
+export async function saveCustomCommunityRuleAndSync(
+  draft: CustomConsensusRuleDraft,
+  sheetContext?: { accessToken?: string; spreadsheetId?: string },
+): Promise<{
+  rule: ConsensusRule;
+  syncStatus: SaveCustomRuleSyncStatus;
+  activeCount: number;
+}> {
+  const safeDraft = buildSafeCustomConsensusRuleDraft(draft);
+  const rule: ConsensusRule = sanitizeRule({
+    id: safeDraft.id,
+    type: 'CUSTOM_AI_RULE',
+    title: safeDraft.title,
+    description: safeDraft.description,
+    targetField: safeDraft.targetField,
+    pattern: safeDraft.pattern,
+    action: safeDraft.action,
+    ...(safeDraft.value !== undefined ? { value: safeDraft.value } : {}),
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.96,
+    updatedAt: Date.now(),
+    enabled: true,
+    ...(safeDraft.example ? { example: safeDraft.example } : {}),
+  });
+
+  if (!isSafeLearnedRule(rule)) {
+    throw new Error('Quy tắc không hợp lệ hoặc chứa mẫu ký tự không an toàn.');
+  }
+
+  const commitResult = commitRulesLocallyAndQueue([rule], sheetContext);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      rule,
+      syncStatus: 'queued_offline',
+      activeCount: commitResult.rules.length,
+    };
+  }
+
+  let hasFirebaseUser = false;
+  try {
+    const [{ getAuth }, { getFirebaseAppInstance }] = await Promise.all([
+      import('firebase/auth'),
+      import('./firebaseDb'),
+    ]);
+    const auth = getAuth(getFirebaseAppInstance());
+    hasFirebaseUser = Boolean(auth.currentUser && auth.currentUser.email);
+  } catch {
+    hasFirebaseUser = false;
+  }
+
+  if (!hasFirebaseUser) {
+    return {
+      rule,
+      syncStatus: 'queued_unauthenticated',
+      activeCount: commitResult.rules.length,
+    };
+  }
+
+  const synced = await flushSessionContributionsToCloud();
+  return {
+    rule,
+    syncStatus: synced ? 'synced' : 'queued_error',
+    activeCount: commitResult.rules.length,
+  };
+}
+
 /**
  * Đẩy các quy tắc đang chờ lên Cloud Firestore bằng runTransaction nguyên tử (hợp nhất theo updatedAt mới nhất).
  * Giữ hàng đợi bền vững trong localStorage nếu offline hoặc lỗi mạng.
@@ -1203,18 +1434,26 @@ interface CompiledRuleEntry {
 }
 
 export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
-  const enabledRules = activeRules.filter((r) => r.enabled !== false);
+  const enabledRules = activeRules.filter((r) => r.enabled !== false && r.action !== 'AI_GUIDELINE');
   const preserveSubtitle = enabledRules.some((r) => r.id === 'rule_subtitle_preserve' && r.action === 'PRESERVE');
   const compiled: CompiledRuleEntry[] = enabledRules.map((rule) => ({
     rule,
     regex:
       rule.targetField === 'author' &&
-      (rule.type === 'AUTHOR_PREFIX_STRIP' || rule.type === 'AUTHOR_EDITORIAL_STRIP' || rule.action === 'STRIP')
+      (rule.type === 'AUTHOR_PREFIX_STRIP' ||
+        rule.type === 'AUTHOR_EDITORIAL_STRIP' ||
+        rule.action === 'STRIP' ||
+        rule.action === 'REPLACE')
         ? createSafeRegex(rule.pattern)
-        : rule.targetField === 'title' &&
-          (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP')
+        : (rule.targetField === 'title' || rule.targetField === 'publisher') &&
+            (rule.type === 'TITLE_TAG_STRIP' ||
+              rule.type === 'TITLE_CLEAN_ENGLISH' ||
+              rule.action === 'STRIP' ||
+              rule.action === 'REPLACE')
           ? createSafeRegex(rule.pattern)
-          : rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value
+          : rule.targetField === 'category' &&
+              (rule.type === 'CATEGORY_KEYWORD_MAP' || rule.action === 'SET_CATEGORY') &&
+              rule.value
             ? createSafeRegex(rule.pattern)
             : null,
   }));
@@ -1222,9 +1461,11 @@ export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
   return <T extends BookRecord>(book: T): T => {
     const origTitle = (book.title || '').trim();
     const origAuthor = (book.author || '').trim();
+    const origPublisher = (book.publisher || '').trim();
     const origCategory = book.category || 'Chung';
     let title = origTitle;
     let author = origAuthor;
+    let publisher = origPublisher;
     let category = origCategory;
 
     for (let idx = 0; idx < compiled.length; idx += 1) {
@@ -1238,6 +1479,8 @@ export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
           author = collapsePunctuation(author);
         } else if (rule.action === 'STRIP') {
           if (regex) author = author.replace(regex, '').trim();
+        } else if (rule.action === 'REPLACE') {
+          if (regex) author = author.replace(regex, rule.value ?? '').replace(/\s{2,}/g, ' ').trim();
         }
       } else if (rule.targetField === 'title') {
         if (rule.type === 'TITLE_TAG_STRIP' || rule.type === 'TITLE_CLEAN_ENGLISH' || rule.action === 'STRIP') {
@@ -1254,12 +1497,31 @@ export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
               title = next;
             }
           }
+        } else if (rule.action === 'REPLACE') {
+          if (regex) {
+            const next = title.replace(regex, rule.value ?? '').replace(/\s{2,}/g, ' ').trim();
+            if (next && !(preserveSubtitle && title.includes(':') && !next.includes(':'))) {
+              title = next;
+            }
+          }
         } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
           title = collapsePunctuation(title);
         } else if (rule.action === 'TITLE_CASE' && isAllUpperOrLower(title)) {
           title = toVietnameseTitleCase(title);
         }
-      } else if (rule.targetField === 'category' && rule.type === 'CATEGORY_KEYWORD_MAP' && rule.value) {
+      } else if (rule.targetField === 'publisher') {
+        if (rule.action === 'STRIP') {
+          if (regex) publisher = publisher.replace(regex, '').replace(/\s{2,}/g, ' ').trim();
+        } else if (rule.action === 'REPLACE') {
+          if (regex) publisher = publisher.replace(regex, rule.value ?? '').replace(/\s{2,}/g, ' ').trim();
+        } else if (rule.action === 'COLLAPSE_PUNCTUATION') {
+          publisher = collapsePunctuation(publisher);
+        }
+      } else if (
+        rule.targetField === 'category' &&
+        (rule.type === 'CATEGORY_KEYWORD_MAP' || rule.action === 'SET_CATEGORY') &&
+        rule.value
+      ) {
         if (!category || category === 'Chung') {
           if (regex && regex.test(title)) {
             category = rule.value;
@@ -1270,7 +1532,7 @@ export function createBookRuleNormalizer(activeRules: ConsensusRule[]) {
 
     const nextTitle = title || book.title;
     const nextAuthor = author || book.author;
-    const nextPublisher = book.publisher || '';
+    const nextPublisher = publisher || book.publisher || '';
     if (
       nextTitle === book.title &&
       nextAuthor === book.author &&
@@ -1332,6 +1594,25 @@ export function guardAiProposalWithRules(
     author = original.author;
   }
 
+  // Bảo vệ thêm theo các quy tắc PRESERVE tùy chỉnh đang bật
+  for (const rule of allRules) {
+    if (
+      rule.enabled === false ||
+      rule.action !== 'PRESERVE' ||
+      rule.id === 'rule_subtitle_preserve' ||
+      rule.pattern === SEMANTIC_AI_GUIDELINE_PATTERN
+    ) {
+      continue;
+    }
+    const re = createSafeRegex(rule.pattern);
+    if (!re) continue;
+    if (rule.targetField === 'title' && re.test(original.title) && !re.test(title)) {
+      title = original.title;
+    } else if (rule.targetField === 'author' && re.test(original.author) && !re.test(author)) {
+      author = original.author;
+    }
+  }
+
   return { title, author };
 }
 
@@ -1381,16 +1662,29 @@ export function shouldRulesMarkPairDistinct(
 
 /**
  * Định dạng danh sách quy tắc thành đoạn chỉ dẫn súc tích nạp vào System Instruction của Gemini.
+ * Ưu tiên các quy tắc tùy chỉnh / chỉ dẫn ngữ nghĩa mới nhất để không bị cắt mất khi danh sách dài.
  */
 export function formatRulesForGeminiPrompt(activeRules: ConsensusRule[]): string {
-  const enabled = activeRules.filter((r) => r.enabled !== false);
+  const enabled = [...activeRules]
+    .filter((r) => r.enabled !== false)
+    .sort((a, b) => {
+      const aCustom = a.type === 'CUSTOM_AI_RULE' || a.action === 'AI_GUIDELINE' ? 1 : 0;
+      const bCustom = b.type === 'CUSTOM_AI_RULE' || b.action === 'AI_GUIDELINE' ? 1 : 0;
+      if (aCustom !== bCustom) return bCustom - aCustom;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
   const disabled = activeRules.filter((r) => r.enabled === false);
   const lines: string[] = [];
 
-  for (const r of enabled.slice(0, 8)) {
-    lines.push(`- ${r.description}`);
+  for (const r of enabled.slice(0, 20)) {
+    const isCustom = r.type === 'CUSTOM_AI_RULE' || r.action === 'AI_GUIDELINE';
+    const exampleHint =
+      isCustom && r.example && !r.description.includes(r.example)
+        ? ` (Ví dụ: ${r.example})`
+        : '';
+    lines.push(`- ${r.description}${exampleHint}`);
   }
-  for (const r of disabled.slice(0, 4)) {
+  for (const r of disabled.slice(0, 6)) {
     if (r.type === 'TITLE_CLEAN_ENGLISH') {
       lines.push('- KHÔNG xóa phần tên tiếng Anh trong ngoặc đơn của tên sách.');
     } else if (r.type === 'AUTHOR_PREFIX_STRIP') {

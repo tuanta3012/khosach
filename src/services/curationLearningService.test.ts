@@ -2,15 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CURATION_RULES_UPDATED_EVENT,
+  SEMANTIC_AI_GUIDELINE_PATTERN,
   applyActiveRulesToBookRecord,
+  buildSafeCustomConsensusRuleDraft,
   createBookRuleNormalizer,
   createDistinctPairChecker,
+  formatRulesForGeminiPrompt,
   getActiveLearnedRules,
   guardAiProposalWithRules,
   isSafeLearnedRule,
   recordApprovedProposalsWithCount,
   recordKeptDuplicateGroupsAndHotReload,
   recordMergedDuplicateGroupsAndHotReload,
+  saveCustomCommunityRuleAndSync,
   saveLearnedRulesLocally,
   setLocalRuleDisabled,
   shouldRulesMarkPairDistinct,
@@ -18,7 +22,7 @@ import {
   synthesizeRulesFromDuplicateReview,
   synthesizeRulesFromProposals,
 } from './curationLearningService';
-import type { BookRecord } from '../types';
+import type { BookRecord, ConsensusRule } from '../types';
 
 function makeBook(overrides: Partial<BookRecord> & { id: string; title: string; author: string }): BookRecord {
   return {
@@ -268,3 +272,211 @@ test('createBookRuleNormalizer preserves reference when unchanged and batch dupl
     }
   }
 });
+
+test('buildSafeCustomConsensusRuleDraft validates deterministic regexes and safely degrades unsafe patterns to AI_GUIDELINE', () => {
+  const safeStripDraft = buildSafeCustomConsensusRuleDraft({
+    title: 'Xóa nhãn [Bản đẹp]',
+    description: 'Xóa cụm [Bản đẹp] hoặc (Bản scan) ở cuối tên sách',
+    targetField: 'title',
+    action: 'STRIP',
+    pattern: '\\s*(\\[Bản đẹp\\]|\\(Bản scan\\))$',
+    example: 'Dế Mèn [Bản đẹp] → Dế Mèn',
+  });
+  assert.equal(safeStripDraft.type, 'CUSTOM_AI_RULE');
+  assert.equal(safeStripDraft.action, 'STRIP');
+  assert.equal(safeStripDraft.executionMode, 'hybrid');
+
+  // Dangerous wildcard regex degrades to semantic AI_GUIDELINE
+  const degradedWildcard = buildSafeCustomConsensusRuleDraft({
+    title: 'Quy tắc ngữ nghĩa',
+    description: 'Không dịch tên tác giả nước ngoài sang âm Hán Việt',
+    targetField: 'author',
+    action: 'REPLACE',
+    pattern: '.*',
+    value: '',
+    example: 'Lỗ Tấn → Lu Xun',
+  });
+  assert.equal(degradedWildcard.action, 'AI_GUIDELINE');
+  assert.equal(degradedWildcard.pattern, SEMANTIC_AI_GUIDELINE_PATTERN);
+  assert.equal(degradedWildcard.executionMode, 'ai_only');
+
+  // Empty-matching or broken regex degrades to AI_GUIDELINE
+  const degradedBroken = buildSafeCustomConsensusRuleDraft({
+    title: 'Sửa tên lỗi ngoặc',
+    description: 'Giữ nguyên tên tác giả phiên âm đặc biệt',
+    targetField: 'author',
+    action: 'PRESERVE',
+    pattern: '(unclosed',
+  });
+  assert.equal(degradedBroken.action, 'AI_GUIDELINE');
+  assert.equal(degradedBroken.pattern, SEMANTIC_AI_GUIDELINE_PATTERN);
+  assert.equal(degradedBroken.executionMode, 'ai_only');
+
+  // SET_CATEGORY without target value degrades safely
+  const degradedCategory = buildSafeCustomConsensusRuleDraft({
+    title: 'Phân loại Python',
+    description: 'Gán thể loại cho sách Python',
+    targetField: 'category',
+    action: 'SET_CATEGORY',
+    pattern: 'python',
+    value: '',
+  });
+  assert.equal(degradedCategory.action, 'AI_GUIDELINE');
+  assert.equal(degradedCategory.executionMode, 'ai_only');
+});
+
+test('isSafeLearnedRule, normalizer, guardrails, and prompt formatter support custom AI and hybrid rules', () => {
+  const aiGuidelineRule: ConsensusRule = {
+    id: 'rule_custom_semantic_1',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Không phiên âm tên tác giả Nhật sang Hán Việt',
+    description: 'Giữ nguyên tên La-tinh chuẩn của tác giả Nhật Bản, không đổi sang âm Hán Việt',
+    targetField: 'author',
+    pattern: SEMANTIC_AI_GUIDELINE_PATTERN,
+    action: 'AI_GUIDELINE',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.96,
+    updatedAt: Date.now() + 5000,
+    enabled: true,
+    example: 'Hạ Mục Sấu Thạch → Natsume Soseki',
+  };
+  assert.equal(isSafeLearnedRule(aiGuidelineRule), true);
+  assert.equal(
+    isSafeLearnedRule({ ...aiGuidelineRule, description: '   ' }),
+    false,
+  );
+  assert.equal(
+    isSafeLearnedRule({
+      ...aiGuidelineRule,
+      action: 'SET_CATEGORY',
+      pattern: 'python',
+      value: '',
+    }),
+    false,
+  );
+
+  const customReplacePublisher: ConsensusRule = {
+    id: 'rule_custom_pub_1',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Chuẩn hóa viết tắt NXB',
+    description: 'Đổi Nhà xuất bản thành NXB cho gọn',
+    targetField: 'publisher',
+    pattern: '^Nhà xuất bản\\s+',
+    action: 'REPLACE',
+    value: 'NXB ',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.96,
+    updatedAt: Date.now() + 1000,
+    enabled: true,
+  };
+  const customSetCategory: ConsensusRule = {
+    id: 'rule_custom_cat_1',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Sách Python vào Khoa học & Công nghệ',
+    description: 'Xếp sách có từ khóa Python vào thể loại Khoa học & Công nghệ',
+    targetField: 'category',
+    pattern: '\\bpython\\b',
+    action: 'SET_CATEGORY',
+    value: 'Khoa học & Công nghệ',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.96,
+    updatedAt: Date.now() + 2000,
+    enabled: true,
+  };
+  const customPreserveRule: ConsensusRule = {
+    id: 'rule_custom_preserve_1',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Bảo toàn nhãn [Ấn bản đặc biệt]',
+    description: 'Không xóa [Ấn bản đặc biệt] khỏi tên sách',
+    targetField: 'title',
+    pattern: '\\[Ấn bản đặc biệt\\]',
+    action: 'PRESERVE',
+    source: 'COMMUNITY',
+    voteCount: 1,
+    confidenceRate: 0.96,
+    updatedAt: Date.now() + 3000,
+    enabled: true,
+  };
+
+  const normalized = applyActiveRulesToBookRecord(
+    makeBook({
+      id: 'c_custom_1',
+      title: 'Lập trình Python cơ bản',
+      author: 'Guido van Rossum',
+      publisher: 'Nhà xuất bản Trẻ',
+      category: 'Chung',
+    }),
+    [aiGuidelineRule, customReplacePublisher, customSetCategory],
+  );
+  assert.equal(normalized.publisher, 'NXB Trẻ');
+  assert.equal(normalized.category, 'Khoa học & Công nghệ');
+
+  const guarded = guardAiProposalWithRules(
+    { title: 'Dế Mèn [Ấn bản đặc biệt]', author: 'Tô Hoài' },
+    { title: 'Dế Mèn', author: 'Tô Hoài' },
+    [customPreserveRule],
+  );
+  assert.equal(guarded.title, 'Dế Mèn [Ấn bản đặc biệt]');
+
+  // Even with > 10 baseline rules, custom rules are prioritized in Gemini system prompt
+  localStorage.clear();
+  const allRules = [...getActiveLearnedRules(), aiGuidelineRule];
+  const promptText = formatRulesForGeminiPrompt(allRules);
+  assert.ok(promptText.includes(aiGuidelineRule.description));
+  assert.ok(promptText.includes('Hạ Mục Sấu Thạch → Natsume Soseki'));
+});
+
+test('saveCustomCommunityRuleAndSync saves locally, emits update event, and queues when offline or unauthenticated', async () => {
+  localStorage.clear();
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const hadNav = Boolean(navDesc);
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { onLine: false },
+  });
+
+  const globalRecord = globalThis as unknown as { window?: EventTarget };
+  const hadWindow = typeof globalRecord.window !== 'undefined';
+  const eventTarget: EventTarget = hadWindow ? globalRecord.window! : new EventTarget();
+  if (!hadWindow) {
+    globalRecord.window = eventTarget;
+  }
+
+  let updatedEvents = 0;
+  const onUpdate = () => {
+    updatedEvents += 1;
+  };
+  eventTarget.addEventListener(CURATION_RULES_UPDATED_EVENT, onUpdate);
+
+  try {
+    const draft = buildSafeCustomConsensusRuleDraft({
+      title: 'Không xóa ký hiệu tái bản',
+      description: 'Giữ nguyên ký hiệu (Tái bản) ở cuối tên sách',
+      targetField: 'title',
+      action: 'PRESERVE',
+      pattern: '\\(Tái bản\\)$',
+      example: 'Số Đỏ (Tái bản) → Số Đỏ (Tái bản)',
+    });
+
+    const result = await saveCustomCommunityRuleAndSync(draft);
+    assert.equal(result.syncStatus, 'queued_offline');
+    assert.equal(result.rule.type, 'CUSTOM_AI_RULE');
+    assert.equal(result.rule.source, 'COMMUNITY');
+    assert.equal(updatedEvents, 1);
+    assert.ok(getActiveLearnedRules().some((r) => r.id === result.rule.id));
+  } finally {
+    eventTarget.removeEventListener(CURATION_RULES_UPDATED_EVENT, onUpdate);
+    if (!hadWindow) {
+      delete globalRecord.window;
+    }
+    if (hadNav && navDesc) {
+      Object.defineProperty(globalThis, 'navigator', navDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});
+

@@ -39,6 +39,8 @@ import {
   createBookRuleNormalizer,
   formatRulesForGeminiPrompt,
   syncStartupCloudRulesOnce,
+  buildSafeCustomConsensusRuleDraft,
+  type CustomConsensusRuleDraft,
 } from './curationLearningService';
 import {
   DIALOGUE_MODEL,
@@ -3109,6 +3111,134 @@ IMAGE_URL: <URL ảnh bìa trực tiếp kết thúc bằng .jpg/.png/.webp nế
   log.warn('[Gemini CoverGrounding] Request failed:', lastError);
   return { pageUrls: [], directImageUrls: [] };
 }
+
+/**
+ * Dùng Gemini chuyển mô tả quy tắc hiệu chỉnh sách bằng tiếng Việt tự nhiên
+ * thành cấu trúc ConsensusRule an toàn kèm ví dụ minh họa "Trước → Sau".
+ */
+export async function interpretCustomCommunityRule(
+  promptText: string,
+  options?: {
+    categories?: string[];
+    preferredModel?: string;
+    abortSignal?: AbortSignal;
+  },
+): Promise<CustomConsensusRuleDraft> {
+  const cleanPrompt = (promptText || '').trim();
+  if (cleanPrompt.length < 4) {
+    throw new Error('Vui lòng mô tả quy tắc rõ ràng hơn (ít nhất 4 ký tự).');
+  }
+
+  const hasAccess = await ensureGeminiAccessAvailable();
+  if (!hasAccess) {
+    throw new Error('Chưa thiết lập Gemini API Key trong phần Cài đặt để AI phân tích quy tắc.');
+  }
+
+  const validCategories =
+    options?.categories && options.categories.length > 0
+      ? options.categories
+      : [...GEMINI_BOOK_CATEGORIES];
+
+  const systemPrompt = `Bạn là chuyên gia chuẩn hóa thư viện sách tiếng Việt.
+Người dùng vừa mô tả một QUY TẮC HIỆU CHỈNH SÁCH mới bằng ngôn ngữ tự nhiên. Hãy chuyển mô tả đó thành cấu trúc JSON quy tắc để nạp cho hệ thống chuẩn hóa thư viện.
+
+YÊU CẦU NGƯỜI DÙNG:
+"""
+${cleanPrompt}
+"""
+
+DANH SÁCH THỂ LOẠI HỢP LỆ TRONG ỨNG DỤNG (chỉ dùng nếu action là SET_CATEGORY):
+${validCategories.join(', ')}
+
+HƯỚNG DẪN CHỌN LOẠI HÀNH ĐỘNG (action) VÀ PATTERN:
+1. Chỉ dùng action tự động bằng biểu thức chính quy (STRIP, REPLACE, SET_CATEGORY, PRESERVE) khi quy tắc có thể diễn đạt CHÍNH XÁC, AN TOÀN bằng 1 JavaScript RegExp đơn giản (không dùng ký tự đại diện mở rộng như .* hay .+, không dùng nhóm đặc biệt (?...) hay (?:...), không lồng quantifier như (a+)+, dùng nhóm ngoặc đơn thường (...) nếu cần và không bao giờ khớp chuỗi rỗng ""):
+   - STRIP: Xóa cụm từ/ký hiệu thừa khớp "pattern" khỏi "targetField".
+   - REPLACE: Thay thế cụm từ khớp "pattern" bằng chuỗi "value" (nếu chỉ xóa thì dùng STRIP).
+   - SET_CATEGORY: Khi tiêu đề (title) chứa từ khóa khớp "pattern" thì gán "targetField"="category" và "value" là MỘT thể loại chính xác trong danh sách hợp lệ ở trên.
+   - PRESERVE: Bảo toàn phần dữ liệu khớp "pattern" (ví dụ nhãn, tập, phụ đề đặc biệt) không cho AI xóa mất.
+2. Dùng các action có sẵn không cần regex tự chế khi khớp đúng:
+   - TITLE_CASE (pattern: "TITLE_CASE_CONVERT"): Chuẩn hóa viết hoa đầu từ khi chữ toàn HOA hoặc toàn thường.
+   - COLLAPSE_PUNCTUATION (pattern: "COLLAPSE_PUNCTUATION"): Làm sạch dấu gạch dưới và khoảng trắng thừa.
+   - NORMALIZE_AUTHOR_ORDER (pattern: "AUTHOR_COMMA_INVERT"): Đảo tên tác giả dạng "Họ, Tên" thành "Tên Họ".
+3. Dùng action "AI_GUIDELINE" với pattern ĐÚNG BẰNG "SEMANTIC_AI_GUIDELINE" cho MỌI quy tắc mang tính ngữ nghĩa, ngữ cảnh, văn phong, dịch thuật, tên riêng, hoặc điều kiện phức tạp mà RegExp thông thường dễ làm sai (ví dụ: không dịch tên tác giả nước ngoài sang âm Hán Việt, giữ nguyên tên gốc tiếng Anh đối với sách kỹ thuật, viết hoa chuẩn tiếng Việt...).
+4. BẮT BUỘC điền trường "example" minh họa cụ thể dạng "Trước → Sau" bằng tiếng Việt/sách thực tế để người dùng kiểm tra trước khi duyệt lưu.
+
+Hãy trả về JSON đúng schema sau:`;
+
+  const config = {
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: 'OBJECT',
+      properties: {
+        title: {
+          type: 'STRING',
+          description: 'Tên quy tắc ngắn gọn, súc tích (tối đa 80 ký tự)',
+        },
+        description: {
+          type: 'STRING',
+          description: 'Chỉ dẫn rõ ràng, đầy đủ bằng tiếng Việt để nạp thẳng cho AI khi hiệu chỉnh sách',
+        },
+        targetField: {
+          type: 'STRING',
+          enum: ['title', 'author', 'category', 'publisher', 'pair'],
+        },
+        action: {
+          type: 'STRING',
+          enum: [
+            'AI_GUIDELINE',
+            'STRIP',
+            'REPLACE',
+            'SET_CATEGORY',
+            'PRESERVE',
+            'TITLE_CASE',
+            'COLLAPSE_PUNCTUATION',
+            'NORMALIZE_AUTHOR_ORDER',
+            'MARK_DISTINCT',
+          ],
+        },
+        pattern: {
+          type: 'STRING',
+          description: 'Regex JS an toàn (không dùng .* hoặc .+), hoặc "SEMANTIC_AI_GUIDELINE" nếu là AI_GUIDELINE',
+        },
+        value: {
+          type: 'STRING',
+          description: 'Giá trị thay thế (với REPLACE) hoặc tên thể loại hợp lệ (với SET_CATEGORY). Để trống nếu không cần.',
+        },
+        example: {
+          type: 'STRING',
+          description: 'Ví dụ minh họa cụ thể dạng "Trước → Sau"',
+        },
+      },
+      required: ['title', 'description', 'targetField', 'action', 'pattern', 'example'],
+    },
+  };
+
+  const raw = await executeWithFailover(
+    () => [{ text: systemPrompt }],
+    config,
+    options?.preferredModel,
+    {
+      abortSignal: options?.abortSignal,
+      priority: 'interactive',
+    },
+  );
+
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('AI chưa phân tích được quy tắc từ mô tả này. Vui lòng viết cụ thể hơn.');
+  }
+
+  return buildSafeCustomConsensusRuleDraft({
+    title: typeof raw.title === 'string' ? raw.title : undefined,
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    targetField: typeof raw.targetField === 'string' ? raw.targetField : undefined,
+    action: typeof raw.action === 'string' ? raw.action : undefined,
+    pattern: typeof raw.pattern === 'string' ? raw.pattern : undefined,
+    value: typeof raw.value === 'string' && raw.value.trim() ? raw.value : undefined,
+    example: typeof raw.example === 'string' ? raw.example : undefined,
+    fallbackPrompt: cleanPrompt,
+  });
+}
+
 
 
 
