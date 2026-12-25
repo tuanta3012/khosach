@@ -1792,16 +1792,17 @@ class EpubReaderEngine implements BookReaderEngine {
     const chunks: string[] = [];
     let totalLength = 0;
     const maxSectionsToScan = Math.min(this.spineCount, 24);
-    for (let i = 0; i < maxSectionsToScan && totalLength < 1200; i += 1) {
+    for (let i = 0; i < maxSectionsToScan && totalLength < 2400; i += 1) {
       if (this.destroyed) break;
       const evaluation = await this.evaluateSpineSection(i);
       if (!evaluation || evaluation.decision !== 'keep') continue;
       const cleaned = evaluation.cleanedText.trim();
       if (!cleaned) continue;
-      chunks.push(cleaned.slice(0, 1200 - totalLength));
-      totalLength += cleaned.length;
+      const slice = cleaned.slice(0, 2400 - totalLength);
+      chunks.push(slice);
+      totalLength += slice.length;
     }
-    return chunks.join('\n').slice(0, 1500);
+    return chunks.join('\n').slice(0, 2600);
   }
 
   private getCachedIndexedDocument(
@@ -3480,19 +3481,46 @@ class PdfReaderEngine implements BookReaderEngine {
     const document = this.document;
     if (!document || this.destroyed) return '';
     await this.loadOcrCache();
-    const snippets: string[] = [];
-    let totalLength = 0;
-    const maxPages = Math.min(document.numPages, 12);
-    for (let page = 1; page <= maxPages && totalLength < 1200; page += 1) {
+    const collectedPages: Array<{ pageNumber: number; text: string }> = [];
+    const seen = new Set<number>();
+    const maxLeadPages = Math.min(document.numPages, 15);
+    for (let page = 1; page <= maxLeadPages; page += 1) {
       if (this.destroyed) break;
+      seen.add(page);
       const raw = await this.extractPdfPageRawText(page, { allowOcr: false });
       const trimmed = raw.trim();
-      if (!trimmed || isPdfTocPage(trimmed)) continue;
-      const slice = trimmed.slice(0, 1200 - totalLength);
+      if (!trimmed || isPdfTocPage(trimmed) || isPdfMetadataOrCopyrightPage(trimmed)) continue;
+      collectedPages.push({ pageNumber: page, text: trimmed });
+    }
+
+    const { bodyPages } = selectPdfBodyPages(collectedPages);
+    const preferredPages = bodyPages.length > 0 ? bodyPages : collectedPages;
+    const snippets: string[] = [];
+    let totalLength = 0;
+    for (const entry of preferredPages) {
+      if (totalLength >= 2000) break;
+      const slice = entry.text.slice(0, 2000 - totalLength);
       snippets.push(slice);
       totalLength += slice.length;
     }
-    return snippets.join('\n').slice(0, 1500);
+
+    // Nếu các trang đầu là bìa/ảnh/chưa OCR (PDF scan) hoặc rỗng, thử đọc vùng quanh trang đang mở (không gọi OCR mạng)
+    if (totalLength < 120 && !this.destroyed) {
+      const startPage = Math.max(1, this.currentPage);
+      const endPage = Math.min(document.numPages, startPage + 6);
+      for (let page = startPage; page <= endPage && totalLength < 2000; page += 1) {
+        if (this.destroyed || seen.has(page)) continue;
+        seen.add(page);
+        const raw = await this.extractPdfPageRawText(page, { allowOcr: false });
+        const trimmed = raw.trim();
+        if (!trimmed || isPdfTocPage(trimmed) || isPdfMetadataOrCopyrightPage(trimmed)) continue;
+        const slice = trimmed.slice(0, 2000 - totalLength);
+        snippets.push(slice);
+        totalLength += slice.length;
+      }
+    }
+
+    return snippets.join('\n').slice(0, 2400);
   }
 
   private async loadOcrCache(): Promise<PdfOcrCacheRecord> {

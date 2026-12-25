@@ -495,6 +495,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [fullscreenPlayerMinimized, setFullscreenPlayerMinimized] = useState(false);
+  const [fullscreenPlayerActivityTick, setFullscreenPlayerActivityTick] = useState(0);
   const [saveError, setSaveError] = useState('');
   const [retryIndex, setRetryIndex] = useState(0);
   const [ttsSettings, setTtsSettings] = useState<ReaderTtsSettings>(loadReaderTtsSettings);
@@ -858,8 +860,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     uiTransitionSuppressSyncUntilRef.current = now + 2200;
     controlsTransitionUntilRef.current = now + 900;
     lastUiLayoutTransitionAtRef.current = now;
+    setFullscreenPlayerMinimized(false);
+    setFullscreenPlayerActivityTick((tick) => tick + 1);
     setControlsVisible(next);
   };
+
+  useEffect(() => {
+    if (controlsVisible || status !== 'ready') {
+      setFullscreenPlayerMinimized(false);
+      return;
+    }
+    if (fullscreenPlayerMinimized) {
+      return;
+    }
+    const isPlayingOrLoading =
+      ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading';
+    const minimizeDelayMs = isPlayingOrLoading ? 4500 : 6000;
+    const timerId = window.setTimeout(() => {
+      setFullscreenPlayerMinimized(true);
+    }, minimizeDelayMs);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [
+    controlsVisible,
+    status,
+    fullscreenPlayerMinimized,
+    ttsPlayerStatus,
+    fullscreenPlayerActivityTick,
+  ]);
 
   useEffect(() => {
     if (!controlsVisible || !isAudioBookFormat || status !== 'ready') return;
@@ -2457,6 +2486,53 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   };
 
+  const syncDetectedBookLanguageFromText = (
+    text: string,
+    options?: { isBodyText?: boolean },
+  ): BookLanguageCode => {
+    const trimmed = String(text || '').trim();
+    if (trimmed.length < 60) {
+      return detectedBookLanguageRef.current;
+    }
+    const existingSampleLen = bookOpeningSampleRef.current.trim().length;
+    const detected = detectLanguageFromText(trimmed);
+    const current = detectedBookLanguageRef.current;
+    const shouldReplaceSample = existingSampleLen < 120;
+    const shouldHealFromBody =
+      Boolean(options?.isBodyText) &&
+      trimmed.length >= 120 &&
+      (
+        (current === 'vi' && detected !== 'vi') ||
+        (existingSampleLen < 300 && detected !== current)
+      );
+    if (!shouldReplaceSample && !shouldHealFromBody) {
+      return current;
+    }
+    if (shouldReplaceSample || shouldHealFromBody) {
+      bookOpeningSampleRef.current = trimmed.slice(0, 4000);
+    }
+    if (detected !== current) {
+      log.info('[Reader TTS] Cập nhật ngôn ngữ nhận dạng từ nội dung thực tế:', {
+        format,
+        from: current,
+        to: detected,
+        sampleLength: trimmed.length,
+        reason: shouldHealFromBody ? 'body-text-correction' : 'initial-sample-missing',
+      });
+      detectedBookLanguageRef.current = detected;
+      setDetectedBookLanguage(detected);
+      if (detected !== 'vi') {
+        void getTranslationProfile(resolvedBookId).then((saved) => {
+          if (saved && !translationProfileRef.current) {
+            translationProfileRef.current = saved;
+            setTranslationProfile(saved);
+          }
+        }).catch(() => undefined);
+      }
+    }
+    return detected;
+  };
+
   const prepareReaderUnit = async (
     source: ReaderTextUnit,
     startOffset = source.startOffset,
@@ -2465,6 +2541,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   ): Promise<PreparedReaderUnit> => {
     const combined = await combineEpubReaderUnits(source, direction, isSessionStart);
     source = combined.source;
+    if (source.text.trim().length >= 60) {
+      syncDetectedBookLanguageFromText(source.text, { isBodyText: true });
+    }
     if (direction < 0) startOffset = source.startOffset;
     if (startOffset >= source.text.length) {
       log.tts('reader.unit.empty-from-position', {
@@ -2761,8 +2840,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setTtsNextChunkProgress(null);
     }
     const targetPlaybackId = options?.playbackId || createPlaybackUuid();
+    const resolvedDetectedLang = chunk.text.trim().length >= 60
+      ? syncDetectedBookLanguageFromText(chunk.text, { isBodyText: true })
+      : detectedBookLanguageRef.current;
     const shouldTranslate = shouldTranslateForeignToVietnamese(
-      detectedBookLanguageRef.current,
+      resolvedDetectedLang,
       ttsSettingsRef.current.languageOverride,
     );
     const activeBookTitle = options?.bookTitle || title || filePath.split('/').pop() || 'Kho sách';
@@ -5245,6 +5327,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }));
         if (controller.signal.aborted) return;
         if (!source?.text.trim()) throw new Error('Sách không có nội dung văn bản đọc được từ vị trí hiện tại.');
+        syncDetectedBookLanguageFromText(source.text, { isBodyText: true });
         const savedTts = ttsPositionRef.current;
         const startOffset = savedTts?.locator === source.locator
           ? Math.max(source.startOffset, savedTts.offset)
@@ -7448,10 +7531,56 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           {showFullscreenPlayerBar && (
             <div
-              className="pointer-events-none fixed inset-x-0 z-30 flex justify-center px-3"
+              className={`pointer-events-none fixed inset-x-0 z-30 flex px-3 ${
+                fullscreenPlayerMinimized ? 'justify-end' : 'justify-center'
+              }`}
               style={{ bottom: 'calc(var(--sab) + 0.75rem)' }}
             >
-              {isFullscreenAudioActive ? (
+              {fullscreenPlayerMinimized ? (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setFullscreenPlayerMinimized(false);
+                    setFullscreenPlayerActivityTick((tick) => tick + 1);
+                  }}
+                  onTouchStart={(event) => event.stopPropagation()}
+                  onTouchEnd={(event) => event.stopPropagation()}
+                  aria-label={
+                    isFullscreenAudioActive
+                      ? 'Mở thanh điều khiển nghe sách'
+                      : 'Mở nút nghe sách'
+                  }
+                  title={
+                    isFullscreenAudioActive
+                      ? 'Mở thanh điều khiển nghe sách'
+                      : 'Mở nút nghe sách'
+                  }
+                  className={`pointer-events-auto relative flex h-10 w-10 items-center justify-center rounded-full border shadow-md backdrop-blur-md transition-opacity ${
+                    isFullscreenAudioActive ? 'opacity-85 hover:opacity-100' : 'opacity-65 hover:opacity-100'
+                  } ${fullscreenBarSurfaceClass}`}
+                >
+                  {ttsPlayerStatus === 'loading' ? (
+                    <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" />
+                  ) : ttsPlayerStatus === 'playing' ? (
+                    <Volume2 className="h-4 w-4 text-sky-600" />
+                  ) : ttsPlayerStatus === 'paused' ? (
+                    <Pause className="h-4 w-4" />
+                  ) : isAudioBookFormat && isDownloadingAudioBook ? (
+                    <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" />
+                  ) : isFullscreenOfflineReady ? (
+                    <Headphones className="h-4 w-4 text-emerald-600" />
+                  ) : (
+                    <Headphones className="h-4 w-4" />
+                  )}
+                  {(ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading') && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-sky-500 ring-2 ring-white/80"
+                    />
+                  )}
+                </button>
+              ) : isFullscreenAudioActive ? (
                 <div
                   onClick={(event) => event.stopPropagation()}
                   onTouchStart={(event) => event.stopPropagation()}
@@ -7461,7 +7590,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <div className="flex items-center gap-1 px-2 py-1.5">
                     <button
                       type="button"
-                      onClick={() => void moveTtsChunk(-1)}
+                      onClick={() => {
+                        setFullscreenPlayerActivityTick((tick) => tick + 1);
+                        void moveTtsChunk(-1);
+                      }}
                       aria-label="Đoạn nghe trước"
                       className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
                     >
@@ -7469,7 +7601,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void toggleTtsPlayback()}
+                      onClick={() => {
+                        setFullscreenPlayerActivityTick((tick) => tick + 1);
+                        void toggleTtsPlayback();
+                      }}
                       aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Tiếp tục nghe'}
                       className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-xs transition hover:bg-sky-700"
                     >
@@ -7507,7 +7642,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void moveTtsChunk(1)}
+                      onClick={() => {
+                        setFullscreenPlayerActivityTick((tick) => tick + 1);
+                        void moveTtsChunk(1);
+                      }}
                       aria-label="Đoạn nghe sau"
                       className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
                     >
@@ -7542,7 +7680,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => void toggleTtsPlayback()}
+                    onClick={() => {
+                      setFullscreenPlayerActivityTick((tick) => tick + 1);
+                      void toggleTtsPlayback();
+                    }}
                     aria-label={
                       isFullscreenOfflineReady
                         ? 'Nghe AudioBook Offline'
