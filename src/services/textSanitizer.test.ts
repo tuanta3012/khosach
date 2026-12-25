@@ -435,3 +435,40 @@ test('isPdfTocPage and isPdfMetadataOrCopyrightPage do not falsely skip long OCR
   ].join(' ');
   assert.equal(isPdfMetadataOrCopyrightPage(proseMentioningPublishing), false);
 });
+
+test('selectPdfBodyPages skips foreign-language front matter, praise, TOC, and multi-page introductions', () => {
+  const englishBookPages = [
+    { pageNumber: 1, text: 'Atomic Habits\nJames Clear' },
+    { pageNumber: 2, text: 'First published in 2018\nPublished by Avery\nLibrary of Congress\nAll rights reserved.\nISBN 978-0-7352-1129-2' },
+    { pageNumber: 3, text: 'PRAISE FOR ATOMIC HABITS\nA supremely practical and useful book.' },
+    { pageNumber: 4, text: 'CONTENTS\nIntroduction ... 1\nChapter 1 ... 15\nChapter 2 ... 30' },
+    { pageNumber: 5, text: 'FOREWORD BY JOHN DOE\nThis book changed my daily routine in remarkable ways.' },
+    { pageNumber: 6, text: 'INTRODUCTION\nMy Story\nOn the final day of my sophomore year of high school, I was hit in the face with a baseball bat.' },
+    { pageNumber: 7, text: 'CHAPTER 1\nThe Surprising Power of Atomic Habits\nThe fate of British Cycling changed one day in 2003.' },
+    { pageNumber: 8, text: 'Small changes often appear to make no difference until you cross a critical threshold.' },
+  ];
+
+  const englishResult = selectPdfBodyPages(englishBookPages);
+  assert.deepEqual(englishResult.bodyPages.map((p) => p.pageNumber), [7, 8]);
+
+  const chineseBookPages = [
+    { pageNumber: 1, text: '书名\n作者' },
+    { pageNumber: 2, text: '版权所有\nISBN 978-7-000-00001-1' },
+    { pageNumber: 3, text: '目录\n第一章 .......... 1\n第二章 .......... 20' },
+    { pageNumber: 4, text: '前言\n这是写给每一位读者的开场介绍。' },
+    { pageNumber: 5, text: '第1章 开始\n故事在一个安静的清晨拉开了序幕。' },
+  ];
+
+  const chineseResult = selectPdfBodyPages(chineseBookPages);
+  assert.deepEqual(chineseResult.bodyPages.map((p) => p.pageNumber), [5]);
+
+  const unanchoredMultiPageIntro = [
+    { pageNumber: 1, text: 'Introduction\n' + 'This opening preface explains the origin of the book in detail. '.repeat(22) },
+    { pageNumber: 2, text: 'Introduction\n' + 'Continuing the introductory overview and acknowledgments before the story. '.repeat(20) },
+    { pageNumber: 3, text: 'The morning train pulled out of the station just as the rain began to fall.' + ' '.repeat(10) + 'A'.repeat(2500) },
+  ];
+
+  const unanchoredResult = selectPdfBodyPages(unanchoredMultiPageIntro);
+  assert.deepEqual(unanchoredResult.bodyPages.map((p) => p.pageNumber), [3]);
+});
+

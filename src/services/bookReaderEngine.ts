@@ -7,6 +7,7 @@ import {
   cleanPdfPagesWithMap,
   findEpubFootnoteCutoffElements,
   isEpubBlockTag,
+  isPdfFrontMatterStartLine,
   isPdfMetadataOrCopyrightPage,
   isPdfTocPage,
   normalizeForSpeechWithMap,
@@ -123,7 +124,7 @@ export interface BookReaderEngine {
   resize?(): void;
   next(): Promise<void>;
   previous(): Promise<void>;
-  goTo(locator: string): Promise<void>;
+  goTo(locator: string, options?: { preserveAlignment?: boolean }): Promise<void>;
   goToProgress(progress: number): Promise<void>;
   syncTtsPosition?(locator: string, unitFraction?: number): Promise<void>;
   getCurrentAnchorPosition?(): Promise<ReaderAnchorPosition | null>;
@@ -3288,10 +3289,18 @@ class PdfReaderEngine implements BookReaderEngine {
     }
   }
 
-  async goTo(locator: string): Promise<void> {
+  async goTo(locator: string, options?: { preserveAlignment?: boolean }): Promise<void> {
     const page = Number(locator);
     if (!this.document || !Number.isFinite(page)) return;
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    if (options?.preserveAlignment && this.zoom > 1.005) {
+      if (targetPage === this.currentPage) {
+        return;
+      }
+      const alignment = this.captureCurrentPageAlignment(this.currentPage);
+      await this.goToPageWithAlignment(targetPage, alignment);
+      return;
+    }
     this.pendingPageAlignment = null;
     this.currentPage = targetPage;
     this.scrollToPageSlot(targetPage, 0, 'auto', this.zoom > 1.005);
@@ -3319,11 +3328,24 @@ class PdfReaderEngine implements BookReaderEngine {
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
 
     const clampedFraction = Math.min(1, Math.max(0, unitFraction));
+    const isZoomed = this.zoom > 1.005;
     if (targetPage !== this.currentPage) {
+      if (isZoomed) {
+        const alignment = this.captureCurrentPageAlignment(this.currentPage);
+        this.currentPage = targetPage;
+        this.applyPageAlignmentScroll(targetPage, alignment, 'auto');
+        this.scheduleRenderWindow(targetPage);
+        this.emitCurrentLocation();
+        return;
+      }
       this.currentPage = targetPage;
       this.scrollToPageSlot(targetPage, clampedFraction, 'auto');
       this.scheduleRenderWindow(targetPage);
       this.emitCurrentLocation();
+      return;
+    }
+
+    if (isZoomed) {
       return;
     }
 
@@ -3727,12 +3749,24 @@ class PdfReaderEngine implements BookReaderEngine {
       this.getPageTop(targetPage) - PdfReaderEngine.PAGE_PADDING_PX +
         Math.round((this.pageHeights[targetPage - 1] || 0) * targetFraction),
     );
+    const isZoomed = this.zoom > 1.005;
+    const isPageChange = targetPage !== this.currentPage;
     const outOfViewThreshold = options?.onlyIfOutOfView ? this.container.clientHeight * 0.35 : 8;
-    if (targetPage !== this.currentPage || Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold) {
+    if (isPageChange && isZoomed) {
+      const alignment = this.captureCurrentPageAlignment(this.currentPage);
+      this.currentPage = targetPage;
+      this.applyPageAlignmentScroll(targetPage, alignment, smooth ? 'smooth' : 'auto');
+      this.scheduleRenderWindow(targetPage);
+      scrolled = true;
+    } else if (
+      isPageChange ||
+      (!isZoomed && Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold)
+    ) {
       this.currentPage = targetPage;
       this.suppressScrollTrackingUntil = Date.now() + (smooth ? 450 : 120);
       this.container.scrollTo({
         top: desiredTop,
+        left: isZoomed ? this.container.scrollLeft : 0,
         behavior: smooth ? 'smooth' : 'auto',
       });
       this.scheduleRenderWindow(targetPage);
@@ -3913,7 +3947,23 @@ class PdfReaderEngine implements BookReaderEngine {
       ocrPriority,
       maxOcrProbePages,
       isSkippedFrontMatterPage: (pageNumber) => skippedFrontMatter.has(pageNumber),
-      isNonBodyPage: (text) => isPdfTocPage(text) || isPdfMetadataOrCopyrightPage(text),
+      isNonBodyPage: (text) => {
+        if (isPdfTocPage(text) || isPdfMetadataOrCopyrightPage(text)) {
+          return true;
+        }
+        if (anchorPage <= 12 && direction > 0 && skippedFrontMatter.size === 0) {
+          const headLines = text
+            .replace(/\r\n?/g, '\n')
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .slice(0, 6);
+          if (headLines.some((line) => isPdfFrontMatterStartLine(line))) {
+            return true;
+          }
+        }
+        return false;
+      },
       signal: options?.signal,
       extractPage: (pageNumber, extractOpts) =>
         this.extractPdfPageTextWithMeta(pageNumber, {
@@ -4268,7 +4318,7 @@ class PdfReaderEngine implements BookReaderEngine {
       appliedLeft: left,
       appliedTop: top,
     };
-    this.suppressScrollTrackingUntil = Date.now() + 250;
+    this.suppressScrollTrackingUntil = Date.now() + (behavior === 'smooth' ? 500 : 250);
     this.container.scrollTo({
       top,
       left,

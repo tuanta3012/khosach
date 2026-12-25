@@ -369,6 +369,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   } | null>(null);
   const pdfZoomRef = useRef(1);
   const suppressReaderClickUntilRef = useRef(0);
+  const pdfTapStartRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+  const lastHandledReaderTapAtRef = useRef(0);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
   const progressRestoreRef = useRef<Promise<void> | null>(null);
@@ -2907,7 +2909,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         const engine = engineRef.current;
         if (engine) {
-          await runProgrammaticNavigation(() => engine.goTo(chunk.locator)).catch((error: unknown) => {
+          await runProgrammaticNavigation(() => engine.goTo(chunk.locator, { preserveAlignment: true })).catch((error: unknown) => {
             log.warn('[Reader TTS] Không thể điều hướng tới vị trí chunk:', error);
           });
         }
@@ -6983,10 +6985,65 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ? estimateRemainingDownloadMs(audioBookManifest)
       : null);
   const etaLabel = formatEtaVietnamese(effectiveEtaRemainingMs);
-  const showFloatingAudioPill =
-    !controlsVisible &&
-    status === 'ready' &&
-    (ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' || ttsPlayerStatus === 'paused');
+  const showFullscreenPlayerBar = !controlsVisible && status === 'ready';
+  const isFullscreenAudioActive =
+    ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' || ttsPlayerStatus === 'paused';
+  const isFullscreenOfflineReady =
+    isAudioBookFormat &&
+    isUsingOfflinePlayback(audioBookManifest) &&
+    (audioBookAvailability === 'complete' || isRangeComplete || audioBookAvailability === 'partial');
+  const fullscreenBarSurfaceClass =
+    theme === 'dark'
+      ? 'border-slate-700/90 bg-slate-900/95 text-slate-100'
+      : theme === 'sepia'
+        ? 'border-[#d6c8ad]/90 bg-[#f4ecd8]/95 text-[#433b2c]'
+        : 'border-slate-200/90 bg-white/95 text-slate-800';
+  const fullscreenBarMutedTextClass =
+    theme === 'dark'
+      ? 'text-slate-400'
+      : theme === 'sepia'
+        ? 'text-[#73654d]'
+        : 'text-slate-500';
+  const fullscreenBarIconHoverClass =
+    theme === 'dark'
+      ? 'text-slate-200 hover:bg-slate-800'
+      : theme === 'sepia'
+        ? 'text-[#433b2c] hover:bg-[#e8dcc2]'
+        : 'text-slate-700 hover:bg-slate-100';
+  const fullscreenBarOfflineBadgeClass =
+    theme === 'dark'
+      ? 'bg-emerald-500/20 text-emerald-300'
+      : 'bg-emerald-500/15 text-emerald-700';
+  const fullscreenBarModelBadgeClass =
+    theme === 'dark'
+      ? 'bg-sky-500/20 text-sky-300'
+      : 'bg-sky-500/15 text-sky-700';
+  const dispatchReaderSurfaceTap = (
+    clientX: number,
+    target: EventTarget | null,
+    bounds: DOMRect,
+  ) => {
+    const now = Date.now();
+    if (now < suppressReaderClickUntilRef.current) return;
+    if (now - lastHandledReaderTapAtRef.current < 320) return;
+    if (
+      target instanceof Element &&
+      target.closest('a, button, input, select, textarea, [contenteditable="true"]')
+    ) {
+      return;
+    }
+    lastHandledReaderTapAtRef.current = now;
+    const segment = Math.floor(
+      ((clientX - bounds.left) / Math.max(bounds.width, 1)) * 3,
+    );
+    if (segment === 0) {
+      void runEngineAction((engine) => engine.previous());
+    } else if (segment === 1) {
+      toggleOrSetControlsVisible((visible) => !visible);
+    } else {
+      void runEngineAction((engine) => engine.next());
+    }
+  };
 
   const commitBookScrub = async (rawSliderVal: number) => {
     if (bookScrubCommitTimerRef.current !== null) {
@@ -7278,12 +7335,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const point = touch ? { x: touch.clientX, y: touch.clientY } : null;
               contentGestureStartRef.current = point;
               contentTapOriginRef.current = point;
+              if (format === 'pdf' && event.touches.length === 1 && touch && !pdfPinchStateRef.current) {
+                pdfTapStartRef.current = {
+                  x: touch.clientX,
+                  y: touch.clientY,
+                  at: Date.now(),
+                  moved: false,
+                };
+              } else {
+                pdfTapStartRef.current = null;
+              }
             }}
             onTouchMove={(event) => {
-              if (pdfPinchStateRef.current || event.touches.length >= 2) return;
+              if (pdfPinchStateRef.current || event.touches.length >= 2) {
+                pdfTapStartRef.current = null;
+                return;
+              }
               const touch = event.touches[0];
               if (!touch) return;
               const current = { x: touch.clientX, y: touch.clientY };
+              if (
+                pdfTapStartRef.current &&
+                hasExceededDragThreshold(pdfTapStartRef.current, current, READER_TAP_JITTER_THRESHOLD_PX)
+              ) {
+                pdfTapStartRef.current.moved = true;
+              }
               const threshold = Date.now() < controlsTransitionUntilRef.current
                 ? READER_TAP_JITTER_THRESHOLD_PX
                 : READER_SCROLL_DRAG_THRESHOLD_PX;
@@ -7301,12 +7377,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 userScrollSuppressFollowUntilRef.current = Date.now() + 900;
               }
             }}
-            onTouchEnd={() => {
+            onTouchEnd={(event) => {
               contentGestureStartRef.current = null;
+              const pendingPdfTap = pdfTapStartRef.current;
+              pdfTapStartRef.current = null;
+              if (
+                format === 'pdf' &&
+                pendingPdfTap &&
+                !pendingPdfTap.moved &&
+                !pdfPinchStateRef.current &&
+                event.touches.length === 0 &&
+                event.changedTouches.length === 1 &&
+                Date.now() - pendingPdfTap.at <= 450
+              ) {
+                const changed = event.changedTouches[0];
+                if (
+                  changed &&
+                  !hasExceededDragThreshold(
+                    pendingPdfTap,
+                    { x: changed.clientX, y: changed.clientY },
+                    READER_TAP_JITTER_THRESHOLD_PX,
+                  )
+                ) {
+                  contentTapOriginRef.current = null;
+                  dispatchReaderSurfaceTap(
+                    changed.clientX,
+                    event.target,
+                    event.currentTarget.getBoundingClientRect(),
+                  );
+                }
+              }
             }}
             onTouchCancel={() => {
               contentGestureStartRef.current = null;
               contentTapOriginRef.current = null;
+              pdfTapStartRef.current = null;
             }}
             onWheel={() => {
               userInteractedRef.current = true;
@@ -7320,7 +7425,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }
             }}
             onClick={(event) => {
-              if (Date.now() < suppressReaderClickUntilRef.current) return;
               const tapOrigin = contentTapOriginRef.current;
               contentTapOriginRef.current = null;
               if (
@@ -7332,73 +7436,158 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ) {
                 return;
               }
-              if (
-                event.target instanceof Element &&
-                event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')
-              ) return;
-              const bounds = event.currentTarget.getBoundingClientRect();
-              const segment = Math.floor(
-                ((event.clientX - bounds.left) / Math.max(bounds.width, 1)) * 3,
+              dispatchReaderSurfaceTap(
+                event.clientX,
+                event.target,
+                event.currentTarget.getBoundingClientRect(),
               );
-              if (segment === 0) {
-                void runEngineAction((engine) => engine.previous());
-              } else if (segment === 1) {
-                toggleOrSetControlsVisible((visible) => !visible);
-              } else {
-                void runEngineAction((engine) => engine.next());
-              }
             }}
           >
             <canvas ref={canvasRef} className="hidden" />
           </div>
 
-          {showFloatingAudioPill && (
+          {showFullscreenPlayerBar && (
             <div
-              className="pointer-events-none fixed inset-x-0 z-30 flex justify-center px-4"
+              className="pointer-events-none fixed inset-x-0 z-30 flex justify-center px-3"
               style={{ bottom: 'calc(var(--sab) + 0.75rem)' }}
             >
-              <div
-                onClick={(event) => event.stopPropagation()}
-                className="pointer-events-auto flex max-w-sm items-center gap-2 rounded-full border border-slate-200/90 bg-white/95 px-2.5 py-1.5 text-slate-800 shadow-lg backdrop-blur-md"
-              >
-                <button
-                  type="button"
-                  onClick={() => void toggleTtsPlayback()}
-                  aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Tiếp tục nghe'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-xs hover:bg-sky-700"
+              {isFullscreenAudioActive ? (
+                <div
+                  onClick={(event) => event.stopPropagation()}
+                  onTouchStart={(event) => event.stopPropagation()}
+                  onTouchEnd={(event) => event.stopPropagation()}
+                  className={`pointer-events-auto w-full max-w-md overflow-hidden rounded-2xl border shadow-lg backdrop-blur-md ${fullscreenBarSurfaceClass}`}
                 >
-                  {ttsPlayerStatus === 'loading'
-                    ? <LoaderCircle className="h-4 w-4 animate-spin" />
-                    : ttsPlayerStatus === 'playing'
-                      ? <Pause className="h-4 w-4 fill-current" />
-                      : <Play className="h-4 w-4 fill-current" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => toggleOrSetControlsVisible(true)}
-                  className="flex min-w-0 flex-1 items-center gap-2 pr-1 text-left"
-                  aria-label="Mở bảng điều khiển nghe sách"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <p className="truncate text-xs font-bold text-slate-800">
-                        {ttsChunkLabel || 'AudioBook'}
+                  <div className="flex items-center gap-1 px-2 py-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void moveTtsChunk(-1)}
+                      aria-label="Đoạn nghe trước"
+                      className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
+                    >
+                      <ChevronLeft className="h-5 w-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void toggleTtsPlayback()}
+                      aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Tiếp tục nghe'}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-xs transition hover:bg-sky-700"
+                    >
+                      {ttsPlayerStatus === 'loading'
+                        ? <LoaderCircle className="h-4 w-4 animate-spin" />
+                        : ttsPlayerStatus === 'playing'
+                          ? <Pause className="h-4 w-4 fill-current" />
+                          : <Play className="h-4 w-4 fill-current" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleOrSetControlsVisible(true)}
+                      className="min-w-0 flex-1 px-1.5 text-left"
+                      aria-label="Mở bảng điều khiển nghe sách"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <p className="truncate text-xs font-bold">
+                          {ttsChunkLabel || (isFullscreenOfflineReady ? 'AudioBook Offline' : 'Đang nghe')}
+                        </p>
+                        {isFullscreenOfflineReady ? (
+                          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${fullscreenBarOfflineBadgeClass}`}>
+                            Offline
+                          </span>
+                        ) : activeOnlineTtsModel ? (
+                          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${fullscreenBarModelBadgeClass}`}>
+                            {activeOnlineTtsModel}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className={`truncate text-[10px] font-medium tabular-nums ${fullscreenBarMutedTextClass}`}>
+                        {playbackProgress && playbackProgress.duration > 0
+                          ? `${formatAudioTime(playbackProgress.currentTime)} / ${formatAudioTime(playbackProgress.duration)}`
+                          : ttsPlayerMessage || (ttsPlayerStatus === 'paused' ? 'Đã tạm dừng' : ttsPlayerStatus === 'loading' ? 'Đang chuẩn bị…' : 'Đang phát')}
                       </p>
-                      {activeOnlineTtsModel && (
-                        <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
-                          {activeOnlineTtsModel}
-                        </span>
-                      )}
-                    </div>
-                    {playbackProgress && playbackProgress.duration > 0 && (
-                      <p className="text-[10px] font-medium tabular-nums text-slate-500">
-                        {formatAudioTime(playbackProgress.currentTime)} / {formatAudioTime(playbackProgress.duration)}
-                      </p>
-                    )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void moveTtsChunk(1)}
+                      aria-label="Đoạn nghe sau"
+                      className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
+                    >
+                      <ChevronRight className="h-5 w-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleOrSetControlsVisible(true)}
+                      aria-label="Hiện thanh công cụ"
+                      className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
+                    >
+                      <ChevronUp className="h-4 w-4" />
+                    </button>
                   </div>
-                  <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
-                </button>
-              </div>
+                  {playbackProgress && playbackProgress.duration > 0 && (
+                    <div className="h-1 w-full bg-slate-500/15">
+                      <div
+                        className="h-full bg-sky-600 transition-all duration-200"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, (playbackProgress.currentTime / Math.max(1, playbackProgress.duration)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  onClick={(event) => event.stopPropagation()}
+                  onTouchStart={(event) => event.stopPropagation()}
+                  onTouchEnd={(event) => event.stopPropagation()}
+                  className={`pointer-events-auto flex items-center gap-1.5 rounded-full border py-1 pl-1.5 pr-1.5 shadow-lg backdrop-blur-md ${fullscreenBarSurfaceClass}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void toggleTtsPlayback()}
+                    aria-label={
+                      isFullscreenOfflineReady
+                        ? 'Nghe AudioBook Offline'
+                        : ttsPlayerStatus === 'error'
+                          ? 'Thử nghe lại'
+                          : 'Nghe online'
+                    }
+                    className={`flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-bold text-white shadow-xs transition ${
+                      ttsPlayerStatus === 'error'
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : isFullscreenOfflineReady
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-sky-600 hover:bg-sky-700'
+                    }`}
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>
+                      {ttsPlayerStatus === 'error'
+                        ? 'Thử lại'
+                        : isFullscreenOfflineReady
+                          ? 'Nghe offline'
+                          : 'Nghe'}
+                    </span>
+                  </button>
+                  {isAudioBookFormat && isDownloadingAudioBook && (
+                    <button
+                      type="button"
+                      onClick={openAudioBookSheet}
+                      aria-label="Tiến độ tải AudioBook"
+                      className={`flex h-9 items-center gap-1 rounded-full px-2 text-[11px] font-bold tabular-nums transition ${fullscreenBarIconHoverClass}`}
+                    >
+                      <LoaderCircle className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                      <span>{displayPercent}%</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => toggleOrSetControlsVisible(true)}
+                    aria-label="Hiện thanh công cụ"
+                    className={`flex h-9 w-9 items-center justify-center rounded-full transition ${fullscreenBarIconHoverClass}`}
+                  >
+                    <ChevronUp className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
