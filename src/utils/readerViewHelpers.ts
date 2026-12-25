@@ -770,3 +770,48 @@ export function shouldArmAutoLightsOutTimer(params: {
   if (params.isOverlayOpen) return false;
   return params.ttsPlayerStatus === 'playing' || params.ttsPlayerStatus === 'loading';
 }
+
+export const ONLINE_LOOKAHEAD_TRANSLATION_MIN_ELAPSED_SEC = 1.5;
+export const ONLINE_LOOKAHEAD_AUDIO_REMAINING_SEC = 18;
+export const ONLINE_LOOKAHEAD_AUDIO_MIN_FRACTION = 0.35;
+export const ONLINE_LOOKAHEAD_AUDIO_TRIGGER_FRACTION = 0.82;
+export const ONLINE_LOOKAHEAD_AUDIO_MIN_ELAPSED_SEC = 2.5;
+
+export function evaluateOnlineLookaheadStep(params: {
+  enabled: boolean;
+  allowPrefetch: boolean;
+  currentTimeSec: number;
+  durationSec: number;
+  translationStarted: boolean;
+  audioStarted: boolean;
+  hasPendingSecondHalf?: boolean;
+}): {
+  shouldStartTranslation: boolean;
+  shouldStartAudio: boolean;
+} {
+  if (!params.enabled || !params.allowPrefetch) {
+    return { shouldStartTranslation: false, shouldStartAudio: false };
+  }
+  const currentTime = Number.isFinite(params.currentTimeSec) ? Math.max(0, params.currentTimeSec) : 0;
+  const duration = Number.isFinite(params.durationSec) && params.durationSec > 0 ? params.durationSec : 0;
+
+  const shouldStartTranslation =
+    !params.translationStarted &&
+    currentTime >= ONLINE_LOOKAHEAD_TRANSLATION_MIN_ELAPSED_SEC;
+
+  const remainingSec = duration > 0 ? Math.max(0, duration - currentTime) : Number.POSITIVE_INFINITY;
+  const fraction = duration > 0 ? Math.min(1, currentTime / duration) : 0;
+  const shouldStartAudio =
+    !params.audioStarted &&
+    !params.hasPendingSecondHalf &&
+    currentTime >= ONLINE_LOOKAHEAD_AUDIO_MIN_ELAPSED_SEC &&
+    fraction >= ONLINE_LOOKAHEAD_AUDIO_MIN_FRACTION &&
+    (remainingSec <= ONLINE_LOOKAHEAD_AUDIO_REMAINING_SEC ||
+      fraction >= ONLINE_LOOKAHEAD_AUDIO_TRIGGER_FRACTION);
+
+  return {
+    shouldStartTranslation,
+    shouldStartAudio,
+  };
+}
+

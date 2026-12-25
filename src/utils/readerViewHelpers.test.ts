@@ -8,6 +8,7 @@ import {
   doesOfflineManifestMatchActiveLanguage,
   estimateOnlinePlaybackDurationSec,
   estimateOnlinePlaybackFraction,
+  evaluateOnlineLookaheadStep,
   findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
@@ -723,3 +724,120 @@ test('resolveEffectiveOnlineTextLengthRatio and updateOnlinePlaybackMsPerCharact
   const updatedMsPerChar = updateOnlinePlaybackMsPerCharacter(75, 75, 250, combinedRatio);
   assert.equal(updatedMsPerChar, 75);
 });
+
+test('evaluateOnlineLookaheadStep separates early translation lookahead from late audio queue prefetch', () => {
+  // Disabled or prefetch not allowed -> neither starts
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: false,
+      allowPrefetch: true,
+      currentTimeSec: 50,
+      durationSec: 60,
+      translationStarted: false,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: false,
+      currentTimeSec: 50,
+      durationSec: 60,
+      translationStarted: false,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+
+  // Immediately after playback starts (<1.5s) -> wait before spending requests
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 0.8,
+      durationSec: 100,
+      translationStarted: false,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+
+  // Past 1.5s in a 100s chunk -> start translation/OCR prefetch, hold TTS audio prefetch until near end
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 2,
+      durationSec: 100,
+      translationStarted: false,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: true, shouldStartAudio: false },
+  );
+
+  // Mid-chunk (50/100s) -> already translating, still too early for TTS RPM budget
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 50,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+
+  // Last 18 seconds (82/100s) -> trigger late audio queue prefetch
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 83,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: true },
+  );
+
+  // Copyright-split first half still playing -> wait until second half is active before chaining afterPlaybackId
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 83,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+      hasPendingSecondHalf: true,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+
+  // Short chunk (8s) requires min elapsed 2.5s and >=35% played before starting audio prefetch
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 2.0,
+      durationSec: 8,
+      translationStarted: true,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 3.0,
+      durationSec: 8,
+      translationStarted: true,
+      audioStarted: false,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: true },
+  );
+});
+
