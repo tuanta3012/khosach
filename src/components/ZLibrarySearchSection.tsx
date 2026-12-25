@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  applyZLibraryFormatOption,
   cancelZLibraryDownload,
   createZLibraryLibraryIndex,
   dedupeZLibraryResultsWithIndex,
@@ -26,6 +27,8 @@ import {
   formatZLibraryError,
   formatZLibraryLanguageLabel,
   getZLibraryAccounts,
+  getZLibraryItemFormatOptions,
+  groupZLibraryResultsByWork,
   hasZLibrarySession,
   isLargeZLibraryPdf,
   isVietnameseBookItem,
@@ -179,9 +182,9 @@ interface SearchResultCardProps {
   item: ZLibraryBookItem;
   index: number;
   isGrid: boolean;
-  dlState?: ItemDownloadState;
-  canOpenInReader: boolean;
-  matchedId?: string;
+  downloadStates: Record<string, ItemDownloadState>;
+  localEbookById: Map<string, EbookRecord>;
+  hasEbookReader: boolean;
   onSelect: (item: ZLibraryBookItem) => void;
   onDownload: (item: ZLibraryBookItem) => void;
   onCancelDownload: (item: ZLibraryBookItem) => void;
@@ -192,47 +195,124 @@ const SearchResultCard = memo<SearchResultCardProps>(({
   item,
   index,
   isGrid,
-  dlState,
-  canOpenInReader,
-  matchedId,
+  downloadStates,
+  localEbookById,
+  hasEbookReader,
   onSelect,
   onDownload,
   onCancelDownload,
   onOpenMatched,
 }) => {
+  const formatOptions = useMemo(() => getZLibraryItemFormatOptions(item), [item]);
+  const [selectedSourceId, setSelectedSourceId] = useState(item.externalSourceId);
+
+  const activeOption = useMemo(
+    () =>
+      formatOptions.find((opt) => opt.externalSourceId === selectedSourceId) ||
+      formatOptions.find((opt) => opt.externalSourceId === item.externalSourceId) ||
+      formatOptions[0],
+    [formatOptions, item.externalSourceId, selectedSourceId],
+  );
+
+  const activeItem = useMemo(
+    () => (activeOption ? applyZLibraryFormatOption(item, activeOption) : item),
+    [activeOption, item],
+  );
+
+  const dlState = downloadStates[activeItem.externalSourceId];
+  const matchedId = useMemo(() => {
+    if (dlState?.savedEbookId) return dlState.savedEbookId;
+    if (activeItem.alreadyInLibrary && activeItem.matchedLocalBookId) {
+      const localEbook = localEbookById.get(activeItem.matchedLocalBookId);
+      if (
+        localEbook &&
+        (localEbook.externalSourceId === activeItem.externalSourceId ||
+          localEbook.format?.toLowerCase() === activeItem.format.toLowerCase())
+      ) {
+        return activeItem.matchedLocalBookId;
+      }
+    }
+    return undefined;
+  }, [activeItem.alreadyInLibrary, activeItem.externalSourceId, activeItem.format, activeItem.matchedLocalBookId, dlState?.savedEbookId, localEbookById]);
+  const canOpenInReader =
+    dlState?.status === 'done' && Boolean(matchedId && localEbookById.has(matchedId) && hasEbookReader);
+
   const isError = dlState?.status === 'error';
   const isDone = dlState?.status === 'done';
-  const isVi = isVietnameseBookItem(item);
-  const languageLabel = formatZLibraryLanguageLabel(item.language);
-  const hasPaperMatch = item.matchedLocalKind === 'paper' && !isDone;
-  const isLargePdf = isLargeZLibraryPdf(item);
+  const isVi = isVietnameseBookItem(activeItem);
+  const languageLabel = formatZLibraryLanguageLabel(activeItem.language);
+  const hasPaperMatch = activeItem.matchedLocalKind === 'paper' && !isDone;
+  const isLargePdf = isLargeZLibraryPdf(activeItem);
+  const formatCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const opt of formatOptions) {
+      counts.set(opt.format, (counts.get(opt.format) || 0) + 1);
+    }
+    return counts;
+  }, [formatOptions]);
+
+  const formatSwitcher = formatOptions.length > 1 ? (
+    <div
+      className="flex flex-wrap items-center gap-1 pt-0.5"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {formatOptions.map((opt, optIdx) => {
+        const isSelected = activeOption?.externalSourceId === opt.externalSourceId;
+        const optState = downloadStates[opt.externalSourceId];
+        const hasDuplicateFmt = (formatCounts.get(opt.format) || 0) > 1;
+        const label = hasDuplicateFmt
+          ? `${opt.format.toUpperCase()} ${opt.fileSizeLabel || `#${optIdx + 1}`}`
+          : opt.format.toUpperCase();
+        return (
+          <button
+            key={opt.externalSourceId}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedSourceId(opt.externalSourceId);
+            }}
+            className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold uppercase transition cursor-pointer ${
+              isSelected
+                ? 'border-[#0284C7] bg-sky-50 text-[#0284C7]'
+                : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300'
+            }`}
+          >
+            <span>{label}</span>
+            {optState?.status === 'done' && (
+              <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+            )}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
 
   if (isGrid) {
     return (
       <article
-        onClick={() => onSelect(item)}
+        onClick={() => onSelect(activeItem)}
         className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_290px]"
       >
         <div className="min-w-0">
           <BookCover
-            coverUrl={item.coverUrl}
-            title={item.title}
-            author={item.author}
+            coverUrl={activeItem.coverUrl}
+            title={activeItem.title}
+            author={activeItem.author}
             hasPaper={hasPaperMatch}
             size="grid"
           />
           <div className="min-w-0 space-y-1 pt-2">
             <h4 className="line-clamp-2 break-words text-xs font-extrabold leading-tight text-slate-900">
-              {item.title}
+              {activeItem.title}
             </h4>
             <p className="truncate text-[11px] font-medium text-slate-600">
-              {item.author}
+              {activeItem.author}
             </p>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-medium tabular-nums text-slate-500">
-              <span>{item.year || 'Chưa rõ năm'}</span>
+              <span>{activeItem.year || 'Chưa rõ năm'}</span>
               <span>·</span>
               <span className={isLargePdf ? 'font-semibold text-amber-700' : undefined}>
-                {item.fileSizeLabel || '—'}
+                {activeItem.fileSizeLabel || '—'}
               </span>
               {languageLabel && (
                 <span className={isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'}>
@@ -240,6 +320,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
                 </span>
               )}
             </div>
+            {formatSwitcher}
             {hasPaperMatch && (
               <p className="truncate text-[10.5px] font-semibold text-amber-700">
                 Đã có sách giấy trong kho
@@ -260,7 +341,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
 
         <div className="mt-2 pt-1">
           <SearchActionButton
-            item={item}
+            item={activeItem}
             dlState={dlState}
             canOpenInReader={canOpenInReader}
             matchedId={matchedId}
@@ -276,13 +357,13 @@ const SearchResultCard = memo<SearchResultCardProps>(({
 
   return (
     <article
-      onClick={() => onSelect(item)}
+      onClick={() => onSelect(activeItem)}
       className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px]"
     >
       <BookCover
-        coverUrl={item.coverUrl}
-        title={item.title}
-        author={item.author}
+        coverUrl={activeItem.coverUrl}
+        title={activeItem.title}
+        author={activeItem.author}
         hasPaper={hasPaperMatch}
         size="sm"
       />
@@ -290,21 +371,21 @@ const SearchResultCard = memo<SearchResultCardProps>(({
       <div className="min-w-0 flex-1 space-y-1">
         <h4 className="line-clamp-2 break-words text-xs sm:text-[13px] font-extrabold leading-snug text-slate-900">
           <span className="mr-1 font-mono font-bold text-slate-400">{index + 1}.</span>
-          {item.title}
+          {activeItem.title}
         </h4>
 
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-slate-100/80 pt-1 text-[11px] text-slate-600">
           <span className="flex min-w-0 items-center gap-1 font-medium">
             <User className="h-3 w-3 shrink-0 text-slate-400" />
-            <span className="max-w-[160px] truncate sm:max-w-[260px]">{item.author}</span>
+            <span className="max-w-[160px] truncate sm:max-w-[260px]">{activeItem.author}</span>
           </span>
           <span className="flex shrink-0 items-center gap-1 tabular-nums text-slate-500">
             <Calendar className="h-3 w-3 shrink-0 text-slate-400" />
-            <span>{item.year || 'Chưa rõ năm'}</span>
+            <span>{activeItem.year || 'Chưa rõ năm'}</span>
           </span>
           <span className={`flex shrink-0 items-center gap-1 tabular-nums ${isLargePdf ? 'font-semibold text-amber-700' : 'text-slate-500'}`}>
             <HardDrive className="h-3 w-3 shrink-0 text-slate-400" />
-            <span>{item.fileSizeLabel || '—'}</span>
+            <span>{activeItem.fileSizeLabel || '—'}</span>
           </span>
           {languageLabel && (
             <span
@@ -316,6 +397,8 @@ const SearchResultCard = memo<SearchResultCardProps>(({
             </span>
           )}
         </div>
+
+        {formatSwitcher}
 
         {hasPaperMatch && (
           <p className="text-[10.5px] font-semibold text-amber-700">
@@ -335,7 +418,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
       </div>
 
       <SearchActionButton
-        item={item}
+        item={activeItem}
         dlState={dlState}
         canOpenInReader={canOpenInReader}
         matchedId={matchedId}
@@ -420,8 +503,11 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
     const missingFromEbooks = filterZLibraryResultsNotInEbookLibrary(dedupedResults);
     const missingIds = new Set(missingFromEbooks.map((item) => item.externalSourceId));
     const visible = dedupedResults.filter((item) => {
-      const state = downloadStates[item.externalSourceId]?.status;
-      return missingIds.has(item.externalSourceId) || state === 'done' || state === 'downloading';
+      if (missingIds.has(item.externalSourceId)) return true;
+      return getZLibraryItemFormatOptions(item).some((opt) => {
+        const status = downloadStates[opt.externalSourceId]?.status;
+        return status === 'done' || status === 'downloading';
+      });
     });
     const hidden = dedupedResults.length - visible.length;
     return { visibleResults: visible, hiddenEbookCount: hidden };
@@ -465,27 +551,17 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       if (requestId !== requestIdRef.current) return;
 
       if (targetPage === 1) {
-        setRawResults(result.items);
+        setRawResults(groupZLibraryResultsByWork(result.items));
       } else {
-        setRawResults((prev) => {
-          const seen = new Set(prev.map((item) => item.externalSourceId.trim().toLowerCase()));
-          const merged = [...prev];
-          for (const item of result.items) {
-            const key = item.externalSourceId.trim().toLowerCase();
-            if (!seen.has(key)) {
-              seen.add(key);
-              merged.push(item);
-            }
-          }
-          return merged;
-        });
+        setRawResults((prev) => groupZLibraryResultsByWork([...prev, ...result.items]));
       }
       setTotalCount(result.totalCount);
       setPage(targetPage);
-      const reachedEnd = result.items.length < SEARCH_PAGE_LIMIT;
+      const fetchedCount = result.rawCount ?? result.items.length;
+      const reachedEnd = fetchedCount < SEARCH_PAGE_LIMIT;
       setHasMore(
         !reachedEnd &&
-        (result.totalCount > 0 ? targetPage * SEARCH_PAGE_LIMIT < result.totalCount : result.items.length >= SEARCH_PAGE_LIMIT),
+        (result.totalCount > 0 ? targetPage * SEARCH_PAGE_LIMIT < result.totalCount : fetchedCount >= SEARCH_PAGE_LIMIT),
       );
       log.info('[ZLibrary] Nhận kết quả:', {
         page: targetPage,
@@ -842,27 +918,21 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
               : 'space-y-1.5'
           }
         >
-          {visibleResults.map((item, idx) => {
-            const dlState = downloadStates[item.externalSourceId];
-            const matchedId = dlState?.savedEbookId || (item.alreadyInLibrary ? item.matchedLocalBookId : undefined);
-            const canOpenInReader =
-              dlState?.status === 'done' && Boolean(matchedId && localEbookById.has(matchedId) && onOpenEbookReader);
-            return (
-              <SearchResultCard
-                key={item.externalSourceId}
-                item={item}
-                index={idx}
-                isGrid={isGrid}
-                dlState={dlState}
-                canOpenInReader={canOpenInReader}
-                matchedId={matchedId}
-                onSelect={handleSelectBook}
-                onDownload={handleDownload}
-                onCancelDownload={handleCancelDownload}
-                onOpenMatched={handleOpenMatched}
-              />
-            );
-          })}
+          {visibleResults.map((item, idx) => (
+            <SearchResultCard
+              key={item.externalSourceId}
+              item={item}
+              index={idx}
+              isGrid={isGrid}
+              downloadStates={downloadStates}
+              localEbookById={localEbookById}
+              hasEbookReader={Boolean(onOpenEbookReader)}
+              onSelect={handleSelectBook}
+              onDownload={handleDownload}
+              onCancelDownload={handleCancelDownload}
+              onOpenMatched={handleOpenMatched}
+            />
+          ))}
         </div>
       )}
 
@@ -902,6 +972,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         downloadState={
           selectedBookForModal ? downloadStates[selectedBookForModal.externalSourceId] : undefined
         }
+        downloadStatesBySourceId={downloadStates}
       />
     </section>
   );

@@ -113,6 +113,19 @@ export const ZLIBRARY_RECOMMENDATION_CRITERIA_LIST: readonly ZLibraryRecommendat
   },
 ];
 
+export interface ZLibraryFormatOption {
+  id: string;
+  hash: string;
+  externalSourceId: string;
+  format: 'epub' | 'pdf';
+  fileSizeBytes?: number;
+  fileSizeLabel?: string;
+  year?: string;
+  publisher?: string;
+  language?: string;
+  downloadEndpoint?: string;
+}
+
 export interface ZLibraryBookItem {
   id: string;
   hash: string;
@@ -128,6 +141,7 @@ export interface ZLibraryBookItem {
   coverUrl?: string;
   description?: string;
   downloadEndpoint?: string;
+  formatOptions?: ZLibraryFormatOption[];
   recommendationTopic?: ZLibraryRecommendationCriteria;
   recommendationPool?: 'vi' | 'other';
   recommendationTags?: string[];
@@ -146,6 +160,7 @@ export interface ZLibrarySearchResult {
   totalCount: number;
   page: number;
   mirrorUrl: string;
+  rawCount?: number;
 }
 
 export interface ZLibraryMixedRecommendationsResult extends ZLibrarySearchResult {
@@ -1828,6 +1843,185 @@ export function filterZLibraryResultsNotInEbookLibrary(
   return items.filter((item) => !item.alreadyInLibrary);
 }
 
+export function toZLibraryFormatOption(item: ZLibraryBookItem): ZLibraryFormatOption {
+  return {
+    id: item.id,
+    hash: item.hash,
+    externalSourceId: item.externalSourceId,
+    format: item.format,
+    ...(item.fileSizeBytes ? { fileSizeBytes: item.fileSizeBytes } : {}),
+    ...(item.fileSizeLabel ? { fileSizeLabel: item.fileSizeLabel } : {}),
+    ...(item.year ? { year: item.year } : {}),
+    ...(item.publisher ? { publisher: item.publisher } : {}),
+    ...(item.language ? { language: item.language } : {}),
+    ...(item.downloadEndpoint ? { downloadEndpoint: item.downloadEndpoint } : {}),
+  };
+}
+
+export function mergeZLibraryFormatOptions(
+  ...lists: ReadonlyArray<readonly ZLibraryFormatOption[] | undefined>
+): ZLibraryFormatOption[] {
+  const bySourceId = new Map<string, ZLibraryFormatOption>();
+  const seenFormatSize = new Set<string>();
+
+  for (const list of lists) {
+    if (!list) continue;
+    for (const option of list) {
+      if (!option?.id || !option?.hash) continue;
+      const extKey = (option.externalSourceId || buildExternalSourceId(option.id, option.hash)).trim().toLowerCase();
+      const existing = bySourceId.get(extKey);
+      if (existing) {
+        bySourceId.set(extKey, {
+          ...existing,
+          ...option,
+          fileSizeBytes: option.fileSizeBytes ?? existing.fileSizeBytes,
+          fileSizeLabel: option.fileSizeLabel ?? existing.fileSizeLabel,
+          year: option.year ?? existing.year,
+          publisher: option.publisher ?? existing.publisher,
+          language: option.language ?? existing.language,
+          downloadEndpoint: option.downloadEndpoint ?? existing.downloadEndpoint,
+        });
+        continue;
+      }
+      const sizeBytes = option.fileSizeBytes && option.fileSizeBytes > 0 ? Math.round(option.fileSizeBytes) : 0;
+      if (sizeBytes > 0) {
+        const fsKey = `${option.format}:${sizeBytes}`;
+        if (seenFormatSize.has(fsKey)) continue;
+        seenFormatSize.add(fsKey);
+      }
+      bySourceId.set(extKey, {
+        ...option,
+        externalSourceId: option.externalSourceId || buildExternalSourceId(option.id, option.hash),
+      });
+    }
+  }
+
+  return Array.from(bySourceId.values()).sort((a, b) => {
+    if (a.format !== b.format) {
+      return a.format === 'epub' ? -1 : 1;
+    }
+    const sizeA = a.fileSizeBytes || Number.MAX_SAFE_INTEGER;
+    const sizeB = b.fileSizeBytes || Number.MAX_SAFE_INTEGER;
+    if (sizeA !== sizeB) return sizeA - sizeB;
+    return a.externalSourceId.localeCompare(b.externalSourceId);
+  });
+}
+
+export function getZLibraryItemFormatOptions(item: ZLibraryBookItem): ZLibraryFormatOption[] {
+  return mergeZLibraryFormatOptions([toZLibraryFormatOption(item)], item.formatOptions);
+}
+
+export function applyZLibraryFormatOption(
+  item: ZLibraryBookItem,
+  option: ZLibraryFormatOption,
+): ZLibraryBookItem {
+  const formatOptions = mergeZLibraryFormatOptions(
+    [toZLibraryFormatOption(item), option],
+    item.formatOptions,
+  );
+  return {
+    ...item,
+    id: option.id,
+    hash: option.hash,
+    externalSourceId: option.externalSourceId || buildExternalSourceId(option.id, option.hash),
+    format: option.format,
+    fileSizeBytes: option.fileSizeBytes,
+    fileSizeLabel: option.fileSizeLabel,
+    year: option.year ?? item.year,
+    publisher: option.publisher ?? item.publisher,
+    language: option.language ?? item.language,
+    downloadEndpoint: option.downloadEndpoint,
+    formatOptions,
+  };
+}
+
+function scoreZLibraryItemRichness(item: ZLibraryBookItem): number {
+  return (
+    (item.coverUrl ? 4 : 0) +
+    (item.description ? 3 : 0) +
+    (item.recommendationReason ? 2 : 0) +
+    (item.publisher ? 1 : 0) +
+    (item.year ? 1 : 0) +
+    (item.format === 'epub' ? 1 : 0)
+  );
+}
+
+export function mergeZLibraryBookItems(
+  a: ZLibraryBookItem,
+  b: ZLibraryBookItem,
+): ZLibraryBookItem {
+  const primary = scoreZLibraryItemRichness(b) > scoreZLibraryItemRichness(a) ? b : a;
+  const secondary = primary === a ? b : a;
+  const mergedOptions = mergeZLibraryFormatOptions(
+    getZLibraryItemFormatOptions(primary),
+    getZLibraryItemFormatOptions(secondary),
+  );
+  const preferredDefault = mergedOptions.find((opt) => opt.format === 'epub') || mergedOptions[0] || toZLibraryFormatOption(primary);
+  const mergedTags = Array.from(
+    new Set([...(primary.recommendationTags || []), ...(secondary.recommendationTags || [])]),
+  ).slice(0, 20);
+
+  const combined: ZLibraryBookItem = {
+    ...secondary,
+    ...primary,
+    coverUrl: primary.coverUrl || secondary.coverUrl,
+    description:
+      primary.description && (!secondary.description || primary.description.length >= secondary.description.length)
+        ? primary.description
+        : secondary.description || primary.description,
+    publisher: primary.publisher || secondary.publisher,
+    year: primary.year || secondary.year,
+    language: primary.language || secondary.language,
+    recommendationReason: primary.recommendationReason || secondary.recommendationReason,
+    ...(mergedTags.length > 0 ? { recommendationTags: mergedTags } : {}),
+    alreadyInLibrary: Boolean(primary.alreadyInLibrary || secondary.alreadyInLibrary),
+    matchedLocalBookId: primary.matchedLocalBookId || secondary.matchedLocalBookId,
+    matchedLocalKind: primary.matchedLocalKind || secondary.matchedLocalKind,
+    matchedPaperBookId: primary.matchedPaperBookId || secondary.matchedPaperBookId,
+    formatOptions: mergedOptions,
+  };
+
+  return applyZLibraryFormatOption(combined, preferredDefault);
+}
+
+export function groupZLibraryResultsByWork(
+  items: readonly ZLibraryBookItem[],
+): ZLibraryBookItem[] {
+  const grouped: ZLibraryBookItem[] = [];
+  const indexByEditionKey = new Map<string, number>();
+
+  for (const item of items) {
+    const editionKeys = buildZLibraryEditionKeys(item);
+    let existingIdx = -1;
+    for (const key of editionKeys) {
+      const idx = indexByEditionKey.get(key);
+      if (idx !== undefined) {
+        existingIdx = idx;
+        break;
+      }
+    }
+    if (existingIdx >= 0) {
+      const merged = mergeZLibraryBookItems(grouped[existingIdx], item);
+      grouped[existingIdx] = merged;
+      for (const key of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
+        indexByEditionKey.set(key, existingIdx);
+      }
+      continue;
+    }
+    const nextIdx = grouped.length;
+    const normalizedItem: ZLibraryBookItem = {
+      ...item,
+      formatOptions: getZLibraryItemFormatOptions(item),
+    };
+    grouped.push(normalizedItem);
+    for (const key of editionKeys) {
+      indexByEditionKey.set(key, nextIdx);
+    }
+  }
+
+  return grouped;
+}
+
 export function formatZLibraryError(error: unknown): string {
   const rawMessage = error instanceof Error ? error.message : String(error || '');
   const lower = rawMessage.toLowerCase();
@@ -2951,9 +3145,12 @@ export async function searchZLibraryBooks(
   const prioritizeVietnamese = config.preferVietnamese !== false;
   if (!prioritizeVietnamese) {
     const result = await executeZLibrarySearchPass(config, origin, cleanQuery, page, limit);
+    const ranked = rankZLibraryResults(result.items, cleanQuery, { prioritizeVietnamese: false });
+    const grouped = groupZLibraryResultsByWork(ranked);
     return {
       ...result,
-      items: rankZLibraryResults(result.items, cleanQuery, { prioritizeVietnamese: false }),
+      items: grouped,
+      rawCount: ranked.length,
     };
   }
 
@@ -3000,14 +3197,16 @@ export async function searchZLibraryBooks(
     prioritizeVietnamese: true,
     vietnameseSourceIds,
   });
+  const groupedItems = groupZLibraryResultsByWork(rankedItems);
   const totalCount = Math.max(
     viResult?.totalCount ?? 0,
     allResult?.totalCount ?? 0,
-    rankedItems.length,
+    groupedItems.length,
   );
 
   return {
-    items: rankedItems,
+    items: groupedItems,
+    rawCount: rankedItems.length,
     totalCount,
     page,
     mirrorUrl: origin,
@@ -3018,7 +3217,7 @@ const RECOMMENDATIONS_CACHE_TTL_MS = 15 * 60 * 1000;
 const REMOTE_HISTORY_CACHE_TTL_MS = 30 * 60 * 1000;
 const REMOTE_HISTORY_FAILURE_TTL_MS = 10 * 60 * 1000;
 const SIMILAR_BOOKS_CACHE_TTL_MS = 30 * 60 * 1000;
-const RECOMMENDATION_CACHE_VERSION = 'v4';
+const RECOMMENDATION_CACHE_VERSION = 'v5';
 const RECOMMENDATION_VI_RATIO = 0.8;
 const recommendationsCache = new Map<string, { timestamp: number; result: ZLibrarySearchResult }>();
 const mixedRecommendationsCache = new Map<string, { timestamp: number; result: ZLibraryMixedRecommendationsResult }>();
@@ -3773,15 +3972,7 @@ async function fetchPersonalizedZLibraryRecommendations(params: {
     uniqueAvailable.push(matched);
   }
 
-  // Dedupe identical/duplicate editions across mirrors, pages, casing, NFD/NFC, and translator suffixes
-  const scoreMetadataRichness = (item: ZLibraryBookItem): number => (
-    (item.coverUrl ? 4 : 0) +
-    (item.description ? 3 : 0) +
-    (item.recommendationReason ? 2 : 0) +
-    (item.publisher ? 1 : 0) +
-    (item.year ? 1 : 0) +
-    (item.format === 'epub' ? 1 : 0)
-  );
+  // Merge format variants (EPUB + PDF) and metadata richness for identical works across mirrors, pages, and suffixes
   const priorEditionKeys = new Set<string>(excludedEditionKeys ?? []);
   const selectedEditionIndexByKey = new Map<string, number>();
   const dedupedEditions: ZLibraryBookItem[] = [];
@@ -3799,17 +3990,18 @@ async function fetchPersonalizedZLibraryRecommendations(params: {
       }
     }
     if (existingIdx >= 0) {
-      const existingItem = dedupedEditions[existingIdx];
-      if (scoreMetadataRichness(item) > scoreMetadataRichness(existingItem)) {
-        dedupedEditions[existingIdx] = item;
-        for (const key of editionKeys) {
-          selectedEditionIndexByKey.set(key, existingIdx);
-        }
+      const merged = mergeZLibraryBookItems(dedupedEditions[existingIdx], item);
+      dedupedEditions[existingIdx] = merged;
+      for (const key of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
+        selectedEditionIndexByKey.set(key, existingIdx);
       }
       continue;
     }
     const nextIdx = dedupedEditions.length;
-    dedupedEditions.push(item);
+    dedupedEditions.push({
+      ...item,
+      formatOptions: getZLibraryItemFormatOptions(item),
+    });
     for (const key of editionKeys) {
       selectedEditionIndexByKey.set(key, nextIdx);
     }
@@ -4028,7 +4220,8 @@ export async function fetchMixedZLibraryRecommendations(
     const viBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
     const otherBuckets = new Map<ZLibraryRecommendationCriteria, ZLibraryBookItem[]>();
     const globalSeen = new Set([...excludedIds, ...dismissedIds]);
-    const globalSeenEditionKeys = new Set<string>(excludedEditionKeys);
+    const priorExcludedEditionKeys = new Set<string>(excludedEditionKeys);
+    const acceptedItemByEditionKey = new Map<string, ZLibraryBookItem>();
     for (const pool of ['vi', 'other'] as const) {
       const target = pool === 'vi' ? viBuckets : otherBuckets;
       for (const topic of RECOMMENDATION_TOPICS) {
@@ -4044,17 +4237,42 @@ export async function fetchMixedZLibraryRecommendations(
           localFiltered,
           `${activeSeed}|${topic.criteria}|${pool}|${page}`,
         );
-        const unique = shuffled.filter((item) => {
+        const unique: ZLibraryBookItem[] = [];
+        for (const item of shuffled) {
           const key = item.externalSourceId.trim().toLowerCase();
           const editionKeys = buildZLibraryEditionKeys(item);
-          if (!globalSeen.has(key) && !editionKeys.some((ek) => globalSeenEditionKeys.has(ek))) {
-            globalSeen.add(key);
-            for (const ek of editionKeys) globalSeenEditionKeys.add(ek);
-            return true;
+          if (globalSeen.has(key) || editionKeys.some((ek) => priorExcludedEditionKeys.has(ek))) {
+            incrementDropReason(bucket, 'dedup');
+            continue;
           }
-          incrementDropReason(bucket, 'dedup');
-          return false;
-        });
+          let existingAccepted: ZLibraryBookItem | undefined;
+          for (const ek of editionKeys) {
+            const match = acceptedItemByEditionKey.get(ek);
+            if (match) {
+              existingAccepted = match;
+              break;
+            }
+          }
+          if (existingAccepted) {
+            globalSeen.add(key);
+            const merged = mergeZLibraryBookItems(existingAccepted, item);
+            Object.assign(existingAccepted, merged);
+            for (const ek of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
+              acceptedItemByEditionKey.set(ek, existingAccepted);
+            }
+            incrementDropReason(bucket, 'dedup');
+            continue;
+          }
+          globalSeen.add(key);
+          const itemWithFormats: ZLibraryBookItem = {
+            ...item,
+            formatOptions: getZLibraryItemFormatOptions(item),
+          };
+          for (const ek of editionKeys) {
+            acceptedItemByEditionKey.set(ek, itemWithFormats);
+          }
+          unique.push(itemWithFormats);
+        }
         target.set(topic.criteria, unique);
       }
     }
@@ -4183,6 +4401,83 @@ export async function fetchZLibraryRecommendations(
   return finalResult;
 }
 
+export function parseZLibraryBookFormatsResponse(rawData: unknown): ZLibraryFormatOption[] {
+  let payload: Record<string, unknown>;
+  try {
+    payload = parseJsonResponse(rawData);
+  } catch {
+    return [];
+  }
+  if (payload.success === 0) return [];
+  const rawList = Array.isArray(payload.books)
+    ? payload.books
+    : Array.isArray(payload.formats)
+      ? payload.formats
+      : Array.isArray(rawData)
+        ? rawData
+        : [];
+
+  const parsed: ZLibraryFormatOption[] = [];
+  for (const entry of rawList) {
+    if (!isRecord(entry)) continue;
+    const rawExt = typeof entry.extension === 'string'
+      ? entry.extension
+      : typeof entry.format === 'string'
+        ? entry.format
+        : '';
+    const ext = rawExt.trim().toLowerCase();
+    if (ext !== 'epub' && ext !== 'pdf') continue;
+
+    let id = entry.id !== undefined && entry.id !== null ? String(entry.id).trim() : '';
+    let hash = typeof entry.hash === 'string' ? entry.hash.trim() : '';
+    const href = typeof entry.href === 'string' ? entry.href.trim() : '';
+    if ((!id || !hash) && href) {
+      const hrefMatch = href.match(/\/book\/(\d+)\/([a-z0-9]+)/i);
+      if (hrefMatch) {
+        if (!id) id = hrefMatch[1];
+        if (!hash) hash = hrefMatch[2];
+      }
+    }
+    if (!id || !hash) continue;
+
+    const fileSizeBytes = typeof entry.filesize === 'number' && Number.isFinite(entry.filesize)
+      ? entry.filesize
+      : typeof entry.filesize === 'string' && Number.isFinite(Number(entry.filesize))
+        ? Number(entry.filesize)
+        : undefined;
+    const fileSizeLabel = formatFileSizeLabel(
+      fileSizeBytes,
+      typeof entry.filesizeString === 'string' ? entry.filesizeString : undefined,
+    );
+    const yearValue = entry.year !== undefined && entry.year !== null ? String(entry.year).trim() : '';
+    const year = yearValue && yearValue !== '0' ? yearValue : undefined;
+    const publisher = typeof entry.publisher === 'string' && entry.publisher.trim()
+      ? entry.publisher.trim()
+      : undefined;
+    const language = typeof entry.language === 'string' && entry.language.trim()
+      ? entry.language.trim()
+      : undefined;
+    const downloadEndpoint = typeof entry.dl === 'string' && entry.dl.trim()
+      ? entry.dl.trim()
+      : undefined;
+
+    parsed.push({
+      id,
+      hash,
+      externalSourceId: buildExternalSourceId(id, hash),
+      format: ext,
+      ...(fileSizeBytes ? { fileSizeBytes } : {}),
+      ...(fileSizeLabel ? { fileSizeLabel } : {}),
+      ...(year ? { year } : {}),
+      ...(publisher ? { publisher } : {}),
+      ...(language ? { language } : {}),
+      ...(downloadEndpoint ? { downloadEndpoint } : {}),
+    });
+  }
+
+  return mergeZLibraryFormatOptions(parsed);
+}
+
 export async function fetchZLibraryBookDetail(
   config: ZLibraryConfig,
   item: Pick<ZLibraryBookItem, 'id' | 'hash'>,
@@ -4192,42 +4487,74 @@ export async function fetchZLibraryBookDetail(
   year?: string;
   coverUrl?: string;
   language?: string;
+  formats?: ZLibraryFormatOption[];
 }> {
   const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
   if (!hasZLibrarySession(config)) {
     return {};
   }
   try {
-    const endpoint = `${origin}/eapi/book/${encodeURIComponent(item.id)}/${encodeURIComponent(item.hash)}`;
-    const response = await eapiRequest({
-      url: endpoint,
-      method: 'GET',
-      headers: buildEapiHeaders(config),
-      connectTimeout: 8000,
-      readTimeout: 12000,
-    });
-    if (response.status < 200 || response.status >= 300) {
-      return {};
+    const detailEndpoint = `${origin}/eapi/book/${encodeURIComponent(item.id)}/${encodeURIComponent(item.hash)}`;
+    const formatsEndpoint = `${origin}/eapi/book/${encodeURIComponent(item.id)}/${encodeURIComponent(item.hash)}/formats`;
+    const headers = buildEapiHeaders(config);
+
+    const [detailSettled, formatsSettled] = await Promise.allSettled([
+      eapiRequest({
+        url: detailEndpoint,
+        method: 'GET',
+        headers,
+        connectTimeout: 8000,
+        readTimeout: 12000,
+      }),
+      eapiRequest({
+        url: formatsEndpoint,
+        method: 'GET',
+        headers,
+        connectTimeout: 8000,
+        readTimeout: 12000,
+      }),
+    ]);
+
+    const result: {
+      description?: string;
+      publisher?: string;
+      year?: string;
+      coverUrl?: string;
+      language?: string;
+      formats?: ZLibraryFormatOption[];
+    } = {};
+
+    if (detailSettled.status === 'fulfilled' && detailSettled.value.status >= 200 && detailSettled.value.status < 300) {
+      const payload = parseJsonResponse(detailSettled.value.data);
+      const bookObj = isRecord(payload.book) ? payload.book : isRecord(payload) ? payload : null;
+      if (bookObj) {
+        const rawDesc = typeof bookObj.description === 'string' ? bookObj.description.trim() : '';
+        const cleanDesc = rawDesc ? rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
+        const publisher = typeof bookObj.publisher === 'string' && bookObj.publisher.trim() ? bookObj.publisher.trim() : undefined;
+        const yearValue = bookObj.year !== undefined && bookObj.year !== null ? String(bookObj.year).trim() : '';
+        const year = yearValue && yearValue !== '0' ? yearValue : undefined;
+        const coverUrl = normalizeCoverUrl(bookObj.cover, origin);
+        const language = typeof bookObj.language === 'string' && bookObj.language.trim() ? bookObj.language.trim() : undefined;
+        if (cleanDesc) result.description = cleanDesc;
+        if (publisher) result.publisher = publisher;
+        if (year) result.year = year;
+        if (coverUrl) result.coverUrl = coverUrl;
+        if (language) result.language = language;
+        const embeddedFormats = Array.isArray(bookObj.formats) ? parseZLibraryBookFormatsResponse({ formats: bookObj.formats }) : [];
+        if (embeddedFormats.length > 0) {
+          result.formats = embeddedFormats;
+        }
+      }
     }
-    const payload = parseJsonResponse(response.data);
-    const bookObj = isRecord(payload.book) ? payload.book : isRecord(payload) ? payload : null;
-    if (!bookObj) return {};
 
-    const rawDesc = typeof bookObj.description === 'string' ? bookObj.description.trim() : '';
-    const cleanDesc = rawDesc ? rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
-    const publisher = typeof bookObj.publisher === 'string' && bookObj.publisher.trim() ? bookObj.publisher.trim() : undefined;
-    const yearValue = bookObj.year !== undefined && bookObj.year !== null ? String(bookObj.year).trim() : '';
-    const year = yearValue && yearValue !== '0' ? yearValue : undefined;
-    const coverUrl = normalizeCoverUrl(bookObj.cover, origin);
-    const language = typeof bookObj.language === 'string' && bookObj.language.trim() ? bookObj.language.trim() : undefined;
+    if (formatsSettled.status === 'fulfilled' && formatsSettled.value.status >= 200 && formatsSettled.value.status < 300) {
+      const fetchedFormats = parseZLibraryBookFormatsResponse(formatsSettled.value.data);
+      if (fetchedFormats.length > 0) {
+        result.formats = mergeZLibraryFormatOptions(result.formats, fetchedFormats);
+      }
+    }
 
-    return {
-      ...(cleanDesc ? { description: cleanDesc } : {}),
-      ...(publisher ? { publisher } : {}),
-      ...(year ? { year } : {}),
-      ...(coverUrl ? { coverUrl } : {}),
-      ...(language ? { language } : {}),
-    };
+    return result;
   } catch (err) {
     log.warn('[ZLibrary] Không thể lấy thông tin chi tiết bổ sung của sách:', err);
     return {};

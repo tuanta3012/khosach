@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  applyZLibraryFormatOption,
   buildZLibraryEditionKeys,
   cancelZLibraryDownload,
   createZLibraryLibraryIndex,
@@ -23,9 +24,11 @@ import {
   fetchZLibraryProfile,
   formatZLibraryError,
   getZLibraryAccounts,
+  getZLibraryItemFormatOptions,
   isZLibraryConfigured,
   loadZLibraryConfig,
   matchZLibraryItemAgainstIndex,
+  mergeZLibraryBookItems,
   recordZLibraryBookClick,
   updateZLibraryAccountQuota,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
@@ -63,7 +66,7 @@ export interface ZLibraryRecommendationsSectionProps {
 interface RecommendationCardProps {
   index?: number;
   item: ZLibraryBookItem;
-  downloadState?: ItemDownloadState;
+  downloadStates: Record<string, ItemDownloadState>;
   onSelect: (item: ZLibraryBookItem) => void;
   onDownload: (item: ZLibraryBookItem) => void;
 }
@@ -71,23 +74,48 @@ interface RecommendationCardProps {
 const RecommendationListCard = memo<RecommendationCardProps>(({
   index = 1,
   item,
-  downloadState,
+  downloadStates,
   onSelect,
   onDownload,
 }) => {
-  const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
-  const isItemDownloading = downloadState?.status === 'downloading';
-  const hasPaper = Boolean(item.matchedPaperBookId) || item.matchedLocalKind === 'paper';
-  const isPdf = item.format.toLowerCase() === 'pdf';
+  const formatOptions = useMemo(() => getZLibraryItemFormatOptions(item), [item]);
+  const [selectedSourceId, setSelectedSourceId] = useState(item.externalSourceId);
+
+  const activeOption = useMemo(
+    () =>
+      formatOptions.find((opt) => opt.externalSourceId === selectedSourceId) ||
+      formatOptions.find((opt) => opt.externalSourceId === item.externalSourceId) ||
+      formatOptions[0],
+    [formatOptions, item.externalSourceId, selectedSourceId],
+  );
+
+  const activeItem = useMemo(
+    () => (activeOption ? applyZLibraryFormatOption(item, activeOption) : item),
+    [activeOption, item],
+  );
+
+  const dlState = downloadStates[activeItem.externalSourceId];
+  const isItemDownloaded = dlState?.status === 'done' || item.alreadyInLibrary;
+  const isItemDownloading = dlState?.status === 'downloading';
+  const hasPaper = Boolean(activeItem.matchedPaperBookId) || activeItem.matchedLocalKind === 'paper';
+  const isPdf = activeItem.format.toLowerCase() === 'pdf';
   const formatBadgeClass = isPdf
     ? 'bg-rose-50 text-rose-700 border-rose-200'
     : 'bg-sky-50 text-[#0284C7] border-[#bfdbfe]';
-  const metaLabel = item.publisher
-    || [item.fileSizeLabel, item.year].filter(Boolean).join(' · ');
+  const metaLabel = activeItem.publisher
+    || [activeItem.fileSizeLabel, activeItem.year].filter(Boolean).join(' · ');
+
+  const formatCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const opt of formatOptions) {
+      counts.set(opt.format, (counts.get(opt.format) || 0) + 1);
+    }
+    return counts;
+  }, [formatOptions]);
 
   return (
     <div
-      onClick={() => onSelect(item)}
+      onClick={() => onSelect(activeItem)}
       className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_68px]"
     >
       <div className="min-w-0 flex-1">
@@ -95,7 +123,7 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
         <div className="flex items-start justify-between gap-1.5">
           <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
             <span className="text-slate-400 font-mono font-bold mr-1">{index}.</span>
-            {item.title}
+            {activeItem.title}
             {isItemDownloaded && (
               <FileText
                 className="inline-block h-3.5 w-3.5 ml-1 text-violet-700 align-[-2px]"
@@ -123,11 +151,11 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDownload(item);
+                  onDownload(activeItem);
                 }}
                 className="p-1 rounded-md text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 transition cursor-pointer"
-                title="Tải về kho Ebook"
-                aria-label="Tải về kho Ebook"
+                title={`Tải ${activeItem.format.toUpperCase()} về kho Ebook`}
+                aria-label={`Tải ${activeItem.format.toUpperCase()} về kho Ebook`}
               >
                 <Download className="w-3.5 h-3.5" />
               </button>
@@ -135,27 +163,59 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
           </div>
         </div>
 
-        {/* Bottom Row: Author/Publisher or File Info + Format Badge */}
+        {/* Bottom Row: Author/Publisher or File Info + Format Selector */}
         <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-slate-100/80 text-[10px] text-slate-600">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0 flex-1">
-            {item.author && (
+            {activeItem.author && (
               <span className="flex items-center gap-1 font-medium">
                 <User className="w-3 h-3 text-slate-400 shrink-0" />
-                <span className="truncate max-w-[130px] sm:max-w-[220px]">{item.author}</span>
+                <span className="truncate max-w-[130px] sm:max-w-[220px]">{activeItem.author}</span>
               </span>
             )}
             {metaLabel && (
               <span className="flex items-center gap-1 text-slate-500">
-                {item.publisher && <Building className="w-3 h-3 text-slate-400 shrink-0" />}
+                {activeItem.publisher && <Building className="w-3 h-3 text-slate-400 shrink-0" />}
                 <span className="truncate max-w-[110px] sm:max-w-[180px]">{metaLabel}</span>
               </span>
             )}
           </div>
 
-          <div className="shrink-0 ml-auto">
-            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border uppercase ${formatBadgeClass}`}>
-              {item.format}
-            </span>
+          <div
+            className="shrink-0 ml-auto flex items-center gap-1"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {formatOptions.length > 1 ? (
+              formatOptions.map((opt, optIdx) => {
+                const isSelected = activeOption?.externalSourceId === opt.externalSourceId;
+                const hasDuplicateFmt = (formatCounts.get(opt.format) || 0) > 1;
+                const label = hasDuplicateFmt
+                  ? `${opt.format} ${opt.fileSizeLabel || `#${optIdx + 1}`}`
+                  : opt.format;
+                return (
+                  <button
+                    key={opt.externalSourceId}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedSourceId(opt.externalSourceId);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase cursor-pointer transition ${
+                      isSelected
+                        ? opt.format === 'pdf'
+                          ? 'bg-rose-50 text-rose-700 border-rose-300'
+                          : 'bg-sky-50 text-[#0284C7] border-sky-300'
+                        : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })
+            ) : (
+              <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border uppercase ${formatBadgeClass}`}>
+                {activeItem.format}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -166,13 +226,24 @@ RecommendationListCard.displayName = 'RecommendationListCard';
 
 const RecommendationGridCard = memo<RecommendationCardProps>(({
   item,
-  downloadState,
+  downloadStates,
   onSelect,
 }) => {
-  const isItemDownloaded = downloadState?.status === 'done' || item.alreadyInLibrary;
-  const isItemDownloading = downloadState?.status === 'downloading';
+  const formatOptions = useMemo(() => getZLibraryItemFormatOptions(item), [item]);
+  const uniqueFormats = useMemo(
+    () => Array.from(new Set(formatOptions.map((opt) => opt.format.toUpperCase()))),
+    [formatOptions],
+  );
+  const isItemDownloaded =
+    item.alreadyInLibrary ||
+    formatOptions.some((opt) => downloadStates[opt.externalSourceId]?.status === 'done');
+  const isItemDownloading = formatOptions.some(
+    (opt) => downloadStates[opt.externalSourceId]?.status === 'downloading',
+  );
   const hasPaper = Boolean(item.matchedPaperBookId) || item.matchedLocalKind === 'paper';
-  const isPdf = item.format.toLowerCase() === 'pdf';
+  const hasMultiFormats = uniqueFormats.length > 1;
+  const isPdfOnly = !hasMultiFormats && item.format.toLowerCase() === 'pdf';
+  const badgeText = hasMultiFormats ? uniqueFormats.join(' · ') : item.format;
 
   return (
     <div
@@ -190,12 +261,14 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
         />
         <span
           className={`absolute left-1 top-1 z-20 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shadow-2xs ${
-            isPdf
-              ? 'bg-rose-50/95 text-rose-700 border-rose-200/90'
-              : 'bg-sky-50/95 text-[#0284C7] border-sky-200/90'
+            hasMultiFormats
+              ? 'bg-emerald-50/95 text-emerald-700 border-emerald-200/90'
+              : isPdfOnly
+                ? 'bg-rose-50/95 text-rose-700 border-rose-200/90'
+                : 'bg-sky-50/95 text-[#0284C7] border-sky-200/90'
           }`}
         >
-          {item.format}
+          {badgeText}
         </span>
         {isItemDownloading && (
           <div className="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-white/95 border border-slate-200 shadow-xs flex items-center justify-center">
@@ -321,38 +394,61 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       if (reqId !== requestIdRef.current) return;
 
       let newItemsCount = 0;
-      if (targetPage === 1) {
-        const seenIds = new Set<string>();
-        const seenEditionKeys = new Set<string>();
-        const uniqueInitial: ZLibraryBookItem[] = [];
-        for (const item of result.items) {
-          const idKey = item.externalSourceId.trim().toLowerCase();
-          const editionKeys = buildZLibraryEditionKeys(item);
-          if (seenIds.has(idKey) || editionKeys.some((ek) => seenEditionKeys.has(ek))) continue;
-          seenIds.add(idKey);
-          for (const ek of editionKeys) seenEditionKeys.add(ek);
-          uniqueInitial.push(item);
-        }
-        rawItemsRef.current = uniqueInitial;
-        setRawItems(uniqueInitial);
-        newItemsCount = uniqueInitial.length;
-      } else {
-        const previousLength = rawItemsRef.current.length;
-        const seen = new Set(rawItemsRef.current.map((item) => item.externalSourceId.trim().toLowerCase()));
-        const seenEditionKeys = new Set(rawItemsRef.current.flatMap((item) => buildZLibraryEditionKeys(item)));
-        const appended = [...rawItemsRef.current];
-        for (const item of result.items) {
-          const key = item.externalSourceId.trim().toLowerCase();
-          const editionKeys = buildZLibraryEditionKeys(item);
-          if (!seen.has(key) && !editionKeys.some((ek) => seenEditionKeys.has(ek))) {
-            seen.add(key);
-            for (const ek of editionKeys) seenEditionKeys.add(ek);
-            appended.push(item);
+      const mergeBatchIntoList = (
+        existing: ZLibraryBookItem[],
+        incoming: ZLibraryBookItem[],
+      ): { next: ZLibraryBookItem[]; added: number } => {
+        const next = [...existing];
+        const indexByEditionKey = new Map<string, number>();
+        const indexById = new Map<string, number>();
+        for (let i = 0; i < next.length; i += 1) {
+          indexById.set(next[i].externalSourceId.trim().toLowerCase(), i);
+          for (const ek of buildZLibraryEditionKeys(next[i])) {
+            if (!indexByEditionKey.has(ek)) indexByEditionKey.set(ek, i);
           }
         }
-        rawItemsRef.current = appended;
-        setRawItems(appended);
-        newItemsCount = appended.length - previousLength;
+        let added = 0;
+        for (const item of incoming) {
+          const idKey = item.externalSourceId.trim().toLowerCase();
+          const editionKeys = buildZLibraryEditionKeys(item);
+          let matchIdx = indexById.get(idKey);
+          if (matchIdx === undefined) {
+            for (const ek of editionKeys) {
+              const found = indexByEditionKey.get(ek);
+              if (found !== undefined) {
+                matchIdx = found;
+                break;
+              }
+            }
+          }
+          if (matchIdx !== undefined) {
+            const merged = mergeZLibraryBookItems(next[matchIdx], item);
+            next[matchIdx] = merged;
+            indexById.set(merged.externalSourceId.trim().toLowerCase(), matchIdx);
+            for (const ek of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
+              indexByEditionKey.set(ek, matchIdx);
+            }
+            continue;
+          }
+          const nextIdx = next.length;
+          next.push(item);
+          indexById.set(idKey, nextIdx);
+          for (const ek of editionKeys) indexByEditionKey.set(ek, nextIdx);
+          added += 1;
+        }
+        return { next, added };
+      };
+
+      if (targetPage === 1) {
+        const { next, added } = mergeBatchIntoList([], result.items);
+        rawItemsRef.current = next;
+        setRawItems(next);
+        newItemsCount = added;
+      } else {
+        const { next, added } = mergeBatchIntoList(rawItemsRef.current, result.items);
+        rawItemsRef.current = next;
+        setRawItems(next);
+        newItemsCount = added;
       }
 
       setRecommendationMeta((previous) => targetPage > 1 && previous
@@ -451,8 +547,11 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       // Strictly hide books already in local ebook library; allow books owned only in paper library
       if (matched.alreadyInLibrary) {
-        const dlState = downloadStates[item.externalSourceId];
-        if (!dlState || (dlState.status !== 'downloading' && dlState.status !== 'done')) {
+        const hasActiveSessionVariant = getZLibraryItemFormatOptions(matched).some((opt) => {
+          const dlState = downloadStates[opt.externalSourceId];
+          return dlState?.status === 'downloading' || dlState?.status === 'done';
+        });
+        if (!hasActiveSessionVariant) {
           continue;
         }
       }
@@ -783,34 +882,28 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {isConfigured && visibleItems.length > 0 && (
         viewMode === 'list' ? (
           <div className="space-y-1">
-            {visibleItems.map((item, idx) => {
-              const dlState = downloadStates[item.externalSourceId];
-              return (
-                <RecommendationListCard
-                  key={item.externalSourceId}
-                  index={idx + 1}
-                  item={item}
-                  downloadState={dlState}
-                  onSelect={handleSelectBook}
-                  onDownload={(target) => void handleDownload(target)}
-                />
-              );
-            })}
+            {visibleItems.map((item, idx) => (
+              <RecommendationListCard
+                key={item.externalSourceId}
+                index={idx + 1}
+                item={item}
+                downloadStates={downloadStates}
+                onSelect={handleSelectBook}
+                onDownload={(target) => void handleDownload(target)}
+              />
+            ))}
           </div>
         ) : (
           <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
-            {visibleItems.map((item) => {
-              const dlState = downloadStates[item.externalSourceId];
-              return (
-                <RecommendationGridCard
-                  key={item.externalSourceId}
-                  item={item}
-                  downloadState={dlState}
-                  onSelect={handleSelectBook}
-                  onDownload={(target) => void handleDownload(target)}
-                />
-              );
-            })}
+            {visibleItems.map((item) => (
+              <RecommendationGridCard
+                key={item.externalSourceId}
+                item={item}
+                downloadStates={downloadStates}
+                onSelect={handleSelectBook}
+                onDownload={(target) => void handleDownload(target)}
+              />
+            ))}
           </div>
         )
       )}
@@ -877,6 +970,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
         downloadState={
           selectedBookForModal ? downloadStates[selectedBookForModal.externalSourceId] : undefined
         }
+        downloadStatesBySourceId={downloadStates}
       />
     </div>
   );

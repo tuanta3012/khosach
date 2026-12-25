@@ -15,11 +15,15 @@ import {
 } from 'lucide-react';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  applyZLibraryFormatOption,
   fetchZLibraryBookDetail,
   formatZLibraryLanguageLabel,
+  getZLibraryItemFormatOptions,
   isLargeZLibraryPdf,
   loadZLibraryConfig,
+  mergeZLibraryFormatOptions,
   type ZLibraryBookItem,
+  type ZLibraryFormatOption,
 } from '../services/zlibraryService';
 import { BookCover } from './BookCover';
 
@@ -44,6 +48,8 @@ export interface ZLibraryBookDetailModalProps {
   onCancelDownload?: (item: ZLibraryBookItem) => void;
   onDismiss?: (item: ZLibraryBookItem) => void;
   downloadState?: ItemDownloadState;
+  downloadStatesBySourceId?: Record<string, ItemDownloadState>;
+  onSelectFormatOption?: (option: ZLibraryFormatOption) => void;
 }
 
 export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
@@ -58,6 +64,8 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
   onCancelDownload,
   onDismiss,
   downloadState,
+  downloadStatesBySourceId,
+  onSelectFormatOption,
 }) => {
   const [enrichedDetail, setEnrichedDetail] = useState<{
     description?: string;
@@ -65,10 +73,22 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
     year?: string;
     coverUrl?: string;
     language?: string;
+    formats?: ZLibraryFormatOption[];
   } | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
+  const [selectedOption, setSelectedOption] = useState<ZLibraryFormatOption | null>(null);
 
-  // Load detailed description and publisher when modal opens
+  useEffect(() => {
+    if (!isOpen || !item) {
+      setSelectedOption(null);
+      return;
+    }
+    const initialOptions = getZLibraryItemFormatOptions(item);
+    const matching = initialOptions.find((opt) => opt.externalSourceId === item.externalSourceId) || initialOptions[0] || null;
+    setSelectedOption(matching);
+  }, [isOpen, item]);
+
+  // Load detailed description, publisher, and available formats when modal opens
   useEffect(() => {
     if (!isOpen || !item) {
       setEnrichedDetail(null);
@@ -99,42 +119,88 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
     };
   }, [isOpen, item]);
 
-  // Find local ebook record if already exists or just saved
-  const matchedLocalEbook = useMemo(() => {
+  const availableFormats = useMemo(() => {
+    if (!item) return [];
+    return mergeZLibraryFormatOptions(
+      getZLibraryItemFormatOptions(item),
+      enrichedDetail?.formats,
+    );
+  }, [item, enrichedDetail?.formats]);
+
+  const activeOption = useMemo(() => {
+    if (!item || availableFormats.length === 0) return null;
+    if (selectedOption) {
+      const matched = availableFormats.find(
+        (opt) => opt.externalSourceId === selectedOption.externalSourceId,
+      );
+      if (matched) return matched;
+    }
+    return (
+      availableFormats.find((opt) => opt.externalSourceId === item.externalSourceId) ||
+      availableFormats[0]
+    );
+  }, [availableFormats, item, selectedOption]);
+
+  const activeItem = useMemo(() => {
     if (!item) return null;
-    const savedId = downloadState?.savedEbookId;
+    const updated = activeOption ? applyZLibraryFormatOption(item, activeOption) : item;
+    return availableFormats.length > 0
+      ? { ...updated, formatOptions: availableFormats }
+      : updated;
+  }, [activeOption, availableFormats, item]);
+
+  const activeDownloadState = useMemo(() => {
+    if (!activeItem || !item) return undefined;
+    return (
+      downloadStatesBySourceId?.[activeItem.externalSourceId] ??
+      (activeItem.externalSourceId === item.externalSourceId ? downloadState : undefined)
+    );
+  }, [activeItem, downloadState, downloadStatesBySourceId, item]);
+
+  // Find local ebook record if already exists or just saved for the active variant
+  const matchedLocalEbook = useMemo(() => {
+    if (!activeItem) return null;
+    const savedId = activeDownloadState?.savedEbookId;
     if (savedId) {
       const found = localEbooks.find((e) => e.id === savedId);
       if (found) return found;
     }
-    if (item.matchedLocalKind === 'ebook' && item.matchedLocalBookId) {
-      const found = localEbooks.find((e) => e.id === item.matchedLocalBookId);
-      if (found) return found;
+    if (activeItem.matchedLocalKind === 'ebook' && activeItem.matchedLocalBookId) {
+      const found = localEbooks.find((e) => e.id === activeItem.matchedLocalBookId);
+      if (
+        found &&
+        (found.externalSourceId === activeItem.externalSourceId ||
+          found.format?.toLowerCase() === activeItem.format.toLowerCase())
+      ) {
+        return found;
+      }
     }
     return null;
-  }, [item, downloadState?.savedEbookId, localEbooks]);
+  }, [activeDownloadState?.savedEbookId, activeItem, localEbooks]);
 
   const matchedPaperBook = useMemo(() => {
     if (!item || item.matchedLocalKind !== 'paper' || !item.matchedLocalBookId) return null;
     return localBooks.find((b) => b.id === item.matchedLocalBookId) || null;
   }, [item, localBooks]);
 
-  if (!isOpen || !item) return null;
+  if (!isOpen || !item || !activeItem) return null;
 
   const displayDescription =
     enrichedDetail?.description ||
-    item.description ||
+    activeItem.description ||
     '';
-  const displayPublisher = enrichedDetail?.publisher || item.publisher;
-  const displayYear = enrichedDetail?.year || item.year;
-  const displayLanguage = formatZLibraryLanguageLabel(enrichedDetail?.language || item.language);
-  const displayCover = enrichedDetail?.coverUrl || item.coverUrl;
+  const displayPublisher = activeOption?.publisher || enrichedDetail?.publisher || activeItem.publisher;
+  const displayYear = activeOption?.year || enrichedDetail?.year || activeItem.year;
+  const displayLanguage = formatZLibraryLanguageLabel(
+    activeOption?.language || enrichedDetail?.language || activeItem.language,
+  );
+  const displayCover = enrichedDetail?.coverUrl || activeItem.coverUrl;
 
-  const isDownloaded = downloadState?.status === 'done' || Boolean(matchedLocalEbook);
-  const isDownloading = downloadState?.status === 'downloading';
-  const downloadPercent = downloadState?.percent;
-  const isSavingFile = downloadState?.saving;
-  const isLargePdf = isLargeZLibraryPdf(item);
+  const isDownloaded = activeDownloadState?.status === 'done' || Boolean(matchedLocalEbook);
+  const isDownloading = activeDownloadState?.status === 'downloading';
+  const downloadPercent = activeDownloadState?.percent;
+  const isSavingFile = activeDownloadState?.saving;
+  const isLargePdf = isLargeZLibraryPdf(activeItem);
 
   const handleReadNow = () => {
     if (matchedLocalEbook && onOpenEbookReader) {
@@ -149,7 +215,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
       handleReadNow();
       return;
     }
-    void onDownload(item);
+    void onDownload(activeItem);
   };
 
   return (
@@ -171,7 +237,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
         {/* Header Bar */}
         <div className="flex items-center justify-between px-5 pt-3 pb-2 border-b border-slate-100 shrink-0">
           <span className="text-xs font-semibold tracking-wide uppercase text-slate-500">
-            Chi tiết sách đề xuất
+            Chi tiết sách
           </span>
           <button
             onClick={onClose}
@@ -190,8 +256,8 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             <div className="w-24 sm:w-28 aspect-[3/4] shrink-0 rounded-xl overflow-hidden shadow-md border border-slate-200/70 relative bg-slate-100">
               <BookCover
                 coverUrl={displayCover}
-                title={item.title}
-                author={item.author}
+                title={activeItem.title}
+                author={activeItem.author}
                 className="w-full h-full object-cover"
                 size="md"
               />
@@ -200,21 +266,21 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             {/* Book Primary Info */}
             <div className="flex-1 min-w-0 space-y-1.5">
               <h2 className="text-base sm:text-lg font-bold text-slate-900 leading-snug line-clamp-3">
-                {item.title}
+                {activeItem.title}
               </h2>
               <p className="text-xs sm:text-sm font-medium text-slate-600 line-clamp-1">
-                {item.author}
+                {activeItem.author}
               </p>
 
               {/* Zero-Pill Metadata Line */}
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 pt-1">
                 <span className="font-semibold uppercase tracking-wider text-emerald-700">
-                  {item.format.toUpperCase()}
+                  {activeItem.format.toUpperCase()}
                 </span>
-                {item.fileSizeLabel && (
+                {activeItem.fileSizeLabel && (
                   <>
                     <span aria-hidden="true" className="text-slate-300">·</span>
-                    <span>{item.fileSizeLabel}</span>
+                    <span>{activeItem.fileSizeLabel}</span>
                   </>
                 )}
                 {displayYear && (
@@ -232,10 +298,10 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               </div>
 
               {/* Status Notice */}
-              {item.recommendationReason && !isDownloaded && (
+              {activeItem.recommendationReason && !isDownloaded && (
                 <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 pt-1">
                   <Sparkles className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                  <span>{item.recommendationReason}</span>
+                  <span>{activeItem.recommendationReason}</span>
                 </div>
               )}
               {isDownloaded && (
@@ -252,6 +318,58 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               )}
             </div>
           </div>
+
+          {/* Format Selector Section */}
+          {availableFormats.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Định dạng tải về ({availableFormats.length})
+                </h3>
+                {isLoadingDetail && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Đang tìm định dạng khác...
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {availableFormats.map((opt, idx) => {
+                  const isSelected = activeOption?.externalSourceId === opt.externalSourceId;
+                  const optDlState = downloadStatesBySourceId?.[opt.externalSourceId];
+                  const isOptDone = optDlState?.status === 'done';
+                  const isOptDownloading = optDlState?.status === 'downloading';
+                  const hasDuplicateFormat = availableFormats.filter((other) => other.format === opt.format).length > 1;
+                  const secondaryInfo = opt.fileSizeLabel || (hasDuplicateFormat ? opt.year || `#${idx + 1}` : undefined);
+
+                  return (
+                    <button
+                      key={opt.externalSourceId}
+                      type="button"
+                      onClick={() => {
+                        setSelectedOption(opt);
+                        onSelectFormatOption?.(opt);
+                      }}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer active:scale-[0.98] ${
+                        isSelected
+                          ? 'border-[#10B981] bg-emerald-50 text-emerald-800 shadow-2xs ring-1 ring-[#10B981]/30'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="uppercase">{opt.format}</span>
+                      {secondaryInfo && (
+                        <span className={`font-medium tabular-nums ${isSelected ? 'text-emerald-700' : 'text-slate-400'}`}>
+                          · {secondaryInfo}
+                        </span>
+                      )}
+                      {isOptDownloading && <Loader2 className="w-3 h-3 animate-spin text-emerald-600" />}
+                      {isOptDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Quick Details Attributes */}
           {(displayPublisher || displayYear || displayLanguage) && (
@@ -276,7 +394,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               )}
               <div className="flex items-center gap-2 text-slate-600">
                 <HardDrive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Định dạng: <strong className="font-medium text-slate-800">{item.format.toUpperCase()}</strong></span>
+                <span>Định dạng: <strong className="font-medium text-slate-800">{activeItem.format.toUpperCase()}</strong></span>
               </div>
             </div>
           )}
@@ -309,13 +427,13 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
           </div>
 
           {/* Download Error Message */}
-          {downloadState?.status === 'error' && (
+          {activeDownloadState?.status === 'error' && (
             <div className="flex items-start gap-2 p-3 bg-red-50 text-red-700 rounded-xl text-xs border border-red-200">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
               <div className="flex-1 min-w-0 space-y-1">
                 <div>
                   <span className="font-semibold">Lỗi tải sách: </span>
-                  <span>{downloadState.error || 'Không thể tải sách từ máy chủ.'}</span>
+                  <span>{activeDownloadState.error || 'Không thể tải sách từ máy chủ.'}</span>
                 </div>
                 {onOpenSettings && (
                   <button
@@ -360,7 +478,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
           {!isDownloaded && !isDownloading && isLargePdf && (
             <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
               <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-              <span>Tệp PDF lớn ({item.fileSizeLabel}). Nên tải qua Wi-Fi và giữ kết nối ổn định.</span>
+              <span>Tệp PDF lớn ({activeItem.fileSizeLabel}). Nên tải qua Wi-Fi và giữ kết nối ổn định.</span>
             </div>
           )}
 
@@ -371,12 +489,12 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               className="w-full min-h-[46px] py-3 px-4 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm transition active:scale-[0.99] cursor-pointer"
             >
               <BookOpen className="w-4 h-4" />
-              Đọc sách ngay
+              Đọc sách ngay ({activeItem.format.toUpperCase()})
             </button>
           ) : isDownloaded ? (
             <div className="flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-50 text-emerald-700 font-semibold text-xs border border-emerald-200">
               <CheckCircle2 className="w-4 h-4" />
-              Sách đã có trong kho Ebook
+              Sách đã có trong kho Ebook ({activeItem.format.toUpperCase()})
             </div>
           ) : isDownloading && onCancelDownload ? (
             <div className="flex items-center gap-2">
@@ -390,7 +508,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onCancelDownload(item)}
+                onClick={() => onCancelDownload(activeItem)}
                 className="min-h-[46px] shrink-0 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-sm cursor-pointer"
               >
                 Hủy
@@ -414,7 +532,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
               ) : (
                 <>
                   <Download className="w-4 h-4" />
-                  Tải về kho Ebook {item.fileSizeLabel ? `(${item.format.toUpperCase()} · ${item.fileSizeLabel})` : `(${item.format.toUpperCase()})`}
+                  Tải về kho Ebook {activeItem.fileSizeLabel ? `(${activeItem.format.toUpperCase()} · ${activeItem.fileSizeLabel})` : `(${activeItem.format.toUpperCase()})`}
                 </>
               )}
             </button>
@@ -423,7 +541,7 @@ export const ZLibraryBookDetailModal: FC<ZLibraryBookDetailModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                onDismiss(item);
+                onDismiss(activeItem);
                 onClose();
               }}
               className="w-full py-2 px-3 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center gap-1.5 transition cursor-pointer"

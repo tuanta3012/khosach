@@ -2,14 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  applyZLibraryFormatOption,
   buildExternalSourceId,
   buildZLibraryEditionKeys,
   buildZLibrarySearchFormBody,
   dedupeZLibraryResults,
+  fetchZLibraryBookDetail,
   filterZLibraryResultsNotInEbookLibrary,
   formatFileSizeLabel,
   formatZLibraryError,
   formatZLibraryLanguageLabel,
+  getZLibraryItemFormatOptions,
+  groupZLibraryResultsByWork,
   hasVietnameseDiacritics,
   isVietnameseBookItem,
   normalizeAndValidateHttpsUrl,
@@ -23,6 +27,7 @@ import {
   normalizeSharedZLibraryConfig,
   normalizeZLibrarySearchResponse,
   parseCookiePair,
+  parseZLibraryBookFormatsResponse,
   rankZLibraryResults,
   removeZLibraryAccount,
   searchZLibraryBooks,
@@ -1581,6 +1586,277 @@ test('multi-account Z-Library helpers upsert, switch, exhaust, prioritize failov
   assert.equal(isZLibraryQuotaError(new Error('Tài khoản hiện tại không đủ quyền hoặc đã hết lượt tải sách này.')), true);
   assert.equal(isZLibraryQuotaError(new Error('HTTP 404 Not Found')), false);
 });
+
+test('groupZLibraryResultsByWork merges multiple formats of the same book and preserves selection switching', () => {
+  const pdfItemA: ZLibraryBookItem = {
+    id: '1001',
+    hash: 'aaa111',
+    externalSourceId: buildExternalSourceId('1001', 'aaa111'),
+    title: 'Zhe li shi Beijing',
+    author: 'Guo liu yi er; Zhang chi',
+    format: 'pdf',
+    fileSizeBytes: 27_640_000,
+    fileSizeLabel: '26.4 MB',
+    year: '2019',
+    language: 'chinese',
+  };
+  const pdfItemB: ZLibraryBookItem = {
+    id: '1002',
+    hash: 'bbb222',
+    externalSourceId: buildExternalSourceId('1002', 'bbb222'),
+    title: 'Zhe li shi Beijing',
+    author: 'Guo liu yi er; Zhang chi',
+    format: 'pdf',
+    fileSizeBytes: 36_840_000,
+    fileSizeLabel: '35.1 MB',
+    coverUrl: 'https://covers.example/beijing.jpg',
+    description: 'Illustrated guide to Beijing',
+    year: '2019',
+    language: 'chinese',
+  };
+  const epubItem: ZLibraryBookItem = {
+    id: '1003',
+    hash: 'ccc333',
+    externalSourceId: buildExternalSourceId('1003', 'ccc333'),
+    title: 'Zhe li shi Beijing',
+    author: 'Guo liu yi er; Zhang chi',
+    format: 'epub',
+    fileSizeBytes: 2_100_000,
+    fileSizeLabel: '2.0 MB',
+    year: '2020',
+    language: 'chinese',
+  };
+  const unrelatedBook: ZLibraryBookItem = {
+    id: '2001',
+    hash: 'ddd444',
+    externalSourceId: buildExternalSourceId('2001', 'ddd444'),
+    title: 'Nhà Giả Kim',
+    author: 'Paulo Coelho',
+    format: 'epub',
+    fileSizeBytes: 850_000,
+    fileSizeLabel: '830 KB',
+    language: 'vietnamese',
+  };
+
+  const grouped = groupZLibraryResultsByWork([pdfItemA, pdfItemB, epubItem, unrelatedBook]);
+  assert.equal(grouped.length, 2);
+
+  const beijing = grouped[0];
+  assert.equal(beijing.format, 'epub');
+  assert.equal(beijing.id, '1003');
+  assert.equal(beijing.coverUrl, 'https://covers.example/beijing.jpg');
+  assert.equal(beijing.description, 'Illustrated guide to Beijing');
+  assert.equal(beijing.formatOptions?.length, 3);
+  assert.deepEqual(
+    getZLibraryItemFormatOptions(beijing).map((opt) => `${opt.format}:${opt.id}`),
+    ['epub:1003', 'pdf:1001', 'pdf:1002'],
+  );
+
+  const switchedToLargePdf = applyZLibraryFormatOption(beijing, beijing.formatOptions![2]);
+  assert.equal(switchedToLargePdf.id, '1002');
+  assert.equal(switchedToLargePdf.hash, 'bbb222');
+  assert.equal(switchedToLargePdf.externalSourceId, buildExternalSourceId('1002', 'bbb222'));
+  assert.equal(switchedToLargePdf.format, 'pdf');
+  assert.equal(switchedToLargePdf.fileSizeLabel, '35.1 MB');
+  assert.equal(switchedToLargePdf.formatOptions?.length, 3);
+});
+
+test('parseZLibraryBookFormatsResponse parses formats, extracts href id/hash, and filters unsupported extensions', () => {
+  const parsed = parseZLibraryBookFormatsResponse({
+    success: 1,
+    books: [
+      {
+        id: 5002,
+        hash: 'pdfhash',
+        extension: 'PDF',
+        filesize: 12_500_000,
+        filesizeString: '11.9 MB',
+        year: 2021,
+      },
+      {
+        href: '/book/5001/epubhash',
+        extension: 'EPUB',
+        filesize: 1_200_000,
+        filesizeString: '1.1 MB',
+        dl: '/eapi/book/5001/epubhash/file',
+      },
+      {
+        id: 5003,
+        hash: 'mobihash',
+        extension: 'MOBI',
+        filesize: 900_000,
+      },
+      {
+        id: 5004,
+        hash: 'duppdf',
+        extension: 'pdf',
+        filesize: 12_500_000,
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    parsed.map((opt) => ({
+      id: opt.id,
+      hash: opt.hash,
+      format: opt.format,
+      fileSizeLabel: opt.fileSizeLabel,
+      downloadEndpoint: opt.downloadEndpoint,
+    })),
+    [
+      {
+        id: '5001',
+        hash: 'epubhash',
+        format: 'epub',
+        fileSizeLabel: '1.14 MB',
+        downloadEndpoint: '/eapi/book/5001/epubhash/file',
+      },
+      {
+        id: '5002',
+        hash: 'pdfhash',
+        format: 'pdf',
+        fileSizeLabel: '11.9 MB',
+        downloadEndpoint: undefined,
+      },
+    ],
+  );
+});
+
+test('fetchZLibraryBookDetail fetches /formats in parallel and tolerates /formats failure', async () => {
+  const originalFetch = globalThis.fetch;
+  let formatsShouldFail = false;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/formats')) {
+      if (formatsShouldFail) return new Response('', { status: 404 });
+      return new Response(
+        JSON.stringify({
+          success: 1,
+          books: [
+            { id: '9001', hash: 'h1', extension: 'epub', filesize: 1_500_000, filesizeString: '1.4 MB' },
+            { id: '9002', hash: 'h2', extension: 'pdf', filesize: 9_500_000, filesizeString: '9.1 MB' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        success: 1,
+        book: {
+          description: 'Detailed synopsis',
+          publisher: 'NXB Tre',
+          year: '2022',
+          language: 'vietnamese',
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const config = {
+      enabled: true,
+      mirrorUrl: 'https://zlib-detail-test.example',
+      remixUserId: '123',
+      remixUserKey: 'key',
+      email: '',
+    };
+
+    const withFormats = await fetchZLibraryBookDetail(config, { id: '9001', hash: 'h1' });
+    assert.equal(withFormats.description, 'Detailed synopsis');
+    assert.equal(withFormats.publisher, 'NXB Tre');
+    assert.equal(withFormats.formats?.length, 2);
+    assert.deepEqual(withFormats.formats?.map((f) => f.format), ['epub', 'pdf']);
+
+    formatsShouldFail = true;
+    const withoutFormats = await fetchZLibraryBookDetail(config, { id: '9001', hash: 'h1' });
+    assert.equal(withoutFormats.description, 'Detailed synopsis');
+    assert.equal(withoutFormats.formats, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchMixedZLibraryRecommendations merges multiple formats of the same book into formatOptions instead of dropping', async () => {
+  const originalFetch = globalThis.fetch;
+  clearZLibraryRecommendationsCache();
+
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        success: 1,
+        books: [
+          {
+            id: 7101,
+            hash: 'hpdf',
+            title: 'Lược Sử Loài Người',
+            author: 'Yuval Noah Harari',
+            extension: 'pdf',
+            filesize: 15_000_000,
+            filesizeString: '14.3 MB',
+            language: 'vietnamese',
+            year: 2020,
+          },
+          {
+            id: 7102,
+            hash: 'hepub',
+            title: 'Lược Sử Loài Người',
+            author: 'Yuval Noah Harari',
+            extension: 'epub',
+            filesize: 1_800_000,
+            filesizeString: '1.7 MB',
+            language: 'vietnamese',
+            year: 2020,
+          },
+          {
+            id: 7103,
+            hash: 'hother',
+            title: 'Suối Nguồn',
+            author: 'Ayn Rand',
+            extension: 'epub',
+            filesize: 2_100_000,
+            language: 'vietnamese',
+            year: 2019,
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  try {
+    const config = {
+      enabled: true,
+      mirrorUrl: 'https://zlib-rec-merge.example',
+      remixUserId: '123',
+      remixUserKey: 'key',
+      email: '',
+      preferVietnamese: true,
+    };
+
+    const res = await fetchMixedZLibraryRecommendations(config, {
+      page: 1,
+      limit: 10,
+      forceRefresh: true,
+      localEbooks: [],
+      localBooks: [],
+    });
+
+    const sapiens = res.items.find((it) => it.title.includes('Lược Sử Loài Người'));
+    assert.ok(sapiens);
+    assert.equal(sapiens.format, 'epub');
+    assert.equal(sapiens.formatOptions?.length, 2);
+    assert.deepEqual(
+      sapiens.formatOptions?.map((opt) => opt.format),
+      ['epub', 'pdf'],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryRecommendationsCache();
+  }
+});
+
 
 
 
