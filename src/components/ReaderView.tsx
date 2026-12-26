@@ -148,6 +148,7 @@ import {
   estimateOnlinePlaybackDurationSec,
   estimateOnlinePlaybackFraction,
   evaluateOnlineLookaheadStep,
+  extractSentenceCheckpoints,
   findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
@@ -165,6 +166,7 @@ import {
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
   type OnlineChunkSourceSpan,
+  type SentenceSpan,
 } from '../utils/readerViewHelpers';
 import {
   DEFAULT_FOREIGN_VOICE_GENDER,
@@ -2964,9 +2966,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           enableCopyrightSplitFallback: true,
         },
       );
-      return translationLengthRatio === 1
-        ? streamResult
-        : { ...streamResult, translationLengthRatio };
+      return {
+        ...streamResult,
+        ...(translationLengthRatio !== 1 ? { translationLengthRatio } : {}),
+        spokenText: speechText,
+      };
     };
 
     return {
@@ -3222,6 +3226,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     copyrightRewrite = false,
     streamDurationEstimateSec?: number,
     streamCompleted = false,
+    sentenceCheckpoints?: {
+      sourceSpans: SentenceSpan[];
+      spokenSpans?: SentenceSpan[];
+    },
+    isDurationConfirmed = false,
   ) => {
     if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
       return;
@@ -3249,6 +3258,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           chunkStartOffset: chunk.startOffset,
           chunkEndOffset: chunk.endOffset,
           streamCompleted,
+          isDurationConfirmed,
+          sentenceCheckpoints,
         })
       : null;
     if (onlineMonotonic) {
@@ -3266,7 +3277,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       !prevUi ||
       prevUi.chunkIndex !== chunkIndex ||
       Math.abs(prevUi.duration - displayDuration) >= 0.5 ||
-      Math.abs(clampedTime - prevUi.currentTime) >= 0.35
+      Math.abs(clampedTime - prevUi.currentTime) >= 0.25
     ) {
       const nextUi = { currentTime: clampedTime, duration: displayDuration, chunkIndex };
       playbackProgressRef.current = nextUi;
@@ -3279,7 +3290,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       manualActionInFlightRef.current ||
       now < userScrollSuppressFollowUntilRef.current
     ) return;
-    if (!streamCompleted && now - playbackProgressSyncAtRef.current < 1200) return;
+    if (!streamCompleted && now - playbackProgressSyncAtRef.current < 500) return;
 
     const measuredFraction = streamDurationEstimateSec !== undefined
       ? estimateOnlinePlaybackFraction(clampedTime, displayDuration)
@@ -3313,11 +3324,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         offlineChunk,
         fraction,
         scriptText.length || undefined,
+        scriptText || undefined,
       );
       const spokenOffset = sourcePosition.charOffset;
       if (
         lastSyncedOffsetRef.current >= 0 &&
-        Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 110 &&
+        Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 30 &&
         fraction < 0.96
       ) {
         return;
@@ -3342,10 +3354,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ? Math.min(chunk.endOffset, Math.max(chunk.startOffset,
             Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction)))
         : Math.round(chunk.startOffset + (chunk.endOffset - chunk.startOffset) * fraction);
+    const minDelta = sentenceCheckpoints && sentenceCheckpoints.sourceSpans.length > 0 ? 25 : 50;
     if (
       lastSyncedOffsetRef.current >= 0 &&
       (spokenOffset < lastSyncedOffsetRef.current ||
-        (Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 120 && fraction < 0.96)) &&
+        (Math.abs(spokenOffset - lastSyncedOffsetRef.current) < minDelta && fraction < 0.96)) &&
       !streamCompleted
     ) {
       return;
@@ -3905,6 +3918,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   ): Promise<number> => {
     if (signal.aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
 
+    const sourceSpans = extractSentenceCheckpoints(context.chunk.text, context.chunk.startOffset);
+    const spokenSpans = streamResult.spokenText
+      ? extractSentenceCheckpoints(streamResult.spokenText)
+      : undefined;
+    const sentenceCheckpoints = { sourceSpans, spokenSpans };
+
     if (streamResult.kind === 'native-stream') {
       const firstHalfPlaybackId = streamResult.playbackId;
       let activePlaybackId = streamResult.playbackId;
@@ -4075,10 +4094,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 }
                 if (liveState.state === 'playing' && liveState.duration > 0) {
                   const elapsedSec = completedPrefixDurationSec + Math.max(0, liveState.currentTime || 0);
-                  const durSec = Math.max(
-                    context.estimatedDurationSec,
-                    completedPrefixDurationSec + Math.max(0, liveState.duration || 0),
-                  );
+                  const isDurConfirmed = liveState.duration > 1.2;
+                  const durSec = isDurConfirmed
+                    ? completedPrefixDurationSec + liveState.duration
+                    : Math.max(
+                        context.estimatedDurationSec,
+                        completedPrefixDurationSec + Math.max(0, liveState.duration || 0),
+                      );
                   context.onPlaybackProgress?.({
                     currentTimeSec: elapsedSec,
                     durationSec: durSec,
@@ -4091,17 +4113,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 if (
                   liveState.duration > 0 &&
                   !isScrubbingAudioPointerRef.current &&
-                  Date.now() - lastProgressEventAt >= 1500
+                  Date.now() - lastProgressEventAt >= 800
                 ) {
                   lastProgressEventAt = Date.now();
+                  const isDurConfirmed = liveState.duration > 1.2;
+                  const durSec = isDurConfirmed
+                    ? completedPrefixDurationSec + liveState.duration
+                    : Math.max(
+                        context.estimatedDurationSec,
+                        completedPrefixDurationSec + Math.max(0, liveState.duration || 0),
+                      );
                   void syncLivePlaybackPosition(
                     completedPrefixDurationSec + liveState.currentTime,
-                    completedPrefixDurationSec + liveState.duration,
+                    durSec,
                     context.chunk,
                     context.unit,
                     undefined,
                     streamResult.isCopyrightRewrite,
                     context.estimatedDurationSec,
+                    false,
+                    sentenceCheckpoints,
+                    isDurConfirmed,
                   );
                 }
               }
@@ -4120,10 +4152,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   activeNativePlaybackRef.current.sawPlaying = true;
                 }
                 const elapsedSec = completedPrefixDurationSec + Math.max(0, event.currentTime || 0);
-                const durSec = Math.max(
-                  context.estimatedDurationSec,
-                  completedPrefixDurationSec + Math.max(0, event.duration || 0),
-                );
+                const isDurConfirmed = event.duration > 1.2;
+                const durSec = isDurConfirmed
+                  ? completedPrefixDurationSec + event.duration
+                  : Math.max(
+                      context.estimatedDurationSec,
+                      completedPrefixDurationSec + Math.max(0, event.duration || 0),
+                    );
                 context.onPlaybackProgress?.({
                   currentTimeSec: elapsedSec,
                   durationSec: durSec,
@@ -4134,12 +4169,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 });
                 void syncLivePlaybackPosition(
                   elapsedSec,
-                  completedPrefixDurationSec + event.duration,
+                  durSec,
                   context.chunk,
                   context.unit,
                   undefined,
                   streamResult.isCopyrightRewrite,
                   context.estimatedDurationSec,
+                  false,
+                  sentenceCheckpoints,
+                  isDurConfirmed,
                 );
               }),
               await BackgroundReaderAudio.addListener('queuedAudioStarted', (event) => {
@@ -4227,10 +4265,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         void handle.play({
           onProgress: (currentTime, duration) => {
             const elapsedSec = prefixDurationSec + Math.max(0, currentTime || 0);
-            const durSec = Math.max(
-              context.estimatedDurationSec,
-              prefixDurationSec + Math.max(0, duration || 0),
-            );
+            const isDurConfirmed = duration > 1.2;
+            const durSec = isDurConfirmed
+              ? prefixDurationSec + duration
+              : Math.max(
+                  context.estimatedDurationSec,
+                  prefixDurationSec + Math.max(0, duration || 0),
+                );
             context.onPlaybackProgress?.({
               currentTimeSec: elapsedSec,
               durationSec: durSec,
@@ -4238,12 +4279,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
             void syncLivePlaybackPosition(
               elapsedSec,
-              prefixDurationSec + duration,
+              durSec,
               context.chunk,
               context.unit,
               undefined,
               streamResult.isCopyrightRewrite,
               context.estimatedDurationSec,
+              false,
+              sentenceCheckpoints,
+              isDurConfirmed,
             );
           },
           onEnded: finishResolve,
@@ -5096,6 +5140,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           'playing',
           shortModelLabel ? `Đang phát trực tiếp · ${shortModelLabel}` : 'Đang phát trực tiếp',
         );
+        const isTranslatedOnlineSession = shouldTranslateForeignToVietnamese(
+          detectedBookLanguageRef.current,
+          ttsSettingsRef.current.languageOverride,
+        );
+        const spokenLang = isTranslatedOnlineSession
+          ? 'vi'
+          : (ttsSettingsRef.current.languageOverride || detectedBookLanguageRef.current || 'vi');
         const effectiveLengthRatio = resolveEffectiveOnlineTextLengthRatio(
           streamedResult.translationLengthRatio,
           streamedResult.rewriteTextLengthRatio,
@@ -5103,11 +5154,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const estimatedDurationSec = estimateOnlinePlaybackDurationSec(
           chunk.text.length * effectiveLengthRatio,
           onlinePlaybackMsPerCharacterRef.current,
-        );
-
-        const isTranslatedOnlineSession = shouldTranslateForeignToVietnamese(
-          detectedBookLanguageRef.current,
-          ttsSettingsRef.current.languageOverride,
+          spokenLang,
         );
         const currentChunkSourceHash = computeChunkTextHash(chunk.text);
         const currentChunkTranslatedTail =
@@ -5257,6 +5304,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           effectiveLengthRatio,
         );
         if (actualDurationSec > 0) {
+          const sourceSpans = extractSentenceCheckpoints(chunk.text, chunk.startOffset);
+          const spokenSpans = streamedResult.spokenText
+            ? extractSentenceCheckpoints(streamedResult.spokenText)
+            : undefined;
           await syncLivePlaybackPosition(
             actualDurationSec,
             actualDurationSec,
@@ -5265,6 +5316,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             undefined,
             streamedResult.isCopyrightRewrite,
             actualDurationSec,
+            true,
+            { sourceSpans, spokenSpans },
             true,
           );
         }

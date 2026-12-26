@@ -21,6 +21,9 @@ import {
   isTransientOnlineTtsPlaybackError,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
+  extractSentenceCheckpoints,
+  getBaseMsPerCharacterForLanguage,
+  mapPlaybackTimeToSentenceOffset,
   resolveEffectiveOnlineTextLengthRatio,
   resolveMonotonicOnlinePlaybackState,
   resolveNativeActivePlaybackSnapshot,
@@ -61,7 +64,7 @@ test('formatAudioTime formats non-negative finite durations cleanly', () => {
 
 test('online streaming progress uses a stable estimated duration and learns from completed audio', () => {
   const estimate = estimateOnlinePlaybackDurationSec(1_000);
-  assert.equal(estimate, 75);
+  assert.equal(estimate, 52);
   assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
   assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
   assert.equal(estimateOnlinePlaybackFraction(Number.NaN, estimate), 0);
@@ -416,7 +419,7 @@ test('resolveMonotonicOnlinePlaybackState prevents backward jumps within active 
     previousLock: null,
     positionKey: 'epub:1:100:1100',
     currentTimeSec: 12,
-    durationSec: 15,
+    durationSec: 30,
     estimatedDurationSec: 30,
     chunkStartOffset: 100,
     chunkEndOffset: 1100,
@@ -840,4 +843,123 @@ test('evaluateOnlineLookaheadStep separates early translation lookahead from lat
     { shouldStartTranslation: false, shouldStartAudio: true },
   );
 });
+
+test('getBaseMsPerCharacterForLanguage and estimateOnlinePlaybackDurationSec adapt to language phonetic speed', () => {
+  assert.equal(getBaseMsPerCharacterForLanguage('vi'), 52);
+  assert.equal(getBaseMsPerCharacterForLanguage('en'), 62);
+  assert.equal(getBaseMsPerCharacterForLanguage('fr'), 62);
+  assert.equal(getBaseMsPerCharacterForLanguage('zh'), 160);
+  assert.equal(getBaseMsPerCharacterForLanguage('ja'), 160);
+  assert.equal(getBaseMsPerCharacterForLanguage('ru'), 58);
+
+  // 1000 chars Vietnamese speech takes ~52s, while 1000 chars CJK takes ~160s
+  const viEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'vi');
+  const enEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'en');
+  const cjkEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'zh');
+  assert.equal(viEst, 52);
+  assert.equal(enEst, 62);
+  assert.equal(cjkEst, 160);
+});
+
+test('extractSentenceCheckpoints extracts sentence boundaries for Latin and CJK texts', () => {
+  const frenchText = 'Il faisait un temps magnifique! Les oiseaux chantaient dans les arbres. Était-ce un rêve? Peut-être bien...';
+  const frSpans = extractSentenceCheckpoints(frenchText);
+  assert.equal(frSpans.length, 4);
+  assert.ok(frSpans[0].text.startsWith('Il faisait'));
+  assert.ok(frSpans[1].text.startsWith('Les oiseaux'));
+  assert.ok(frSpans[2].text.startsWith('Était-ce'));
+  assert.ok(frSpans[3].text.startsWith('Peut-être'));
+
+  const cjkText = '这是一本好书。作者写得很深刻！你觉得呢？';
+  const cjkSpans = extractSentenceCheckpoints(cjkText);
+  assert.equal(cjkSpans.length, 3);
+  assert.equal(cjkSpans[0].text, '这是一本好书。');
+  assert.equal(cjkSpans[1].text, '作者写得很深刻！');
+  assert.equal(cjkSpans[2].text, '你觉得呢？');
+});
+
+test('mapPlaybackTimeToSentenceOffset maps audio playback time accurately to matching sentence', () => {
+  const sourceText = 'Sentence one is short. Sentence two is somewhat longer and contains more details. Sentence three concludes the chapter.';
+  const sourceSpans = extractSentenceCheckpoints(sourceText, 0);
+  assert.equal(sourceSpans.length, 3);
+
+  // At 0s, points to beginning of sentence 1
+  const atStart = mapPlaybackTimeToSentenceOffset({
+    currentTimeSec: 0,
+    durationSec: 30,
+    sourceSpans,
+    fallbackStartOffset: 0,
+    fallbackEndOffset: sourceText.length,
+  });
+  assert.equal(atStart, sourceSpans[0].startOffset);
+
+  // At 50% of time, points inside sentence 2 (which is in the middle)
+  const atMid = mapPlaybackTimeToSentenceOffset({
+    currentTimeSec: 15,
+    durationSec: 30,
+    sourceSpans,
+    fallbackStartOffset: 0,
+    fallbackEndOffset: sourceText.length,
+  });
+  assert.ok(atMid >= sourceSpans[1].startOffset && atMid <= sourceSpans[1].endOffset);
+
+  // At end of audio duration, points to end of sentence 3
+  const atEnd = mapPlaybackTimeToSentenceOffset({
+    currentTimeSec: 30,
+    durationSec: 30,
+    sourceSpans,
+    fallbackStartOffset: 0,
+    fallbackEndOffset: sourceText.length,
+  });
+  assert.equal(atEnd, sourceSpans[2].endOffset);
+
+  // Dual-text translation mapping: English source with Vietnamese translation
+  const vnText = 'Câu thứ nhất ngắn. Câu thứ hai dài hơn một chút và chứa nhiều thông tin chi tiết hơn. Câu thứ ba kết thúc chương.';
+  const vnSpans = extractSentenceCheckpoints(vnText);
+  assert.equal(vnSpans.length, 3);
+
+  const translatedMid = mapPlaybackTimeToSentenceOffset({
+    currentTimeSec: 15,
+    durationSec: 30,
+    sourceSpans,
+    spokenSpans: vnSpans,
+    fallbackStartOffset: 0,
+    fallbackEndOffset: sourceText.length,
+  });
+  assert.ok(translatedMid >= sourceSpans[1].startOffset && translatedMid <= sourceSpans[1].endOffset);
+});
+
+test('resolveMonotonicOnlinePlaybackState smoothly converges to confirmed true audio duration', () => {
+  // Start with estimate of 60s
+  const first = resolveMonotonicOnlinePlaybackState({
+    previousLock: null,
+    positionKey: 'unit:0:1000',
+    currentTimeSec: 5,
+    durationSec: 60, // streaming not finished yet
+    estimatedDurationSec: 60,
+    chunkStartOffset: 0,
+    chunkEndOffset: 1000,
+  });
+  assert.equal(first.durationSec, 60);
+
+  // Player finishes streaming and reports true audio duration of 38s
+  const confirmed = resolveMonotonicOnlinePlaybackState({
+    previousLock: first.nextLock,
+    positionKey: 'unit:0:1000',
+    currentTimeSec: 12,
+    durationSec: 38,
+    estimatedDurationSec: 60,
+    chunkStartOffset: 0,
+    chunkEndOffset: 1000,
+    isDurationConfirmed: true,
+  });
+  assert.equal(confirmed.durationSec, 38);
+  assert.ok(confirmed.fraction > first.fraction);
+  assert.ok(confirmed.spokenOffset > first.spokenOffset);
+
+  // Position never jumps backwards
+  assert.ok(confirmed.currentTimeSec >= first.currentTimeSec);
+  assert.ok(confirmed.fraction >= first.fraction);
+});
+
 

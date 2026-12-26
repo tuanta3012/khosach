@@ -72,6 +72,7 @@ import { estimateChunkProgressPercent } from './chunkProgress';
 import type { SpeechNormalizeOptions } from './textSanitizer';
 import { log } from '../utils/logger';
 import type { EbookRecord } from '../types';
+import { extractSentenceCheckpoints } from '../utils/readerViewHelpers';
 
 export const AUDIOBOOK_MANIFEST_FILE = 'manifest.json';
 export const AUDIOBOOK_SCRIPTS_FILE = 'scripts.json';
@@ -1316,16 +1317,43 @@ export function mapAudioBookChunkFractionToSource(
   chunk: AudioBookChunkEntry,
   fraction: number,
   scriptLength?: number,
+  scriptText?: string,
 ): { spineIndex: number; charOffset: number; chapterTextLength: number } {
   const clampedFraction = Math.min(1, Math.max(0, Number.isFinite(fraction) ? fraction : 0));
   const spans = getChunkSourceSpans(chunk);
   const rawMaxSpanEnd = Math.max(1, ...spans.map((span) => span.chunkEnd));
   const hasActualScriptLength = typeof scriptLength === 'number' && Number.isFinite(scriptLength) && scriptLength > 0;
   const effectiveLength = hasActualScriptLength ? scriptLength : rawMaxSpanEnd;
+
+  let scaledFraction = clampedFraction;
+  if (scriptText && scriptText.length > 0) {
+    const sentenceSpans = extractSentenceCheckpoints(scriptText);
+    if (sentenceSpans.length > 1) {
+      const totalWeight = sentenceSpans.reduce((sum, s) => sum + s.weight, 0);
+      if (totalWeight > 0) {
+        const targetProgress = clampedFraction * totalWeight;
+        let runningWeight = 0;
+        let matchedIndex = 0;
+        let intraFraction = 0;
+        for (let i = 0; i < sentenceSpans.length; i += 1) {
+          const s = sentenceSpans[i];
+          if (runningWeight + s.weight >= targetProgress || i === sentenceSpans.length - 1) {
+            matchedIndex = i;
+            const diff = Math.max(0, targetProgress - runningWeight);
+            intraFraction = s.weight > 0 ? diff / s.weight : 0;
+            break;
+          }
+          runningWeight += s.weight;
+        }
+        scaledFraction = (matchedIndex + intraFraction) / sentenceSpans.length;
+      }
+    }
+  }
+
   const scaleToSpan = effectiveLength > 0 ? rawMaxSpanEnd / effectiveLength : 1;
-  const spanChunkOffset = clampedFraction * effectiveLength * scaleToSpan;
+  const spanChunkOffset = scaledFraction * effectiveLength * scaleToSpan;
   const span =
-    clampedFraction >= 1
+    scaledFraction >= 1
       ? spans[spans.length - 1]
       : spans.find((candidate) =>
           spanChunkOffset >= candidate.chunkStart && spanChunkOffset < candidate.chunkEnd,
@@ -1334,7 +1362,7 @@ export function mapAudioBookChunkFractionToSource(
   const localSpanRatio =
     spanChunkLen > 0
       ? Math.min(1, Math.max(0, (spanChunkOffset - span.chunkStart) / spanChunkLen))
-      : clampedFraction;
+      : scaledFraction;
   const spanOffset = span.sourceStart + (span.sourceEnd - span.sourceStart) * localSpanRatio;
   if (chunk.isCopyrightRewrite) {
     const rewriteStart = chunk.rewriteSourceCharStart ?? chunk.sourceStartOffset ?? span.sourceStart;

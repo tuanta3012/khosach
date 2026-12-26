@@ -2613,6 +2613,7 @@ export type OnlineTtsStreamResult =
       isCopyrightRewrite?: boolean;
       rewriteTextLengthRatio?: number;
       translationLengthRatio?: number;
+      spokenText?: string;
       prepareSecondHalf?: (afterPlaybackId?: string) => Promise<{
         playbackId: string;
         queued: boolean;
@@ -2626,6 +2627,7 @@ export type OnlineTtsStreamResult =
       isCopyrightRewrite?: boolean;
       rewriteTextLengthRatio?: number;
       translationLengthRatio?: number;
+      spokenText?: string;
       openSecondHalf?: () => Promise<WebPcmStreamHandle>;
     };
 

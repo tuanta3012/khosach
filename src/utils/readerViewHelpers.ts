@@ -158,22 +158,176 @@ export interface OnlinePreparedUnitLike {
   chunks: OnlinePreparedChunkLike[];
 }
 
-export const DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER = 75;
+export const DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER = 52;
+
+export function getBaseMsPerCharacterForLanguage(lang?: string): number {
+  const clean = (lang || '').toLowerCase().trim().split(/[-_]/)[0];
+  switch (clean) {
+    case 'vi':
+      return 52; // Tốc độ tự nhiên của Gemini TTS tiếng Việt (~19-21 ký tự/giây)
+    case 'zh':
+    case 'ja':
+    case 'ko':
+      return 160; // Ký tự tượng hình CJK (~5-7 chữ/giây)
+    case 'en':
+    case 'fr':
+    case 'es':
+    case 'de':
+    case 'it':
+    case 'pt':
+      return 62; // Ngôn ngữ Tây Âu La-tinh (~15-17 ký tự/giây)
+    case 'ru':
+    case 'uk':
+    case 'pl':
+      return 58; // Ngôn ngữ Slav (~16-18 ký tự/giây)
+    default:
+      return 54;
+  }
+}
 
 export function estimateOnlinePlaybackDurationSec(
   textLength: number,
-  millisecondsPerCharacter = DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER,
+  millisecondsPerCharacter?: number,
+  spokenLanguage?: string,
 ): number {
   if (!Number.isFinite(textLength) || textLength <= 0) return 1;
-  const rate = Number.isFinite(millisecondsPerCharacter)
-    ? Math.max(35, Math.min(300, millisecondsPerCharacter))
-    : DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
+  const rate =
+    Number.isFinite(millisecondsPerCharacter) && (millisecondsPerCharacter as number) > 0
+      ? Math.max(30, Math.min(300, millisecondsPerCharacter as number))
+      : getBaseMsPerCharacterForLanguage(spokenLanguage);
   return Math.max(1, (textLength * rate) / 1000);
 }
 
 export function estimateOnlinePlaybackFraction(currentTimeSec: number, durationSec: number): number {
   if (!Number.isFinite(currentTimeSec) || !Number.isFinite(durationSec) || durationSec <= 0) return 0;
   return Math.min(1, Math.max(0, currentTimeSec / durationSec));
+}
+
+export interface SentenceSpan {
+  index: number;
+  startOffset: number;
+  endOffset: number;
+  text: string;
+  weight: number;
+}
+
+/**
+ * Tách đoạn văn thành các mốc câu theo dấu chấm câu tự nhiên của mọi ngôn ngữ.
+ * Hỗ trợ cả dấu chấm câu La-tinh (. ! ? … \n) và CJK (。 ！ ？).
+ */
+export function extractSentenceCheckpoints(
+  text: string,
+  baseOffset = 0,
+): SentenceSpan[] {
+  if (!text || typeof text !== 'string') return [];
+  const spans: SentenceSpan[] = [];
+  const sentenceEndRegex = /([.!?…\r\n]+|[\u3002\uFF01\uFF1F]+)\s*/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = sentenceEndRegex.exec(text)) !== null) {
+    const end = match.index + match[0].length;
+    const rawSentence = text.slice(lastIndex, end);
+    const trimmed = rawSentence.trim();
+    if (trimmed.length > 0) {
+      spans.push({
+        index: spans.length,
+        startOffset: baseOffset + lastIndex,
+        endOffset: baseOffset + end,
+        text: trimmed,
+        weight: Math.max(1, trimmed.length),
+      });
+    }
+    lastIndex = end;
+  }
+
+  if (lastIndex < text.length) {
+    const remainder = text.slice(lastIndex);
+    const trimmed = remainder.trim();
+    if (trimmed.length > 0) {
+      spans.push({
+        index: spans.length,
+        startOffset: baseOffset + lastIndex,
+        endOffset: baseOffset + text.length,
+        text: trimmed,
+        weight: Math.max(1, trimmed.length),
+      });
+    }
+  }
+
+  return spans;
+}
+
+/**
+ * Ánh xạ thời gian phát âm thanh hiện tại sang vị trí ký tự trong văn bản gốc theo mốc câu.
+ * Đảm bảo khi âm thanh đang đọc câu K thì tầm mắt trên màn hình luôn bám sát câu gốc K tương ứng.
+ */
+export function mapPlaybackTimeToSentenceOffset(params: {
+  currentTimeSec: number;
+  durationSec: number;
+  sourceSpans: SentenceSpan[];
+  spokenSpans?: SentenceSpan[];
+  fallbackStartOffset: number;
+  fallbackEndOffset: number;
+}): number {
+  const {
+    currentTimeSec,
+    durationSec,
+    sourceSpans,
+    spokenSpans,
+    fallbackStartOffset,
+    fallbackEndOffset,
+  } = params;
+
+  if (!sourceSpans || sourceSpans.length === 0) {
+    const fraction = durationSec > 0 ? Math.min(1, Math.max(0, currentTimeSec / durationSec)) : 0;
+    return Math.round(fallbackStartOffset + (fallbackEndOffset - fallbackStartOffset) * fraction);
+  }
+
+  if (currentTimeSec <= 0) {
+    return sourceSpans[0].startOffset;
+  }
+  if (durationSec > 0 && currentTimeSec >= durationSec) {
+    return sourceSpans[sourceSpans.length - 1].endOffset;
+  }
+
+  const fraction = Math.min(1, Math.max(0, durationSec > 0 ? currentTimeSec / durationSec : 0));
+  const targetSpans = (spokenSpans && spokenSpans.length > 0) ? spokenSpans : sourceSpans;
+  const totalSpokenWeight = targetSpans.reduce((sum, s) => sum + s.weight, 0);
+  if (totalSpokenWeight <= 0) {
+    return Math.round(fallbackStartOffset + (fallbackEndOffset - fallbackStartOffset) * fraction);
+  }
+
+  const targetFraction = fraction * totalSpokenWeight;
+  let accumulatedWeight = 0;
+  let activeIndex = 0;
+  let intraSentenceFraction = 0;
+
+  for (let i = 0; i < targetSpans.length; i += 1) {
+    const span = targetSpans[i];
+    if (accumulatedWeight + span.weight >= targetFraction || i === targetSpans.length - 1) {
+      activeIndex = i;
+      const spanElapsed = Math.max(0, targetFraction - accumulatedWeight);
+      intraSentenceFraction = span.weight > 0 ? Math.min(1, spanElapsed / span.weight) : 0;
+      break;
+    }
+    accumulatedWeight += span.weight;
+  }
+
+  if (targetSpans === sourceSpans) {
+    const sourceSpan = sourceSpans[activeIndex];
+    const spanLen = sourceSpan.endOffset - sourceSpan.startOffset;
+    return Math.round(sourceSpan.startOffset + spanLen * intraSentenceFraction);
+  }
+
+  const sourceIndexRatio = (activeIndex + intraSentenceFraction) / Math.max(1, targetSpans.length);
+  const continuousSourceIndex = sourceIndexRatio * sourceSpans.length;
+  const mappedSourceIndex = Math.min(sourceSpans.length - 1, Math.max(0, Math.floor(continuousSourceIndex)));
+  const mappedIntraFraction = continuousSourceIndex - mappedSourceIndex;
+
+  const matchedSourceSpan = sourceSpans[mappedSourceIndex];
+  const matchedSpanLen = matchedSourceSpan.endOffset - matchedSourceSpan.startOffset;
+  return Math.round(matchedSourceSpan.startOffset + matchedSpanLen * Math.min(1, Math.max(0, mappedIntraFraction)));
 }
 
 export function resolveEffectiveOnlineTextLengthRatio(
@@ -208,9 +362,9 @@ export function updateOnlinePlaybackMsPerCharacter(
   const ratio = Number.isFinite(rewriteTextLengthRatio)
     ? Math.max(0.2, Math.min(8, rewriteTextLengthRatio))
     : 1;
-  const sample = Math.max(35, Math.min(300, (actualDurationSec * 1000) / (sourceTextLength * ratio)));
+  const sample = Math.max(30, Math.min(300, (actualDurationSec * 1000) / (sourceTextLength * ratio)));
   const prior = Number.isFinite(previousRate)
-    ? Math.max(35, Math.min(300, previousRate))
+    ? Math.max(30, Math.min(300, previousRate))
     : DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
   return prior * 0.7 + sample * 0.3;
 }
@@ -232,6 +386,11 @@ export function resolveMonotonicOnlinePlaybackState(params: {
   chunkStartOffset: number;
   chunkEndOffset: number;
   streamCompleted?: boolean;
+  isDurationConfirmed?: boolean;
+  sentenceCheckpoints?: {
+    sourceSpans: SentenceSpan[];
+    spokenSpans?: SentenceSpan[];
+  };
 }): {
   currentTimeSec: number;
   durationSec: number;
@@ -248,6 +407,8 @@ export function resolveMonotonicOnlinePlaybackState(params: {
     chunkStartOffset,
     chunkEndOffset,
     streamCompleted = false,
+    isDurationConfirmed = false,
+    sentenceCheckpoints,
   } = params;
 
   const sameChunk = Boolean(previousLock && positionKey && previousLock.positionKey === positionKey);
@@ -262,14 +423,27 @@ export function resolveMonotonicOnlinePlaybackState(params: {
     ? Math.max(previousLock!.maxCurrentTimeSec, safeCurrentTime)
     : safeCurrentTime;
 
-  const resolvedDuration = streamCompleted
-    ? Math.max(safeDuration, clampedCurrentTime, 1)
-    : Math.max(
-        sameChunk ? previousLock!.stableDurationSec : 0,
-        safeEstimate ?? safeDuration,
-        clampedCurrentTime,
-        1,
-      );
+  // Khi stream đã tải xong hoặc duration được xác nhận từ player, cho phép thời lượng hội tụ về thời lượng thật
+  // thay vì bị kẹt vĩnh viễn ở thời lượng ước tính ảo
+  let resolvedDuration: number;
+  if (streamCompleted || isDurationConfirmed) {
+    resolvedDuration = Math.max(safeDuration, clampedCurrentTime, 1);
+  } else if (safeDuration > 1.5 && (!safeEstimate || Math.abs(safeDuration - (safeEstimate ?? safeDuration)) > 0.5)) {
+    // Nếu audio player đã báo duration thực tế khác với estimate, ưu tiên duration thực tế
+    resolvedDuration = Math.max(safeDuration, clampedCurrentTime, 1);
+  } else if (sameChunk && previousLock && previousLock.stableDurationSec > 0) {
+    resolvedDuration = Math.max(
+      safeDuration > 1 ? safeDuration : previousLock.stableDurationSec,
+      clampedCurrentTime,
+      1,
+    );
+  } else {
+    resolvedDuration = Math.max(
+      safeEstimate ?? safeDuration,
+      clampedCurrentTime,
+      1,
+    );
+  }
 
   const rawFraction = streamCompleted
     ? 1
@@ -282,7 +456,21 @@ export function resolveMonotonicOnlinePlaybackState(params: {
 
   const start = Number.isFinite(chunkStartOffset) ? Math.max(0, chunkStartOffset) : 0;
   const end = Number.isFinite(chunkEndOffset) ? Math.max(start, chunkEndOffset) : start;
-  const rawOffset = Math.min(end, Math.max(start, Math.round(start + (end - start) * fraction)));
+
+  let rawOffset: number;
+  if (sentenceCheckpoints && sentenceCheckpoints.sourceSpans.length > 0) {
+    rawOffset = mapPlaybackTimeToSentenceOffset({
+      currentTimeSec: clampedCurrentTime,
+      durationSec: resolvedDuration,
+      sourceSpans: sentenceCheckpoints.sourceSpans,
+      spokenSpans: sentenceCheckpoints.spokenSpans,
+      fallbackStartOffset: start,
+      fallbackEndOffset: end,
+    });
+  } else {
+    rawOffset = Math.min(end, Math.max(start, Math.round(start + (end - start) * fraction)));
+  }
+
   const spokenOffset = streamCompleted
     ? end
     : sameChunk
