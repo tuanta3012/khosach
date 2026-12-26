@@ -770,8 +770,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ttsSettingsRef.current.languageOverride,
     );
 
+  const hasPlayableOfflineAudio = (manifest: AudioBookManifest | null | undefined): boolean =>
+    Boolean(
+      manifest?.chunks?.some((entry) => entry.status === 'done' && Boolean(entry.filePath)),
+    );
+
   const isUsingOfflinePlayback = (manifest: AudioBookManifest | null | undefined): boolean => {
     if (!isAudioBookFormat || !manifest || !manifest.chunks.length) return false;
+    if (!hasPlayableOfflineAudio(manifest)) return false;
     if (activePlaybackModeRef.current === 'offline') return true;
     if (activePlaybackModeRef.current === 'online') return false;
     return isOfflineManifestCompatible(manifest);
@@ -5804,18 +5810,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         );
         return;
       }
+      const hasOfflineAudio = hasPlayableOfflineAudio(manifest);
       const useOfflineManifest = Boolean(
         isAudioBookFormat &&
         manifest &&
         manifest.chunks.length > 0 &&
-        (options?.forceUseManifestFromCurrentPosition || isOfflineManifestCompatible(manifest)),
+        (options?.forceUseManifestFromCurrentPosition || (hasOfflineAudio && isOfflineManifestCompatible(manifest))),
       );
       if (useOfflineManifest && manifest) {
-        const hasOfflineAudio = manifest.chunks.some((entry) =>
-          entry.status === 'done' && Boolean(entry.filePath),
-        );
         if (!hasOfflineAudio) {
-          log.info('[Reader TTS] Manifest offline không có chunk audio khả dụng; không chuyển sang nghe online.', {
+          log.info('[Reader TTS] Người dùng chọn nghe offline nhưng manifest chưa có chunk audio khả dụng.', {
             bookId: manifest.bookId,
             completedChunks: manifest.completedChunks,
           });
@@ -5892,14 +5896,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       if (isAudioBookFormat && manifest && manifest.chunks.length > 0 && !useOfflineManifest) {
-        log.info('[Reader TTS] Bỏ qua AudioBook offline do khác ngôn ngữ đọc đang chọn; chuyển sang TTS trực tuyến.', {
-          manifestLanguage: manifest.voiceConfig?.languageCode || 'vi',
-          activeLanguage: resolveEffectiveLanguageCode(
-            detectedBookLanguageRef.current,
-            ttsSettingsRef.current.languageOverride,
-          ),
-          languageOverride: ttsSettingsRef.current.languageOverride || 'auto',
-        });
+        log.info(
+          hasOfflineAudio
+            ? '[Reader TTS] Bỏ qua AudioBook offline do khác ngôn ngữ đọc đang chọn; chuyển sang TTS trực tuyến.'
+            : '[Reader TTS] Manifest AudioBook offline chưa có chunk audio khả dụng; chuyển sang TTS trực tuyến.',
+          {
+            manifestLanguage: manifest.voiceConfig?.languageCode || 'vi',
+            completedChunks: manifest.completedChunks,
+            activeLanguage: resolveEffectiveLanguageCode(
+              detectedBookLanguageRef.current,
+              ttsSettingsRef.current.languageOverride,
+            ),
+            languageOverride: ttsSettingsRef.current.languageOverride || 'auto',
+          },
+        );
       }
       activePlaybackModeRef.current = 'online';
       setActivePlaybackMode('online');
