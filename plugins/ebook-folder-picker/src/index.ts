@@ -210,6 +210,7 @@ export interface BackgroundReaderPlaybackProgress {
   playbackId: string;
   currentTime: number;
   duration: number;
+  durationFinal?: boolean;
   queueSessionId?: string;
   chunkIndex?: number;
   subtitle?: string;
@@ -270,6 +271,7 @@ export interface BackgroundReaderPlaybackState {
   chunkIndex: number;
   currentTime: number;
   duration: number;
+  durationFinal?: boolean;
   queueFinished?: boolean;
   stoppedByUser?: boolean;
   errorMessage?: string;

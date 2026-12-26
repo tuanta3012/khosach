@@ -26,9 +26,11 @@ import {
   READER_ONLINE_AUDIO_CACHE_TTL_MS,
   READER_TTS_VOICES,
   isReaderTtsAudioCacheExpired,
+  prefetchReaderDialogueSegments,
   resolveDialogueGenderRouting,
   resolveReaderTtsDialogue,
   rewriteChunkForTtsCopyrightRetry,
+  segmentReaderDialogue,
   splitTextIntoBalancedHalves,
   streamOnlineReaderTts,
   validateRewrittenChunkText,
@@ -1377,5 +1379,56 @@ test('streamOnlineReaderTts opens progressive Web PCM stream on non-native runti
   if (result.kind === 'web-stream') {
     assert.equal(result.handle, fakeHandle);
   }
+});
+
+test('prefetchReaderDialogueSegments caches dialogue segmentation for subsequent reads and skips single mode', async () => {
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryCoordinatorStorage(),
+    sleep: async () => undefined,
+  });
+  let postApiCalls = 0;
+  const sampleText = 'Trời bắt đầu mưa.\n- Anh mang ô chưa? - Cô hỏi khẽ.\n- Rồi em ạ. - Anh mỉm cười đáp.';
+  const deps = {
+    coordinator,
+    getKeys: () => ['diag-key'],
+    postApi: async () => {
+      postApiCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          segments: [
+            { speaker: 'Narrator', text: 'Trời bắt đầu mưa.' },
+            { speaker: 'Character1', text: 'Anh mang ô chưa?' },
+            { speaker: 'Narrator', text: 'Cô hỏi khẽ.' },
+            { speaker: 'Character2', text: 'Rồi em ạ.' },
+            { speaker: 'Narrator', text: 'Anh mỉm cười đáp.' },
+          ],
+        },
+      };
+    },
+  };
+
+  // Single-voice mode must not call the LLM
+  await prefetchReaderDialogueSegments(sampleText, singleSettings, undefined, 0, undefined, deps);
+  assert.equal(postApiCalls, 0);
+
+  // Dialogue mode prefetch populates cache once
+  await prefetchReaderDialogueSegments(sampleText, settings, undefined, 0, undefined, deps);
+  assert.equal(postApiCalls, 1);
+
+  // Subsequent segmentation hits cache with zero extra API calls
+  const cachedSegments = await segmentReaderDialogue(
+    sampleText,
+    settings,
+    undefined,
+    undefined,
+    'playback',
+    0,
+    deps,
+  );
+  assert.equal(postApiCalls, 1);
+  assert.equal(cachedSegments.length, 5);
+  assert.equal(cachedSegments[1].speaker, 'Character1');
 });
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CONSECUTIVE_ERROR_DECAY_MS,
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
   GEMINI_35_RPM_LIMIT,
@@ -1439,4 +1440,58 @@ test('fails over immediately to fallback when primary hits RPD and only busy key
   await busyPromise;
 });
 
+test('decays stale consecutiveErrors after cooldown so idle keys are not permanently starved', async () => {
+  let now = Date.parse('2026-12-26T06:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    random: () => 0,
+  });
 
+  // Key A previously hit a transient error, Key B is healthy
+  coordinator.reportKeyFailure(
+    'key-a',
+    DIALOGUE_MODEL,
+    classifyTtsApiError(503, { error: 'timeout' }),
+    now,
+  );
+  coordinator.reserveRpmTpm('key-b', DIALOGUE_MODEL, 500, now);
+  assert.equal(coordinator.getChannelState('key-a', DIALOGUE_MODEL, now).consecutiveErrors, 1);
+
+  // Immediately after cooldown (30s), key-a still has consecutiveErrors=1 so key-b is preferred
+  now += 30_000;
+  assert.equal(coordinator.getChannelState('key-a', DIALOGUE_MODEL, now).consecutiveErrors, 1);
+  assert.equal(coordinator.selectAvailableKey(['key-a', 'key-b'], DIALOGUE_MODEL, new Set(), 500, now), 'key-b');
+
+  // After CONSECUTIVE_ERROR_DECAY_MS past failure/cooldown, key-a heals back to 0 errors and rotates fairly
+  now += CONSECUTIVE_ERROR_DECAY_MS + 1_000;
+  assert.equal(coordinator.getChannelState('key-a', DIALOGUE_MODEL, now).consecutiveErrors, 0);
+  assert.equal(coordinator.getChannelState('key-a', DIALOGUE_MODEL, now).cooldownUntil, 0);
+  assert.equal(coordinator.selectAvailableKey(['key-a', 'key-b'], DIALOGUE_MODEL, new Set(), 500, now), 'key-a');
+});
+
+test('caps pdf_ocr single-model transient retries to 1 attempt per key', async () => {
+  let now = Date.parse('2026-12-26T06:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    random: () => 0,
+  });
+
+  const attemptedKeys: string[] = [];
+  await assert.rejects(
+    coordinator.executeAcrossModels({
+      keys: ['ocr-k1', 'ocr-k2'],
+      models: [DIALOGUE_MODEL],
+      estimatedTokens: 1_000,
+      taskType: 'pdf_ocr',
+      execute: async (key) => {
+        attemptedKeys.push(key);
+        throw classifyTtsApiError(503, { error: 'timeout' });
+      },
+    }),
+  );
+  assert.deepEqual(attemptedKeys, ['ocr-k1', 'ocr-k2']);
+});

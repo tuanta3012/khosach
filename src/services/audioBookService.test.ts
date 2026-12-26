@@ -4,7 +4,9 @@ import type { EbookRecord } from '../types';
 import type { AudioBookStorageBackend } from './audioBookStorage';
 import {
   getAudioBookRangeSummary,
+  mapAudioBookChunkFractionToSource,
   reconcileEbookAudioBookStatus,
+  type AudioBookChunkEntry,
   type AudioBookManifest,
 } from './audioBookService';
 
@@ -309,3 +311,32 @@ test('getAudioBookRangeSummary reports full completion when all chunks are done'
   assert.equal(summary.isEffectiveComplete, true);
   assert.equal(summary.rangePercent, 100);
 });
+
+test('mapAudioBookChunkFractionToSource stays proportional when short dialogue mixes with long prose', () => {
+  const shortDialogue = 'Yes. No. Why? Oh! Hi. ';
+  const longProse =
+    'Then she stood by the quiet harbor wall for a very long time watching the lantern light flicker across the dark ripples of the incoming tide as distant bells marked the turn of the evening watch across the old stone town. ';
+  const scriptText = shortDialogue + longProse;
+  const chunk: AudioBookChunkEntry = {
+    index: 0,
+    chapterIndex: 0,
+    spineIndex: 2,
+    charStart: 100,
+    charEnd: 100 + scriptText.length,
+    chapterTextLength: 2000,
+    cfiOrAnchor: '',
+    durationMs: 30000,
+    status: 'done',
+    filePath: 'chunks/0000.m4a',
+  };
+
+  // At 10% playback fraction, old unweighted sentence-index math jumped to ~83% of the chunk!
+  const at10 = mapAudioBookChunkFractionToSource(chunk, 0.1, scriptText.length, scriptText);
+  const expected10 = Math.round(100 + scriptText.length * 0.1);
+  assert.ok(Math.abs(at10.charOffset - expected10) <= 2, `expected ~${expected10}, got ${at10.charOffset}`);
+
+  const at50 = mapAudioBookChunkFractionToSource(chunk, 0.5, scriptText.length, scriptText);
+  const expected50 = Math.round(100 + scriptText.length * 0.5);
+  assert.ok(Math.abs(at50.charOffset - expected50) <= 2, `expected ~${expected50}, got ${at50.charOffset}`);
+});
+

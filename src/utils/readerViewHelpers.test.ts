@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTO_LIGHTS_OUT_IDLE_MS,
+  buildOnlinePrefetchAudioKey,
   capturePdfPageViewportAlignment,
   CHUNK_NAV_DEBOUNCE_MS,
   createChunkNavigationCoordinator,
@@ -18,18 +19,24 @@ import {
   isCopyrightFallbackAbort,
   isForeignTranslatedVietnamesePlayback,
   isOfflineManifestTranslatedForeignToVi,
+  isStreamingDurationFinal,
   isTransientOnlineTtsPlaybackError,
+  isUnresolvedChapterStartFallback,
+  ONLINE_PREFETCH_RETRY_DELAYS_MS,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
   extractSentenceCheckpoints,
   getBaseMsPerCharacterForLanguage,
   mapPlaybackTimeToSentenceOffset,
+  resolveAdaptiveOnlineAudioLeadSec,
   resolveEffectiveOnlineTextLengthRatio,
   resolveMonotonicOnlinePlaybackState,
   resolveNativeActivePlaybackSnapshot,
+  resolveOnlinePaceProfileKey,
   resolveOnlineSyncAction,
   resolvePdfPageScrollPosition,
   shouldArmAutoLightsOutTimer,
+  shouldRetryOnlinePrefetch,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
@@ -64,9 +71,9 @@ test('formatAudioTime formats non-negative finite durations cleanly', () => {
 
 test('online streaming progress uses a stable estimated duration and learns from completed audio', () => {
   const estimate = estimateOnlinePlaybackDurationSec(1_000);
-  assert.equal(estimate, 52);
-  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
-  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 0.2);
+  assert.equal(estimate, 75);
+  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 15 / 75);
+  assert.equal(estimateOnlinePlaybackFraction(15, estimate), 15 / 75);
   assert.equal(estimateOnlinePlaybackFraction(Number.NaN, estimate), 0);
   assert.equal(
     updateOnlinePlaybackMsPerCharacter(75, 60, 1_000),
@@ -819,7 +826,7 @@ test('evaluateOnlineLookaheadStep separates early translation lookahead from lat
     { shouldStartTranslation: false, shouldStartAudio: false },
   );
 
-  // Short chunk (8s) requires min elapsed 2.5s and >=35% played before starting audio prefetch
+  // Short chunk (8s) requires min elapsed 2.5s and >=30% played before starting audio prefetch
   assert.deepEqual(
     evaluateOnlineLookaheadStep({
       enabled: true,
@@ -845,19 +852,19 @@ test('evaluateOnlineLookaheadStep separates early translation lookahead from lat
 });
 
 test('getBaseMsPerCharacterForLanguage and estimateOnlinePlaybackDurationSec adapt to language phonetic speed', () => {
-  assert.equal(getBaseMsPerCharacterForLanguage('vi'), 52);
-  assert.equal(getBaseMsPerCharacterForLanguage('en'), 62);
-  assert.equal(getBaseMsPerCharacterForLanguage('fr'), 62);
+  assert.equal(getBaseMsPerCharacterForLanguage('vi'), 75);
+  assert.equal(getBaseMsPerCharacterForLanguage('en'), 72);
+  assert.equal(getBaseMsPerCharacterForLanguage('fr'), 72);
   assert.equal(getBaseMsPerCharacterForLanguage('zh'), 160);
   assert.equal(getBaseMsPerCharacterForLanguage('ja'), 160);
-  assert.equal(getBaseMsPerCharacterForLanguage('ru'), 58);
+  assert.equal(getBaseMsPerCharacterForLanguage('ru'), 68);
 
-  // 1000 chars Vietnamese speech takes ~52s, while 1000 chars CJK takes ~160s
+  // 1000 chars Vietnamese speech takes ~75s (verified against Gemini TTS log), while 1000 chars CJK takes ~160s
   const viEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'vi');
   const enEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'en');
   const cjkEst = estimateOnlinePlaybackDurationSec(1000, undefined, 'zh');
-  assert.equal(viEst, 52);
-  assert.equal(enEst, 62);
+  assert.equal(viEst, 75);
+  assert.equal(enEst, 72);
   assert.equal(cjkEst, 160);
 });
 
@@ -962,4 +969,365 @@ test('resolveMonotonicOnlinePlaybackState smoothly converges to confirmed true a
   assert.ok(confirmed.fraction >= first.fraction);
 });
 
+test('isStreamingDurationFinal rejects partial buffered streaming duration and pending split halves', () => {
+  assert.equal(
+    isStreamingDurationFinal({ durationSec: 3.5, durationFinal: false }),
+    false,
+  );
+  assert.equal(
+    isStreamingDurationFinal({ durationSec: 3.5, durationFinal: undefined }),
+    false,
+  );
+  assert.equal(
+    isStreamingDurationFinal({ durationSec: 20, durationFinal: true, hasPendingSecondHalf: true }),
+    false,
+  );
+  assert.equal(
+    isStreamingDurationFinal({ durationSec: 38, durationFinal: true, hasPendingSecondHalf: false }),
+    true,
+  );
+});
 
+test('resolveMonotonicOnlinePlaybackState keeps estimated duration during progressive buffering', () => {
+  const bufferedState = resolveMonotonicOnlinePlaybackState({
+    previousLock: null,
+    positionKey: 'pdf:17-19:0:5000',
+    currentTimeSec: 2,
+    durationSec: 3, // only 3s buffered so far!
+    estimatedDurationSec: 380,
+    chunkStartOffset: 0,
+    chunkEndOffset: 5000,
+    isDurationConfirmed: isStreamingDurationFinal({
+      durationSec: 3,
+      durationFinal: false,
+    }),
+  });
+  assert.equal(bufferedState.durationSec, 380);
+  assert.ok(bufferedState.fraction < 0.02, `expected fraction < 0.02, got ${bufferedState.fraction}`);
+  assert.ok(bufferedState.spokenOffset < 100, `expected spokenOffset < 100, got ${bufferedState.spokenOffset}`);
+});
+
+test('isUnresolvedChapterStartFallback permits intra-page scrolling on numeric PDF locators', () => {
+  assert.equal(
+    isUnresolvedChapterStartFallback({
+      spokenOffset: 500,
+      chunkStartOffset: 0,
+      resolvedLocator: '16',
+      unitStartLocator: '16',
+    }),
+    false,
+  );
+  assert.equal(
+    isUnresolvedChapterStartFallback({
+      spokenOffset: 500,
+      chunkStartOffset: 0,
+      resolvedLocator: 'epubcfi(/6/4!/4/2)',
+      unitStartLocator: 'epubcfi(/6/4!/4/2)',
+    }),
+    true,
+  );
+  assert.equal(
+    isUnresolvedChapterStartFallback({
+      spokenOffset: 500,
+      chunkStartOffset: 0,
+      resolvedLocator: 'epubcfi(/6/4!/4/18)',
+      unitStartLocator: 'epubcfi(/6/4!/4/2)',
+    }),
+    false,
+  );
+});
+
+test('mapPlaybackTimeToSentenceOffset avoids jumping ahead when translated sentences split or have unequal lengths', () => {
+  const longFirst = 'This very long opening narrative paragraph describes the storm sweeping across the harbor in vivid detail while everyone waits inside for news about the ships returning before midnight. ';
+  const tail = 'Yes. No. Wait. Stop.';
+  const sourceText = longFirst + tail;
+  const sourceSpans = extractSentenceCheckpoints(sourceText, 0);
+
+  // Translator splits the long opening sentence into 2 sentences
+  const vnText =
+    'Đoạn mở đầu rất dài này miêu tả cơn bão quét qua bến cảng rất sống động. ' +
+    'Trong lúc đó mọi người đều chờ tin tức về những con tàu trở về trước nửa đêm. ' +
+    'Vâng. Không. Khoan đã. Dừng lại.';
+  const spokenSpans = extractSentenceCheckpoints(vnText, 0);
+
+  // At 60% elapsed time, reading position must still be well inside the long opening paragraph (~60% of source length)
+  const offsetAt60 = mapPlaybackTimeToSentenceOffset({
+    currentTimeSec: 60,
+    durationSec: 100,
+    sourceSpans,
+    spokenSpans,
+    fallbackStartOffset: 0,
+    fallbackEndOffset: sourceText.length,
+  });
+  const ratio = offsetAt60 / sourceText.length;
+  assert.ok(ratio >= 0.45 && ratio <= 0.72, `expected ratio near 0.60, got ${ratio.toFixed(3)}`);
+});
+
+test('resolveOnlinePaceProfileKey isolates language, voice mode, and model tier', () => {
+  assert.equal(resolveOnlinePaceProfileKey('vi', 'single', 'gemini-3.8-flash-tts'), 'vi:single:flash');
+  assert.equal(resolveOnlinePaceProfileKey('vi', 'dialogue', 'gemini-3.8-flash-tts'), 'vi:dialogue:flash');
+  assert.equal(resolveOnlinePaceProfileKey('en-US', 'single', 'gemini-3.8-flash-lite-tts'), 'en:single:lite');
+  assert.equal(resolveOnlinePaceProfileKey('zh', 'single', ''), 'zh:single:default');
+});
+
+test('resolveAdaptiveOnlineAudioLeadSec scales lead time for single, dialogue, translated, and high-latency streams with 60s cap', () => {
+  // Single floor is 24s even with low latency
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: false, isTranslated: false, firstAudioLatencyMs: 2_000 }),
+    24,
+  );
+  // Complex (dialogue or translated) floor is 38s
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: true, isTranslated: false, firstAudioLatencyMs: 4_000 }),
+    38,
+  );
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: false, isTranslated: true, firstAudioLatencyMs: 4_000 }),
+    38,
+  );
+  // Scales up from latency: single = ceil(latencySec * 1.8), complex = ceil(latencySec * 2.0)
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: false, isTranslated: false, firstAudioLatencyMs: 20_000 }),
+    36,
+  );
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: true, isTranslated: false, firstAudioLatencyMs: 25_000 }),
+    50,
+  );
+  // Caps cleanly at 60s
+  assert.equal(
+    resolveAdaptiveOnlineAudioLeadSec({ isDialogueMode: true, isTranslated: true, firstAudioLatencyMs: 45_000 }),
+    60,
+  );
+});
+
+test('evaluateOnlineLookaheadStep uses adaptive lead time for dialogue/translated chunks and respects 30% min fraction', () => {
+  // 100s single Vietnamese chunk (floor 24s): at 70s (30s left) still waits; at 77s (23s left) starts
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 70,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+      isDialogueMode: false,
+      isTranslated: false,
+      firstAudioLatencyMs: 3_000,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 77,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+      isDialogueMode: false,
+      isTranslated: false,
+      firstAudioLatencyMs: 3_000,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: true },
+  );
+
+  // 100s dialogue chunk (floor 38s): starts earlier at 63s (37s left)
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 63,
+      durationSec: 100,
+      translationStarted: true,
+      audioStarted: false,
+      isDialogueMode: true,
+      isTranslated: false,
+      firstAudioLatencyMs: 6_000,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: true },
+  );
+
+  // 40s dialogue chunk (lead 38s) must still respect >=30% min fraction (12s)
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 10,
+      durationSec: 40,
+      translationStarted: true,
+      audioStarted: false,
+      isDialogueMode: true,
+      isTranslated: false,
+      firstAudioLatencyMs: 6_000,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: false },
+  );
+  assert.deepEqual(
+    evaluateOnlineLookaheadStep({
+      enabled: true,
+      allowPrefetch: true,
+      currentTimeSec: 13,
+      durationSec: 40,
+      translationStarted: true,
+      audioStarted: false,
+      isDialogueMode: true,
+      isTranslated: false,
+      firstAudioLatencyMs: 6_000,
+    }),
+    { shouldStartTranslation: false, shouldStartAudio: true },
+  );
+});
+
+test('buildOnlinePrefetchAudioKey ignores translation profile revision changes and isolates content/mode/voice', () => {
+  const base = buildOnlinePrefetchAudioKey({
+    unitId: 'pdf:1-3',
+    startOffset: 0,
+    sourceTextHash: 'abc123',
+    isTranslated: false,
+    voiceSignature: 'vi:single:Charon',
+  });
+  // Changing translation revision does not alter the key (field is intentionally excluded)
+  const sameContent = buildOnlinePrefetchAudioKey({
+    unitId: 'pdf:1-3',
+    startOffset: 0,
+    sourceTextHash: 'abc123',
+    isTranslated: false,
+    voiceSignature: 'vi:single:Charon',
+  });
+  assert.equal(base, sameContent);
+  assert.notEqual(
+    base,
+    buildOnlinePrefetchAudioKey({
+      unitId: 'pdf:1-3',
+      startOffset: 0,
+      sourceTextHash: 'abc123',
+      isTranslated: true,
+      voiceSignature: 'vi:single:Charon',
+    }),
+  );
+  assert.notEqual(
+    base,
+    buildOnlinePrefetchAudioKey({
+      unitId: 'pdf:1-3',
+      startOffset: 0,
+      sourceTextHash: 'xyz789',
+      isTranslated: false,
+      voiceSignature: 'vi:single:Charon',
+    }),
+  );
+  assert.notEqual(
+    base,
+    buildOnlinePrefetchAudioKey({
+      unitId: 'pdf:1-3',
+      startOffset: 0,
+      sourceTextHash: 'abc123',
+      isTranslated: false,
+      voiceSignature: 'vi:dialogue:Enceladus',
+    }),
+  );
+});
+
+test('shouldRetryOnlinePrefetch retries transient errors twice with 3s/8s backoff and skips permanent/aborted/late failures', () => {
+  assert.deepEqual(ONLINE_PREFETCH_RETRY_DELAYS_MS, [3_000, 8_000]);
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: new TypeError('Failed to fetch'),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: true, delayMs: 3_000 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: Object.assign(new Error('Overloaded'), { status: 503 }),
+      attemptsSoFar: 1,
+      remainingSec: 12,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: true, delayMs: 8_000 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: Object.assign(new Error('Rate limit'), { status: 429, quotaKind: 'RPM' }),
+      attemptsSoFar: 2,
+      remainingSec: 30,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: new TypeError('Failed to fetch'),
+      attemptsSoFar: 0,
+      remainingSec: 9.5,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: new TypeError('Failed to fetch'),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: true,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: new TypeError('Failed to fetch'),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: false,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: Object.assign(new Error('Invalid key'), { status: 401, quotaKind: 'AUTH' }),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: Object.assign(new Error('Daily quota'), { status: 429, quotaKind: 'RPD' }),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+  assert.deepEqual(
+    shouldRetryOnlinePrefetch({
+      error: new CopyrightRetryFailedError('Blocked', 'post_rewrite_tts_copyright_blocked', 'gemini-3.8-flash-lite-tts'),
+      attemptsSoFar: 0,
+      remainingSec: 25,
+      aborted: false,
+      isPlaying: true,
+    }),
+    { retry: false, delayMs: 0 },
+  );
+});

@@ -3117,6 +3117,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private readonly rawPageTextCache = new Map<number, string>();
   private readonly scannedOcrPages = new Set<number>();
   private frontMatterSkippedPagesCache: Set<number> | null = null;
+  private frontMatterCachedPrefixCount = -1;
   private pdfOcrContext: ReaderPdfOcrContext | null = null;
   private pdfFingerprint: string | undefined = undefined;
   private ocrCache: PdfOcrCacheRecord | null = null;
@@ -3196,6 +3197,9 @@ class PdfReaderEngine implements BookReaderEngine {
       return;
     }
     this.document = document;
+    if (this.pdfOcrContext?.bookDir) {
+      void this.loadOcrCache();
+    }
     const savedPage = Number(savedLocator);
     this.currentPage = Number.isFinite(savedPage)
       ? Math.min(this.document.numPages, Math.max(1, Math.floor(savedPage)))
@@ -3350,12 +3354,21 @@ class PdfReaderEngine implements BookReaderEngine {
       return;
     }
 
-    const desiredTop = Math.max(
+    const targetY = Math.max(
       0,
       this.getPageTop(targetPage) - PdfReaderEngine.PAGE_PADDING_PX +
         Math.round((this.pageHeights[targetPage - 1] || 0) * clampedFraction),
     );
-    if (Math.abs(desiredTop - this.container.scrollTop) > this.container.clientHeight * 0.35) {
+    const viewTop = this.container.scrollTop;
+    const viewHeight = Math.max(this.container.clientHeight, 1);
+    if (targetY >= viewTop + 8 && targetY <= viewTop + viewHeight * 0.72) {
+      return;
+    }
+    const maxScroll = Math.max(0, this.container.scrollHeight - viewHeight);
+    const desiredTop = maxScroll > 0
+      ? Math.min(maxScroll, Math.max(0, Math.round(targetY - viewHeight * 0.14)))
+      : Math.max(0, Math.round(targetY - viewHeight * 0.14));
+    if (Math.abs(desiredTop - viewTop) >= 12) {
       this.suppressScrollTrackingUntil = Date.now() + 450;
       this.container.scrollTo({ top: desiredTop, behavior: 'smooth' });
     }
@@ -3528,6 +3541,7 @@ class PdfReaderEngine implements BookReaderEngine {
     if (this.ocrCacheLoadPromise) return this.ocrCacheLoadPromise;
     const document = this.document;
     const totalPages = document?.numPages || 0;
+    const loadStartedAt = Date.now();
     this.ocrCacheLoadPromise = readPdfOcrCache(
       defaultAudioBookStorage,
       this.pdfOcrContext?.folderUri,
@@ -3536,6 +3550,14 @@ class PdfReaderEngine implements BookReaderEngine {
       this.pdfFingerprint,
     ).then((loaded) => {
       this.ocrCache = loaded;
+      const durationMs = Math.max(0, Date.now() - loadStartedAt);
+      if (durationMs >= 200) {
+        log.tts('pdf.ocr-cache.load', {
+          durationMs,
+          cachedPages: Object.keys(loaded.pages).length,
+          totalPages,
+        });
+      }
       return loaded;
     }).catch(() => {
       const empty: PdfOcrCacheRecord = {
@@ -3586,13 +3608,27 @@ class PdfReaderEngine implements BookReaderEngine {
   }
 
   private async getLeadingFrontMatterSkippedPages(): Promise<Set<number>> {
-    if (this.frontMatterSkippedPagesCache) return this.frontMatterSkippedPagesCache;
+    if (this.frontMatterSkippedPagesCache && this.frontMatterCachedPrefixCount === -1) {
+      return this.frontMatterSkippedPagesCache;
+    }
     const document = this.document;
     if (!document) return new Set();
     const startedAt = Date.now();
     const ocrCache = await this.loadOcrCache();
 
     const scanCount = Math.min(document.numPages, 25);
+    if (this.frontMatterSkippedPagesCache && this.frontMatterCachedPrefixCount >= 0) {
+      let currentPrefixCount = 0;
+      for (let pageNumber = 1; pageNumber <= scanCount; pageNumber += 1) {
+        const cachedEntry = ocrCache.pages[String(pageNumber)];
+        if (!cachedEntry || typeof cachedEntry.text !== 'string') break;
+        currentPrefixCount += 1;
+      }
+      if (currentPrefixCount === this.frontMatterCachedPrefixCount) {
+        return this.frontMatterSkippedPagesCache;
+      }
+    }
+
     const probeCount = Math.min(scanCount, 3);
     const digitalTexts = new Map<number, string>();
 
@@ -3622,6 +3658,8 @@ class PdfReaderEngine implements BookReaderEngine {
         cachedPrefix.push({ pageNumber, text: cachedEntry.text });
       }
       const skipped = new Set(selectScannedPdfCachedFrontMatterPages(cachedPrefix));
+      this.frontMatterSkippedPagesCache = skipped;
+      this.frontMatterCachedPrefixCount = cachedPrefix.length;
       log.tts('pdf.frontmatter.scan', {
         mode: 'scanned',
         cachedPrefixPages: cachedPrefix.length,
@@ -3772,24 +3810,33 @@ class PdfReaderEngine implements BookReaderEngine {
     const targetPage = resolved.current || this.currentPage;
     let scrolled = false;
     const targetFraction = Math.min(1, Math.max(0, resolved.locatorProgress ?? 0));
-    const desiredTop = Math.max(
+    const targetY = Math.max(
       0,
       this.getPageTop(targetPage) - PdfReaderEngine.PAGE_PADDING_PX +
         Math.round((this.pageHeights[targetPage - 1] || 0) * targetFraction),
     );
+    const viewTop = this.container.scrollTop;
+    const viewHeight = Math.max(this.container.clientHeight, 1);
+    const maxScroll = Math.max(0, this.container.scrollHeight - viewHeight);
+    const comfortTop = maxScroll > 0
+      ? Math.min(maxScroll, Math.max(0, Math.round(targetY - viewHeight * 0.14)))
+      : Math.max(0, Math.round(targetY - viewHeight * 0.14));
     const isZoomed = this.zoom > 1.005;
     const isPageChange = targetPage !== this.currentPage;
-    const outOfViewThreshold = options?.onlyIfOutOfView ? this.container.clientHeight * 0.35 : 8;
+    const inComfortBand = targetY >= viewTop + 8 && targetY <= viewTop + viewHeight * 0.72;
+    const shouldScrollSamePage = !isZoomed && (
+      options?.onlyIfOutOfView
+        ? !inComfortBand && Math.abs(comfortTop - viewTop) >= 12
+        : Math.abs(targetY - viewTop) > 8
+    );
+    const desiredTop = options?.onlyIfOutOfView ? comfortTop : targetY;
     if (isPageChange && isZoomed) {
       const alignment = this.captureCurrentPageAlignment(this.currentPage);
       this.currentPage = targetPage;
       this.applyPageAlignmentScroll(targetPage, alignment, smooth ? 'smooth' : 'auto');
       this.scheduleRenderWindow(targetPage);
       scrolled = true;
-    } else if (
-      isPageChange ||
-      (!isZoomed && Math.abs(desiredTop - this.container.scrollTop) > outOfViewThreshold)
-    ) {
+    } else if (isPageChange || shouldScrollSamePage) {
       this.currentPage = targetPage;
       this.suppressScrollTrackingUntil = Date.now() + (smooth ? 450 : 120);
       this.container.scrollTo({

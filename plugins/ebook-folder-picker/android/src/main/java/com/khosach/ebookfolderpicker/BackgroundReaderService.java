@@ -94,6 +94,7 @@ public class BackgroundReaderService extends Service {
         public final boolean stoppedByUser;
         public final String errorMessage;
         public final String endedPlaybackId;
+        public final boolean durationFinal;
 
         public PlaybackSnapshot(
             String state,
@@ -107,6 +108,34 @@ public class BackgroundReaderService extends Service {
             String errorMessage,
             String endedPlaybackId
         ) {
+            this(
+                state,
+                playbackId,
+                queueSessionId,
+                chunkIndex,
+                currentTimeSec,
+                durationSec,
+                queueFinished,
+                stoppedByUser,
+                errorMessage,
+                endedPlaybackId,
+                false
+            );
+        }
+
+        public PlaybackSnapshot(
+            String state,
+            String playbackId,
+            String queueSessionId,
+            int chunkIndex,
+            double currentTimeSec,
+            double durationSec,
+            boolean queueFinished,
+            boolean stoppedByUser,
+            String errorMessage,
+            String endedPlaybackId,
+            boolean durationFinal
+        ) {
             this.state = state != null ? state : "idle";
             this.playbackId = playbackId != null ? playbackId : "";
             this.queueSessionId = queueSessionId != null ? queueSessionId : "";
@@ -117,6 +146,7 @@ public class BackgroundReaderService extends Service {
             this.stoppedByUser = stoppedByUser;
             this.errorMessage = errorMessage != null ? errorMessage : "";
             this.endedPlaybackId = endedPlaybackId != null ? endedPlaybackId : "";
+            this.durationFinal = durationFinal;
         }
     }
 
@@ -128,7 +158,8 @@ public class BackgroundReaderService extends Service {
             String queueSessionId,
             int chunkIndex,
             String subtitle,
-            String state
+            String state,
+            boolean durationFinal
         );
         void onPlaybackEnded(String playbackId);
         void onPlaybackError(String playbackId, String message);
@@ -423,7 +454,19 @@ public class BackgroundReaderService extends Service {
         }
     }
 
+    private boolean isCurrentDurationFinal() {
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled) {
+            return stream.networkCompleted;
+        }
+        return mediaPlayer != null && mediaPlayerPrepared && lastDurationMs > 0L;
+    }
+
     private void emitLiveProgress(long posMs, long durMs) {
+        emitLiveProgress(posMs, durMs, isCurrentDurationFinal());
+    }
+
+    private void emitLiveProgress(long posMs, long durMs, boolean durationFinal) {
         Listener activeListener = listener;
         if (activeListener == null || currentPlaybackId.isEmpty()) return;
         activeListener.onPlaybackProgress(
@@ -433,7 +476,8 @@ public class BackgroundReaderService extends Service {
             queueSessionId,
             queueCurrentIndex,
             currentSubtitle,
-            currentState
+            currentState,
+            durationFinal
         );
     }
 
@@ -453,7 +497,7 @@ public class BackgroundReaderService extends Service {
                         acquireWakeLocks();
                     }
                     publishSnapshotOnMain();
-                    emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs);
+                    emitLiveProgress(posMs, durMs > 0 ? durMs : lastDurationMs, stream.networkCompleted);
                     mainHandler.postDelayed(this, 900);
                 }
                 return;
@@ -822,6 +866,7 @@ public class BackgroundReaderService extends Service {
                 posMs = Math.max(0L, pendingPrepareStartTimeMs);
             }
         }
+        boolean durationFinal = isCurrentDurationFinal();
         lastSnapshot = new PlaybackSnapshot(
             currentState,
             currentPlaybackId,
@@ -832,7 +877,8 @@ public class BackgroundReaderService extends Service {
             queueFinishedFlag,
             stoppedByUserFlag,
             lastPlaybackErrorMessage,
-            lastEndedPlaybackId
+            lastEndedPlaybackId,
+            durationFinal
         );
         String nextNotified = currentState != null ? currentState : "idle";
         if (!nextNotified.equals(lastNotifiedState)) {
@@ -1312,7 +1358,7 @@ public class BackgroundReaderService extends Service {
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();
-        emitLiveProgress(session.getCurrentPositionMs(), session.getDurationMs());
+        emitLiveProgress(session.getCurrentPositionMs(), session.getDurationMs(), session.networkCompleted);
         mainHandler.removeCallbacks(progressRunnable);
         mainHandler.post(progressRunnable);
     }
@@ -2380,7 +2426,7 @@ public class BackgroundReaderService extends Service {
                 lastKnownQueuePosMs = clampedMs;
                 updateMediaSessionMetadataAndState();
                 publishSnapshotOnMain();
-                emitLiveProgress(clampedMs, stream.getDurationMs());
+                emitLiveProgress(clampedMs, stream.getDurationMs(), stream.networkCompleted);
                 return;
             }
             MediaPlayer player = mediaPlayer;

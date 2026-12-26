@@ -92,6 +92,7 @@ export interface ReaderTtsSettings {
   languageCode?: BookLanguageCode;
   languageOverride?: LanguageOverrideMode;
   foreignGender?: ForeignVoiceGender;
+  autoLightsOut?: boolean;
 }
 
 export interface ReaderDialogueSegment {
@@ -518,6 +519,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   languageCode: 'vi',
   languageOverride: 'auto',
   foreignGender: DEFAULT_FOREIGN_VOICE_GENDER,
+  autoLightsOut: true,
 };
 
 export function resolveEffectiveTtsSettings(
@@ -1459,6 +1461,7 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
           ? stored.languageOverride
           : 'auto',
       foreignGender: stored.foreignGender === 'male' ? 'male' : 'female',
+      autoLightsOut: stored.autoLightsOut !== false,
     };
   } catch (error) {
     log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -1486,6 +1489,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
           ? settings.languageOverride
           : ('auto' as const),
       foreignGender: settings.foreignGender === 'male' ? ('male' as const) : ('female' as const),
+      autoLightsOut: settings.autoLightsOut !== false,
     };
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
   } catch (error) {
@@ -1498,6 +1502,62 @@ export function splitReaderText(text: string): string[] {
   return chunkReaderText(normalizeForSpeech(text, { stripChapterHeaders: true })).map((chunk) => chunk.text);
 }
 
+const MAX_DIALOGUE_SEGMENT_CACHE_ENTRIES = 24;
+const dialogueSegmentCache = new Map<string, ReaderDialogueSegment[]>();
+
+function buildDialogueSegmentCacheKey(text: string, settings: ReaderTtsSettings): string {
+  const routing = resolveDialogueGenderRouting(settings);
+  const stylePrompt = settings.stylePrompt?.trim()
+    ? settings.stylePrompt.trim()
+    : getTtsVoicePreset(settings.presetId).stylePrompt;
+  const sig = JSON.stringify({
+    presetId: settings.presetId,
+    narrator: routing.narratorVoice,
+    char1: routing.character1Voice,
+    styleHash: computeChunkTextHash(stylePrompt),
+    textHash: computeChunkTextHash(text),
+    textLen: text.length,
+  });
+  return sig;
+}
+
+function setDialogueSegmentCacheEntry(key: string, segments: ReaderDialogueSegment[]): void {
+  if (dialogueSegmentCache.has(key)) {
+    dialogueSegmentCache.delete(key);
+  }
+  dialogueSegmentCache.set(key, segments);
+  while (dialogueSegmentCache.size > MAX_DIALOGUE_SEGMENT_CACHE_ENTRIES) {
+    const oldestKey = dialogueSegmentCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    dialogueSegmentCache.delete(oldestKey);
+  }
+}
+
+export async function prefetchReaderDialogueSegments(
+  rawText: string,
+  settings: ReaderTtsSettings,
+  signal?: AbortSignal,
+  chunkIndex?: number,
+  speechOptions?: SpeechNormalizeOptions,
+  deps?: ReaderTtsRuntimeDeps,
+): Promise<boolean> {
+  if (settings.mode !== 'dialogue' || signal?.aborted) return false;
+  const normalized = normalizeForSpeech(rawText, speechOptions ?? { stripChapterHeaders: true });
+  if (!hasSpeakableCharacters(normalized)) return false;
+  const cacheKey = buildDialogueSegmentCacheKey(normalized, settings);
+  if (dialogueSegmentCache.has(cacheKey)) return true;
+  await segmentReaderDialogue(
+    normalized,
+    settings,
+    signal,
+    createRequestId(),
+    'prefetch',
+    chunkIndex,
+    deps,
+  );
+  return dialogueSegmentCache.has(cacheKey);
+}
+
 export async function segmentReaderDialogue(
   text: string,
   settings: ReaderTtsSettings,
@@ -1507,6 +1567,20 @@ export async function segmentReaderDialogue(
   chunkIndex?: number,
   deps?: ReaderTtsRuntimeDeps,
 ): Promise<ReaderDialogueSegment[]> {
+  const cacheKey = buildDialogueSegmentCacheKey(text, settings);
+  const cached = dialogueSegmentCache.get(cacheKey);
+  if (cached && cached.length > 0) {
+    // Touch LRU entry
+    dialogueSegmentCache.delete(cacheKey);
+    dialogueSegmentCache.set(cacheKey, cached);
+    log.tts('dialogue.segment.cache-hit', {
+      requestId: parentRequestId || createRequestId(),
+      chunkIndex,
+      segmentCount: cached.length,
+    });
+    return cached.map((seg) => ({ ...seg }));
+  }
+
   const coordinator = deps?.coordinator || ttsCoordinator;
   const resolveKeys = deps?.getKeys || getEffectiveGeminiKeys;
   const postApi = deps?.postApi || postReaderApi;
@@ -1565,6 +1639,7 @@ export async function segmentReaderDialogue(
           }, key, signal);
           const segments = extractDialogueSegments(response.data);
           if (!segments.length) throw new Error('Gemini không trả về các lượt thoại.');
+          setDialogueSegmentCacheEntry(cacheKey, segments);
           log.tts('dialogue.segment.success', {
             requestId,
             keyHash,

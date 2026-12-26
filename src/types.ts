@@ -83,6 +83,7 @@ export interface SyncedTtsPrefs {
   languageOverride: 'auto' | 'vi' | 'foreign';
   foreignGender: 'male' | 'female';
   compressionMode: 'light' | 'medium' | 'max';
+  autoLightsOut?: boolean;
   updatedAt: number;
 }
 

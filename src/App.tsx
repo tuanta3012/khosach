@@ -478,6 +478,7 @@ export default function App() {
       stylePrompt: prefs.stylePrompt || current.stylePrompt,
       languageOverride: prefs.languageOverride,
       foreignGender: prefs.foreignGender,
+      autoLightsOut: prefs.autoLightsOut !== false,
     });
     saveAudioBookCompressionMode(prefs.compressionMode);
     ttsPrefsUpdatedAtRef.current = prefs.updatedAt;
@@ -1206,7 +1207,7 @@ export default function App() {
           saveCachedEbookLibrary(selectionKey, finalBooks);
         }
         const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-        if (pendingWritebackIds.length > 0) {
+        if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
           void writeBackCompletedEbookIds(pendingWritebackIds);
         }
         if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
@@ -1611,7 +1612,7 @@ export default function App() {
         saveCachedEbookLibrary(selectionKey, finalBooks);
       }
       const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-      if (pendingWritebackIds.length > 0) {
+      if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
         void writeBackCompletedEbookIds(pendingWritebackIds);
       }
       ebookScanStartedThisLaunchRef.current = true;
@@ -1710,7 +1711,7 @@ export default function App() {
       );
     }
     const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-    if (pendingWritebackIds.length > 0) {
+    if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
       void writeBackCompletedEbookIds(pendingWritebackIds);
     }
     return savedPapers;
@@ -6296,6 +6297,10 @@ export default function App() {
               void flushPendingFirestoreProgressSync();
               void flushPendingFirestoreStateSync();
               setReaderFile(null);
+              const pendingWritebackIds = getEbookWritebackCandidateIds(ebookBooksRef.current);
+              if (pendingWritebackIds.length > 0) {
+                void writeBackCompletedEbookIds(pendingWritebackIds);
+              }
             }}
             onReaderOpened={handleReaderOpened}
             onAudioBookStatusChanged={handleAudioBookStatusChanged}

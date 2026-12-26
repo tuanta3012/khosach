@@ -158,13 +158,15 @@ export interface OnlinePreparedUnitLike {
   chunks: OnlinePreparedChunkLike[];
 }
 
-export const DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER = 52;
+export const DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER = 75;
+
+const ONLINE_PACE_MAP_STORAGE_KEY = 'khosach_online_tts_ms_per_char_v1';
 
 export function getBaseMsPerCharacterForLanguage(lang?: string): number {
   const clean = (lang || '').toLowerCase().trim().split(/[-_]/)[0];
   switch (clean) {
     case 'vi':
-      return 52; // Tốc độ tự nhiên của Gemini TTS tiếng Việt (~19-21 ký tự/giây)
+      return 75; // Thực đo log Gemini TTS tiếng Việt (~13-14 ký tự/giây, 5128 ký tự ≈ 400s)
     case 'zh':
     case 'ja':
     case 'ko':
@@ -175,14 +177,80 @@ export function getBaseMsPerCharacterForLanguage(lang?: string): number {
     case 'de':
     case 'it':
     case 'pt':
-      return 62; // Ngôn ngữ Tây Âu La-tinh (~15-17 ký tự/giây)
+      return 72; // Ngôn ngữ Tây Âu La-tinh (~13-15 ký tự/giây)
     case 'ru':
     case 'uk':
     case 'pl':
-      return 58; // Ngôn ngữ Slav (~16-18 ký tự/giây)
+      return 68; // Ngôn ngữ Slav (~14-16 ký tự/giây)
     default:
-      return 54;
+      return DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
   }
+}
+
+export function resolveOnlinePaceProfileKey(
+  spokenLanguage?: string,
+  voiceMode?: string,
+  model?: string,
+): string {
+  const lang = (spokenLanguage || 'vi').toLowerCase().trim().split(/[-_]/)[0] || 'vi';
+  const mode = (voiceMode || 'single').toLowerCase().trim() === 'dialogue' ? 'dialogue' : 'single';
+  const modelLower = (model || '').toLowerCase();
+  const tier = modelLower.includes('lite') ? 'lite' : modelLower.includes('flash') ? 'flash' : 'default';
+  return `${lang}:${mode}:${tier}`;
+}
+
+export function loadLearnedOnlineMsPerCharMap(): Record<string, number> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(ONLINE_PACE_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 30 && value <= 300) {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function saveLearnedOnlineMsPerCharMap(map: Record<string, number>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(ONLINE_PACE_MAP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore quota/storage errors
+  }
+}
+
+export function isStreamingDurationFinal(params: {
+  durationSec: number;
+  durationFinal?: boolean;
+  hasPendingSecondHalf?: boolean;
+}): boolean {
+  if (params.hasPendingSecondHalf) return false;
+  if (!Number.isFinite(params.durationSec) || params.durationSec <= 0) return false;
+  return params.durationFinal === true;
+}
+
+export function isUnresolvedChapterStartFallback(params: {
+  spokenOffset: number;
+  chunkStartOffset: number;
+  resolvedLocator: string;
+  unitStartLocator: string;
+}): boolean {
+  if (params.spokenOffset <= params.chunkStartOffset + 64) return false;
+  const resolved = (params.resolvedLocator || '').trim();
+  const unitStart = (params.unitStartLocator || '').trim();
+  if (!resolved || resolved !== unitStart) return false;
+  // Numeric PDF page locators (e.g. "16") legitimately stay constant throughout a page
+  // while intra-page scrolling tracks pos.locatorProgress.
+  if (/^\d+$/.test(resolved)) return false;
+  return true;
 }
 
 export function estimateOnlinePlaybackDurationSec(
@@ -314,20 +382,57 @@ export function mapPlaybackTimeToSentenceOffset(params: {
     accumulatedWeight += span.weight;
   }
 
+  const mapFractionBySourceWeight = (targetFrac: number): number => {
+    const totalSourceWeight = sourceSpans.reduce((sum, s) => sum + s.weight, 0);
+    if (totalSourceWeight <= 0) {
+      return Math.round(fallbackStartOffset + (fallbackEndOffset - fallbackStartOffset) * targetFrac);
+    }
+    const targetWeight = targetFrac * totalSourceWeight;
+    let running = 0;
+    for (let i = 0; i < sourceSpans.length; i += 1) {
+      const span = sourceSpans[i];
+      if (running + span.weight >= targetWeight || i === sourceSpans.length - 1) {
+        const elapsed = Math.max(0, targetWeight - running);
+        const intra = span.weight > 0 ? Math.min(1, elapsed / span.weight) : 0;
+        const spanLen = span.endOffset - span.startOffset;
+        return Math.round(span.startOffset + spanLen * intra);
+      }
+      running += span.weight;
+    }
+    return sourceSpans[sourceSpans.length - 1].endOffset;
+  };
+
   if (targetSpans === sourceSpans) {
     const sourceSpan = sourceSpans[activeIndex];
     const spanLen = sourceSpan.endOffset - sourceSpan.startOffset;
     return Math.round(sourceSpan.startOffset + spanLen * intraSentenceFraction);
   }
 
-  const sourceIndexRatio = (activeIndex + intraSentenceFraction) / Math.max(1, targetSpans.length);
-  const continuousSourceIndex = sourceIndexRatio * sourceSpans.length;
-  const mappedSourceIndex = Math.min(sourceSpans.length - 1, Math.max(0, Math.floor(continuousSourceIndex)));
-  const mappedIntraFraction = continuousSourceIndex - mappedSourceIndex;
+  // Only snap 1:1 by sentence index when sentence counts match AND relative sentence weights align closely;
+  // otherwise use cumulative source character weight to avoid jumping when short/long sentences mix or split/merge.
+  if (targetSpans.length === sourceSpans.length) {
+    const totalSourceWeight = sourceSpans.reduce((sum, s) => sum + s.weight, 0);
+    if (totalSourceWeight > 0) {
+      let sourceCumBefore = 0;
+      for (let i = 0; i < activeIndex; i += 1) {
+        sourceCumBefore += sourceSpans[i].weight;
+      }
+      const targetCumRatio = accumulatedWeight / totalSpokenWeight;
+      const sourceCumRatio = sourceCumBefore / totalSourceWeight;
+      const targetSpanRatio = targetSpans[activeIndex].weight / totalSpokenWeight;
+      const sourceSpanRatio = sourceSpans[activeIndex].weight / totalSourceWeight;
+      if (
+        Math.abs(sourceCumRatio - targetCumRatio) <= 0.15 &&
+        Math.abs(sourceSpanRatio - targetSpanRatio) <= 0.15
+      ) {
+        const matchedSourceSpan = sourceSpans[activeIndex];
+        const matchedSpanLen = matchedSourceSpan.endOffset - matchedSourceSpan.startOffset;
+        return Math.round(matchedSourceSpan.startOffset + matchedSpanLen * intraSentenceFraction);
+      }
+    }
+  }
 
-  const matchedSourceSpan = sourceSpans[mappedSourceIndex];
-  const matchedSpanLen = matchedSourceSpan.endOffset - matchedSourceSpan.startOffset;
-  return Math.round(matchedSourceSpan.startOffset + matchedSpanLen * Math.min(1, Math.max(0, mappedIntraFraction)));
+  return mapFractionBySourceWeight(fraction);
 }
 
 export function resolveEffectiveOnlineTextLengthRatio(
@@ -428,18 +533,13 @@ export function resolveMonotonicOnlinePlaybackState(params: {
   let resolvedDuration: number;
   if (streamCompleted || isDurationConfirmed) {
     resolvedDuration = Math.max(safeDuration, clampedCurrentTime, 1);
-  } else if (safeDuration > 1.5 && (!safeEstimate || Math.abs(safeDuration - (safeEstimate ?? safeDuration)) > 0.5)) {
-    // Nếu audio player đã báo duration thực tế khác với estimate, ưu tiên duration thực tế
-    resolvedDuration = Math.max(safeDuration, clampedCurrentTime, 1);
-  } else if (sameChunk && previousLock && previousLock.stableDurationSec > 0) {
-    resolvedDuration = Math.max(
-      safeDuration > 1 ? safeDuration : previousLock.stableDurationSec,
-      clampedCurrentTime,
-      1,
-    );
   } else {
     resolvedDuration = Math.max(
-      safeEstimate ?? safeDuration,
+      sameChunk && previousLock && previousLock.stableDurationSec > 0
+        ? previousLock.stableDurationSec
+        : (safeEstimate ?? safeDuration),
+      safeEstimate ?? 0,
+      safeDuration,
       clampedCurrentTime,
       1,
     );
@@ -961,9 +1061,34 @@ export function shouldArmAutoLightsOutTimer(params: {
 
 export const ONLINE_LOOKAHEAD_TRANSLATION_MIN_ELAPSED_SEC = 1.5;
 export const ONLINE_LOOKAHEAD_AUDIO_REMAINING_SEC = 18;
-export const ONLINE_LOOKAHEAD_AUDIO_MIN_FRACTION = 0.35;
+export const ONLINE_LOOKAHEAD_AUDIO_SINGLE_MIN_LEAD_SEC = 24;
+export const ONLINE_LOOKAHEAD_AUDIO_COMPLEX_MIN_LEAD_SEC = 38;
+export const ONLINE_LOOKAHEAD_AUDIO_MAX_LEAD_SEC = 60;
+export const ONLINE_LOOKAHEAD_AUDIO_MIN_FRACTION = 0.30;
 export const ONLINE_LOOKAHEAD_AUDIO_TRIGGER_FRACTION = 0.82;
 export const ONLINE_LOOKAHEAD_AUDIO_MIN_ELAPSED_SEC = 2.5;
+export const ONLINE_PREFETCH_RETRY_DELAYS_MS = [3_000, 8_000] as const;
+export const ONLINE_PREFETCH_RETRY_MIN_REMAINING_SEC = 10;
+
+export function resolveAdaptiveOnlineAudioLeadSec(params?: {
+  isDialogueMode?: boolean;
+  isTranslated?: boolean;
+  firstAudioLatencyMs?: number;
+}): number {
+  const isComplex = Boolean(params?.isDialogueMode || params?.isTranslated);
+  const floorSec = isComplex
+    ? ONLINE_LOOKAHEAD_AUDIO_COMPLEX_MIN_LEAD_SEC
+    : ONLINE_LOOKAHEAD_AUDIO_SINGLE_MIN_LEAD_SEC;
+  const latencySec =
+    typeof params?.firstAudioLatencyMs === 'number' &&
+    Number.isFinite(params.firstAudioLatencyMs) &&
+    params.firstAudioLatencyMs > 0
+      ? params.firstAudioLatencyMs / 1000
+      : 0;
+  const multiplier = isComplex ? 2.0 : 1.8;
+  const adaptiveSec = Math.max(floorSec, Math.ceil(latencySec * multiplier));
+  return Math.min(ONLINE_LOOKAHEAD_AUDIO_MAX_LEAD_SEC, adaptiveSec);
+}
 
 export function evaluateOnlineLookaheadStep(params: {
   enabled: boolean;
@@ -973,6 +1098,9 @@ export function evaluateOnlineLookaheadStep(params: {
   translationStarted: boolean;
   audioStarted: boolean;
   hasPendingSecondHalf?: boolean;
+  isDialogueMode?: boolean;
+  isTranslated?: boolean;
+  firstAudioLatencyMs?: number;
 }): {
   shouldStartTranslation: boolean;
   shouldStartAudio: boolean;
@@ -987,6 +1115,18 @@ export function evaluateOnlineLookaheadStep(params: {
     !params.translationStarted &&
     currentTime >= ONLINE_LOOKAHEAD_TRANSLATION_MIN_ELAPSED_SEC;
 
+  const usesAdaptiveLead =
+    params.isDialogueMode !== undefined ||
+    params.isTranslated !== undefined ||
+    params.firstAudioLatencyMs !== undefined;
+  const leadSec = usesAdaptiveLead
+    ? resolveAdaptiveOnlineAudioLeadSec({
+        isDialogueMode: params.isDialogueMode,
+        isTranslated: params.isTranslated,
+        firstAudioLatencyMs: params.firstAudioLatencyMs,
+      })
+    : ONLINE_LOOKAHEAD_AUDIO_REMAINING_SEC;
+
   const remainingSec = duration > 0 ? Math.max(0, duration - currentTime) : Number.POSITIVE_INFINITY;
   const fraction = duration > 0 ? Math.min(1, currentTime / duration) : 0;
   const shouldStartAudio =
@@ -994,7 +1134,7 @@ export function evaluateOnlineLookaheadStep(params: {
     !params.hasPendingSecondHalf &&
     currentTime >= ONLINE_LOOKAHEAD_AUDIO_MIN_ELAPSED_SEC &&
     fraction >= ONLINE_LOOKAHEAD_AUDIO_MIN_FRACTION &&
-    (remainingSec <= ONLINE_LOOKAHEAD_AUDIO_REMAINING_SEC ||
+    (remainingSec <= leadSec ||
       fraction >= ONLINE_LOOKAHEAD_AUDIO_TRIGGER_FRACTION);
 
   return {
@@ -1003,3 +1143,45 @@ export function evaluateOnlineLookaheadStep(params: {
   };
 }
 
+export function shouldRetryOnlinePrefetch(params: {
+  error: unknown;
+  attemptsSoFar: number;
+  remainingSec: number;
+  aborted: boolean;
+  isPlaying: boolean;
+}): { retry: boolean; delayMs: number } {
+  if (params.aborted || !params.isPlaying) {
+    return { retry: false, delayMs: 0 };
+  }
+  if (
+    !Number.isFinite(params.attemptsSoFar) ||
+    params.attemptsSoFar < 0 ||
+    params.attemptsSoFar >= ONLINE_PREFETCH_RETRY_DELAYS_MS.length
+  ) {
+    return { retry: false, delayMs: 0 };
+  }
+  if (
+    !Number.isFinite(params.remainingSec) ||
+    params.remainingSec < ONLINE_PREFETCH_RETRY_MIN_REMAINING_SEC
+  ) {
+    return { retry: false, delayMs: 0 };
+  }
+  if (!isTransientOnlineTtsPlaybackError(params.error)) {
+    return { retry: false, delayMs: 0 };
+  }
+  return {
+    retry: true,
+    delayMs: ONLINE_PREFETCH_RETRY_DELAYS_MS[params.attemptsSoFar],
+  };
+}
+
+export function buildOnlinePrefetchAudioKey(params: {
+  unitId: string;
+  startOffset: number;
+  sourceTextHash: string;
+  isTranslated: boolean;
+  voiceSignature: string;
+}): string {
+  const modeTag = params.isTranslated ? ':tr' : ':orig';
+  return `${params.unitId}:${params.startOffset}:${params.sourceTextHash}${modeTag}:${params.voiceSignature}`;
+}

@@ -3121,7 +3121,11 @@ public class EbookFolderPickerPlugin extends Plugin {
                 if (staged != null && staged.exists() && !staged.delete()) {
                     android.util.Log.w("EbookFolderPicker", "Could not remove staged EPUB file after failure.");
                 }
-                call.reject("Không thể ghi metadata an toàn vào EPUB.", error);
+                String detail = error.getMessage();
+                if (detail == null || detail.trim().isEmpty()) {
+                    detail = error.getClass().getSimpleName();
+                }
+                call.reject("Không thể ghi metadata an toàn vào EPUB: " + detail, error);
             } finally {
                 if (sourceTemp != null && sourceTemp.exists() && !sourceTemp.delete()) {
                     android.util.Log.w("EbookFolderPicker", "Could not remove temporary EPUB source copy.");

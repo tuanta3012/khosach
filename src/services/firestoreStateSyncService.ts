@@ -202,6 +202,7 @@ export function buildSyncedTtsPrefsFromLocal(updatedAt = Date.now()): SyncedTtsP
         : 'auto',
     foreignGender: settings.foreignGender === 'male' ? 'male' : 'female',
     compressionMode: normalizeAudioBookCompressionMode(compressionMode),
+    autoLightsOut: settings.autoLightsOut !== false,
     updatedAt: Math.max(1, Math.round(updatedAt)),
   };
 }

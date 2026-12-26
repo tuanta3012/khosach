@@ -61,7 +61,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 String queueSessionId,
                 int chunkIndex,
                 String subtitle,
-                String state
+                String state,
+                boolean durationFinal
             ) {
                 if (isUiPaused && BackgroundReaderService.isAnyBackgroundPlaybackActive()) {
                     long now = System.currentTimeMillis();
@@ -74,6 +75,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 payload.put("playbackId", playbackId);
                 payload.put("currentTime", currentTimeSec);
                 payload.put("duration", durationSec);
+                payload.put("durationFinal", durationFinal);
                 if (queueSessionId != null && !queueSessionId.isEmpty()) {
                     payload.put("queueSessionId", queueSessionId);
                 }
@@ -657,6 +659,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             result.put("chunkIndex", snapshot.chunkIndex);
             result.put("currentTime", snapshot.currentTimeSec);
             result.put("duration", snapshot.durationSec);
+            result.put("durationFinal", snapshot.durationFinal);
             result.put("queueFinished", snapshot.queueFinished);
             result.put("stoppedByUser", snapshot.stoppedByUser);
             if (snapshot.errorMessage != null && !snapshot.errorMessage.isEmpty()) {

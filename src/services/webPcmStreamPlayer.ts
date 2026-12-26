@@ -198,6 +198,7 @@ export interface WebPcmStreamHandle {
   abort(): void;
   getCurrentTimeSec(): number;
   getDurationSec(): number;
+  isNetworkComplete?(): boolean;
   getStatus(): 'loading' | 'playing' | 'paused' | 'ended' | 'error';
 }
 
@@ -694,6 +695,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
     },
     getCurrentTimeSec: () => getLiveCurrentSample() / sampleRate,
     getDurationSec: () => getBufferedDurationSec(),
+    isNetworkComplete: () => networkComplete,
     getStatus: () => status,
   };
 }

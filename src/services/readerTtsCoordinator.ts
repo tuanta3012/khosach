@@ -105,6 +105,8 @@ export interface TtsModelLimits {
   maxInFlightPerKey: number;
 }
 
+export const CONSECUTIVE_ERROR_DECAY_MS = 10 * 60_000;
+
 export interface TtsChannelState {
   timestamps60s: number[];
   tokens60s: Array<{ ts: number; tokens: number }>;
@@ -114,6 +116,7 @@ export interface TtsChannelState {
   rpdBlockedDate: string;
   rpdBlockedUntil: number;
   consecutiveErrors: number;
+  lastFailureAt?: number;
   lastFailureKind?: TtsQuotaKind;
 }
 
@@ -550,6 +553,7 @@ export class TtsApiCoordinator {
             rpdBlockedDate: typeof legacy.rpdBlockedDate === 'string' ? legacy.rpdBlockedDate : '',
             rpdBlockedUntil: Number.isFinite(legacy.rpdBlockedUntil) ? legacy.rpdBlockedUntil : 0,
             consecutiveErrors: Number.isFinite(legacy.consecutiveErrors) ? legacy.consecutiveErrors : 0,
+            ...(Number.isFinite(legacy.lastFailureAt) ? { lastFailureAt: legacy.lastFailureAt } : {}),
             ...(typeof legacy.lastFailureKind === 'string' ? { lastFailureKind: legacy.lastFailureKind } : {}),
           };
         }
@@ -707,6 +711,24 @@ export class TtsApiCoordinator {
         state.rpdBlockedUntil = getNextPacificResetAt(at);
         changed = true;
       }
+    }
+    // Tự động hạ lỗi liên tiếp cũ sau thời gian nghỉ để không bỏ đói các API key khỏe mạnh
+    if (state.consecutiveErrors > 0 && state.cooldownUntil <= at) {
+      const refFailureTime = Math.max(
+        Number.isFinite(state.lastFailureAt) ? (state.lastFailureAt || 0) : 0,
+        state.cooldownUntil > 0 ? state.cooldownUntil : 0,
+        state.lastUsedAt > 0 && !state.lastFailureAt ? state.lastUsedAt : 0,
+      );
+      if (refFailureTime > 0 && at - refFailureTime >= CONSECUTIVE_ERROR_DECAY_MS) {
+        state.consecutiveErrors = 0;
+        state.lastFailureAt = 0;
+        state.lastFailureKind = undefined;
+        if (state.cooldownUntil <= at) state.cooldownUntil = 0;
+        changed = true;
+      }
+    } else if (state.cooldownUntil > 0 && state.cooldownUntil <= at && !state.rpdBlockedUntil) {
+      state.cooldownUntil = 0;
+      changed = true;
     }
     if (changed) this.saveStore();
     return state;
@@ -1161,6 +1183,7 @@ export class TtsApiCoordinator {
   reportKeySuccess(key: string, model: string, requestId?: string): void {
     const state = this.getChannelState(key, model, this.now());
     state.consecutiveErrors = 0;
+    state.lastFailureAt = 0;
     state.lastFailureKind = undefined;
     this.clearModelTransientOverload(model);
     this.saveStore();
@@ -1252,6 +1275,7 @@ export class TtsApiCoordinator {
 
     if (!copyrightRecitation) {
       state.consecutiveErrors = (state.consecutiveErrors || 0) + 1;
+      state.lastFailureAt = at;
       state.lastFailureKind = kind;
     }
 
@@ -1682,7 +1706,12 @@ export class TtsApiCoordinator {
           } else if (failureKind === 'TRANSIENT' || failureKind === 'OTHER') {
             const transientCount = (transientFailuresByKey.get(key) || 0) + 1;
             transientFailuresByKey.set(key, transientCount);
-            const maxTransientAttemptsOnModel = modelIndex === models.length - 1 ? 2 : 1;
+            const maxTransientAttemptsOnModel =
+              params.taskType === 'pdf_ocr'
+                ? 1
+                : modelIndex === models.length - 1
+                  ? 2
+                  : 1;
             if (transientCount >= maxTransientAttemptsOnModel) {
               roundFailed.add(key);
             }

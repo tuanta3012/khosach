@@ -18,17 +18,18 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 @CapacitorPlugin(name = "ScreenAwake")
 public class ScreenAwakePlugin extends Plugin {
+    private static final int DEFAULT_STATUS_BAR_COLOR = Color.parseColor("#2b170e");
+
     private boolean lightsOutActive = false;
     private boolean hasSavedWindowState = false;
-    private int savedStatusBarColor = Color.TRANSPARENT;
+    private int savedStatusBarColor = DEFAULT_STATUS_BAR_COLOR;
     private int savedNavigationBarColor = Color.TRANSPARENT;
-    private int savedSystemUiVisibility = 0;
-    private int savedDisplayCutoutMode = 0;
     private boolean savedStatusBarContrastEnforced = false;
     private boolean savedNavigationBarContrastEnforced = false;
     private boolean savedLightStatusBars = false;
     private boolean savedLightNavigationBars = false;
     private Drawable savedDecorBackground = null;
+    private Runnable pendingRestoreInsetsRunnable = null;
 
     @Override
     protected void handleOnResume() {
@@ -126,6 +127,7 @@ public class ScreenAwakePlugin extends Plugin {
                 return;
             }
 
+            cancelPendingRestore(activity.getWindow().getDecorView());
             if (enabled) {
                 captureWindowStateIfNeeded(activity);
                 lightsOutActive = true;
@@ -138,20 +140,25 @@ public class ScreenAwakePlugin extends Plugin {
         });
     }
 
+    private void cancelPendingRestore(View decorView) {
+        if (pendingRestoreInsetsRunnable != null) {
+            decorView.removeCallbacks(pendingRestoreInsetsRunnable);
+            pendingRestoreInsetsRunnable = null;
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void captureWindowStateIfNeeded(Activity activity) {
-        if (hasSavedWindowState) return;
+        if (hasSavedWindowState || lightsOutActive) return;
         Window window = activity.getWindow();
         View decorView = window.getDecorView();
-        WindowManager.LayoutParams params = window.getAttributes();
 
-        savedStatusBarColor = window.getStatusBarColor();
+        int currentStatusBarColor = window.getStatusBarColor();
+        savedStatusBarColor = currentStatusBarColor == Color.BLACK
+            ? DEFAULT_STATUS_BAR_COLOR
+            : currentStatusBarColor;
         savedNavigationBarColor = window.getNavigationBarColor();
-        savedSystemUiVisibility = decorView.getSystemUiVisibility();
         savedDecorBackground = decorView.getBackground();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            savedDisplayCutoutMode = params.layoutInDisplayCutoutMode;
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             savedStatusBarContrastEnforced = window.isStatusBarContrastEnforced();
             savedNavigationBarContrastEnforced = window.isNavigationBarContrastEnforced();
@@ -169,7 +176,8 @@ public class ScreenAwakePlugin extends Plugin {
         Window window = activity.getWindow();
         View decorView = window.getDecorView();
 
-        WindowCompat.setDecorFitsSystemWindows(window, false);
+        // Giữ nguyên decorFitsSystemWindows và layoutInDisplayCutoutMode để WebView không bị
+        // trượt lên vùng tai thỏ hoặc làm lệch env(safe-area-inset-top) khi bật lại đèn.
         window.clearFlags(
             WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
                 | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
@@ -188,9 +196,6 @@ public class ScreenAwakePlugin extends Plugin {
         }
 
         WindowManager.LayoutParams params = window.getAttributes();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-        }
         params.screenBrightness = 0.0f;
         window.setAttributes(params);
 
@@ -203,7 +208,17 @@ public class ScreenAwakePlugin extends Plugin {
             controller.setAppearanceLightNavigationBars(false);
             controller.hide(WindowInsetsCompat.Type.systemBars());
         }
+    }
+
+    private void reapplyInsets(Activity activity, View decorView) {
+        if (activity.isFinishing() || lightsOutActive) return;
+        decorView.requestLayout();
         ViewCompat.requestApplyInsets(decorView);
+        final View contentView = activity.findViewById(android.R.id.content);
+        if (contentView != null) {
+            contentView.requestLayout();
+            ViewCompat.requestApplyInsets(contentView);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -212,21 +227,24 @@ public class ScreenAwakePlugin extends Plugin {
         View decorView = window.getDecorView();
         WindowManager.LayoutParams params = window.getAttributes();
 
-        WindowCompat.setDecorFitsSystemWindows(window, true);
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        );
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+
         if (hasSavedWindowState) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                decorView.setSystemUiVisibility(savedSystemUiVisibility);
-            }
             decorView.setBackground(savedDecorBackground);
-            window.setStatusBarColor(savedStatusBarColor);
+            window.setStatusBarColor(
+                savedStatusBarColor == Color.BLACK ? DEFAULT_STATUS_BAR_COLOR : savedStatusBarColor
+            );
             window.setNavigationBarColor(savedNavigationBarColor);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                params.layoutInDisplayCutoutMode = savedDisplayCutoutMode;
-            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 window.setStatusBarContrastEnforced(savedStatusBarContrastEnforced);
                 window.setNavigationBarContrastEnforced(savedNavigationBarContrastEnforced);
             }
+        } else {
+            window.setStatusBarColor(DEFAULT_STATUS_BAR_COLOR);
         }
         params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         window.setAttributes(params);
@@ -237,26 +255,20 @@ public class ScreenAwakePlugin extends Plugin {
             if (hasSavedWindowState) {
                 controller.setAppearanceLightStatusBars(savedLightStatusBars);
                 controller.setAppearanceLightNavigationBars(savedLightNavigationBars);
+            } else {
+                controller.setAppearanceLightStatusBars(false);
             }
             controller.show(WindowInsetsCompat.Type.systemBars());
         }
-        decorView.requestLayout();
-        ViewCompat.requestApplyInsets(decorView);
-        final View contentView = activity.findViewById(android.R.id.content);
-        if (contentView != null) {
-            contentView.requestLayout();
-            ViewCompat.requestApplyInsets(contentView);
-        }
-        decorView.post(() -> {
-            if (activity.isFinishing() || lightsOutActive) return;
-            WindowCompat.setDecorFitsSystemWindows(window, true);
-            decorView.requestLayout();
-            ViewCompat.requestApplyInsets(decorView);
-            if (contentView != null) {
-                contentView.requestLayout();
-                ViewCompat.requestApplyInsets(contentView);
-            }
-        });
+
+        reapplyInsets(activity, decorView);
+        decorView.post(() -> reapplyInsets(activity, decorView));
+        pendingRestoreInsetsRunnable = () -> {
+            pendingRestoreInsetsRunnable = null;
+            reapplyInsets(activity, decorView);
+        };
+        decorView.postDelayed(pendingRestoreInsetsRunnable, 250L);
+
         hasSavedWindowState = false;
         savedDecorBackground = null;
     }

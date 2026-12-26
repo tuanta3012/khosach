@@ -83,6 +83,7 @@ import {
   formatAudioBookChunkCacheKey,
   generateReaderTtsAudio,
   loadReaderTtsSettings,
+  prefetchReaderDialogueSegments,
   readReaderTtsCachedAudio,
   resolveEffectiveTtsSettings,
   saveReaderTtsSettings,
@@ -140,9 +141,9 @@ import { log } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
   AUTO_LIGHTS_OUT_IDLE_MS,
-  DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER,
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
+  buildOnlinePrefetchAudioKey,
   createChunkNavigationCoordinator,
   doesOfflineManifestMatchActiveLanguage,
   estimateOnlinePlaybackDurationSec,
@@ -152,17 +153,24 @@ import {
   findNextNonEmptyPreparedUnit,
   formatAudioBookErrorMessage,
   formatAudioTime,
+  getBaseMsPerCharacterForLanguage,
   getNativePlaybackSnapshotOutcome,
   getReaderErrorMessage,
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   isForeignTranslatedVietnamesePlayback,
+  isStreamingDurationFinal,
   isTransientOnlineTtsPlaybackError,
+  isUnresolvedChapterStartFallback,
+  loadLearnedOnlineMsPerCharMap,
   resolveEffectiveOnlineTextLengthRatio,
   resolveNativeActivePlaybackSnapshot,
   resolveMonotonicOnlinePlaybackState,
+  resolveOnlinePaceProfileKey,
   resolveOnlineSyncAction,
+  saveLearnedOnlineMsPerCharMap,
   shouldArmAutoLightsOutTimer,
+  shouldRetryOnlinePrefetch,
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
   type OnlineChunkSourceSpan,
@@ -398,6 +406,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const lastNativeQueueSyncCountRef = useRef(-1);
   const playbackProgressSyncAtRef = useRef(0);
   const lastSyncedOffsetRef = useRef(-1);
+  const lastSyncedSpineRef = useRef(-1);
   const lastProgressSaveAtRef = useRef(0);
   const currentChunkDownloadRef = useRef(false);
   const pauseAfterCurrentChunkDownloadRef = useRef(false);
@@ -418,6 +427,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const activeOnlinePositionKeyRef = useRef('');
   const onlineChunkProgressLockRef = useRef<OnlineChunkProgressLock | null>(null);
   const onlinePlaybackMsPerCharacterRef = useRef(75);
+  const onlinePlaybackMsPerCharacterMapRef = useRef<Record<string, number>>(loadLearnedOnlineMsPerCharMap());
   const ttsNavigationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const offlineManifestRef = useRef<AudioBookManifest | null>(null);
   const offlineScriptsRef = useRef<string[] | null>(null);
@@ -470,6 +480,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     webHandle?: WebPcmStreamHandle;
   } | null>(null);
   const lookaheadTranslationAbortRef = useRef<AbortController | null>(null);
+  const lookaheadDialogueAbortRef = useRef<AbortController | null>(null);
+  const prefetchRetryTimerRef = useRef<number | null>(null);
+  const firstAudioLatencyByModeRef = useRef<{ single: number; dialogue: number }>({
+    single: 8_000,
+    dialogue: 14_000,
+  });
+  const activeOnlineModelIdRef = useRef<string>('');
+  const activeChunkPlaybackRef = useRef<{
+    currentTimeSec: number;
+    durationSec: number;
+    activePlaybackId?: string;
+  }>({ currentTimeSec: 0, durationSec: 0 });
   const pendingAdjacentUnitRef = useRef<
     Map<string, Promise<{ unit: PreparedReaderUnit; index: number } | null>>
   >(new Map());
@@ -497,6 +519,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   pdfZoomRef.current = pdfZoom;
   const [screenDimmed, setScreenDimmed] = useState(false);
   const wasScreenDimmedRef = useRef(false);
+  const lightsOutNativeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoLightsOutTimerRef = useRef<number | null>(null);
   const autoLightsOutArmedRef = useRef(false);
   const lastAutoLightsOutActivityAtRef = useRef(0);
@@ -627,6 +650,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       engineRef.current?.resize?.();
     };
 
+    const enqueueNativeTransition = (task: () => Promise<void>) => {
+      lightsOutNativeQueueRef.current = lightsOutNativeQueueRef.current
+        .then(task, task)
+        .catch(() => undefined);
+    };
+
     const restoreNativeBars = async () => {
       try {
         await ScreenAwake.setBrightness({ brightness: -1 });
@@ -636,7 +665,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } catch {}
       if (cancelled) return;
       try {
-        await StatusBar.setOverlaysWebView({ overlay: false });
         await StatusBar.setBackgroundColor({ color: '#2b170e' });
         await StatusBar.setStyle({ style: Style.Dark });
         await StatusBar.show();
@@ -644,7 +672,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (cancelled) return;
       settleRafId = window.requestAnimationFrame(() => {
         triggerLayoutSettle();
-        settleTimer = window.setTimeout(triggerLayoutSettle, 180);
+        settleTimer = window.setTimeout(triggerLayoutSettle, 250);
       });
     };
 
@@ -659,10 +687,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (themeMeta) themeMeta.setAttribute('content', '#000000');
 
       if (canAdjustBrightness) {
-        void ScreenAwake.setBrightness({ brightness: 0 }).catch(() => undefined);
-        void ScreenAwake.setLightsOut({ enabled: true }).catch(() => {
-          void StatusBar.setBackgroundColor({ color: '#000000' }).catch(() => undefined);
-          void StatusBar.hide().catch(() => undefined);
+        enqueueNativeTransition(async () => {
+          if (cancelled) return;
+          try {
+            await ScreenAwake.setBrightness({ brightness: 0 });
+          } catch {}
+          if (cancelled) return;
+          try {
+            await ScreenAwake.setLightsOut({ enabled: true });
+          } catch {
+            if (!cancelled) {
+              await StatusBar.setBackgroundColor({ color: '#000000' }).catch(() => undefined);
+              await StatusBar.hide().catch(() => undefined);
+            }
+          }
         });
       }
 
@@ -679,7 +717,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (wasScreenDimmedRef.current) {
       wasScreenDimmedRef.current = false;
       if (canAdjustBrightness) {
-        void restoreNativeBars();
+        enqueueNativeTransition(restoreNativeBars);
       } else {
         settleRafId = window.requestAnimationFrame(triggerLayoutSettle);
       }
@@ -716,7 +754,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             await ScreenAwake.setLightsOut({ enabled: false });
           } catch {}
           try {
-            await StatusBar.setOverlaysWebView({ overlay: false });
             await StatusBar.setBackgroundColor({ color: '#2b170e' });
             await StatusBar.setStyle({ style: Style.Dark });
             await StatusBar.show();
@@ -746,9 +783,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     fraction: number,
   ): string | undefined => {
     if (!scriptText) return undefined;
-    // Copyright-split translated chunks store Vietnamese halves in scripts.json;
-    // skip textHint search against the foreign DOM and rely on mapped sourcePosition/charOffset.
-    if (chunk?.translatedFromSource && (chunk.splitDepth ?? 0) > 0) {
+    // Translated or rewritten chunks store Vietnamese/paraphrased text in scripts.json;
+    // skip textHint search against the original/foreign DOM and rely on mapped sourcePosition/charOffset.
+    if (chunk?.translatedFromSource || chunk?.isCopyrightRewrite) {
       return undefined;
     }
     return extractChunkTextHintAtFraction(scriptText, fraction);
@@ -787,7 +824,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     isVoicePreviewActive: isVoicePreviewing,
     screenDimmed,
     isOverlayOpen: ttsSettingsOpen || audioBookSheetOpen || contentsOpen,
-    disableAutoLightsOut: isTranslatedForeignViPlaybackActive,
+    disableAutoLightsOut: ttsSettings.autoLightsOut === false || isTranslatedForeignViPlaybackActive,
   });
   autoLightsOutArmedRef.current = isAutoLightsOutArmed;
 
@@ -975,9 +1012,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const clearPrefetchedStream = () => {
+    if (prefetchRetryTimerRef.current !== null) {
+      window.clearTimeout(prefetchRetryTimerRef.current);
+      prefetchRetryTimerRef.current = null;
+    }
     const translationAbort = lookaheadTranslationAbortRef.current;
     lookaheadTranslationAbortRef.current = null;
     translationAbort?.abort();
+    const dialogueAbort = lookaheadDialogueAbortRef.current;
+    lookaheadDialogueAbortRef.current = null;
+    dialogueAbort?.abort();
     const prefetched = prefetchedAudioRef.current;
     prefetchedAudioRef.current = null;
     setTtsNextChunkProgress(null);
@@ -1052,6 +1096,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setPlaybackProgress(null);
       setTtsChunkLabel('');
       setActiveOnlineTtsModel('');
+      activeOnlineModelIdRef.current = '';
     }
     ttsChunkProgressIdRef.current += 1;
     setTtsNextChunkProgress(null);
@@ -2659,6 +2704,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const ensureAdjacentUnit = async (
     unitIndex: number,
     direction: -1 | 1,
+    options?: { suppressStatusUpdates?: boolean },
   ): Promise<{ unit: PreparedReaderUnit; index: number } | null> => {
     const units = ttsUnitsRef.current;
     if (direction > 0) {
@@ -2679,6 +2725,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 signal: speechAbortRef.current?.signal,
                 onStatus: (message) => {
                   if (
+                    !options?.suppressStatusUpdates &&
                     speechAbortRef.current &&
                     !speechAbortRef.current.signal.aborted &&
                     ttsPlayerStatusRef.current === 'loading'
@@ -2760,6 +2807,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const getAdjacentChunk = async (
     cursor: { unitIndex: number; chunkIndex: number },
     direction: -1 | 1,
+    options?: { suppressStatusUpdates?: boolean },
   ): Promise<{ chunk: PreparedReaderChunk; cursor: { unitIndex: number; chunkIndex: number } } | null> => {
     const unit = ttsUnitsRef.current[cursor.unitIndex];
     if (!unit) return null;
@@ -2770,7 +2818,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         cursor: { unitIndex: cursor.unitIndex, chunkIndex: sameUnitIndex },
       };
     }
-    const adjacent = await ensureAdjacentUnit(cursor.unitIndex, direction);
+    const adjacent = await ensureAdjacentUnit(cursor.unitIndex, direction, options);
     if (!adjacent) return null;
     const chunkIndex = direction > 0 ? 0 : adjacent.unit.chunks.length - 1;
     return {
@@ -2781,13 +2829,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const getAudioKey = (chunk: PreparedReaderChunk) => {
     const activeSettings = getEffectiveTtsSettings(ttsSettingsRef.current);
-    const trRev = shouldTranslateForeignToVietnamese(
+    const isTranslated = shouldTranslateForeignToVietnamese(
       detectedBookLanguageRef.current,
       ttsSettingsRef.current.languageOverride,
-    )
-      ? `:tr${translationProfileRef.current?.revision || 0}`
-      : '';
-    return `${chunk.sourceUnitId || chunk.unitId}:${chunk.startOffset}:${computeChunkTextHash(chunk.text)}${trRev}:${JSON.stringify(activeSettings)}`;
+    );
+    return buildOnlinePrefetchAudioKey({
+      unitId: chunk.sourceUnitId || chunk.unitId,
+      startOffset: chunk.startOffset,
+      sourceTextHash: computeChunkTextHash(chunk.text),
+      isTranslated,
+      voiceSignature: JSON.stringify(activeSettings),
+    });
   };
 
   const trackTtsChunkDownload = <T,>(
@@ -2871,6 +2923,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       showAsNextChunk?: boolean;
       isPrefetch?: boolean;
       previousTranslatedTail?: string;
+      preferredModels?: string[];
     },
   ): {
     promise: Promise<OnlineTtsStreamResult>;
@@ -2952,9 +3005,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }
 
+      const effectiveVoiceSettings = getEffectiveTtsSettings(ttsSettingsRef.current);
+      const streamStartedAt = Date.now();
       const streamResult = await streamOnlineReaderTts(
         speechText,
-        getEffectiveTtsSettings(ttsSettingsRef.current),
+        effectiveVoiceSettings,
         signal,
         {
           priority: isPrefetch ? 'prefetch' : 'playback',
@@ -2963,8 +3018,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           title: activeBookTitle,
           subtitle: label,
           chunkIndex,
+          preferredModels: options?.preferredModels,
           enableCopyrightSplitFallback: true,
         },
+      );
+      const measuredLatencyMs = Math.max(500, Math.min(45_000, Date.now() - streamStartedAt));
+      const latencyMode = effectiveVoiceSettings.mode === 'dialogue' ? 'dialogue' : 'single';
+      const priorLatencyMs = firstAudioLatencyByModeRef.current[latencyMode];
+      firstAudioLatencyByModeRef.current[latencyMode] = Math.round(
+        priorLatencyMs * 0.65 + measuredLatencyMs * 0.35,
       );
       return {
         ...streamResult,
@@ -3026,9 +3088,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       afterPlaybackId?: string;
       bookTitle?: string;
       previousTranslatedTail?: string;
+      retryAttempt?: number;
     },
   ) => {
     if (parentSignal.aborted || !allowTtsPrefetchRef.current) return;
+    const retryAttempt = options?.retryAttempt ?? 0;
     const key = getAudioKey(chunk);
     const existing = prefetchedAudioRef.current;
     if (existing?.key === key && !existing.failed) {
@@ -3037,9 +3101,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (existing) {
       clearPrefetchedStream();
     }
+    if (prefetchRetryTimerRef.current !== null) {
+      window.clearTimeout(prefetchRetryTimerRef.current);
+      prefetchRetryTimerRef.current = null;
+    }
     const prefetchAbort = new AbortController();
     const onParentAbort = () => prefetchAbort.abort();
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+    // Preserve the exact active voice model during silent background prefetch/retries.
+    const preferredModels = activeOnlineModelIdRef.current
+      ? [activeOnlineModelIdRef.current]
+      : undefined;
 
     const created = createChunkAudioStreamEntry(chunk, prefetchAbort.signal, label, chunkIndex, {
       playbackId: createPlaybackUuid(),
@@ -3048,6 +3121,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       showAsNextChunk: true,
       isPrefetch: true,
       previousTranslatedTail: options?.previousTranslatedTail,
+      preferredModels,
     });
     const entry = {
       key,
@@ -3075,10 +3149,45 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
         }
       })
-      .catch(() => {
-        if (prefetchedAudioRef.current === entry) {
-          entry.failed = true;
-          setTtsNextChunkProgress(null);
+      .catch((error: unknown) => {
+        if (prefetchedAudioRef.current !== entry) return;
+        entry.failed = true;
+        setTtsNextChunkProgress(null);
+        const live = activeChunkPlaybackRef.current;
+        const remainingSec = live.durationSec > 0
+          ? Math.max(0, live.durationSec - live.currentTimeSec)
+          : 0;
+        const retryDecision = shouldRetryOnlinePrefetch({
+          error,
+          attemptsSoFar: retryAttempt,
+          remainingSec,
+          aborted: parentSignal.aborted || prefetchAbort.signal.aborted || !allowTtsPrefetchRef.current,
+          isPlaying: ttsPlayerStatusRef.current === 'playing',
+        });
+        if (retryDecision.retry) {
+          log.tts('stream.prefetch.retry-scheduled', {
+            chunkIndex,
+            retryAttempt: retryAttempt + 1,
+            delayMs: retryDecision.delayMs,
+            remainingSec: Math.round(remainingSec),
+            model: activeOnlineModelIdRef.current || undefined,
+          });
+          prefetchRetryTimerRef.current = window.setTimeout(() => {
+            prefetchRetryTimerRef.current = null;
+            if (
+              parentSignal.aborted ||
+              !allowTtsPrefetchRef.current ||
+              ttsPlayerStatusRef.current !== 'playing' ||
+              prefetchedAudioRef.current !== entry
+            ) {
+              return;
+            }
+            prefetchNextChunkAudio(chunk, parentSignal, label, chunkIndex, {
+              ...options,
+              afterPlaybackId: activeChunkPlaybackRef.current.activePlaybackId || options?.afterPlaybackId,
+              retryAttempt: retryAttempt + 1,
+            });
+          }, retryDecision.delayMs);
         }
       })
       .finally(() => {
@@ -3187,6 +3296,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ttsPositionRef.current = tts;
     latestLocationRef.current = resolved;
     lastSyncedOffsetRef.current = charOffset;
+    lastSyncedSpineRef.current = options?.sourcePosition?.spineIndex ?? chunk.spineIndex;
     setLocation(resolved);
 
     if (
@@ -3327,7 +3437,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         scriptText || undefined,
       );
       const spokenOffset = sourcePosition.charOffset;
+      const sameSpine = lastSyncedSpineRef.current === sourcePosition.spineIndex;
       if (
+        sameSpine &&
         lastSyncedOffsetRef.current >= 0 &&
         Math.abs(spokenOffset - lastSyncedOffsetRef.current) < 30 &&
         fraction < 0.96
@@ -3336,6 +3448,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
       playbackProgressSyncAtRef.current = now;
       lastSyncedOffsetRef.current = spokenOffset;
+      lastSyncedSpineRef.current = sourcePosition.spineIndex;
       const textHint = getSafeOfflineScriptTextHint(offlineChunk, scriptText, fraction);
       await syncOfflineChunkToEpub(offlineChunk, spokenOffset, true, {
         textHint,
@@ -3379,9 +3492,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         return;
       }
-      const isChapterStartFallback =
-        spokenOffset > chunk.startOffset + 64 &&
-        pos.locator === unit.source.locator;
+      const isChapterStartFallback = isUnresolvedChapterStartFallback({
+        spokenOffset,
+        chunkStartOffset: chunk.startOffset,
+        resolvedLocator: pos.locator,
+        unitStartLocator: unit.source.locator,
+      });
       const previousLocation = latestLocationRef.current;
       const mergedLocation: ReaderLocation = {
         ...pos,
@@ -4094,7 +4210,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 }
                 if (liveState.state === 'playing' && liveState.duration > 0) {
                   const elapsedSec = completedPrefixDurationSec + Math.max(0, liveState.currentTime || 0);
-                  const isDurConfirmed = liveState.duration > 1.2;
+                  const hasPendingSecondHalf = Boolean(
+                    streamResult.prepareSecondHalf && activePlaybackId === firstHalfPlaybackId,
+                  );
+                  const isDurConfirmed = isStreamingDurationFinal({
+                    durationSec: liveState.duration,
+                    durationFinal: liveState.durationFinal,
+                    hasPendingSecondHalf,
+                  });
                   const durSec = isDurConfirmed
                     ? completedPrefixDurationSec + liveState.duration
                     : Math.max(
@@ -4105,9 +4228,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     currentTimeSec: elapsedSec,
                     durationSec: durSec,
                     activePlaybackId,
-                    hasPendingSecondHalf: Boolean(
-                      streamResult.prepareSecondHalf && activePlaybackId === firstHalfPlaybackId,
-                    ),
+                    hasPendingSecondHalf,
                   });
                 }
                 if (
@@ -4116,7 +4237,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   Date.now() - lastProgressEventAt >= 800
                 ) {
                   lastProgressEventAt = Date.now();
-                  const isDurConfirmed = liveState.duration > 1.2;
+                  const hasPendingSecondHalf = Boolean(
+                    streamResult.prepareSecondHalf && activePlaybackId === firstHalfPlaybackId,
+                  );
+                  const isDurConfirmed = isStreamingDurationFinal({
+                    durationSec: liveState.duration,
+                    durationFinal: liveState.durationFinal,
+                    hasPendingSecondHalf,
+                  });
                   const durSec = isDurConfirmed
                     ? completedPrefixDurationSec + liveState.duration
                     : Math.max(
@@ -4152,7 +4280,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   activeNativePlaybackRef.current.sawPlaying = true;
                 }
                 const elapsedSec = completedPrefixDurationSec + Math.max(0, event.currentTime || 0);
-                const isDurConfirmed = event.duration > 1.2;
+                const hasPendingSecondHalf = Boolean(
+                  streamResult.prepareSecondHalf && activePlaybackId === firstHalfPlaybackId,
+                );
+                const isDurConfirmed = isStreamingDurationFinal({
+                  durationSec: event.duration,
+                  durationFinal: event.durationFinal,
+                  hasPendingSecondHalf,
+                });
                 const durSec = isDurConfirmed
                   ? completedPrefixDurationSec + event.duration
                   : Math.max(
@@ -4163,9 +4298,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   currentTimeSec: elapsedSec,
                   durationSec: durSec,
                   activePlaybackId,
-                  hasPendingSecondHalf: Boolean(
-                    streamResult.prepareSecondHalf && activePlaybackId === firstHalfPlaybackId,
-                  ),
+                  hasPendingSecondHalf,
                 });
                 void syncLivePlaybackPosition(
                   elapsedSec,
@@ -4265,7 +4398,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         void handle.play({
           onProgress: (currentTime, duration) => {
             const elapsedSec = prefixDurationSec + Math.max(0, currentTime || 0);
-            const isDurConfirmed = duration > 1.2;
+            const hasPendingSecondHalf = Boolean(streamResult.openSecondHalf && prefixDurationSec === 0);
+            const isDurConfirmed = isStreamingDurationFinal({
+              durationSec: duration,
+              durationFinal: handle.isNetworkComplete?.(),
+              hasPendingSecondHalf,
+            });
             const durSec = isDurConfirmed
               ? prefixDurationSec + duration
               : Math.max(
@@ -4275,7 +4413,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             context.onPlaybackProgress?.({
               currentTimeSec: elapsedSec,
               durationSec: durSec,
-              hasPendingSecondHalf: Boolean(streamResult.openSecondHalf && prefixDurationSec === 0),
+              hasPendingSecondHalf,
             });
             void syncLivePlaybackPosition(
               elapsedSec,
@@ -4396,6 +4534,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         offlineChunkIndexRef.current = chunkIndex;
         playbackProgressSyncAtRef.current = 0;
         lastSyncedOffsetRef.current = -1;
+        lastSyncedSpineRef.current = -1;
 
         const label = startedChunk
           ? formatOfflineChunkLabel(startedChunk, liveManifest.totalChunks)
@@ -4542,6 +4681,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               if (chunkChanged) {
                 playbackProgressSyncAtRef.current = 0;
                 lastSyncedOffsetRef.current = -1;
+                lastSyncedSpineRef.current = -1;
                 const chunk = liveManifest.chunks[resolution.chunkIndex];
                 if (
                   chunk &&
@@ -4550,10 +4690,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   Date.now() >= userScrollSuppressFollowUntilRef.current
                 ) {
                   const scriptText = offlineScriptsRef.current?.[chunk.index] || '';
+                  const sourcePosition = mapAudioBookChunkFractionToSource(
+                    chunk,
+                    resolution.fraction,
+                    scriptText.length || undefined,
+                  );
                   const textHint = getSafeOfflineScriptTextHint(chunk, scriptText, resolution.fraction);
-                  void syncOfflineChunkToEpub(chunk, resolution.charOffset, true, {
+                  void syncOfflineChunkToEpub(chunk, sourcePosition.charOffset, true, {
                     textHint,
                     onlyIfOutOfView: true,
+                    sourcePosition,
                   });
                 }
               }
@@ -5134,6 +5280,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         pausedAudioStaleRef.current = false;
+        activeOnlineModelIdRef.current = streamedResult.model || '';
         const shortModelLabel = formatTtsModelShortName(streamedResult.model);
         setActiveOnlineTtsModel(shortModelLabel);
         updateTtsPlayerState(
@@ -5151,9 +5298,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           streamedResult.translationLengthRatio,
           streamedResult.rewriteTextLengthRatio,
         );
+        const paceProfileKey = resolveOnlinePaceProfileKey(
+          spokenLang,
+          getEffectiveTtsSettings(ttsSettingsRef.current).mode,
+          streamedResult.model,
+        );
+        const activeBaseMsPerChar =
+          onlinePlaybackMsPerCharacterMapRef.current[paceProfileKey] ??
+          getBaseMsPerCharacterForLanguage(spokenLang);
+        onlinePlaybackMsPerCharacterRef.current = activeBaseMsPerChar;
         const estimatedDurationSec = estimateOnlinePlaybackDurationSec(
           chunk.text.length * effectiveLengthRatio,
-          onlinePlaybackMsPerCharacterRef.current,
+          activeBaseMsPerChar,
           spokenLang,
         );
         const currentChunkSourceHash = computeChunkTextHash(chunk.text);
@@ -5178,7 +5334,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         const resolveNextTarget = (): Promise<NextChunkTarget> => {
           if (!lookaheadNextTargetPromise) {
-            lookaheadNextTargetPromise = getAdjacentChunk(cursor, 1).catch((error) => {
+            lookaheadNextTargetPromise = getAdjacentChunk(cursor, 1, {
+              suppressStatusUpdates: true,
+            }).catch((error) => {
               if (!controller.signal.aborted) {
                 log.warn('[Reader TTS] Không thể nạp trước đoạn tiếp theo:', error);
               }
@@ -5186,6 +5344,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
           }
           return lookaheadNextTargetPromise;
+        };
+
+        const activeVoiceSettings = getEffectiveTtsSettings(ttsSettingsRef.current);
+        const isDialogueVoiceMode = activeVoiceSettings.mode === 'dialogue';
+
+        const startNextDialogueLookahead = (targetText: string, targetChunkIndex: number) => {
+          if (!isDialogueVoiceMode) return;
+          const dialogueAbort =
+            lookaheadDialogueAbortRef.current && !lookaheadDialogueAbortRef.current.signal.aborted
+              ? lookaheadDialogueAbortRef.current
+              : new AbortController();
+          lookaheadDialogueAbortRef.current = dialogueAbort;
+          const onSessionAbort = () => dialogueAbort.abort();
+          controller.signal.addEventListener('abort', onSessionAbort, { once: true });
+          void prefetchReaderDialogueSegments(
+            targetText,
+            getEffectiveTtsSettings(ttsSettingsRef.current),
+            dialogueAbort.signal,
+            targetChunkIndex,
+          )
+            .catch((error) => {
+              if (!dialogueAbort.signal.aborted && !controller.signal.aborted) {
+                log.warn('[Reader TTS] Phân vai hội thoại sớm chưa thành công, sẽ thử lại khi mở audio:', error);
+              }
+            })
+            .finally(() => {
+              controller.signal.removeEventListener('abort', onSessionAbort);
+            });
         };
 
         const startNextTranslationLookahead = () => {
@@ -5206,6 +5392,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ? syncDetectedBookLanguageFromText(nextChunk.text, { isBodyText: true })
               : detectedBookLanguageRef.current;
             if (!shouldTranslateForeignToVietnamese(nextSourceLang, ttsSettingsRef.current.languageOverride)) {
+              // Sách tiếng Việt / gốc (gồm PDF scan): chuẩn bị phân vai hội thoại sớm ở nền
+              startNextDialogueLookahead(nextChunk.text, nextTarget.cursor.chunkIndex);
               return;
             }
             const lookaheadAbort =
@@ -5233,6 +5421,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 translationProfileRef.current = translated.profile;
                 setTranslationProfile(translated.profile);
                 translatedTailByHashRef.current.set(translated.sourceTextHash, translated.tailExcerpt);
+                startNextDialogueLookahead(translated.translatedText, nextTarget.cursor.chunkIndex);
               }
             } catch (error) {
               if (!lookaheadAbort.signal.aborted && !controller.signal.aborted) {
@@ -5269,7 +5458,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           })();
         };
 
-        // Chế độ dịch + nghe online: dịch/OCR trước ở đầu đoạn, rồi nối âm thanh ở cuối đoạn để chuyển tiếp mượt
+        activeChunkPlaybackRef.current = {
+          currentTimeSec: 0,
+          durationSec: estimatedDurationSec,
+          activePlaybackId: currentPlaybackId,
+        };
+
+        // Nạp trước unit/OCR (+ dịch/phân vai) ở đầu đoạn và nối âm thanh thích ứng ở cuối đoạn cho TẤT CẢ phiên nghe online
         const actualDurationSec = await playOnlineStreamSession(streamedResult, controller.signal, {
           subtitle: label,
           chunk,
@@ -5277,16 +5472,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           estimatedDurationSec,
           onPlaybackIdAssigned: (assignedId) => {
             currentPlaybackId = assignedId;
+            activeChunkPlaybackRef.current.activePlaybackId = assignedId;
           },
           onPlaybackProgress: ({ currentTimeSec, durationSec, activePlaybackId, hasPendingSecondHalf }) => {
+            activeChunkPlaybackRef.current = {
+              currentTimeSec,
+              durationSec,
+              activePlaybackId: activePlaybackId || currentPlaybackId,
+            };
+            const latencyMs = isDialogueVoiceMode
+              ? firstAudioLatencyByModeRef.current.dialogue
+              : firstAudioLatencyByModeRef.current.single;
             const step = evaluateOnlineLookaheadStep({
-              enabled: isTranslatedOnlineSession,
+              enabled: true,
               allowPrefetch: allowTtsPrefetchRef.current && ttsPlayerStatusRef.current === 'playing',
               currentTimeSec,
               durationSec,
               translationStarted: translationLookaheadStarted,
               audioStarted: audioLookaheadStarted,
               hasPendingSecondHalf,
+              isDialogueMode: isDialogueVoiceMode,
+              isTranslated: isTranslatedOnlineSession,
+              firstAudioLatencyMs: latencyMs,
             });
             if (step.shouldStartTranslation) {
               startNextTranslationLookahead();
@@ -5297,12 +5504,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           },
         });
         if (controller.signal.aborted) return;
-        onlinePlaybackMsPerCharacterRef.current = updateOnlinePlaybackMsPerCharacter(
-          onlinePlaybackMsPerCharacterRef.current,
+        const updatedPaceRate = updateOnlinePlaybackMsPerCharacter(
+          activeBaseMsPerChar,
           actualDurationSec,
           chunk.text.length,
           effectiveLengthRatio,
         );
+        onlinePlaybackMsPerCharacterRef.current = updatedPaceRate;
+        onlinePlaybackMsPerCharacterMapRef.current[paceProfileKey] = updatedPaceRate;
+        saveLearnedOnlineMsPerCharMap(onlinePlaybackMsPerCharacterMapRef.current);
         if (actualDurationSec > 0) {
           const sourceSpans = extractSentenceCheckpoints(chunk.text, chunk.startOffset);
           const spokenSpans = streamedResult.spokenText
@@ -7018,6 +7228,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const saveDraftTtsSettings = () => {
     try {
+      const previous = ttsSettingsRef.current;
+      const onlyAutoLightsOutChanged =
+        (previous.autoLightsOut !== false) !== (draftTtsSettings.autoLightsOut !== false) &&
+        previous.mode === draftTtsSettings.mode &&
+        previous.region === draftTtsSettings.region &&
+        previous.presetId === draftTtsSettings.presetId &&
+        previous.presetManuallySelected === draftTtsSettings.presetManuallySelected &&
+        previous.stylePrompt === draftTtsSettings.stylePrompt &&
+        previous.singleVoice === draftTtsSettings.singleVoice &&
+        previous.characterVoice === draftTtsSettings.characterVoice &&
+        previous.stylePreset === draftTtsSettings.stylePreset &&
+        previous.narratorVoice === draftTtsSettings.narratorVoice &&
+        previous.character1Voice === draftTtsSettings.character1Voice &&
+        previous.character2Voice === draftTtsSettings.character2Voice &&
+        previous.style === draftTtsSettings.style &&
+        (previous.languageOverride || 'auto') === (draftTtsSettings.languageOverride || 'auto') &&
+        (previous.foreignGender || 'female') === (draftTtsSettings.foreignGender || 'female');
+
+      if (onlyAutoLightsOutChanged) {
+        saveReaderTtsSettings(draftTtsSettings);
+        setTtsSettings(draftTtsSettings);
+        ttsSettingsRef.current = draftTtsSettings;
+        setTtsSettingsOpen(false);
+        onTtsPrefsChanged?.();
+        return;
+      }
+
       stopVoicePreview();
       chunkNavCoordinatorRef.current.invalidate();
       speechAbortRef.current?.abort();
@@ -7067,12 +7304,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ttsUnitsRef.current = [];
       ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
       lastTranslatedTailRef.current = null;
-      onlinePlaybackMsPerCharacterRef.current = DEFAULT_ONLINE_PLAYBACK_MS_PER_CHARACTER;
+      onlinePlaybackMsPerCharacterRef.current = getBaseMsPerCharacterForLanguage(
+        draftTtsSettings.languageOverride || detectedBookLanguageRef.current || 'vi',
+      );
       ttsChunkMsPerCharacterRef.current = null;
       playbackProgressRef.current = null;
       setPlaybackProgress(null);
       setTtsChunkLabel('');
       setActiveOnlineTtsModel('');
+      activeOnlineModelIdRef.current = '';
       if (
         ttsPlayerStatusRef.current === 'playing' ||
         ttsPlayerStatusRef.current === 'loading' ||
@@ -8598,6 +8838,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+
+                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                  <div className="min-w-0 flex-1">
+                    <div className={`text-xs font-bold ${palette.text}`}>Tắt đèn tự động</div>
+                    <p className={`mt-0.5 text-[11px] leading-snug ${palette.muted}`}>
+                      {shouldTranslateForeignToVietnamese(detectedBookLanguage, draftLanguageOverride)
+                        ? 'Tạm giữ sáng khi dịch sách ngoại ngữ sang tiếng Việt'
+                        : 'Tự giảm tối màn hình sau 15 giây không chạm khi đang nghe'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={draftTtsSettings.autoLightsOut !== false}
+                    aria-label="Tắt đèn tự động"
+                    onClick={() =>
+                      updateDraftTtsSettings({
+                        autoLightsOut: draftTtsSettings.autoLightsOut === false,
+                      })
+                    }
+                    className={`relative inline-flex h-7 w-12 shrink-0 touch-manipulation items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0284C7] ${
+                      draftTtsSettings.autoLightsOut !== false
+                        ? 'border-[#0284C7] bg-[#0284C7]'
+                        : theme === 'dark'
+                          ? 'border-slate-600 bg-slate-700'
+                          : 'border-slate-300 bg-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                        draftTtsSettings.autoLightsOut !== false ? 'translate-x-6' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
                 </div>
 
                 {shouldTranslateForeignToVietnamese(detectedBookLanguage, draftLanguageOverride) && (() => {
