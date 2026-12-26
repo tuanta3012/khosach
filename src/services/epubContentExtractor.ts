@@ -5,7 +5,11 @@ import {
   cleanEpubChapterDom,
   cleanEpubHtml,
   extractCleanTextFromEpubElement,
+  findInlineMainChapterStartOffset,
   isChapterHeadingLine,
+  isFrontMatterSectionHeadingLine,
+  isMainChapterStartLine,
+  isReaderLetterOrColophonLine,
   normalizeForSpeech,
   normalizeHeadingCase,
 } from './textSanitizer';
@@ -27,6 +31,13 @@ export const IGNORED_EPUB_SPINE_TYPES = new Set([
   'nav',
   'frontmatter',
   'backmatter',
+  'foreword',
+  'preface',
+  'introduction',
+  'prologue',
+  'preamble',
+  'epigraph',
+  'abstract',
   'dedication',
   'acknowledgments',
   'acknowledgement',
@@ -45,12 +56,14 @@ export const IGNORED_EPUB_SPINE_TYPES = new Set([
   'loi',
   'page-list',
   'errata',
+  'reader-note',
   'other.ms-cover',
   'other.ms-titlepage',
+  'other.ms-preface',
 ]);
 
 const IGNORED_FILENAME_REGEX =
-  /^(?:cover|front[-_]?cover|back[-_]?cover|title[-_]?page|half[-_]?title|title|copyright|ban[-_]?quyen|legal|rights|imprint|colophon|xuat[-_]?ban|thong[-_]?tin[-_]?xuat[-_]?ban|toc|nav|muc[-_]?luc|table[-_]?of[-_]?contents|contents|landmarks|dedication|de[-_]?tang|acknowledg(?:e)?ments?|loi[-_]?cam[-_]?on|cam[-_]?on|bibliography|tai[-_]?lieu[-_]?tham[-_]?khao|index|chi[-_]?muc|chu[-_]?muc|glossary|thuat[-_]?ngu|notes?|endnotes?|footnotes?|rearnotes?|chu[-_]?thich|chu[-_]?giai|other[-_]?books|also[-_]?by|sach[-_]?cung[-_]?tac[-_]?gia|cung[-_]?tac[-_]?gia|tac[-_]?pham[-_]?khac|quang[-_]?cao|promo(?:tion)?|ads?|advert(?:isement)?|bia[-_]?sach|trang[-_]?bia|bia|frontmatter|backmatter)(?:[-_]?\d*)?$/i;
+  /^(?:cover|front[-_]?cover|back[-_]?cover|title[-_]?page|half[-_]?title|title|copyright|ban[-_]?quyen|legal|rights|imprint|colophon|xuat[-_]?ban|thong[-_]?tin[-_]?xuat[-_]?ban|toc|nav|muc[-_]?luc|table[-_]?of[-_]?contents|contents|landmarks|dedication|de[-_]?tang|acknowledg(?:e)?ments?|loi[-_]?cam[-_]?on|cam[-_]?on|preface|foreword|intro(?:duction)?|prologue|preamble|loi[-_]?tua|loi[-_]?gioi[-_]?thieu|loi[-_]?noi[-_]?dau|loi[-_]?mo[-_]?dau|mo[-_]?dau|dan[-_]?nhap|nhap[-_]?de|tien[-_]?truyen|doi[-_]?loi|vai[-_]?loi|thu[-_]?ngo|ban[-_]?doc[-_]?than[-_]?men|loi[-_]?nxb|loi[-_]?nguoi[-_]?dich|loi[-_]?dich[-_]?gia|loi[-_]?bien[-_]?tap|gioi[-_]?thieu|bibliography|tai[-_]?lieu[-_]?tham[-_]?khao|index|chi[-_]?muc|chu[-_]?muc|glossary|thuat[-_]?ngu|notes?|endnotes?|footnotes?|rearnotes?|chu[-_]?thich|chu[-_]?giai|other[-_]?books|also[-_]?by|sach[-_]?cung[-_]?tac[-_]?gia|cung[-_]?tac[-_]?gia|tac[-_]?pham[-_]?khac|quang[-_]?cao|promo(?:tion)?|ads?|advert(?:isement)?|bia[-_]?sach|trang[-_]?bia|bia|frontmatter|backmatter)(?:[-_]?\d*)?$/i;
 
 const IGNORED_TITLE_OR_HEADING_REGEX =
   /^(?:bìa(?:\s+sách)?|trang\s+bìa|cover(?:\s+page)?|title\s*page|half\s*title|phần\s+(?:đầu|cuối)\s+sách|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|xuất\s*bản|nhà\s*xuất\s*bản|giấy\s*phép\s*xuất\s*bản|copyright(?:\s*page)?|colophon|imprint|legal\s*notice|mục\s*lục|bảng\s*mục\s*lục|danh\s*mục(?:\s*chương)?|chỉ\s*mục|chú\s*mục|chú\s*thích|chú\s*giải|notes?|endnotes?|footnotes?|table\s*of\s*contents|contents|lời\s*đề\s*tặng|đề\s*tặng|lời\s*cảm\s*ơn|lời\s*tri\s*ân|cảm\s*ơn|dedication|acknowledg(?:e)?ments?|sách\s*cùng\s*tác\s*giả|tác\s*phẩm\s*(?:cùng\s*tác\s*giả|khác)|các\s*tác\s*phẩm\s*khác|giới\s*thiệu\s*sách\s*khác|quảng\s*cáo(?:\s*ebook)?|tải\s*ebook|đọc\s*thêm\s*sách\s*hay|other\s*books(?:\s+by)?|also\s*by|advertisement|tài\s*liệu\s*tham\s*khảo|thư\s*mục(?:\s+tham\s*khảo)?|thuật\s*ngữ|bảng\s*tra\s*cứu|bibliography|glossary|index)(?:\s*[:.\-–—].*)?$/i;
@@ -59,10 +72,10 @@ const PART_DIVIDER_HEADING_REGEX =
   /^(?:phần|quyển|tập|part|book|volume|vol\.?)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|thứ\s+\S+|thượng|trung|hạ|đầu|cuối)(?:\s*[:.\-–—]\s*[^\n]{1,60})?$/i;
 
 const STORY_OR_PROLOGUE_HEADING_REGEX =
-  /^(?:(?:chương|hồi|tiết|chapter|act|scene)\s+\S+|lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu|bạt|kết)|mở\s*đầu|dẫn\s*nhập|nhập\s*đề|tiền\s*truyện|ngoại\s*truyện|vĩ\s*thanh|kết\s*(?:luận|thúc)|prologue|epilogue|preface|introduction|afterword)(?:\s*[:.\-–—].*)?$/i;
+  /^(?:(?:chương|hồi|tiết|chapter|act|scene)\s+\S+|lời\s+(?:bạt|kết)|ngoại\s*truyện|vĩ\s*thanh|kết\s*(?:luận|thúc)|epilogue|afterword)(?:\s*[:.\-–—].*)?$/i;
 
 const COPYRIGHT_OR_AD_BODY_REGEX =
-  /(?:©|bản\s*quyền|mọi\s*hình\s*thức\s*sao\s*chép|nghiêm\s*cấm\s*in\s*lậu|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|nhà\s*xuất\s*bản|sách\s*cùng\s*tác\s*giả|quảng\s*cáo\s*ebook|all\s*rights\s*reserved|isbn\s*[:\-\d]+)/i;
+  /(?:©|bản\s*quyền|mọi\s*hình\s*thức\s*sao\s*chép|nghiêm\s*cấm\s*in\s*lậu|giấy\s*phép\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*xuất\s*bản|nhà\s*xuất\s*bản|bản\s*dịch\s*tiếng\s*việt|địa\s*chỉ\s*của\s*chúng\s*tôi|in\s*tại\s+|sách\s*cùng\s*tác\s*giả|quảng\s*cáo\s*ebook|all\s*rights\s*reserved|isbn\s*[:\-\d]+)/i;
 
 export interface EpubSpineMetaItem {
   index: number;
@@ -104,6 +117,7 @@ export interface EpubSpineEvaluationResult {
   wordCount: number;
   title: string;
   partLabel?: string;
+  trimmedFrontMatterOffset?: number;
 }
 
 export interface ExtractedEpubChapter {
@@ -519,33 +533,6 @@ export function classifyEpubSpineItem(input: EpubSpineEvaluationInput): EpubSpin
   const candidateHeading =
     domInfo?.firstHeading || htmlInfo?.firstHeading || input.tocLabel || domInfo?.docTitle || htmlInfo?.docTitle || '';
 
-  if (
-    IGNORED_FILENAME_REGEX.test(fileStem) &&
-    !STORY_OR_PROLOGUE_HEADING_REGEX.test(candidateHeading)
-  ) {
-    return {
-      decision: 'skip',
-      reason: `filename:${fileStem}`,
-      cleanedText: '',
-      wordCount: 0,
-      title: candidateHeading,
-    };
-  }
-
-  if (
-    candidateHeading &&
-    IGNORED_TITLE_OR_HEADING_REGEX.test(candidateHeading) &&
-    !STORY_OR_PROLOGUE_HEADING_REGEX.test(candidateHeading)
-  ) {
-    return {
-      decision: 'skip',
-      reason: `heading:${candidateHeading}`,
-      cleanedText: '',
-      wordCount: 0,
-      title: candidateHeading,
-    };
-  }
-
   let cleanedText = input.cleanedText ?? '';
   if (!cleanedText) {
     if (input.doc) {
@@ -559,6 +546,13 @@ export function classifyEpubSpineItem(input: EpubSpineEvaluationInput): EpubSpin
     } else if (input.html) {
       cleanedText = cleanEpubHtml(input.html);
     }
+  }
+
+  // Nếu tệp EPUB gộp cả lời giới thiệu/thông tin NXB/thư ngỏ lẫn Chương 1 chung một file,
+  // tự động cắt bỏ toàn bộ phần phụ phía trước mốc Chương 1.
+  const inlineMainStartOffset = cleanedText ? findInlineMainChapterStartOffset(cleanedText) : 0;
+  if (inlineMainStartOffset > 0 && inlineMainStartOffset < cleanedText.length) {
+    cleanedText = cleanedText.slice(inlineMainStartOffset);
   }
 
   const wordCount = countVietnameseWords(cleanedText);
@@ -593,14 +587,51 @@ export function classifyEpubSpineItem(input: EpubSpineEvaluationInput): EpubSpin
     ? firstCleanedLine.replace(/\.$/, '')
     : candidateHeading || firstCleanedLine;
 
-  if (IGNORED_TITLE_OR_HEADING_REGEX.test(firstCleanedLine)) {
+  // Nếu tiêu đề/file chứa từ khóa phần phụ nhưng bên trong KHÔNG có mốc Chương 1 cắt được -> bỏ qua.
+  if (
+    inlineMainStartOffset === 0 &&
+    (
+      (IGNORED_FILENAME_REGEX.test(fileStem) && !STORY_OR_PROLOGUE_HEADING_REGEX.test(candidateHeading)) ||
+      (candidateHeading &&
+        (IGNORED_TITLE_OR_HEADING_REGEX.test(candidateHeading) ||
+          isFrontMatterSectionHeadingLine(candidateHeading)) &&
+        !STORY_OR_PROLOGUE_HEADING_REGEX.test(candidateHeading))
+    )
+  ) {
     return {
       decision: 'skip',
-      reason: `cleaned-heading:${firstCleanedLine}`,
+      reason: IGNORED_FILENAME_REGEX.test(fileStem)
+        ? `filename:${fileStem}`
+        : `heading:${candidateHeading}`,
       cleanedText: '',
-      wordCount,
-      title: resolvedTitle,
+      wordCount: 0,
+      title: candidateHeading,
     };
+  }
+
+  if (
+    inlineMainStartOffset === 0 &&
+    (
+      IGNORED_TITLE_OR_HEADING_REGEX.test(firstCleanedLine) ||
+      isFrontMatterSectionHeadingLine(firstCleanedLine) ||
+      nonEmptyLines.slice(0, 4).some((line) => isReaderLetterOrColophonLine(line))
+    )
+  ) {
+    const looksLikePureColophonOrFrontMatter =
+      IGNORED_TITLE_OR_HEADING_REGEX.test(firstCleanedLine) ||
+      isFrontMatterSectionHeadingLine(firstCleanedLine) ||
+      isReaderLetterOrColophonLine(firstCleanedLine) ||
+      wordCount < 260 ||
+      nonEmptyLines.slice(0, 12).some((line) => isFrontMatterSectionHeadingLine(line));
+    if (looksLikePureColophonOrFrontMatter) {
+      return {
+        decision: 'skip',
+        reason: `cleaned-heading:${firstCleanedLine}`,
+        cleanedText: '',
+        wordCount,
+        title: resolvedTitle,
+      };
+    }
   }
 
   const linearIsFalse = input.linear === false || input.linear === 'no';
@@ -651,7 +682,37 @@ export function classifyEpubSpineItem(input: EpubSpineEvaluationInput): EpubSpin
     cleanedText,
     wordCount,
     title: resolvedTitle,
+    ...(inlineMainStartOffset > 0 ? { trimmedFrontMatterOffset: inlineMainStartOffset } : {}),
   };
+}
+
+/**
+ * Quét cửa sổ đầu sách EPUB để tìm spine đầu tiên chứa Chương 1 / Hồi 1 / Chapter 1.
+ * Nếu tìm thấy mốc Chương 1 rõ ràng trong vùng đầu sách, mọi tệp đứng trước đó
+ * (bìa, bản quyền, thư ngỏ bạn đọc, lời giới thiệu nhiều phần, mở đầu, tiền truyện...) đều được bỏ qua.
+ */
+export function findEpubFirstMainSpineIndex(
+  items: Array<{ spineIndex: number; evaluation: EpubSpineEvaluationResult }>,
+): number {
+  if (items.length === 0) return -1;
+  const scanLimit = Math.min(items.length, Math.min(30, Math.max(10, Math.ceil(items.length * 0.35))));
+  for (let i = 0; i < scanLimit; i += 1) {
+    const { spineIndex, evaluation } = items[i];
+    if (evaluation.decision !== 'keep') continue;
+    const headLines = evaluation.cleanedText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+    if (
+      headLines.some((line) => isMainChapterStartLine(line)) ||
+      isMainChapterStartLine(evaluation.title || '')
+    ) {
+      return spineIndex;
+    }
+  }
+  const firstKeep = items.find((entry) => entry.evaluation.decision === 'keep');
+  return firstKeep ? firstKeep.spineIndex : -1;
 }
 
 function getXmlAttr(tagChunk: string, attrName: string): string {
@@ -868,10 +929,8 @@ export async function extractEpubFromBuffer(
   }
 
   const domParser = options?.domParser ?? (typeof DOMParser !== 'undefined' ? new DOMParser() : undefined);
-  const chapters: ExtractedEpubChapter[] = [];
+  const rawEvaluated: Array<{ item: EpubSpineMetaItem; evaluation: EpubSpineEvaluationResult }> = [];
   const skippedSpineItems: Array<{ spineIndex: number; href: string; reason: string }> = [];
-  let pendingPartLabel: string | null = null;
-  let firstMainSpineIndex = -1;
 
   for (const item of opfInfo.spine) {
     const entry = readZipEntryCaseInsensitive(zip, item.href);
@@ -903,15 +962,35 @@ export async function extractEpubFromBuffer(
       doc: parsedDoc,
       html,
     });
+    rawEvaluated.push({ item, evaluation });
+  }
 
-    if (evaluation.decision === 'skip') {
-      skippedSpineItems.push({ spineIndex: item.index, href: item.href, reason: evaluation.reason });
-      continue;
-    }
+  const anchorMainSpineIndex = findEpubFirstMainSpineIndex(
+    rawEvaluated.map(({ item, evaluation }) => ({ spineIndex: item.index, evaluation })),
+  );
 
+  const chapters: ExtractedEpubChapter[] = [];
+  let pendingPartLabel: string | null = null;
+  let firstMainSpineIndex = -1;
+
+  for (const { item, evaluation } of rawEvaluated) {
     if (evaluation.decision === 'part-divider') {
       pendingPartLabel = evaluation.partLabel || evaluation.title || pendingPartLabel;
       skippedSpineItems.push({ spineIndex: item.index, href: item.href, reason: 'part-divider-merged' });
+      continue;
+    }
+
+    if (anchorMainSpineIndex >= 0 && item.index < anchorMainSpineIndex) {
+      skippedSpineItems.push({
+        spineIndex: item.index,
+        href: item.href,
+        reason: evaluation.decision === 'skip' ? evaluation.reason : 'before-main-chapter-1',
+      });
+      continue;
+    }
+
+    if (evaluation.decision === 'skip') {
+      skippedSpineItems.push({ spineIndex: item.index, href: item.href, reason: evaluation.reason });
       continue;
     }
 
@@ -948,6 +1027,7 @@ export async function extractEpubFromBuffer(
 export const EpubContentExtractor = {
   extractEpubFromBuffer,
   classifyEpubSpineItem,
+  findEpubFirstMainSpineIndex,
   cleanEpubChapterDom,
   mergePartLabelIntoChapterText,
   parseOpfXml,

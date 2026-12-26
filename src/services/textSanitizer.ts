@@ -46,12 +46,12 @@ export const CHAPTER_HEADING_REGEX =
 const RADIO_CHAPTER_HEADING_REGEX =
   /^hồi\s+thứ\s+(?:\d+|[ivxlcdm]+|nhất|nhì|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười)(?:[ \t]*[:.\-–—][ \t]*.*)?$/i;
 const RADIO_FRONT_MATTER_HEADING_REGEX =
-  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|bạt|cảm\s*ơn|tri\s*ân|kết|tác\s*giả|người\s*dịch|dịch\s*giả|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|dẫn|đề\s*tặng)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|dẫn\s*nhập|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|tặng(?:\s+[^.!?…]{1,70})?|đề\s*tặng|đề\s*từ|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|mở\s*đầu|nhập\s*đề|kết\s*luận|kết\s*thúc|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface(?:\s+by\s+[^.!?…]{1,50})?|foreword(?:\s+by\s+[^.!?…]{1,50})?|introduction(?:\s+by\s+[^.!?…]{1,50})?|acknowledg(?:e)?ments?|dedication|epigraph|about\s+(?:the\s+author|this\s+(?:book|edition))|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|note\s+(?:from\s+the\s+(?:author|editor|publisher)|to\s+(?:the\s+)?readers?|on\s+the\s+text)|from\s+the\s+publisher|praise\s+for(?:\s+[^.!?…]{1,80})?|endorsements?|editorial\s+reviews?|also\s+by(?:\s+[^.!?…]{1,60})?|other\s+books\s+by(?:\s+[^.!?…]{1,60})?|list\s+of\s+(?:illustrations|figures|tables)|afterword|copyright(?:\s+(?:page|notice))?|avant[- ]propos|pr[eé]face|remerciements|d[eé]dicace|[àa]\s+propos\s+de\s+l['’]auteur|note\s+de\s+l['’](?:auteur|[eé]diteur|traducteur)|postface|pr[eé]sentation|pr[oó]logo|prefacio|introducci[oó]n|agradecimientos|dedicatoria|(?:sobre|acerca\s+del)\s+autor|nota\s+del\s+(?:autor|editor|traductor)|sinopsis|vorwort|einleitung|danksagung|widmung|[üu]ber\s+den\s+autor|zur\s+einf[üu]hrung|anmerkung\s+des\s+(?:autors|[üu]bersetzers)|nachwort|前言|序言|序|自序|导言|導言|引言|内容简介|內容簡介|图书简介|圖書簡介|作者简介|作者簡介|致谢|致謝|献词|獻詞|译者序|譯者序|推荐序|推薦序|出版说明|出版說明|版权页?|版權頁?|はじめに|まえがき|序文|著者紹介|謝辞|訳者あとがき|あとがき|解説|本書について|서문|머리말|들어가며|작가\s*소개|저자\s*소개|감사의\s*말|옮긴이의\s*말|추천사|предисловие|введение|благодарности|посвящение|об\s+авторе|от\s+(?:автора|переводчика)|аннотация)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*[.!?…]?[ \t]*$/i;
+  /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|bạt|cảm\s*ơn|tri\s*ân|kết|tác\s*giả|người\s*dịch|dịch\s*giả|người\s*viết|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|nxb|nhắn(?:\s+(?:bạn\s+đọc|độc\s+giả))?|dẫn|đề\s*tặng)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|thư\s*ngỏ(?:\s+(?:bạn\s+đọc|độc\s+giả))?|bạn\s*đọc\s*thân\s*mến|độc\s*giả\s*thân\s*mến|kính\s*gửi\s*(?:bạn\s+đọc|quý\s+độc\s+giả|độc\s+giả)|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|dẫn\s*nhập|đôi\s*(?:lời|dòng)(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*(?:lời|dòng)|tiền\s*truyện|tặng(?:\s+[^.!?…]{1,70})?|đề\s*tặng|đề\s*từ|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|mở\s*đầu|nhập\s*đề|kết\s*luận|kết\s*thúc|vĩ\s*thanh|ngoại\s*truyện|phụ\s*lục|prologue|epilogue|preface(?:\s+by\s+[^.!?…]{1,50})?|foreword(?:\s+by\s+[^.!?…]{1,50})?|introduction(?:\s+by\s+[^.!?…]{1,50})?|acknowledg(?:e)?ments?|dedication|epigraph|about\s+(?:the\s+author|this\s+(?:book|edition))|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|note\s+(?:from\s+the\s+(?:author|editor|publisher)|to\s+(?:the\s+)?readers?|on\s+the\s+text)|dear\s+readers?|to\s+the\s+readers?|from\s+the\s+publisher|praise\s+for(?:\s+[^.!?…]{1,80})?|endorsements?|editorial\s+reviews?|also\s+by(?:\s+[^.!?…]{1,60})?|other\s+books\s+by(?:\s+[^.!?…]{1,60})?|list\s+of\s+(?:illustrations|figures|tables)|afterword|copyright(?:\s+(?:page|notice))?|avant[- ]propos|pr[eé]face|remerciements|d[eé]dicace|[àa]\s+propos\s+de\s+l['’]auteur|note\s+de\s+l['’](?:auteur|[eé]diteur|traducteur)|postface|pr[eé]sentation|pr[oó]logo|prefacio|introducci[oó]n|agradecimientos|dedicatoria|(?:sobre|acerca\s+del)\s+autor|nota\s+del\s+(?:autor|editor|traductor)|sinopsis|vorwort|einleitung|danksagung|widmung|[üu]ber\s+den\s+autor|zur\s+einf[üu]hrung|anmerkung\s+des\s+(?:autors|[üu]bersetzers)|nachwort|前言|序言|序|自序|导言|導言|引言|内容简介|內容簡介|图书简介|圖書簡介|作者简介|作者簡介|致谢|致謝|献词|獻詞|译者序|譯者序|推荐序|推薦序|出版说明|出版說明|版权页?|版權頁?|はじめに|まえがき|序文|著者紹介|謝辞|訳者あとがき|あとがき|解説|本書について|서문|머리말|들어가며|작가\s*소개|저자\s*소개|감사의\s*말|옮긴이의\s*말|추천사|предисловие|введение|благодарности|посвящение|об\s+авторе|от\s+(?:автора|переводчика|издательства)|к\s+читателю|дорогие\s+читатели|аннотация)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*[.!?…]?[ \t]*$/i;
 const RADIO_METADATA_LINE_REGEX =
   /^[ \t]*(?:(?:tác\s*giả|dịch\s*giả|nguồn|chuyển\s*ngữ)\s*[:：][ \t]*.{0,70}|nxb(?:\s*[:：]?\s*.{0,70})?)$/i;
 
 const EPUB_RADIO_SEMANTIC_BLOCK_REGEX =
-  /<([a-z0-9:-]+)\b(?=[^>]*\b(?:epub:type|role)\s*=\s*["'][^"']*(?:foreword|preface|introduction|dedication|acknowledgments?|abstract|epigraph|doc-epigraph)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
+  /<([a-z0-9:-]+)\b(?=[^>]*\b(?:epub:type|role)\s*=\s*["'][^"']*(?:foreword|preface|introduction|prologue|dedication|acknowledgments?|abstract|epigraph|doc-epigraph|doc-preface|doc-introduction|doc-prologue|doc-foreword)[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
 const EPUB_RADIO_CLASS_BLOCK_REGEX =
   /<([a-z0-9:-]+)\b(?=[^>]*\b(?:class|id)\s*=\s*["'][^"']*(?:epigraph|chapter[-_ ]?(?:title|header|subtitle))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi;
 
@@ -62,7 +62,7 @@ export const TOC_LINE_REGEX =
   /^[ \t]*(?:(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|chapitre|cap[ií]tulo|kapitel|глава|[ivxlcdm\d]+[.:\-–—]|[^\n]{2,80}?)[ \t]*[.·•\-_~…]{2,}[ \t]*\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|chapter|part|chapitre|cap[ií]tulo|kapitel|第\s*[一二三四五六七八九十百千零〇\d]+\s*[章节回篇巻])\b.*?[ \t]{2,}\d{1,5}[ \t]*$|(?:chương|phần|hồi|quyển|tập|mục|tiết|bài|lời|phụ|bạt|act|part|chapter|section|[ivxlcdm\d]+[.:\-–—]).*?\b(?:trang|page|tr\.?|p\.?)\s*\d{1,5}[ \t]*$)/i;
 
 export const METADATA_LINE_REGEX =
-  /^[ \t]*(?:(?:tác\s*giả|author)\s*[:.\-–—]\s*.{1,60}|(?:nhà\s*xuất\s*bản|nxb|xuất\s*bản\s*bởi|published\s+by|nxb\b)\s*[:.\-–—]?\s*.{1,60}|(?:chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|biên\s*tập\s*viên|trình\s*bày\s*bìa|chế\s*bản|bản\s*quyền\s*thuộc\s*về|in\s*tại|giấy\s*phép\s*xuất\s*bản|library\s+of\s+congress|all\s+rights\s+reserved|tous\s+droits\s+r[eé]serv[eé]s|todos\s+los\s+derechos\s+reservados|alle\s+rechte\s+vorbehalten|isbn\b)\b.*)$/i;
+  /^[ \t]*(?:(?:tác\s*giả|author)\s*[:.\-–—]\s*.{1,60}|(?:nhà\s*xuất\s*bản|nxb|xuất\s*bản\s*bởi|published\s+by)\s*[:.\-–—]?\s*.{1,60}|©\s*.{1,120}|(?:địa\s*chỉ\s*của\s*chúng\s*tôi|bản\s*dịch\s*tiếng\s*việt|chịu\s*trách\s*nhiệm\s*xuất\s*bản|chịu\s*trách\s*nhiệm\s*nội\s*dung|biên\s*tập\s*viên|trình\s*bày\s*bìa|chế\s*bản|bản\s*quyền\s*thuộc\s*về|in\s*tại|giấy\s*phép\s*xuất\s*bản|library\s+of\s+congress|all\s+rights\s+reserved|tous\s+droits\s+r[eé]serv[eé]s|todos\s+los\s+derechos\s+reservados|alle\s+rechte\s+vorbehalten|isbn\b)\b.*)$/i;
 
 const DECORATIVE_DIVIDER_LINE_REGEX = /^[ \t]*(?:[.*…•·♦~_=—–\-+◈❖✧✦][ \t]*){3,}[ \t]*$/;
 const INLINE_DECORATIVE_DIVIDER_REGEX =
@@ -182,11 +182,23 @@ const PDF_HARD_LEGAL_COLOPHON_REGEX =
 const PDF_FRONT_MATTER_SECTION_HEADING_REGEX =
   /^[ \t]*(?:lời\s+(?:mở\s*đầu|nói\s*đầu|tựa|giới\s*thiệu(?:\s+sách|\s+của\s+[^.!?…]{1,40})?|cảm\s*ơn|tri\s*ân|đề\s*tặng|tác\s*giả|người\s*dịch|dịch\s*giả|biên\s*tập|ban\s*biên\s*tập|nhà\s*xuất\s*bản|dẫn)|thay\s*lời\s+(?:tựa|mở\s*đầu|nói\s*đầu)|giới\s*thiệu(?:\s+sách|\s+tác\s*giả|\s+tác\s*phẩm)?|về\s+(?:cuốn\s*sách|tác\s*giả|tác\s*phẩm)|đôi\s*lời(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*lời|đề\s*tặng|đề\s*từ|dẫn\s*nhập|nhập\s*đề|mở\s*đầu|tóm\s*tắt(?:\s+sách)?|bản\s*quyền|thông\s*tin\s*(?:bản\s*quyền|xuất\s*bản)|preface(?:\s+by\s+[^.!?…]{1,50})?|foreword(?:\s+by\s+[^.!?…]{1,50})?|introduction(?:\s+by\s+[^.!?…]{1,50})?|acknowledg(?:e)?ments?|dedication|epigraph|about\s+(?:the\s+author|this\s+(?:book|edition))|author['’]?s\s+note|translator['’]?s\s+note|editor['’]?s\s+note|note\s+(?:from\s+the\s+(?:author|editor|publisher)|to\s+(?:the\s+)?readers?|on\s+the\s+text)|from\s+the\s+publisher|praise\s+for(?:\s+[^.!?…]{1,80})?|endorsements?|editorial\s+reviews?|also\s+by(?:\s+[^.!?…]{1,60})?|other\s+books\s+by(?:\s+[^.!?…]{1,60})?|list\s+of\s+(?:illustrations|figures|tables)|copyright(?:\s+(?:page|notice))?|avant[- ]propos|pr[eé]face|remerciements|d[eé]dicace|[àa]\s+propos\s+de\s+l['’]auteur|note\s+de\s+l['’](?:auteur|[eé]diteur|traducteur)|pr[eé]sentation|pr[oó]logo|prefacio|introducci[oó]n|agradecimientos|dedicatoria|(?:sobre|acerca\s+del)\s+autor|nota\s+del\s+(?:autor|editor|traductor)|sinopsis|vorwort|einleitung|danksagung|widmung|[üu]ber\s+den\s+autor|zur\s+einf[üu]hrung|anmerkung\s+des\s+(?:autors|[üu]bersetzers)|前言|序言|序|自序|导言|導言|引言|内容简介|內容簡介|图书简介|圖書簡介|作者简介|作者簡介|致谢|致謝|献词|獻詞|译者序|譯者序|推荐序|推薦序|出版说明|出版說明|版权页?|版權頁?|はじめに|まえがき|序文|著者紹介|謝辞|本書について|서문|머리말|들어가며|작가\s*소개|저자\s*소개|감사의\s*말|옮긴이의\s*말|추천사|предисловие|введение|благодарности|посвящение|об\s+авторе|от\s+(?:автора|переводчика)|аннотация)(?:[ \t]*[:：\-–—][ \t]*[^.!?…]{0,80})?[ \t]*$/i;
 
+const EXTRA_FRONT_MATTER_SECTION_HEADING_REGEX =
+  /^[ \t]*(?:lời\s+(?:nhắn(?:\s+(?:bạn\s+đọc|độc\s+giả))?|nxb|người\s+viết)|thư\s*ngỏ(?:\s+(?:bạn\s+đọc|độc\s+giả))?|bạn\s*đọc\s*thân\s*mến|độc\s*giả\s*thân\s*mến|kính\s*gửi\s*(?:bạn\s+đọc|quý\s+độc\s+giả|độc\s+giả)|đôi\s*dòng(?:\s+(?:cùng\s+)?(?:bạn\s+đọc|người\s+đọc))?|vài\s*dòng|tiền\s*truyện|prologue|dear\s+readers?|to\s+the\s+readers?|от\s+издательства|к\s+читателю|дорогие\s+читатели)(?:[ \t]*[:：\-–—!][ \t]*[^.!?…]{0,80})?[ \t]*[.!?…]?[ \t]*$/i;
+
+const READER_LETTER_OR_COLOPHON_LINE_REGEX =
+  /(?:bạn\s+đọc\s+thân\s+mến|độc\s+giả\s+thân\s+mến|kính\s+gửi\s+(?:bạn\s+đọc|độc\s+giả|quý\s+độc\s+giả)|dear\s+readers?|to\s+the\s+readers?|дорогие\s+читатели|к\s+читателю|от\s+издательства|địa\s+chỉ\s+của\s+chúng\s+tôi|bản\s+dịch\s+tiếng\s+việt|nhà\s+xuất\s+bản|(?<!\p{L})in\s+tại(?!\p{L})|©|isbn\s*[:\-\d]|all\s+rights\s+reserved|издательство|ссср|москва|на\s+вьетнамском\s+языке)/iu;
+
+export const MAIN_CHAPTER_START_REGEX =
+  /^(?:(?:chương|hồi|quyển|tập|chapter|book|chapitre|cap[ií]tulo|kapitel|глава)\s+(?:1|0?1|i|one|một|nhất|thứ\s+nhất|đầu)\b|(?:hồi\s+thứ\s+(?:1|i|nhất|một))\b|第\s*(?:1|0?1|一)\s*[章节回篇巻]|제\s*1\s*장)/i;
+
 const PDF_MAIN_CHAPTER_START_REGEX =
   /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book|chapitre|cap[ií]tulo|kapitel|глава)\s+(?:1|0?1|i|one|một|nhất|thứ\s+nhất|đầu)\b|(?:hồi\s+thứ\s+(?:1|i|nhất|một))\b|第\s*(?:1|0?1|一)\s*[章节回篇巻]|제\s*1\s*장)/i;
 
 const PDF_ANY_CHAPTER_START_REGEX =
   /^(?:(?:chương|phần|hồi|quyển|tập|chapter|part|book|chapitre|cap[ií]tulo|kapitel|глава)\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|nhất|nhì|thứ\s+\S+)\b|第\s*[一二三四五六七八九十百千零〇\d]+\s*[章节回篇巻]|제\s*\d+\s*장)/i;
+
+const INLINE_PART_DIVIDER_REGEX =
+  /^(?:phần|quyển|tập|part|book|volume|vol\.?)\s+(?:\d+|[ivxlcdm]+|một|hai|ba|bốn|tư|năm|lăm|sáu|bảy|tám|chín|mười(?:\s+\S+)?|thứ\s+\S+|thượng|trung|hạ|đầu)(?:\s*[:.\-–—]\s*[^\n]{1,60})?$/i;
 
 export function isPdfMetadataOrCopyrightPage(text: string): boolean {
   const cleaned = String(text || '').trim();
@@ -205,11 +217,34 @@ export function isPdfMetadataOrCopyrightPage(text: string): boolean {
   return false;
 }
 
-export function isPdfFrontMatterStartLine(line: string): boolean {
+export function isFrontMatterSectionHeadingLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed || trimmed.length > 100 || isDialogueLine(trimmed)) return false;
   if (PDF_ANY_CHAPTER_START_REGEX.test(trimmed)) return false;
-  return PDF_FRONT_MATTER_SECTION_HEADING_REGEX.test(trimmed);
+  return (
+    PDF_FRONT_MATTER_SECTION_HEADING_REGEX.test(trimmed) ||
+    EXTRA_FRONT_MATTER_SECTION_HEADING_REGEX.test(trimmed)
+  );
+}
+
+export function isReaderLetterOrColophonLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 260) return false;
+  return READER_LETTER_OR_COLOPHON_LINE_REGEX.test(trimmed);
+}
+
+export function isPdfFrontMatterStartLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 120 || isDialogueLine(trimmed)) return false;
+  if (PDF_ANY_CHAPTER_START_REGEX.test(trimmed)) return false;
+  return isFrontMatterSectionHeadingLine(trimmed) || isReaderLetterOrColophonLine(trimmed);
+}
+
+export function isMainChapterStartLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 120 || isDialogueLine(trimmed)) return false;
+  if (/[,;]$/.test(trimmed)) return false;
+  return MAIN_CHAPTER_START_REGEX.test(trimmed);
 }
 
 export function isPdfMainChapterStartLine(line: string): boolean {
@@ -217,6 +252,63 @@ export function isPdfMainChapterStartLine(line: string): boolean {
   if (!trimmed || trimmed.length > 120 || isDialogueLine(trimmed)) return false;
   if (/[,;]$/.test(trimmed)) return false;
   return PDF_MAIN_CHAPTER_START_REGEX.test(trimmed) || PDF_ANY_CHAPTER_START_REGEX.test(trimmed);
+}
+
+/**
+ * Tìm vị trí bắt đầu Chương 1 nằm chung bên trong cùng một tệp/trang với phần đầu sách
+ * (ví dụ: Bạn đọc thân mến! + © NXB + LỜI GIỚI THIỆU + Chương 1).
+ * Chỉ trả về offset > 0 khi thực sự có dấu hiệu phần phụ đứng trước mốc Chương 1.
+ */
+export function findInlineMainChapterStartOffset(text: string): number {
+  const source = String(text || '');
+  if (!source.trim()) return 0;
+
+  let sawFrontMatterEvidence = false;
+  let pendingPartOffset = -1;
+  let scannedNonEmptyLines = 0;
+  const maxScanLines = 180;
+  const maxScanChars = Math.min(source.length, 24_000);
+
+  let pos = 0;
+  while (pos < maxScanChars && scannedNonEmptyLines < maxScanLines) {
+    let lineEnd = source.indexOf('\n', pos);
+    if (lineEnd < 0) lineEnd = source.length;
+    const rawLine = source.slice(pos, lineEnd);
+    const trimmed = rawLine.trim();
+    const leadingSpaces = rawLine.length - rawLine.trimStart().length;
+    const contentStart = pos + leadingSpaces;
+
+    if (trimmed) {
+      scannedNonEmptyLines += 1;
+
+      if (isMainChapterStartLine(trimmed)) {
+        if (sawFrontMatterEvidence && contentStart > 0) {
+          return pendingPartOffset >= 0 ? pendingPartOffset : contentStart;
+        }
+        return 0;
+      }
+
+      if (INLINE_PART_DIVIDER_REGEX.test(trimmed) && sawFrontMatterEvidence) {
+        if (pendingPartOffset < 0) {
+          pendingPartOffset = contentStart;
+        }
+      } else if (
+        isFrontMatterSectionHeadingLine(trimmed) ||
+        isReaderLetterOrColophonLine(trimmed) ||
+        TOC_HEADING_REGEX.test(trimmed) ||
+        METADATA_LINE_REGEX.test(trimmed)
+      ) {
+        sawFrontMatterEvidence = true;
+        pendingPartOffset = -1;
+      } else if (pendingPartOffset >= 0 && trimmed.length > 60) {
+        pendingPartOffset = -1;
+      }
+    }
+
+    pos = lineEnd + 1;
+  }
+
+  return 0;
 }
 
 function getLeadingNonEmptyLines(text: string, count = 4): string[] {
@@ -292,7 +384,7 @@ export function selectPdfBodyPages(
   const leadingSkipIndices = new Set<number>();
 
   if (firstChapterIdx > 0) {
-    // Có mốc Chương/Phần rõ ràng: kiểm tra xem các trang trước đó có phải bìa/giới thiệu/lời mở đầu không
+    // Có mốc Chương/Phần rõ ràng: kiểm tra xem các trang trước đó có phải bìa/giới thiệu/lời mở đầu/tiền truyện/thư ngỏ không
     let inFrontMatterSection = false;
     for (let i = 0; i < firstChapterIdx; i += 1) {
       const text = nonMetaPages[i].text;
@@ -913,9 +1005,12 @@ export function cleanPdfPagesWithMap(
 
   for (let p = emitStart; p <= emitEnd; p += 1) {
     const page = parsedPages[p];
+    const rawPageJoined = page.rawLines.join('\n');
     if (
-      isPdfTocPage(page.rawLines.join('\n')) ||
-      (options.stripChapterHeaders && isPdfMetadataOrCopyrightPage(page.rawLines.join('\n')))
+      isPdfTocPage(rawPageJoined) ||
+      (options.stripChapterHeaders &&
+        isPdfMetadataOrCopyrightPage(rawPageJoined) &&
+        findInlineMainChapterStartOffset(rawPageJoined) === 0)
     ) {
       removedHeadersFooters += page.rawLines.length;
       continue;
@@ -1076,6 +1171,14 @@ export function cleanPdfPagesWithMap(
 
     lastNonBlankText = nextLine;
     lastNonBlankHadBlankAfter = false;
+  }
+
+  if (options.stripChapterHeaders && joinedText) {
+    const inlineStartOffset = findInlineMainChapterStartOffset(joinedText);
+    if (inlineStartOffset > 0 && inlineStartOffset < joinedText.length) {
+      joinedText = joinedText.slice(inlineStartOffset);
+      joinedPageMap.splice(0, inlineStartOffset);
+    }
   }
 
   const normalized = normalizeForSpeechWithMap(joinedText, joinedPageMap, options);
@@ -1559,8 +1662,12 @@ export const TextSanitizer = {
   isTocLine,
   isPdfTocPage,
   isPdfMetadataOrCopyrightPage,
+  isFrontMatterSectionHeadingLine,
+  isReaderLetterOrColophonLine,
   isPdfFrontMatterStartLine,
+  isMainChapterStartLine,
   isPdfMainChapterStartLine,
+  findInlineMainChapterStartOffset,
   selectPdfBodyPages,
   isChapterHeadingLine,
   TOC_HEADING_REGEX,
@@ -1568,4 +1675,5 @@ export const TextSanitizer = {
   METADATA_LINE_REGEX,
   TRAILING_NOTE_HEADING_REGEX,
   END_OF_CHAPTER_MARKER_REGEX,
+  MAIN_CHAPTER_START_REGEX,
 };

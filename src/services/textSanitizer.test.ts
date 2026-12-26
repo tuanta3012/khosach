@@ -4,6 +4,8 @@ import {
   cleanEpubHtml,
   cleanPdfPages,
   cleanPdfPagesWithMap,
+  findInlineMainChapterStartOffset,
+  isFrontMatterSectionHeadingLine,
   isPdfMetadataOrCopyrightPage,
   isPdfTocPage,
   normalizeForSpeech,
@@ -472,3 +474,90 @@ test('selectPdfBodyPages skips foreign-language front matter, praise, TOC, and m
   assert.deepEqual(unanchoredResult.bodyPages.map((p) => p.pageNumber), [3]);
 });
 
+test('findInlineMainChapterStartOffset strips reader letter, colophon, and LỜI GIỚI THIỆU before Chương 1', () => {
+  const combinedText = [
+    'Bạn đọc thân mến!',
+    'Với lòng biết ơn sâu sắc, chúng tôi mong muốn bạn nêu lên những đề nghị và nhận xét về cuốn sách này.',
+    'Địa chỉ của chúng tôi: СССР, 119859, Москва, Зубовский бульвар, 17, издательство “Радуга”',
+    '© Bản dịch tiếng Việt, Nhà xuất bản Cầu vồng, 1984',
+    'In tại Liên Xô',
+    'LỜI GIỚI THIỆU',
+    'Trong số những tác phẩm đánh dấu bước chuyển của văn học xô-viết trong những năm năm mươi, tác phẩm này là một thành công lớn.',
+    'PHẦN I',
+    'Chương 1: Ngày đầu tiên ở huyện',
+    'Trời vừa hửng sáng, con đường đất đỏ còn đọng sương đêm lạnh buốt.',
+  ].join('\n');
+
+  const offset = findInlineMainChapterStartOffset(combinedText);
+  assert.ok(offset > 0, 'Expected inline front-matter offset to be detected');
+  const sliced = combinedText.slice(offset);
+  assert.match(sliced, /^PHẦN I\nChương 1: Ngày đầu tiên ở huyện/);
+  assert.equal(sliced.includes('Bạn đọc thân mến'), false);
+  assert.equal(sliced.includes('LỜI GIỚI THIỆU'), false);
+  assert.equal(sliced.includes('Nhà xuất bản Cầu vồng'), false);
+
+  const regularBody = [
+    'Chương 1: Buổi sáng yên bình',
+    'Mặt trời lên cao chiếu rọi cả cánh đồng lúa xanh mướt.',
+    'Người dân bắt đầu ra đồng làm việc từ sớm.',
+  ].join('\n');
+  assert.equal(findInlineMainChapterStartOffset(regularBody), 0);
+
+  const pdfCombined = cleanPdfPagesWithMap(
+    [
+      {
+        pageNumber: 1,
+        text: [
+          'Bạn đọc thân mến!',
+          '© Bản dịch tiếng Việt, Nhà xuất bản Cầu vồng, 1984',
+          'LỜI GIỚI THIỆU',
+          'Đoạn giới thiệu mở đầu trước khi vào truyện chính.',
+          'Chương 1: Khởi đầu',
+          'Hôm ấy gió thổi mạnh qua triền đê dài.',
+        ].join('\n'),
+      },
+      {
+        pageNumber: 2,
+        text: 'Những đám mây đen kéo về phủ kín cả chân trời phía tây.',
+      },
+    ],
+    { stripChapterHeaders: true },
+  );
+  assert.match(pdfCombined.text, /^Hôm ấy gió thổi mạnh qua triền đê dài\./);
+  assert.equal(pdfCombined.text.includes('Bạn đọc thân mến'), false);
+  assert.equal(pdfCombined.text.includes('LỜI GIỚI THIỆU'), false);
+  assert.equal(pdfCombined.text.includes('Nhà xuất bản Cầu vồng'), false);
+  assert.equal(pdfCombined.text.length, pdfCombined.pageMap.length);
+  assert.equal(pdfCombined.pageMap[0], 1);
+  assert.equal(pdfCombined.pageMap[pdfCombined.pageMap.length - 1], 2);
+});
+
+test('selectPdfBodyPages skips Mở đầu, Tiền truyện, Prologue, and Lời giới thiệu to start at Chương 1', () => {
+  for (const heading of [
+    'LỜI TỰA',
+    'LỜI GIỚI THIỆU',
+    'LỜI NÓI ĐẦU',
+    'LỜI MỞ ĐẦU',
+    'MỞ ĐẦU',
+    'TIỀN TRUYỆN',
+    'PROLOGUE',
+    'PREFACE',
+    'INTRODUCTION',
+    'Bạn đọc thân mến!',
+  ]) {
+    assert.equal(isFrontMatterSectionHeadingLine(heading), true, `Expected "${heading}" to match front matter`);
+  }
+
+  const vnBookPages = [
+    { pageNumber: 1, text: 'Tên Sách\nTác Giả' },
+    { pageNumber: 2, text: 'Bạn đọc thân mến!\nĐịa chỉ của chúng tôi: CCCP 119859\n© Bản dịch tiếng Việt, Nhà xuất bản Cầu vồng, 1984\nIn tại Liên Xô' },
+    { pageNumber: 3, text: 'LỜI GIỚI THIỆU\nĐây là bài giới thiệu dài về bối cảnh lịch sử của tác phẩm trước khi vào truyện.' },
+    { pageNumber: 4, text: 'MỞ ĐẦU\nTrước khi câu chuyện chính bắt đầu, xin kể đôi nét về nhân vật phụ.' },
+    { pageNumber: 5, text: 'TIỀN TRUYỆN\nMười năm trước đêm định mệnh ấy, ngôi làng vẫn còn yên ả.' },
+    { pageNumber: 6, text: 'Chương 1: Buổi sáng ở huyện\nTiếng kẻng vang lên giục giã khắp khu tập thể.' },
+    { pageNumber: 7, text: 'Mọi người lục tục kéo nhau ra sân họp đầu tuần.' },
+  ];
+
+  const result = selectPdfBodyPages(vnBookPages);
+  assert.deepEqual(result.bodyPages.map((p) => p.pageNumber), [6, 7]);
+});

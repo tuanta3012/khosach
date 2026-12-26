@@ -6,6 +6,7 @@ import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import {
   cleanPdfPagesWithMap,
   findEpubFootnoteCutoffElements,
+  findInlineMainChapterStartOffset,
   isEpubBlockTag,
   isPdfFrontMatterStartLine,
   isPdfMetadataOrCopyrightPage,
@@ -17,6 +18,7 @@ import {
 } from './textSanitizer';
 import {
   classifyEpubSpineItem,
+  findEpubFirstMainSpineIndex,
   mergePartLabelIntoChapterText,
   normalizeEpubArchivePath,
   parseOpfXml,
@@ -75,6 +77,7 @@ export interface ReaderTextUnit {
   text: string;
   startOffset: number;
   usesOcr?: boolean;
+  jumpedFromFrontMatter?: boolean;
   pageSpans?: Array<{
     pageNumber: number;
     startOffset: number;
@@ -539,6 +542,7 @@ class EpubReaderEngine implements BookReaderEngine {
     atEnd: boolean;
   } | null = null;
   private locationsGenerationTimer: ReturnType<typeof setTimeout> | null = null;
+  private firstMainSpineIndex: number | null = null;
   private readonly appliedDocumentThemes = new WeakMap<Document, ReaderTheme>();
   private readonly indexedDocumentCache = new WeakMap<Document, {
     partLabel: string | null;
@@ -1063,6 +1067,7 @@ class EpubReaderEngine implements BookReaderEngine {
     this.contentSectionIndexes.clear();
     this.contentRanges.clear();
     this.sectionEvaluations.clear();
+    this.firstMainSpineIndex = null;
     this.guideTypesByHref.clear();
     this.landmarksByHref.clear();
     this.tocLabelsByHref.clear();
@@ -1505,69 +1510,342 @@ class EpubReaderEngine implements BookReaderEngine {
     return fallback;
   }
 
+  private async resolveFirstMainSpineIndex(): Promise<number> {
+    if (this.firstMainSpineIndex !== null) return this.firstMainSpineIndex;
+    const book = this.book;
+    if (!book || this.spineCount <= 0) return -1;
+    const scanLimit = Math.min(
+      this.spineCount,
+      Math.min(30, Math.max(10, Math.ceil(this.spineCount * 0.35))),
+    );
+    const entries: Array<{ spineIndex: number; evaluation: EpubSpineEvaluationResult }> = [];
+    for (let idx = 0; idx < scanLimit; idx += 1) {
+      if (this.destroyed) return -1;
+      const evaluation = await this.evaluateSpineSection(idx);
+      if (!evaluation) continue;
+      entries.push({ spineIndex: idx, evaluation });
+    }
+    const resolved = findEpubFirstMainSpineIndex(entries);
+    this.firstMainSpineIndex = resolved;
+    return resolved;
+  }
+
+  private snapOffsetBackwardToWordStart(text: string, offset: number): number {
+    if (offset <= 0 || offset >= text.length) return Math.max(0, offset);
+    if (/\S/.test(text[offset]) && /\S/.test(text[offset - 1])) {
+      let wordStart = offset;
+      while (wordStart > 0 && offset - wordStart < 24 && /\S/.test(text[wordStart - 1])) {
+        wordStart -= 1;
+      }
+      if (wordStart === 0 || /\s/.test(text[wordStart - 1])) {
+        return wordStart;
+      }
+    }
+    return offset;
+  }
+
+  private async findLiveVisibleViewportAnchor(callGeneration: number): Promise<
+    | {
+        kind: 'body';
+        spineIndex: number;
+        href: string;
+        doc: Document;
+        contents: { cfiBase?: string; cfiFromRange?: (range: Range) => string };
+        partLabel: string | null;
+        indexed: IndexedDocumentText;
+        charOffset: number;
+        locator: string;
+      }
+    | {
+        kind: 'skipped';
+        spineIndex: number;
+        href: string;
+        locator: string;
+      }
+    | null
+  > {
+    const manager = this.getViewManager();
+    const isScrolledVertical = Boolean(
+      manager &&
+      !manager.isPaginated &&
+      manager.settings?.axis !== 'horizontal' &&
+      manager.container,
+    );
+
+    if (!isScrolledVertical || !manager?.container || !this.book) return null;
+
+    const containerRect = manager.container.getBoundingClientRect();
+    const views = (manager.views?.all?.() || manager.views?.displayed?.() || [])
+      .filter((view) => Boolean(view?.displayed && view.contents?.document && typeof view.section?.index === 'number'));
+
+    const visibleViews = views
+      .map((view) => ({
+        view,
+        rect: (view.iframe || view.element).getBoundingClientRect(),
+      }))
+      .filter(({ rect }) => rect.height > 0 && rect.bottom > containerRect.top + 6 && rect.top < containerRect.bottom - 6)
+      .sort((a, b) => a.rect.top - b.rect.top);
+
+    const readingViewportY = containerRect.top + 14;
+    let firstVisibleSkippedView: {
+      spineIndex: number;
+      href: string;
+      locator: string;
+    } | null = null;
+
+    for (const { view, rect: viewRect } of visibleViews) {
+      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+      try {
+        const spineIndex = view.section?.index ?? -1;
+        const doc = view.contents?.document;
+        if (spineIndex < 0 || !doc || (!doc.body && !doc.documentElement)) continue;
+
+        const evaluation = await this.evaluateSpineSection(spineIndex, doc);
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
+          if (!firstVisibleSkippedView) {
+            const skippedSection = this.book.spine.get(spineIndex);
+            const skippedLocator =
+              this.latestStartLocation?.index === spineIndex && this.latestStartLocation.cfi
+                ? this.latestStartLocation.cfi
+                : skippedSection?.href || '';
+            firstVisibleSkippedView = {
+              spineIndex,
+              href: skippedSection?.href || '',
+              locator: skippedLocator,
+            };
+          }
+          continue;
+        }
+
+        const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        const { indexed, validPointIndices } = this.getCachedIndexedDocument(doc, partLabel);
+        if (!indexed.text.trim() || validPointIndices.length === 0) continue;
+
+        const docTargetY = Math.max(0, readingViewportY - viewRect.top);
+        let chosenCharOffset = 0;
+
+        if (docTargetY > 6) {
+          let low = 0;
+          let high = validPointIndices.length - 1;
+          let bestIdx = validPointIndices[high];
+          while (low <= high) {
+            const mid = (low + high) >> 1;
+            const candidateOffset = validPointIndices[mid];
+            const point = indexed.points[candidateOffset];
+            const pointRect = point ? this.getPointRectInIframe(doc, point) : null;
+            if (!pointRect) {
+              low = mid + 1;
+              continue;
+            }
+            if (pointRect.bottom >= docTargetY) {
+              bestIdx = candidateOffset;
+              high = mid - 1;
+            } else {
+              low = mid + 1;
+            }
+          }
+          chosenCharOffset = bestIdx;
+        }
+
+        const section = this.book.spine.get(spineIndex);
+        const chosenPoint = indexed.points[chosenCharOffset] || indexed.points[validPointIndices[0]];
+        const contentsObj = view.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string };
+        let locator = section?.href || '';
+        if (chosenPoint) {
+          try {
+            const range = doc.createRange();
+            range.setStart(chosenPoint.node, chosenPoint.offset);
+            range.collapse(true);
+            const cfi = this.safeCfiFromRange(
+              section,
+              contentsObj,
+              range,
+              section?.href || '',
+            );
+            if (cfi) locator = cfi;
+          } catch {
+            // Keep href fallback
+          }
+        }
+
+        return {
+          kind: 'body',
+          spineIndex,
+          href: section?.href || '',
+          doc,
+          contents: contentsObj,
+          partLabel,
+          indexed,
+          charOffset: chosenCharOffset,
+          locator,
+        };
+      } catch (error) {
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        log.warn('[Reader] Bỏ qua view EPUB lỗi khi lấy vị trí neo:', error);
+        continue;
+      }
+    }
+
+    if (firstVisibleSkippedView) {
+      return {
+        kind: 'skipped',
+        spineIndex: firstVisibleSkippedView.spineIndex,
+        href: firstVisibleSkippedView.href,
+        locator: firstVisibleSkippedView.locator,
+      };
+    }
+
+    return null;
+  }
+
   async getCurrentTextUnit(): Promise<ReaderTextUnit | null> {
     const rendition = this.rendition;
     const book = this.book;
     if (!rendition || !book) return null;
     const callGeneration = this.navigationGeneration;
 
-    let rawLocation: {
-      start?: { cfi?: string; index?: number };
-      cfi?: string;
-      index?: number;
-    } | undefined;
-    try {
-      rawLocation = await Promise.resolve(
-        rendition.currentLocation() as unknown as {
-          start?: { cfi?: string; index?: number };
-          cfi?: string;
-          index?: number;
-        } | undefined,
-      );
-    } catch (error) {
-      log.warn('[Reader] Không thể đọc vị trí hiện tại từ rendition:', error);
-      rawLocation = undefined;
-    }
+    let jumpedFromFrontMatter = false;
+    let startCfi = '';
+    let startIndex = -1;
+
+    // Ưu tiên đo trực tiếp DOM iframe đang hiển thị (chế độ cuộn dọc) để bắt đúng dòng đầu màn hình.
+    const liveAnchor = await this.findLiveVisibleViewportAnchor(callGeneration);
     if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
-    const renditionLocation = (
-      rendition as unknown as { location?: { start?: { cfi?: string; index?: number } } }
-    ).location?.start;
-    const fallbackStart = renditionLocation || this.latestStartLocation;
 
-    let startCfi = rawLocation?.start?.cfi || rawLocation?.cfi || fallbackStart?.cfi || '';
-    let startIndex = typeof rawLocation?.start?.index === 'number'
-      ? rawLocation.start.index
-      : typeof rawLocation?.index === 'number'
-        ? rawLocation.index
-        : typeof fallbackStart?.index === 'number'
-          ? fallbackStart.index
-          : -1;
+    if (liveAnchor?.kind === 'body') {
+      const firstMainIdx = liveAnchor.spineIndex <= 25
+        ? await this.resolveFirstMainSpineIndex()
+        : -1;
+      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
 
-    if (startIndex < 0 || !startCfi) {
-      try {
-        const manager = this.getViewManager();
-        const visibleView = manager?.visible?.()?.[0] || manager?.views?.displayed?.()?.[0];
-        if (visibleView?.section) {
-          if (startIndex < 0) startIndex = visibleView.section.index;
-          if (!startCfi && visibleView.contents?.document) {
-            const doc = visibleView.contents.document;
-            const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
-            const section = book.spine.get(visibleView.section.index);
-            if (root && section && doc) {
-              const initialRange = doc.createRange();
-              initialRange.selectNodeContents(root);
-              initialRange.collapse(true);
-              startCfi = this.safeCfiFromRange(
-                section,
-                visibleView.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
-                initialRange,
-                section.href || '',
-              );
+      if (firstMainIdx > liveAnchor.spineIndex) {
+        startIndex = firstMainIdx;
+        startCfi = '';
+        jumpedFromFrontMatter = true;
+      } else {
+        const inlineOffset = liveAnchor.spineIndex <= 25
+          ? findInlineMainChapterStartOffset(liveAnchor.indexed.text)
+          : 0;
+        const jumpedInline = inlineOffset > 0 && liveAnchor.charOffset < inlineOffset;
+        const chosenOffset = jumpedInline
+          ? inlineOffset
+          : this.snapOffsetBackwardToWordStart(liveAnchor.indexed.text, liveAnchor.charOffset);
+        const section = book.spine.get(liveAnchor.spineIndex);
+        if (section) {
+          const activeContents = this.contentRanges.get(liveAnchor.spineIndex);
+          const cfiFromRange = (textRange: Range) =>
+            activeContents?.document === liveAnchor.doc
+              ? activeContents.cfiFromRange(textRange)
+              : this.safeCfiFromRange(section, liveAnchor.contents, textRange, section.href || '');
+          const root = liveAnchor.doc.body || liveAnchor.doc.querySelector?.('body') || liveAnchor.doc.documentElement;
+          const dummyRange = liveAnchor.doc.createRange();
+          if (root) {
+            dummyRange.selectNodeContents(root);
+            dummyRange.collapse(true);
+          }
+          const unit = this.createTextUnit(
+            liveAnchor.spineIndex,
+            liveAnchor.doc,
+            cfiFromRange,
+            dummyRange,
+            liveAnchor.locator || section.href || '',
+            chosenOffset,
+            liveAnchor.partLabel,
+            liveAnchor.indexed,
+          );
+          if (unit.text.slice(unit.startOffset).trim().length > 0) {
+            if (jumpedInline) {
+              unit.jumpedFromFrontMatter = true;
+              const startPos = await unit.positionAtOffset(unit.startOffset);
+              unit.locator = startPos.locator || unit.locator;
             }
+            return unit;
           }
         }
+      }
+    } else if (liveAnchor?.kind === 'skipped') {
+      startIndex = liveAnchor.spineIndex;
+      jumpedFromFrontMatter = true;
+      if (startIndex <= 25) {
+        const firstMainIdx = await this.resolveFirstMainSpineIndex();
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        if (firstMainIdx > startIndex) {
+          startIndex = firstMainIdx;
+        }
+      }
+    }
+
+    if (startIndex < 0) {
+      let rawLocation: {
+        start?: { cfi?: string; index?: number };
+        cfi?: string;
+        index?: number;
+      } | undefined;
+      try {
+        rawLocation = await Promise.resolve(
+          rendition.currentLocation() as unknown as {
+            start?: { cfi?: string; index?: number };
+            cfi?: string;
+            index?: number;
+          } | undefined,
+        );
       } catch (error) {
-        log.warn('[Reader] Không thể lấy section hiển thị hiện tại:', error);
+        log.warn('[Reader] Không thể đọc vị trí hiện tại từ rendition:', error);
+        rawLocation = undefined;
+      }
+      if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+      const renditionLocation = (
+        rendition as unknown as { location?: { start?: { cfi?: string; index?: number } } }
+      ).location?.start;
+      const fallbackStart = renditionLocation || this.latestStartLocation;
+
+      startCfi = rawLocation?.start?.cfi || rawLocation?.cfi || fallbackStart?.cfi || '';
+      startIndex = typeof rawLocation?.start?.index === 'number'
+        ? rawLocation.start.index
+        : typeof rawLocation?.index === 'number'
+          ? rawLocation.index
+          : typeof fallbackStart?.index === 'number'
+            ? fallbackStart.index
+            : -1;
+
+      if (startIndex < 0 || !startCfi) {
+        try {
+          const manager = this.getViewManager();
+          const visibleView = manager?.visible?.()?.[0] || manager?.views?.displayed?.()?.[0];
+          if (visibleView?.section) {
+            if (startIndex < 0) startIndex = visibleView.section.index;
+            if (!startCfi && visibleView.contents?.document) {
+              const doc = visibleView.contents.document;
+              const root = doc?.body || doc?.querySelector?.('body') || doc?.documentElement;
+              const section = book.spine.get(visibleView.section.index);
+              if (root && section && doc) {
+                const initialRange = doc.createRange();
+                initialRange.selectNodeContents(root);
+                initialRange.collapse(true);
+                startCfi = this.safeCfiFromRange(
+                  section,
+                  visibleView.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
+                  initialRange,
+                  section.href || '',
+                );
+              }
+            }
+          }
+        } catch (error) {
+          log.warn('[Reader] Không thể lấy section hiển thị hiện tại:', error);
+        }
+      }
+
+      if (startIndex >= 0 && startIndex <= 25) {
+        const firstMainIdx = await this.resolveFirstMainSpineIndex();
+        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+        if (firstMainIdx > startIndex) {
+          startIndex = firstMainIdx;
+          startCfi = '';
+          jumpedFromFrontMatter = true;
+        }
       }
     }
 
@@ -1592,19 +1870,20 @@ class EpubReaderEngine implements BookReaderEngine {
       let doc: Document | null = null;
 
       if (isInitialSection) {
-        try {
-          range = rendition.getRange(startCfi) || null;
-        } catch {
-          range = null;
+        // Ưu tiên lấy Range từ view iframe đang hiển thị để ownerDocument khớp với DOM được đánh chỉ mục.
+        const activeView = this.getViewManager()?.views?.find?.(section);
+        if (activeView?.contents?.range) {
+          try {
+            range = activeView.contents.range(startCfi) || null;
+          } catch {
+            range = null;
+          }
         }
         if (!range) {
-          const activeView = this.getViewManager()?.views?.find?.(section);
-          if (activeView?.contents?.range) {
-            try {
-              range = activeView.contents.range(startCfi) || null;
-            } catch {
-              range = null;
-            }
+          try {
+            range = rendition.getRange(startCfi) || null;
+          } catch {
+            range = null;
           }
         }
         if (!range) {
@@ -1618,7 +1897,7 @@ class EpubReaderEngine implements BookReaderEngine {
             });
           }
         }
-        doc = range?.startContainer?.ownerDocument || null;
+        doc = range?.startContainer?.ownerDocument || activeView?.contents?.document || null;
       }
 
       if (!doc || (!doc.body && !doc.documentElement)) {
@@ -1634,10 +1913,16 @@ class EpubReaderEngine implements BookReaderEngine {
         if (evaluation && evaluation.reason !== 'empty') {
           pendingPartLabel = null;
         }
+        if (candidateIndex === startIndex) {
+          jumpedFromFrontMatter = true;
+        }
         continue;
       }
       if (evaluation.decision === 'part-divider') {
         pendingPartLabel = evaluation.partLabel || evaluation.title || pendingPartLabel;
+        if (candidateIndex === startIndex) {
+          jumpedFromFrontMatter = true;
+        }
         continue;
       }
 
@@ -1674,7 +1959,18 @@ class EpubReaderEngine implements BookReaderEngine {
           partLabel,
         );
         if (unit.text.slice(unit.startOffset).trim().length > 0) {
-          if (!isInitialSection) {
+          const inlineOffset = candidateIndex <= 25
+            ? findInlineMainChapterStartOffset(unit.text)
+            : 0;
+          const jumpedInline = inlineOffset > 0 && unit.startOffset < inlineOffset;
+          if (jumpedInline) {
+            unit.startOffset = inlineOffset;
+            jumpedFromFrontMatter = true;
+          }
+          if (jumpedFromFrontMatter) {
+            unit.jumpedFromFrontMatter = true;
+          }
+          if (!isInitialSection || jumpedFromFrontMatter) {
             const startPos = await unit.positionAtOffset(unit.startOffset);
             unit.locator = startPos.locator || unit.locator;
           }
@@ -1847,135 +2143,29 @@ class EpubReaderEngine implements BookReaderEngine {
 
   async getCurrentAnchorPosition(): Promise<ReaderAnchorPosition | null> {
     const callGeneration = this.navigationGeneration;
-    const manager = this.getViewManager();
-    const isScrolledVertical = Boolean(
-      manager &&
-      !manager.isPaginated &&
-      manager.settings?.axis !== 'horizontal' &&
-      manager.container,
-    );
-
-    if (isScrolledVertical && manager?.container && this.book) {
-      const containerRect = manager.container.getBoundingClientRect();
-      const views = (manager.views?.all?.() || manager.views?.displayed?.() || [])
-        .filter((view) => Boolean(view?.displayed && view.contents?.document && typeof view.section?.index === 'number'));
-
-      const visibleViews = views
-        .map((view) => ({
-          view,
-          rect: (view.iframe || view.element).getBoundingClientRect(),
-        }))
-        .filter(({ rect }) => rect.height > 0 && rect.bottom > containerRect.top + 6 && rect.top < containerRect.bottom - 6)
-        .sort((a, b) => a.rect.top - b.rect.top);
-
-      const readingViewportY = containerRect.top + 14;
-      let firstVisibleSkippedView: {
-        spineIndex: number;
-        href: string;
-        locator: string;
-      } | null = null;
-
-      for (const { view, rect: viewRect } of visibleViews) {
-        if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
-        try {
-          const spineIndex = view.section?.index ?? -1;
-          const doc = view.contents?.document;
-          if (spineIndex < 0 || !doc || (!doc.body && !doc.documentElement)) continue;
-
-          const evaluation = await this.evaluateSpineSection(spineIndex, doc);
-          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
-          if (evaluation && (evaluation.decision === 'skip' || evaluation.decision === 'part-divider')) {
-            if (!firstVisibleSkippedView) {
-              const skippedSection = this.book.spine.get(spineIndex);
-              const skippedLocator =
-                this.latestStartLocation?.index === spineIndex && this.latestStartLocation.cfi
-                  ? this.latestStartLocation.cfi
-                  : skippedSection?.href || '';
-              firstVisibleSkippedView = {
-                spineIndex,
-                href: skippedSection?.href || '',
-                locator: skippedLocator,
-              };
-            }
-            continue;
-          }
-
-          const partLabel = await this.resolvePrecedingPartLabel(spineIndex);
-          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
-          const { indexed, validPointIndices } = this.getCachedIndexedDocument(doc, partLabel);
-          if (!indexed.text.trim() || validPointIndices.length === 0) continue;
-
-          const docTargetY = Math.max(0, readingViewportY - viewRect.top);
-          let chosenCharOffset = 0;
-
-          if (docTargetY > 6) {
-            let low = 0;
-            let high = validPointIndices.length - 1;
-            let bestIdx = validPointIndices[high];
-            while (low <= high) {
-              const mid = (low + high) >> 1;
-              const candidateOffset = validPointIndices[mid];
-              const point = indexed.points[candidateOffset];
-              const pointRect = point ? this.getPointRectInIframe(doc, point) : null;
-              if (!pointRect) {
-                low = mid + 1;
-                continue;
-              }
-              if (pointRect.bottom >= docTargetY) {
-                bestIdx = candidateOffset;
-                high = mid - 1;
-              } else {
-                low = mid + 1;
-              }
-            }
-            chosenCharOffset = bestIdx;
-          }
-
-          const section = this.book.spine.get(spineIndex);
-          const chosenPoint = indexed.points[chosenCharOffset] || indexed.points[validPointIndices[0]];
-          let locator = section?.href || '';
-          if (chosenPoint) {
-            try {
-              const range = doc.createRange();
-              range.setStart(chosenPoint.node, chosenPoint.offset);
-              range.collapse(true);
-              const cfi = this.safeCfiFromRange(
-                section,
-                view.contents as { cfiBase?: string; cfiFromRange?: (range: Range) => string },
-                range,
-                section?.href || '',
-              );
-              if (cfi) locator = cfi;
-            } catch {
-              // Keep href fallback
-            }
-          }
-
-          const visibleExcerpt = indexed.text.slice(chosenCharOffset, chosenCharOffset + 240).trim();
-          return {
-            spineIndex,
-            href: section?.href || '',
-            locator,
-            charOffset: chosenCharOffset,
-            textLength: indexed.text.length,
-            ...(visibleExcerpt ? { visibleExcerpt } : {}),
-          };
-        } catch (error) {
-          if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
-          log.warn('[Reader] Bỏ qua view EPUB lỗi khi lấy vị trí neo:', error);
-          continue;
-        }
-      }
-
-      if (firstVisibleSkippedView) {
-        return {
-          spineIndex: firstVisibleSkippedView.spineIndex,
-          href: firstVisibleSkippedView.href,
-          locator: firstVisibleSkippedView.locator,
-          charOffset: 0,
-          textLength: 0,
-        };
-      }
+    const liveAnchor = await this.findLiveVisibleViewportAnchor(callGeneration);
+    if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
+    if (liveAnchor?.kind === 'body') {
+      const visibleExcerpt = liveAnchor.indexed.text
+        .slice(liveAnchor.charOffset, liveAnchor.charOffset + 240)
+        .trim();
+      return {
+        spineIndex: liveAnchor.spineIndex,
+        href: liveAnchor.href,
+        locator: liveAnchor.locator,
+        charOffset: liveAnchor.charOffset,
+        textLength: liveAnchor.indexed.text.length,
+        ...(visibleExcerpt ? { visibleExcerpt } : {}),
+      };
+    }
+    if (liveAnchor?.kind === 'skipped') {
+      return {
+        spineIndex: liveAnchor.spineIndex,
+        href: liveAnchor.href,
+        locator: liveAnchor.locator,
+        charOffset: 0,
+        textLength: 0,
+      };
     }
 
     if (this.destroyed || callGeneration !== this.navigationGeneration) return null;
@@ -2987,16 +3177,18 @@ class EpubReaderEngine implements BookReaderEngine {
     fallbackLocator: string,
     forcedStartOffset?: number,
     partLabelPrefix?: string | null,
+    preIndexed?: IndexedDocumentText,
   ): ReaderTextUnit {
-    const indexed = indexDocumentText(document, partLabelPrefix);
-    const startNode = startRange.startContainer.nodeType === Node.TEXT_NODE
+    const indexed = preIndexed ?? indexDocumentText(document, partLabelPrefix);
+    const sameDocument = startRange.startContainer?.ownerDocument === document;
+    const startNode = sameDocument && startRange.startContainer.nodeType === Node.TEXT_NODE
       ? startRange.startContainer as Text
       : null;
     let startOffset = startNode
       ? indexed.points.findIndex((point) =>
           point?.node === startNode && point.offset >= startRange.startOffset)
       : -1;
-    if (startOffset < 0) {
+    if (startOffset < 0 && sameDocument) {
       startOffset = indexed.points.findIndex((point) => {
         if (!point) return false;
         try {
@@ -3011,15 +3203,7 @@ class EpubReaderEngine implements BookReaderEngine {
     if (forcedStartOffset !== undefined) {
       startOffset = forcedStartOffset;
     } else if (startOffset > 0 && startOffset < indexed.text.length) {
-      if (/\S/.test(indexed.text[startOffset]) && /\S/.test(indexed.text[startOffset - 1])) {
-        let wordStart = startOffset;
-        while (wordStart > 0 && startOffset - wordStart < 24 && /\S/.test(indexed.text[wordStart - 1])) {
-          wordStart -= 1;
-        }
-        if (wordStart === 0 || /\s/.test(indexed.text[wordStart - 1])) {
-          startOffset = wordStart;
-        }
-      }
+      startOffset = this.snapOffsetBackwardToWordStart(indexed.text, startOffset);
     }
     const text = indexed.text;
     const sourceLocator = fallbackLocator;
@@ -4026,13 +4210,18 @@ class PdfReaderEngine implements BookReaderEngine {
         if (isPdfTocPage(text) || isPdfMetadataOrCopyrightPage(text)) {
           return true;
         }
-        if (anchorPage <= 12 && direction > 0 && skippedFrontMatter.size === 0) {
+        if (
+          document.numPages > 3 &&
+          anchorPage <= 12 &&
+          direction > 0 &&
+          skippedFrontMatter.size === 0
+        ) {
           const headLines = text
             .replace(/\r\n?/g, '\n')
             .split('\n')
             .map((line) => line.trim())
             .filter(Boolean)
-            .slice(0, 6);
+            .slice(0, 8);
           if (headLines.some((line) => isPdfFrontMatterStartLine(line))) {
             return true;
           }
@@ -4122,17 +4311,45 @@ class PdfReaderEngine implements BookReaderEngine {
     const text = sanitized.text;
     const totalPages = document.numPages;
 
+    const currentPageScrollFrac =
+      direction > 0 && firstNonEmptyPage === this.currentPage
+        ? this.getPageIntraScrollFraction(firstNonEmptyPage)
+        : 0;
+    let jumpedFromFrontMatter = anchorPage <= 25 && direction > 0 && firstNonEmptyPage > anchorPage;
+    if (
+      !jumpedFromFrontMatter &&
+      anchorPage <= 25 &&
+      direction > 0 &&
+      firstNonEmptyPage === anchorPage &&
+      currentPageScrollFrac <= 0.15
+    ) {
+      const rawCurrentPage = contextPages.find((page) => page.pageNumber === firstNonEmptyPage)?.text || '';
+      if (rawCurrentPage && findInlineMainChapterStartOffset(rawCurrentPage) > 0) {
+        jumpedFromFrontMatter = true;
+      }
+    }
+
     let initialStartOffset = 0;
-    if (direction > 0 && firstNonEmptyPage === this.currentPage) {
-      const scrollFrac = this.getPageIntraScrollFraction(firstNonEmptyPage);
-      if (scrollFrac > 0.03) {
+    if (!jumpedFromFrontMatter && direction > 0 && firstNonEmptyPage === this.currentPage) {
+      if (currentPageScrollFrac > 0.015) {
         const currentSpan = pageSpans.get(firstNonEmptyPage);
         if (currentSpan) {
           const spanLen = currentSpan.end - currentSpan.start;
-          initialStartOffset = Math.max(
+          const rawOffset = Math.max(
             0,
-            Math.min(Math.max(0, currentSpan.end - 1), currentSpan.start + Math.round(spanLen * scrollFrac)),
+            Math.min(Math.max(0, currentSpan.end - 1), currentSpan.start + Math.round(spanLen * currentPageScrollFrac)),
           );
+          let snapped = rawOffset;
+          if (snapped > currentSpan.start && snapped < text.length && /\S/.test(text[snapped]) && /\S/.test(text[snapped - 1])) {
+            let wordStart = snapped;
+            while (wordStart > currentSpan.start && snapped - wordStart < 24 && /\S/.test(text[wordStart - 1])) {
+              wordStart -= 1;
+            }
+            if (wordStart === currentSpan.start || /\s/.test(text[wordStart - 1])) {
+              snapped = wordStart;
+            }
+          }
+          initialStartOffset = snapped;
         }
       }
     }
@@ -4145,6 +4362,7 @@ class PdfReaderEngine implements BookReaderEngine {
       pages: collectedPages,
       usedLiveOcr,
       isScannedUnit,
+      jumpedFromFrontMatter,
       ocrPagesTriggered: ocrProbeCount,
       textChars: text.length,
       durationMs: Math.max(0, Date.now() - buildStartedAt),
@@ -4156,6 +4374,7 @@ class PdfReaderEngine implements BookReaderEngine {
       text,
       startOffset: initialStartOffset,
       ...(isScannedUnit ? { usesOcr: true } : {}),
+      ...(jumpedFromFrontMatter ? { jumpedFromFrontMatter: true } : {}),
       ...(pageSpansArray.length > 0 ? { pageSpans: pageSpansArray } : {}),
       positionAtOffset: async (offset) => {
         const clamped = Math.min(Math.max(0, offset), Math.max(0, text.length - 1));

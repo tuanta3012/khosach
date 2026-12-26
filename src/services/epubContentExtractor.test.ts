@@ -7,6 +7,7 @@ import {
   cleanEpubChapterDom,
   countVietnameseWords,
   extractEpubFromBuffer,
+  findEpubFirstMainSpineIndex,
 } from './epubContentExtractor';
 import {
   READER_CHUNK_MAX_LENGTH,
@@ -424,3 +425,149 @@ test('cleanEpubChapterDom and classifyEpubSpineItem handle null documents and mi
   });
   assert.equal(nullDocResult.decision, 'skip');
 });
+
+test('EpubContentExtractor skips all front-matter/preface/prologue headings and slices inline Chương 1', () => {
+  const parser = new XmlDomParser();
+  const longProse = Array.from(
+    { length: 40 },
+    () => 'Đây là đoạn văn dài giới thiệu bối cảnh và hoàn cảnh ra đời của tác phẩm.',
+  ).join(' ');
+
+  for (const heading of [
+    'Lời tựa',
+    'LỜI GIỚI THIỆU',
+    'Lời nói đầu',
+    'Lời mở đầu',
+    'Mở đầu',
+    'Tiền truyện',
+    'Prologue',
+    'Preface',
+    'Introduction',
+  ]) {
+    const res = EpubContentExtractor.classifyEpubSpineItem({
+      spineIndex: 1,
+      href: 'EPUB/section_01.xhtml',
+      doc: parser.parseFromString(
+        `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>${heading}</h1><p>${longProse}</p></body></html>`,
+        'application/xhtml+xml',
+      ) as unknown as Document,
+    });
+    assert.equal(res.decision, 'skip', `Expected EPUB heading "${heading}" to be skipped`);
+  }
+
+  // Tệp gộp cả thư ngỏ bạn đọc + bản quyền + LỜI GIỚI THIỆU + Chương 1 trong cùng 1 XHTML
+  const combinedRes = EpubContentExtractor.classifyEpubSpineItem({
+    spineIndex: 1,
+    href: 'EPUB/loi_gioi_thieu_va_chuong1.xhtml',
+    doc: parser.parseFromString(
+      `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <p>Bạn đọc thân mến!</p>
+        <p>Địa chỉ của chúng tôi: СССР, 119859, Москва, Зубовский бульвар, 17, издательство “Радуга”</p>
+        <p>© Bản dịch tiếng Việt, Nhà xuất bản Cầu vồng, 1984</p>
+        <p>In tại Liên Xô</p>
+        <h2>LỜI GIỚI THIỆU</h2>
+        <p>${longProse}</p>
+        <h2>Chương 1: Chuyện thường ngày</h2>
+        <p>${Array.from({ length: 45 }, () => 'Mùa thu năm ấy thời tiết trong huyện lạnh sớm hơn mọi năm.').join(' ')}</p>
+      </body></html>`,
+      'application/xhtml+xml',
+    ) as unknown as Document,
+  });
+  assert.equal(combinedRes.decision, 'keep');
+  assert.ok((combinedRes.trimmedFrontMatterOffset ?? 0) > 0);
+  assert.match(combinedRes.cleanedText, /^Chương 1: Chuyện thường ngày/);
+  assert.equal(combinedRes.cleanedText.includes('Bạn đọc thân mến'), false);
+  assert.equal(combinedRes.cleanedText.includes('LỜI GIỚI THIỆU'), false);
+  assert.equal(combinedRes.cleanedText.includes('Nhà xuất bản Cầu vồng'), false);
+
+  // Tệp thuần thư ngỏ bạn đọc + LỜI GIỚI THIỆU không có Chương 1
+  const standaloneIntroRes = EpubContentExtractor.classifyEpubSpineItem({
+    spineIndex: 1,
+    href: 'EPUB/section_02.xhtml',
+    doc: parser.parseFromString(
+      `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <p>Bạn đọc thân mến!</p>
+        <p>Chúng tôi hy vọng tác phẩm này sẽ giúp bạn hiểu thêm về nền văn hóa của chúng tôi.</p>
+        <p>© Bản dịch tiếng Việt, Nhà xuất bản Cầu vồng, 1984</p>
+        <p>In tại Liên Xô</p>
+        <h2>LỜI GIỚI THIỆU</h2>
+        <p>${longProse}</p>
+      </body></html>`,
+      'application/xhtml+xml',
+    ) as unknown as Document,
+  });
+  assert.equal(standaloneIntroRes.decision, 'skip');
+});
+
+test('extractEpubFromBuffer jumps past untitled intro and prologue to Chương 1 while preserving Phần I', async () => {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`,
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sách thử nghiệm</dc:title></metadata>
+  <manifest>
+    <item id="intro" href="intro_untitled.xhtml" media-type="application/xhtml+xml"/>
+    <item id="part1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="intro"/>
+    <itemref idref="part1"/>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`,
+  );
+  const filler = Array.from({ length: 30 }, () => 'Một câu văn đầy đủ có ý nghĩa để vượt ngưỡng số từ tối thiểu của chương.').join(' ');
+  zip.file(
+    'OEBPS/intro_untitled.xhtml',
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><p>${filler}</p></body></html>`,
+  );
+  zip.file(
+    'OEBPS/part1.xhtml',
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Phần I</h1></body></html>`,
+  );
+  zip.file(
+    'OEBPS/ch1.xhtml',
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chương 1: Khởi đầu</h1><p>${filler}</p></body></html>`,
+  );
+  zip.file(
+    'OEBPS/ch2.xhtml',
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chương 2: Tiếp nối</h1><p>${filler}</p></body></html>`,
+  );
+
+  const buf = await zip.generateAsync({ type: 'arraybuffer' });
+  const extracted = await extractEpubFromBuffer(buf);
+
+  assert.equal(extracted.firstMainSpineIndex, 2);
+  assert.equal(extracted.chapters.length, 2);
+  assert.match(extracted.chapters[0].text, /^Phần I, Chương 1: Khởi đầu/);
+  assert.equal(
+    extracted.skippedSpineItems.some((item) => item.spineIndex === 0 && item.reason === 'before-main-chapter-1'),
+    true,
+  );
+
+  // Sách ngắn không có tiêu đề Chương 1 vẫn fallback an toàn về mục keep đầu tiên
+  const shortFallback = findEpubFirstMainSpineIndex([
+    {
+      spineIndex: 0,
+      evaluation: { decision: 'skip', reason: 'cover', cleanedText: '', wordCount: 0, title: 'Bìa' },
+    },
+    {
+      spineIndex: 1,
+      evaluation: { decision: 'keep', reason: 'main-content', cleanedText: filler, wordCount: 150, title: 'Truyện ngắn' },
+    },
+  ]);
+  assert.equal(shortFallback, 1);
+});
+

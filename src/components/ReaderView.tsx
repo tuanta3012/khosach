@@ -5920,17 +5920,47 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (!source?.text.trim()) throw new Error('Sách không có nội dung văn bản đọc được từ vị trí hiện tại.');
         syncDetectedBookLanguageFromText(source.text, { isBodyText: true });
         const savedTts = ttsPositionRef.current;
-        const startOffset = savedTts?.locator === source.locator
-          ? Math.max(source.startOffset, savedTts.offset)
-          : source.startOffset;
+        const startOffset = shouldReanchorFromViewport
+          ? source.startOffset
+          : savedTts?.locator === source.locator
+            ? Math.max(source.startOffset, savedTts.offset)
+            : source.startOffset;
         const unit = await prepareReaderUnit(source, startOffset, true);
         if (controller.signal.aborted) return;
         if (!unit.chunks.length) throw new Error('Không tìm thấy nội dung đọc được từ vị trí hiện tại.');
+        if (source.jumpedFromFrontMatter && engine) {
+          const startPos = await source.positionAtOffset(startOffset).catch(() => null);
+          const targetLocator = startPos?.locator || source.locator;
+          if (!controller.signal.aborted && targetLocator) {
+            await runProgrammaticNavigation(() => {
+              if (format === 'pdf' && engine.goToSectionOffset) {
+                const targetPage = Number(targetLocator);
+                if (Number.isInteger(targetPage) && targetPage >= 1) {
+                  return engine.goToSectionOffset(targetPage, startPos?.resumeOffset ?? 0, false).then(() => undefined);
+                }
+              }
+              return engine.goTo(targetLocator, { preserveAlignment: false });
+            }).catch((error: unknown) => {
+              log.warn('[Reader TTS] Không thể tự chuyển màn hình tới Chương 1:', error);
+            });
+            if (startPos) {
+              latestLocationRef.current = startPos;
+              setLocation(startPos);
+            }
+            ttsPositionRef.current = { locator: targetLocator, offset: startOffset };
+            lastSyncedOffsetRef.current = startOffset;
+          }
+        } else {
+          ttsPositionRef.current = { locator: source.locator, offset: startOffset };
+          lastSyncedOffsetRef.current = startOffset;
+        }
         log.tts('player.unit.loaded', {
           format,
           unitId: unit.source.id,
           locator: unit.source.locator,
           usesOcr: Boolean(unit.source.usesOcr),
+          jumpedFromFrontMatter: Boolean(source.jumpedFromFrontMatter),
+          startOffset,
           textChars: unit.source.text.length,
           chunkCount: unit.chunks.length,
           durationMs: Math.max(0, Date.now() - unitLoadStartedAt),
@@ -6498,12 +6528,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
             if (!isCurrentIntent()) return;
             if (!source?.text.trim()) throw new Error('Không tìm thấy văn bản ở vị trí sách hiện tại.');
-            const savedTts = ttsPositionRef.current;
-            const startOffset = savedTts?.locator === source.locator
-              ? Math.max(source.startOffset, savedTts.offset)
-              : source.startOffset;
+            const startOffset = source.startOffset;
             const unit = await prepareReaderUnit(source, startOffset, true);
             if (!isCurrentIntent()) return;
+            if (source.jumpedFromFrontMatter && engineRef.current) {
+              const startPos = await source.positionAtOffset(startOffset).catch(() => null);
+              const targetLocator = startPos?.locator || source.locator;
+              if (targetLocator && isCurrentIntent()) {
+                await runProgrammaticNavigation(() =>
+                  engineRef.current!.goTo(targetLocator, { preserveAlignment: false }),
+                ).catch(() => undefined);
+                if (startPos) {
+                  latestLocationRef.current = startPos;
+                  setLocation(startPos);
+                }
+              }
+            }
+            ttsPositionRef.current = { locator: source.locator, offset: startOffset };
+            lastSyncedOffsetRef.current = startOffset;
             ttsUnitsRef.current = [unit];
             ttsCursorRef.current = { unitIndex: 0, chunkIndex: unit.firstChunkIndex };
           }
