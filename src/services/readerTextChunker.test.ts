@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  chunkEpubChapters,
   chunkReaderText,
   chunkReaderTextForOnline,
   READER_CHUNK_MAX_LENGTH,
   READER_CHUNK_MAX_WORDS,
   READER_CHUNK_MIN_WORDS,
+  READER_CHUNK_PARAGRAPH_MAX_WORDS,
+  READER_CHUNK_PARAGRAPH_MIN_WORDS,
 } from './readerTextChunker';
 
 function countWords(text: string): number {
@@ -17,6 +20,16 @@ function buildLongVietnameseProse(sentenceCount: number): string {
   for (let i = 0; i < sentenceCount; i += 1) {
     sentences.push(
       `Câu văn số ${i + 1} kể về hành trình lặng lẽ vượt qua những con dốc cao của mùa đông miền Bắc Việt Nam.`,
+    );
+  }
+  return sentences.join(' ');
+}
+
+function buildParagraph(index: number, sentenceCount: number): string {
+  const sentences: string[] = [];
+  for (let i = 0; i < sentenceCount; i += 1) {
+    sentences.push(
+      `Đoạn ${index} câu ${i + 1} mô tả nhịp bước thong thả qua khu vườn ngập nắng mai.`,
     );
   }
   return sentences.join(' ');
@@ -63,6 +76,42 @@ test('chunkReaderTextForOnline uses standard default chunk size for all chunks i
   );
 });
 
+test('reader chunkers snap to full paragraph boundaries within [900..1450] words instead of breaking mid-paragraph', () => {
+  // Each paragraph is ~330 words; 4 paragraphs = ~1320 words, or 3 paragraphs = ~990 words.
+  // Total = 12 paragraphs (~3,960 words), so chunker can cleanly break at paragraph ends within [900..1450].
+  const paragraphs = Array.from({ length: 12 }, (_, idx) => buildParagraph(idx + 1, 22));
+  const text = paragraphs.join('\n\n');
+  const chunks = chunkReaderText(text);
+
+  assert.ok(chunks.length >= 3);
+  for (const chunk of chunks.slice(0, -1)) {
+    const words = countWords(chunk.text);
+    assert.ok(
+      words >= READER_CHUNK_PARAGRAPH_MIN_WORDS && words <= READER_CHUNK_PARAGRAPH_MAX_WORDS,
+      `Expected paragraph-aligned chunk word count in [${READER_CHUNK_PARAGRAPH_MIN_WORDS}, ${READER_CHUNK_PARAGRAPH_MAX_WORDS}], got ${words}`,
+    );
+    assert.equal(chunk.endsAtParagraph, true);
+    assert.match(chunk.text.trim(), /[.!?]$/);
+    // Chunk should never stop inside a paragraph before the last sentence (câu 22)
+    assert.ok(chunk.text.includes('câu 22'), 'Chunk broke mid-paragraph instead of waiting for paragraph end');
+  }
+});
+
+test('chunkEpubChapters marks isChapterEnd accurately across combined chapters', () => {
+  const chapter1 = Array.from({ length: 4 }, (_, idx) => buildParagraph(idx + 1, 20)).join('\n\n');
+  const chapter2 = Array.from({ length: 4 }, (_, idx) => buildParagraph(idx + 10, 20)).join('\n\n');
+  const chunks = chunkEpubChapters([
+    { chapterIndex: 0, spineIndex: 0, title: 'Chương 1', text: chapter1 },
+    { chapterIndex: 1, spineIndex: 1, title: 'Chương 2', text: chapter2 },
+  ]);
+
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0].chapterIndex, 0);
+  assert.equal(chunks[0].isChapterEnd, true);
+  assert.equal(chunks[1].chapterIndex, 1);
+  assert.equal(chunks[1].isChapterEnd, true);
+});
+
 test('reader chunkers omit punctuation-only chunks', () => {
   assert.deepEqual(chunkReaderText('-----'), []);
   assert.deepEqual(chunkReaderTextForOnline('………'), []);
@@ -86,4 +135,5 @@ test('chunkReaderTextForOnline absorbs a tiny trailing stub on single scanned pa
   assert.equal(chunks.length, 1);
   assert.equal(chunks[0].text.trim(), pageText.trim());
 });
+
 

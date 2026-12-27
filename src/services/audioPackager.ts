@@ -435,6 +435,78 @@ export function readOggOpusDurationMs(bytes: Uint8Array, fallbackBitrateKbps = 3
   return Math.max(500, Math.round((bytes.byteLength * 8 * 1000) / (kbps * 1000)));
 }
 
+export function shapeMonoPcm16SpeechBoundaries(
+  monoPcm: Uint8Array,
+  sampleRate: number,
+): Uint8Array {
+  const safeRate = Math.max(8000, Math.round(sampleRate || AUDIOBOOK_SPEECH_PROFILE.sampleRate));
+  const alignedBytes = monoPcm.byteLength & ~1;
+  if (alignedBytes < 4) {
+    return monoPcm.subarray(0, alignedBytes);
+  }
+  const sampleCount = alignedBytes >> 1;
+  const srcView = new DataView(monoPcm.buffer, monoPcm.byteOffset, alignedBytes);
+
+  const silenceThreshold = 96; // ~-50 dBFS dead-air floor
+  const minClipForTrimSamples = Math.round(safeRate * 0.5);
+  let sliceStartSample = 0;
+  let sliceEndSample = sampleCount;
+
+  if (sampleCount >= minClipForTrimSamples) {
+    let firstAudible = -1;
+    for (let i = 0; i < sampleCount; i += 1) {
+      if (Math.abs(srcView.getInt16(i * 2, true)) > silenceThreshold) {
+        firstAudible = i;
+        break;
+      }
+    }
+    let lastAudible = -1;
+    for (let i = sampleCount - 1; i >= Math.max(0, firstAudible); i -= 1) {
+      if (Math.abs(srcView.getInt16(i * 2, true)) > silenceThreshold) {
+        lastAudible = i;
+        break;
+      }
+    }
+
+    if (firstAudible >= 0 && lastAudible > firstAudible) {
+      const maxLeadSilence = Math.round(safeRate * 0.12);
+      const keepLeadSilence = Math.round(safeRate * 0.05);
+      if (firstAudible > maxLeadSilence) {
+        sliceStartSample = firstAudible - keepLeadSilence;
+      }
+
+      const trailingSilence = sampleCount - 1 - lastAudible;
+      const maxTrailSilence = Math.round(safeRate * 0.18);
+      const keepTrailSilence = Math.round(safeRate * 0.12);
+      if (trailingSilence > maxTrailSilence) {
+        sliceEndSample = Math.min(sampleCount, lastAudible + 1 + keepTrailSilence);
+      }
+    }
+  }
+
+  const outSamples = Math.max(2, sliceEndSample - sliceStartSample);
+  const out = new Uint8Array(outSamples * 2);
+  out.set(monoPcm.subarray(sliceStartSample * 2, sliceEndSample * 2), 0);
+  const outView = new DataView(out.buffer);
+
+  const fadeInSamples = Math.min(Math.floor(outSamples / 4), Math.round(safeRate * 0.008));
+  for (let i = 0; i < fadeInSamples; i += 1) {
+    const sample = outView.getInt16(i * 2, true);
+    const gain = (i + 1) / Math.max(1, fadeInSamples);
+    outView.setInt16(i * 2, Math.round(sample * gain), true);
+  }
+
+  const fadeOutSamples = Math.min(Math.floor(outSamples / 4), Math.round(safeRate * 0.012));
+  for (let i = 0; i < fadeOutSamples; i += 1) {
+    const idx = outSamples - 1 - i;
+    const sample = outView.getInt16(idx * 2, true);
+    const gain = i / Math.max(1, fadeOutSamples);
+    outView.setInt16(idx * 2, Math.round(sample * gain), true);
+  }
+
+  return out;
+}
+
 export function createMonoWavBytesFromPcm16(
   pcmBytes: Uint8Array,
   sampleRate: number,
@@ -443,16 +515,16 @@ export function createMonoWavBytesFromPcm16(
   const safeRate = Math.max(8000, Math.round(sampleRate || AUDIOBOOK_SPEECH_PROFILE.sampleRate));
   const safeChannels = Math.max(1, Math.round(channels || 1));
 
-  let monoPcm: Uint8Array;
+  let rawMonoPcm: Uint8Array;
   if (safeChannels === 1) {
     const aligned = pcmBytes.byteLength & ~1;
-    monoPcm = pcmBytes.subarray(0, aligned);
+    rawMonoPcm = pcmBytes.subarray(0, aligned);
   } else {
     const frameBytes = safeChannels * 2;
     const frameCount = Math.floor(pcmBytes.byteLength / frameBytes);
-    monoPcm = new Uint8Array(frameCount * 2);
+    rawMonoPcm = new Uint8Array(frameCount * 2);
     const srcView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, frameCount * frameBytes);
-    const dstView = new DataView(monoPcm.buffer);
+    const dstView = new DataView(rawMonoPcm.buffer);
     for (let frame = 0; frame < frameCount; frame += 1) {
       let sum = 0;
       for (let ch = 0; ch < safeChannels; ch += 1) {
@@ -463,6 +535,7 @@ export function createMonoWavBytesFromPcm16(
     }
   }
 
+  const monoPcm = shapeMonoPcm16SpeechBoundaries(rawMonoPcm, safeRate);
   const dataLen = monoPcm.byteLength;
   const wavBytes = new Uint8Array(44 + dataLen);
   const view = new DataView(wavBytes.buffer);
@@ -573,23 +646,6 @@ export function normalizeWavBytesToCompactMono(
       sampleRate,
       channels,
       durationMs: 0,
-    };
-  }
-
-  if (
-    channels === 1 &&
-    dataOffset === 44 &&
-    dataLength === bytes.byteLength - 44 &&
-    (dataLength & 1) === 0
-  ) {
-    const durationMs = Math.max(0, Math.round(((dataLength / 2) * 1000) / sampleRate));
-    return {
-      isPcmWav: true,
-      isWavContainer: true,
-      channels: 1,
-      wavBytes: bytes,
-      sampleRate,
-      durationMs,
     };
   }
 

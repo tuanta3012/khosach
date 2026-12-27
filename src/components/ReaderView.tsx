@@ -92,8 +92,13 @@ import {
   type ReaderTtsSettings,
 } from '../services/readerTtsService';
 import type { WebPcmStreamHandle } from '../services/webPcmStreamPlayer';
-import type { ReaderTextChunk } from '../services/readerTextChunker';
-import { hasSpeakableCharacters } from '../services/textSanitizer';
+import {
+  CHAPTER_TRANSITION_PAUSE_MS,
+  COPYRIGHT_SPLIT_PAUSE_MS,
+  INTER_CHUNK_PAUSE_MS,
+  type ReaderTextChunk,
+} from '../services/readerTextChunker';
+import { hasSpeakableCharacters, isChapterHeadingLine } from '../services/textSanitizer';
 import {
   FALLBACK_TTS_MODEL,
   isAbortLikeError,
@@ -207,6 +212,7 @@ import type { EpubGenreId } from '../types';
 import {
   buildOfflineQueueItems,
   formatOfflineChunkLabel,
+  resolveOfflineChunkPauseMs,
   resolveOfflineQueueResumeState,
   selectLatestAudioResumePosition,
 } from '../services/offlineAudioQueueHelpers';
@@ -269,6 +275,7 @@ interface PreparedReaderChunk extends ReaderTextChunk {
   unitId: string;
   sourceUnitId?: string;
   sourceSpans?: OnlineChunkSourceSpan[];
+  isChapterEnd?: boolean;
   locator: string;
   progress: number;
   current?: number;
@@ -305,6 +312,50 @@ function createPlaybackUuid(): string {
     return crypto.randomUUID();
   }
   return `pb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function resolveOnlineInterChunkPauseMs(
+  currentChunk: PreparedReaderChunk,
+  nextChunk: PreparedReaderChunk | null | undefined,
+): number {
+  if (!nextChunk) return 0;
+  if (currentChunk.isChapterEnd) {
+    return CHAPTER_TRANSITION_PAUSE_MS;
+  }
+  const currentLastUnitId =
+    currentChunk.sourceSpans?.[currentChunk.sourceSpans.length - 1]?.unitId ||
+    currentChunk.sourceUnitId ||
+    currentChunk.unitId;
+  const nextFirstUnitId =
+    nextChunk.sourceSpans?.[0]?.unitId ||
+    nextChunk.sourceUnitId ||
+    nextChunk.unitId;
+  if (currentLastUnitId && nextFirstUnitId && currentLastUnitId !== nextFirstUnitId) {
+    return CHAPTER_TRANSITION_PAUSE_MS;
+  }
+  const nextFirstLine = nextChunk.text.trimStart().split(/\r?\n/, 1)[0]?.trim() || '';
+  if (nextFirstLine && isChapterHeadingLine(nextFirstLine)) {
+    return CHAPTER_TRANSITION_PAUSE_MS;
+  }
+  return INTER_CHUNK_PAUSE_MS;
+}
+
+function waitForTransitionPauseMs(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  const clampedMs = Math.max(0, Math.round(ms));
+  if (clampedMs <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, clampedMs);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export const ReaderView: React.FC<ReaderViewProps> = ({
@@ -2676,11 +2727,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
       }
       const primaryRange = overlappedSpans[0];
+      const lastSpan = overlappedSpans[overlappedSpans.length - 1];
+      const isChapterEnd =
+        format === 'epub' &&
+        Boolean(lastSpan) &&
+        typeof lastSpan.textLength === 'number' &&
+        lastSpan.endOffset >= Math.max(0, lastSpan.textLength - 4);
       return {
         ...chunk,
         unitId: source.id,
         sourceUnitId: primaryRange?.unitId || source.id,
         ...(overlappedSpans.length > 0 ? { sourceSpans: overlappedSpans } : {}),
+        ...(isChapterEnd ? { isChapterEnd: true } : {}),
         locator: position.locator,
         progress: position.progress,
         current: position.current,
@@ -2925,6 +2983,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     options?: {
       playbackId?: string;
       afterPlaybackId?: string;
+      transitionPauseMs?: number;
       bookTitle?: string;
       showAsNextChunk?: boolean;
       isPrefetch?: boolean;
@@ -3021,6 +3080,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           priority: isPrefetch ? 'prefetch' : 'playback',
           playbackId: targetPlaybackId,
           afterPlaybackId: options?.afterPlaybackId,
+          ...(options?.transitionPauseMs !== undefined
+            ? { transitionPauseMs: options.transitionPauseMs }
+            : {}),
           title: activeBookTitle,
           subtitle: label,
           chunkIndex,
@@ -3092,6 +3154,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     chunkIndex: number,
     options?: {
       afterPlaybackId?: string;
+      transitionPauseMs?: number;
       bookTitle?: string;
       previousTranslatedTail?: string;
       retryAttempt?: number;
@@ -3123,6 +3186,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const created = createChunkAudioStreamEntry(chunk, prefetchAbort.signal, label, chunkIndex, {
       playbackId: createPlaybackUuid(),
       afterPlaybackId: options?.afterPlaybackId,
+      transitionPauseMs: options?.transitionPauseMs,
       bookTitle: options?.bookTitle,
       showAsNextChunk: true,
       isPrefetch: true,
@@ -4446,9 +4510,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const firstHalfDuration = await playWebHandle(streamResult.handle, 0);
     if (signal.aborted) return firstHalfDuration;
     if (secondHalfPromise) {
+      const firstHalfEndedAtMs = Date.now();
       const secondOutcome = await secondHalfPromise;
       if (secondOutcome instanceof Error) throw secondOutcome;
       if (signal.aborted) return firstHalfDuration;
+      const remainingSplitPauseMs = COPYRIGHT_SPLIT_PAUSE_MS - (Date.now() - firstHalfEndedAtMs);
+      if (remainingSplitPauseMs > 0) {
+        const ok = await waitForTransitionPauseMs(remainingSplitPauseMs, signal);
+        if (!ok || signal.aborted) return firstHalfDuration;
+      }
       return firstHalfDuration + await playWebHandle(secondOutcome, firstHalfDuration);
     }
     return firstHalfDuration;
@@ -4858,6 +4928,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const bookTitle = safeTitle;
     let isFirstInRun = true;
     let bypassNativeQueueIndex: number | null = null;
+    let pendingWebOfflinePause: { endedAtMs: number; pauseMs: number } | null = null;
     try {
       while (!controller.signal.aborted) {
         const manifest = offlineManifestRef.current;
@@ -4894,6 +4965,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           chunk.filePath &&
           bypassNativeQueueIndex !== index
         ) {
+          pendingWebOfflinePause = null;
           preloadedOfflineChunkRef.current = null;
           void ensureOfflineScriptsLoaded(manifest);
           const outcome = await playNativeOfflineQueue({
@@ -5057,6 +5129,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             bookId: manifest.bookId,
             chunkIndex: chunk.index,
           });
+          pendingWebOfflinePause = null;
           offlineChunkIndexRef.current = index + 1;
           continue;
         }
@@ -5111,6 +5184,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           isOfflineSource ? 'Đang phát AudioBook offline.' : 'Đang phát (đoạn chưa tải dùng TTS trực tuyến).',
         );
 
+        if (pendingWebOfflinePause) {
+          const remainingPauseMs =
+            pendingWebOfflinePause.pauseMs - (Date.now() - pendingWebOfflinePause.endedAtMs);
+          pendingWebOfflinePause = null;
+          if (remainingPauseMs > 0) {
+            const ok = await waitForTransitionPauseMs(remainingPauseMs, controller.signal);
+            if (!ok || controller.signal.aborted) return;
+          }
+        }
+
         await playReaderAudio(audioBlob, controller.signal, {
           subtitle: label,
           offlineChunk: chunk,
@@ -5120,6 +5203,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           isCopyrightRewrite: chunk.isCopyrightRewrite,
         });
         if (controller.signal.aborted) return;
+        const pauseAfterMs = resolveOfflineChunkPauseMs(chunk, manifest.chunks[index + 1] ?? null);
+        pendingWebOfflinePause = pauseAfterMs > 0
+          ? { endedAtMs: Date.now(), pauseMs: pauseAfterMs }
+          : null;
         offlineChunkIndexRef.current = index + 1;
       }
     } catch (error) {
@@ -5170,6 +5257,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const bookTitle = title || filePath.split('/').pop() || 'Kho sách';
 
     let cursor = { ...ttsCursorRef.current };
+    let pendingOnlineTransitionPause: { endedAtMs: number; pauseMs: number } | null = null;
     try {
       while (!controller.signal.aborted) {
         const unit = ttsUnitsRef.current[cursor.unitIndex];
@@ -5456,8 +5544,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             const nextLabel = nextUnit
               ? `Đoạn ${nextTarget.cursor.chunkIndex + 1}/${nextUnit.chunks.length}`
               : 'Đoạn tiếp theo';
+            const transitionPauseMs = resolveOnlineInterChunkPauseMs(chunk, nextTarget.chunk);
             prefetchNextChunkAudio(nextTarget.chunk, controller.signal, nextLabel, nextTarget.cursor.chunkIndex, {
               afterPlaybackId,
+              transitionPauseMs,
               bookTitle,
               previousTranslatedTail: currentChunkTranslatedTail,
             });
@@ -5469,6 +5559,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           durationSec: estimatedDurationSec,
           activePlaybackId: currentPlaybackId,
         };
+
+        if (pendingOnlineTransitionPause) {
+          const remainingOnlinePauseMs =
+            pendingOnlineTransitionPause.pauseMs - (Date.now() - pendingOnlineTransitionPause.endedAtMs);
+          const alreadyPausedNatively =
+            streamedResult.kind === 'native-stream' && streamedResult.queued;
+          pendingOnlineTransitionPause = null;
+          if (!alreadyPausedNatively && streamedResult.kind === 'web-stream' && remainingOnlinePauseMs > 0) {
+            const ok = await waitForTransitionPauseMs(remainingOnlinePauseMs, controller.signal);
+            if (!ok || controller.signal.aborted) {
+              streamedResult.handle.abort();
+              return;
+            }
+          }
+        }
 
         // Nạp trước unit/OCR (+ dịch/phân vai) ở đầu đoạn và nối âm thanh thích ứng ở cuối đoạn cho TẤT CẢ phiên nghe online
         const actualDurationSec = await playOnlineStreamSession(streamedResult, controller.signal, {
@@ -5510,6 +5615,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           },
         });
         if (controller.signal.aborted) return;
+        const chunkEndedAtMs = Date.now();
         const updatedPaceRate = updateOnlinePlaybackMsPerCharacter(
           activeBaseMsPerChar,
           actualDurationSec,
@@ -5569,6 +5675,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           updateTtsPlayerState('finished', 'Đã đọc hết nội dung sách.');
           return;
         }
+
+        const nextTransitionPauseMs = resolveOnlineInterChunkPauseMs(chunk, next.chunk);
+        pendingOnlineTransitionPause = nextTransitionPauseMs > 0
+          ? { endedAtMs: chunkEndedAtMs, pauseMs: nextTransitionPauseMs }
+          : null;
 
         cursor = next.cursor;
         ttsCursorRef.current = cursor;

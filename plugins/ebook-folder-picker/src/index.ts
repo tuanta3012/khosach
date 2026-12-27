@@ -235,6 +235,7 @@ export interface OfflineAudioQueueItem {
   filePath: string;
   subtitle: string;
   durationMs?: number;
+  pauseAfterMs?: number;
 }
 
 export interface BackgroundReaderQueueEvent {
@@ -314,6 +315,7 @@ export interface BackgroundReaderTtsQueueStreamOptions {
   body: string;
   title: string;
   subtitle: string;
+  transitionPauseMs?: number;
 }
 
 export interface BackgroundReaderTtsStreamResult {

@@ -4,6 +4,7 @@ export interface ReaderTextChunk {
   text: string;
   startOffset: number;
   endOffset: number;
+  endsAtParagraph?: boolean;
 }
 
 export interface ReaderTextChunkOptions {
@@ -49,6 +50,12 @@ export const READER_CHUNK_MAX_LENGTH = 24000;
 export const READER_CHUNK_MIN_WORDS = 1100;
 export const READER_CHUNK_TARGET_WORDS = 1200;
 export const READER_CHUNK_MAX_WORDS = 1300;
+export const READER_CHUNK_PARAGRAPH_MIN_WORDS = 900;
+export const READER_CHUNK_PARAGRAPH_MAX_WORDS = 1450;
+
+export const INTER_CHUNK_PAUSE_MS = 500;
+export const CHAPTER_TRANSITION_PAUSE_MS = 900;
+export const COPYRIGHT_SPLIT_PAUSE_MS = 300;
 
 const CJK_SCRIPT_CHAR_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
 const WORD_UNIT_REGEX =
@@ -154,6 +161,28 @@ function countIndexedWordsBetween(
   return Math.max(0, count);
 }
 
+function getParagraphBreakAfter(text: string, candidateEnd: number): 'double' | 'single' | null {
+  let pos = candidateEnd;
+  while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
+    pos += 1;
+  }
+  if (pos >= text.length) return 'double';
+  if (text[pos] !== '\n') return null;
+
+  pos += 1;
+  while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
+    pos += 1;
+  }
+  if (pos >= text.length || text[pos] === '\n') {
+    return 'double';
+  }
+  return 'single';
+}
+
+function doesChunkEndAtParagraph(text: string, trimmedEnd: number): boolean {
+  return getParagraphBreakAfter(text, trimmedEnd) !== null;
+}
+
 function isCompleteSentenceEnd(text: string, index: number): boolean {
   const ch = text[index];
   const next = text[index + 1] ?? '';
@@ -174,8 +203,8 @@ function isCompleteSentenceEnd(text: string, index: number): boolean {
     return false;
   }
 
-  // Hỗ trợ ngoặc kép đóng đoạn hội thoại kết thúc câu
-  if ((ch === '”' || ch === '」' || ch === '』') && (index === text.length - 1 || next === '\n')) {
+  // Hỗ trợ ngoặc kép đóng đoạn hội thoại kết thúc đoạn/câu
+  if ((ch === '”' || ch === '」' || ch === '』' || ch === '"') && getParagraphBreakAfter(text, index + 1) !== null) {
     return true;
   }
 
@@ -194,25 +223,49 @@ function resolveSentenceBreakEnd(text: string, index: number): number {
   return index + 1;
 }
 
-function isQuoteBalancedSlice(slice: string): boolean {
-  let straightQuotes = 0;
-  let curlyBalance = 0;
-  let cjkCornerBalance = 0;
-  for (let i = 0; i < slice.length; i += 1) {
-    const ch = slice[i];
+interface QuoteScanState {
+  straightQuotes: number;
+  curlyBalance: number;
+  cjkCornerBalance: number;
+}
+
+function createQuoteScanState(): QuoteScanState {
+  return { straightQuotes: 0, curlyBalance: 0, cjkCornerBalance: 0 };
+}
+
+function stepQuoteScanState(state: QuoteScanState, ch: string): void {
+  if (ch === '"') {
+    state.straightQuotes += 1;
+  } else if (ch === '“') {
+    state.curlyBalance += 1;
+  } else if (ch === '”') {
+    state.curlyBalance = Math.max(0, state.curlyBalance - 1);
+  } else if (ch === '「' || ch === '『') {
+    state.cjkCornerBalance += 1;
+  } else if (ch === '」' || ch === '』') {
+    state.cjkCornerBalance = Math.max(0, state.cjkCornerBalance - 1);
+  }
+}
+
+function isQuoteStateBalanced(state: QuoteScanState, extraSlice = ''): boolean {
+  let straight = state.straightQuotes;
+  let curly = state.curlyBalance;
+  let cjk = state.cjkCornerBalance;
+  for (let i = 0; i < extraSlice.length; i += 1) {
+    const ch = extraSlice[i];
     if (ch === '"') {
-      straightQuotes += 1;
+      straight += 1;
     } else if (ch === '“') {
-      curlyBalance += 1;
+      curly += 1;
     } else if (ch === '”') {
-      curlyBalance = Math.max(0, curlyBalance - 1);
+      curly = Math.max(0, curly - 1);
     } else if (ch === '「' || ch === '『') {
-      cjkCornerBalance += 1;
+      cjk += 1;
     } else if (ch === '」' || ch === '』') {
-      cjkCornerBalance = Math.max(0, cjkCornerBalance - 1);
+      cjk = Math.max(0, cjk - 1);
     }
   }
-  return straightQuotes % 2 === 0 && curlyBalance === 0 && cjkCornerBalance === 0;
+  return straight % 2 === 0 && curly === 0 && cjk === 0;
 }
 
 function findNextChapterHeadingBreak(text: string, start: number, maxEnd: number): number {
@@ -254,17 +307,54 @@ function findSentenceBreakCandidate(
   maxEnd: number,
   options: { requireParagraphEnd: boolean; requireBalancedQuotes: boolean },
 ): number {
+  const quoteCache = new Map<number, boolean>();
   const accepts = (candidateEnd: number): boolean => {
     if (candidateEnd < minimumBreak || candidateEnd > maxEnd) return false;
-    if (options.requireParagraphEnd) {
-      const hasParagraphBreakAfter = candidateEnd >= text.length || text[candidateEnd] === '\n';
-      if (!hasParagraphBreakAfter) return false;
+    if (options.requireParagraphEnd && getParagraphBreakAfter(text, candidateEnd) === null) {
+      return false;
     }
     if (options.requireBalancedQuotes) {
-      if (!isQuoteBalancedSlice(text.slice(start, candidateEnd))) return false;
+      let balanced = quoteCache.get(candidateEnd);
+      if (balanced === undefined) {
+        const state = createQuoteScanState();
+        for (let i = start; i < candidateEnd; i += 1) {
+          stepQuoteScanState(state, text[i]);
+        }
+        balanced = isQuoteStateBalanced(state);
+        quoteCache.set(candidateEnd, balanced);
+      }
+      if (!balanced) return false;
     }
     return true;
   };
+
+  if (options.requireParagraphEnd) {
+    let bestDoublePos = -1;
+    let bestDoubleDist = Number.POSITIVE_INFINITY;
+    let bestSinglePos = -1;
+    let bestSingleDist = Number.POSITIVE_INFINITY;
+
+    for (let index = start; index < maxEnd; index += 1) {
+      if (!isCompleteSentenceEnd(text, index)) continue;
+      const candidateEnd = resolveSentenceBreakEnd(text, index);
+      const paraKind = getParagraphBreakAfter(text, candidateEnd);
+      if (!paraKind) continue;
+      if (!accepts(candidateEnd)) continue;
+      const dist = Math.abs(candidateEnd - targetEnd);
+      if (paraKind === 'double') {
+        if (dist < bestDoubleDist) {
+          bestDoubleDist = dist;
+          bestDoublePos = candidateEnd;
+        }
+      } else if (dist < bestSingleDist) {
+        bestSingleDist = dist;
+        bestSinglePos = candidateEnd;
+      }
+    }
+    if (bestDoublePos >= 0) return bestDoublePos;
+    if (bestSinglePos >= 0) return bestSinglePos;
+    return -1;
+  }
 
   // 1. Ưu tiên lùi từ TARGET về MIN
   for (let index = Math.min(targetEnd - 1, text.length - 1); index >= start; index -= 1) {
@@ -298,14 +388,21 @@ function chunkChapterTextBalanced(
   while (firstStart < text.length && /\s/.test(text[firstStart])) firstStart += 1;
   if (firstStart >= text.length) return [];
 
+  const allowParagraphFlex =
+    options.minWords === undefined &&
+    options.maxWords === undefined &&
+    /\n/.test(text.slice(firstStart));
+  const paraMinWords = allowParagraphFlex ? Math.min(minWords, READER_CHUNK_PARAGRAPH_MIN_WORDS) : minWords;
+  const paraMaxWords = allowParagraphFlex ? Math.max(maxWords, READER_CHUNK_PARAGRAPH_MAX_WORDS) : maxWords;
+
   const totalWords = countWordsFrom(text, firstStart);
   const wordRanges = buildWordRanges(text);
   const initialChunkCount = Math.max(
     1,
-    Math.ceil(totalWords / maxWords),
+    Math.ceil(totalWords / paraMaxWords),
     Math.ceil((text.length - firstStart) / maxLength),
   );
-  const maximumChunkCount = Math.max(initialChunkCount, Math.floor(totalWords / minWords));
+  const maximumChunkCount = Math.max(initialChunkCount, Math.floor(totalWords / paraMinWords));
 
   for (
     let chunkCount = initialChunkCount;
@@ -330,49 +427,72 @@ function chunkChapterTextBalanced(
 
       if (chunksLeft === 1) {
         if (
-          remainingWords > maxWords ||
+          remainingWords > paraMaxWords ||
           remainingCharacters > maxLength ||
-          (chunkCount > 1 && totalWords >= chunkCount * minWords && remainingWords < minWords)
+          (chunkCount > 1 && totalWords >= chunkCount * paraMinWords && remainingWords < paraMinWords)
         ) {
           failed = true;
           break;
         }
       } else {
-        const chunkMinWords = Math.max(
+        const strictChunkMinWords = Math.max(
           minWords,
           remainingWords - (chunksLeft - 1) * maxWords,
         );
-        const trailingMinWords = totalWords >= chunkCount * minWords
+        const strictTrailingMinWords = totalWords >= chunkCount * minWords
           ? (chunksLeft - 1) * minWords
           : chunksLeft === 2
             ? 1
             : (chunksLeft - 2) * minWords + 1;
-        const chunkMaxWords = Math.min(
+        const strictChunkMaxWords = Math.min(
           maxWords,
-          remainingWords - trailingMinWords,
+          remainingWords - strictTrailingMinWords,
         );
-        if (chunkMinWords > chunkMaxWords) {
+
+        const paraChunkMinWords = Math.max(
+          paraMinWords,
+          remainingWords - (chunksLeft - 1) * paraMaxWords,
+        );
+        const paraTrailingMinWords = totalWords >= chunkCount * paraMinWords
+          ? (chunksLeft - 1) * paraMinWords
+          : chunksLeft === 2
+            ? 1
+            : (chunksLeft - 2) * paraMinWords + 1;
+        const paraChunkMaxWords = Math.min(
+          paraMaxWords,
+          remainingWords - paraTrailingMinWords,
+        );
+
+        if (paraChunkMinWords > paraChunkMaxWords) {
           failed = true;
           break;
         }
 
-        const minWordEnd = findWordBoundary(text, start, chunkMinWords).end;
-        const maxWordEnd = findWordBoundary(text, start, chunkMaxWords).end;
         const minimumCharsToFitRemainder = Math.max(
           0,
           remainingCharacters - (chunksLeft - 1) * maxLength,
         );
-        const minEnd = Math.max(minWordEnd, start + minimumCharsToFitRemainder);
-        const maxEnd = Math.min(start + maxLength, maxWordEnd);
-        if (minEnd > maxEnd) {
+        const paraMinWordEnd = findWordBoundary(text, start, paraChunkMinWords).end;
+        const paraMaxWordEnd = findWordBoundary(text, start, paraChunkMaxWords).end;
+        const paraMinEnd = Math.max(paraMinWordEnd, start + minimumCharsToFitRemainder);
+        const paraMaxEnd = Math.min(start + maxLength, paraMaxWordEnd);
+        if (paraMinEnd > paraMaxEnd) {
           failed = true;
           break;
         }
 
+        const strictCanRun = strictChunkMinWords <= strictChunkMaxWords;
+        const strictMinEnd = strictCanRun
+          ? Math.max(findWordBoundary(text, start, strictChunkMinWords).end, start + minimumCharsToFitRemainder)
+          : paraMinEnd;
+        const strictMaxEnd = strictCanRun
+          ? Math.min(start + maxLength, findWordBoundary(text, start, strictChunkMaxWords).end)
+          : paraMinEnd - 1;
+
         const chunkTargetWords = Math.min(
-          chunkMaxWords,
+          paraChunkMaxWords,
           Math.max(
-            chunkMinWords,
+            paraChunkMinWords,
             Math.ceil(remainingWords / chunksLeft),
           ),
         );
@@ -380,47 +500,88 @@ function chunkChapterTextBalanced(
           maxLength,
           Math.max(minLength, Math.ceil(remainingCharacters / chunksLeft)),
         );
+
+        let bestDoubleParaEnd = -1;
+        let bestDoubleParaScore = Number.POSITIVE_INFINITY;
+        let bestBalancedParaEnd = -1;
+        let bestBalancedParaScore = Number.POSITIVE_INFINITY;
+        let bestAnyParaEnd = -1;
+        let bestAnyParaScore = Number.POSITIVE_INFINITY;
         let bestBalancedEnd = -1;
         let bestBalancedScore = Number.POSITIVE_INFINITY;
         let bestAnyEnd = -1;
         let bestAnyScore = Number.POSITIVE_INFINITY;
 
-        for (let index = start; index < maxEnd; index += 1) {
+        const quoteState = createQuoteScanState();
+        for (let index = start; index < paraMaxEnd; index += 1) {
+          stepQuoteScanState(quoteState, text[index]);
           if (!isCompleteSentenceEnd(text, index)) continue;
           const candidateEnd = resolveSentenceBreakEnd(text, index);
-          if (candidateEnd < minEnd || candidateEnd > maxEnd) continue;
+          if (candidateEnd < paraMinEnd || candidateEnd > paraMaxEnd) continue;
 
           const candidateWords = countIndexedWordsBetween(text, wordRanges, start, candidateEnd);
-          if (candidateWords < chunkMinWords || candidateWords > chunkMaxWords) continue;
-
+          const extraQuoteSlice = candidateEnd > index + 1 ? text.slice(index + 1, candidateEnd) : '';
+          const quoteBalanced = isQuoteStateBalanced(quoteState, extraQuoteSlice);
           const score =
             Math.abs(candidateWords - chunkTargetWords) * 10 +
             Math.abs(candidateEnd - start - targetCharacters) / 10;
-          if (score < bestAnyScore) {
-            bestAnyEnd = candidateEnd;
-            bestAnyScore = score;
+
+          const paraBreak = allowParagraphFlex ? getParagraphBreakAfter(text, candidateEnd) : null;
+          if (paraBreak && candidateWords >= paraChunkMinWords && candidateWords <= paraChunkMaxWords) {
+            if (paraBreak === 'double' && quoteBalanced && score < bestDoubleParaScore) {
+              bestDoubleParaEnd = candidateEnd;
+              bestDoubleParaScore = score;
+            }
+            if (quoteBalanced && score < bestBalancedParaScore) {
+              bestBalancedParaEnd = candidateEnd;
+              bestBalancedParaScore = score;
+            }
+            if (score < bestAnyParaScore) {
+              bestAnyParaEnd = candidateEnd;
+              bestAnyParaScore = score;
+            }
           }
+
           if (
-            isQuoteBalancedSlice(text.slice(start, candidateEnd)) &&
-            score < bestBalancedScore
+            strictCanRun &&
+            candidateEnd >= strictMinEnd &&
+            candidateEnd <= strictMaxEnd &&
+            candidateWords >= strictChunkMinWords &&
+            candidateWords <= strictChunkMaxWords
           ) {
-            bestBalancedEnd = candidateEnd;
-            bestBalancedScore = score;
+            if (score < bestAnyScore) {
+              bestAnyEnd = candidateEnd;
+              bestAnyScore = score;
+            }
+            if (quoteBalanced && score < bestBalancedScore) {
+              bestBalancedEnd = candidateEnd;
+              bestBalancedScore = score;
+            }
           }
         }
 
-        end = bestBalancedEnd > 0 ? bestBalancedEnd : bestAnyEnd;
-        if (end < 0) {
+        end =
+          bestDoubleParaEnd > 0
+            ? bestDoubleParaEnd
+            : bestBalancedParaEnd > 0
+              ? bestBalancedParaEnd
+              : bestAnyParaEnd > 0
+                ? bestAnyParaEnd
+                : bestBalancedEnd > 0
+                  ? bestBalancedEnd
+                  : bestAnyEnd;
+
+        if (end < 0 && strictCanRun && strictMinEnd <= strictMaxEnd) {
           const targetEnd = Math.min(
-            maxEnd,
-            findWordBoundary(text, start, chunkTargetWords).end,
+            strictMaxEnd,
+            findWordBoundary(text, start, Math.min(strictChunkMaxWords, Math.max(strictChunkMinWords, chunkTargetWords))).end,
           );
           let bestWordEnd = -1;
           let bestWordScore = Number.POSITIVE_INFINITY;
-          for (let index = minEnd; index <= targetEnd; index += 1) {
+          for (let index = strictMinEnd; index <= targetEnd; index += 1) {
             if (index < text.length && !/\s/.test(text[index]) && !CJK_SCRIPT_CHAR_REGEX.test(text[index])) continue;
             const candidateWords = countIndexedWordsBetween(text, wordRanges, start, index);
-            if (candidateWords < chunkMinWords || candidateWords > chunkMaxWords) continue;
+            if (candidateWords < strictChunkMinWords || candidateWords > strictChunkMaxWords) continue;
             const score =
               Math.abs(candidateWords - chunkTargetWords) * 10 +
               Math.abs(index - start - targetCharacters) / 10;
@@ -432,7 +593,7 @@ function chunkChapterTextBalanced(
           end = bestWordEnd;
         }
 
-        if (end < minEnd || end > maxEnd) {
+        if (end < paraMinEnd || end > paraMaxEnd) {
           failed = true;
           break;
         }
@@ -443,17 +604,22 @@ function chunkChapterTextBalanced(
       const chunkWords = countWordsBetween(text, start, end);
       if (
         !chunkText.trim() ||
-        chunkWords > maxWords ||
+        chunkWords > paraMaxWords ||
         chunkText.length > maxLength ||
         (chunkCount > 1 &&
-          totalWords >= chunkCount * minWords &&
+          totalWords >= chunkCount * paraMinWords &&
           chunkIndex === chunkCount - 1 &&
-          chunkWords < minWords)
+          chunkWords < paraMinWords)
       ) {
         failed = true;
         break;
       }
-      result.push({ text: chunkText, startOffset: start, endOffset: end });
+      result.push({
+        text: chunkText,
+        startOffset: start,
+        endOffset: end,
+        endsAtParagraph: doesChunkEndAtParagraph(text, end),
+      });
       remainingWords -= chunkWords;
       start = end;
     }
@@ -468,18 +634,24 @@ function chunkChapterTextBalanced(
 }
 
 /**
- * Chia văn bản sạch theo khoảng 1.100–1.300 từ, ưu tiên ranh giới câu và giữ cấu trúc hội thoại.
+ * Chia văn bản sạch quanh mục tiêu 1.200 từ, ưu tiên ngắt tròn cuối đoạn văn và giữ cấu trúc hội thoại.
  */
 export function chunkReaderText(
   text: string,
   startOffset = 0,
   options: ReaderTextChunkOptions = {},
 ): ReaderTextChunk[] {
-  const balancedChunks = chunkChapterTextBalanced(text, startOffset, options);
+  const balancedChunks = options.respectChapterHeadings
+    ? null
+    : chunkChapterTextBalanced(text, startOffset, options);
   if (balancedChunks) return balancedChunks;
 
   const chunks: ReaderTextChunk[] = [];
   let start = Math.max(0, Math.min(text.length, Math.floor(startOffset)));
+  const allowParagraphFlex =
+    options.minWords === undefined &&
+    options.maxWords === undefined &&
+    /\n/.test(text.slice(start));
 
   while (start < text.length) {
     while (start < text.length && /\s/.test(text[start])) start += 1;
@@ -491,20 +663,27 @@ export function chunkReaderText(
     const minLength = options.minLength ?? READER_CHUNK_MIN_LENGTH;
     const targetLength = options.targetLength ?? READER_CHUNK_TARGET_LENGTH;
     const maxLength = options.maxLength ?? READER_CHUNK_MAX_LENGTH;
+    const paraMinWords = allowParagraphFlex ? Math.min(minWords, READER_CHUNK_PARAGRAPH_MIN_WORDS) : minWords;
+    const paraMaxWords = allowParagraphFlex ? Math.max(maxWords, READER_CHUNK_PARAGRAPH_MAX_WORDS) : maxWords;
+
     const minWordBoundary = findWordBoundary(text, start, minWords);
     const targetWordBoundary = findWordBoundary(text, start, targetWords);
     const maxWordBoundary = findWordBoundary(text, start, maxWords);
+    const paraMinWordBoundary = findWordBoundary(text, start, paraMinWords);
+    const paraMaxWordBoundary = findWordBoundary(text, start, paraMaxWords);
+
     const maxEnd = Math.min(start + maxLength, maxWordBoundary.end);
+    const paraMaxEnd = Math.min(start + maxLength, paraMaxWordBoundary.end);
     const chapterBreak =
       options.respectChapterHeadings === true
-        ? findNextChapterHeadingBreak(text, start, maxEnd)
+        ? findNextChapterHeadingBreak(text, start, paraMaxEnd)
         : -1;
 
     let end: number;
     if (chapterBreak > start) {
       // Bắt buộc đóng gói chunk tại điểm kết thúc chương hiện tại trước khi sang chương kế tiếp
       end = chapterBreak;
-    } else if (text.length - start <= maxLength && !maxWordBoundary.exceeded) {
+    } else if (text.length - start <= maxLength && !paraMaxWordBoundary.exceeded && (allowParagraphFlex || !maxWordBoundary.exceeded)) {
       end = text.length;
     } else {
       const targetEnd = Math.min(
@@ -517,11 +696,23 @@ export function chunkReaderText(
         minWordBoundary.end,
         maxEnd,
       );
+      const paraMinimumBreak = Math.min(
+        start + minLength,
+        paraMinWordBoundary.end,
+        paraMaxEnd,
+      );
 
-      let chosen = findSentenceBreakCandidate(text, start, minimumBreak, targetEnd, maxEnd, {
+      let chosen = findSentenceBreakCandidate(text, start, paraMinimumBreak, targetEnd, paraMaxEnd, {
         requireParagraphEnd: true,
         requireBalancedQuotes: true,
       });
+
+      if (chosen < 0) {
+        chosen = findSentenceBreakCandidate(text, start, paraMinimumBreak, targetEnd, paraMaxEnd, {
+          requireParagraphEnd: true,
+          requireBalancedQuotes: false,
+        });
+      }
 
       if (chosen < 0) {
         chosen = findSentenceBreakCandidate(text, start, minimumBreak, targetEnd, maxEnd, {
@@ -537,18 +728,18 @@ export function chunkReaderText(
         });
       }
 
-      if (chosen >= minimumBreak) {
+      if (chosen >= paraMinimumBreak) {
         end = chosen;
       } else {
         // Fallback: ngắt tại dấu xuống dòng (giữ trọn câu thoại/đoạn), rồi mới tới dấu phẩy/chấm phẩy hoặc khoảng trắng
         let lineBreak = -1;
-        for (let index = Math.min(targetEnd, maxEnd - 1); index >= minimumBreak; index -= 1) {
+        for (let index = Math.min(targetEnd, paraMaxEnd - 1); index >= paraMinimumBreak; index -= 1) {
           if (text[index] === '\n') {
             lineBreak = index;
             break;
           }
         }
-        if (lineBreak >= minimumBreak) {
+        if (lineBreak >= paraMinimumBreak) {
           end = lineBreak;
         } else {
           let clauseOrWordBreak = -1;
@@ -578,6 +769,7 @@ export function chunkReaderText(
         text: chunkText,
         startOffset: start,
         endOffset: end,
+        endsAtParagraph: doesChunkEndAtParagraph(text, end),
       });
     }
     start = end;
@@ -657,7 +849,7 @@ export function chunkEpubChapters(
       spineIndex: firstSpan.spineIndex,
       ...(firstSpan.chapterTitle ? { chapterTitle: firstSpan.chapterTitle } : {}),
       chunkIndexInChapter,
-      isChapterEnd: lastSpan.sourceEnd === lastSpan.chapterTextLength,
+      isChapterEnd: lastSpan.sourceEnd >= lastSpan.chapterTextLength - 2,
       sourceSpans,
     };
   });
@@ -681,6 +873,11 @@ export const TextChunker = {
   READER_CHUNK_MIN_WORDS,
   READER_CHUNK_TARGET_WORDS,
   READER_CHUNK_MAX_WORDS,
+  READER_CHUNK_PARAGRAPH_MIN_WORDS,
+  READER_CHUNK_PARAGRAPH_MAX_WORDS,
+  INTER_CHUNK_PAUSE_MS,
+  CHAPTER_TRANSITION_PAUSE_MS,
+  COPYRIGHT_SPLIT_PAUSE_MS,
   ONLINE_FIRST_CHUNK_MIN_WORDS,
   ONLINE_FIRST_CHUNK_TARGET_WORDS,
   ONLINE_FIRST_CHUNK_MAX_WORDS,

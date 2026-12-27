@@ -74,12 +74,18 @@ public class BackgroundReaderService extends Service {
         public final String filePath;
         public final String subtitle;
         public final long durationMs;
+        public final int pauseAfterMs;
 
         public OfflineQueueItem(int index, String filePath, String subtitle, long durationMs) {
+            this(index, filePath, subtitle, durationMs, 500);
+        }
+
+        public OfflineQueueItem(int index, String filePath, String subtitle, long durationMs, int pauseAfterMs) {
             this.index = index;
             this.filePath = filePath != null ? filePath : "";
             this.subtitle = subtitle != null ? subtitle : "";
             this.durationMs = Math.max(0L, durationMs);
+            this.pauseAfterMs = Math.max(0, Math.min(3000, pauseAfterMs));
         }
     }
 
@@ -242,6 +248,7 @@ public class BackgroundReaderService extends Service {
         final Map<String, String> headers;
         final String bodyJson;
         final int initialSeekMs;
+        final int preGapMs;
         final Object lock = new Object();
         final List<byte[]> blocks = new ArrayList<>();
         final CountDownLatch firstAudioOrErrorLatch = new CountDownLatch(1);
@@ -268,7 +275,8 @@ public class BackgroundReaderService extends Service {
             String url,
             Map<String, String> headers,
             String bodyJson,
-            int initialSeekMs
+            int initialSeekMs,
+            int preGapMs
         ) {
             this.playbackId = playbackId;
             this.afterPlaybackId = afterPlaybackId != null ? afterPlaybackId : "";
@@ -278,6 +286,7 @@ public class BackgroundReaderService extends Service {
             this.headers = headers;
             this.bodyJson = bodyJson;
             this.initialSeekMs = Math.max(0, initialSeekMs);
+            this.preGapMs = Math.max(0, Math.min(3000, preGapMs));
             if (this.initialSeekMs > 0) {
                 this.pendingSeekBytes = ((long) this.initialSeekMs * 48L) & ~1L;
             }
@@ -317,6 +326,8 @@ public class BackgroundReaderService extends Service {
 
     private volatile PcmStreamSession activeStreamSession = null;
     private volatile PcmStreamSession queuedStreamSession = null;
+    private Runnable pendingOfflineGapRunnable = null;
+    private boolean offlineGapWaiting = false;
 
     private MediaPlayer mediaPlayer;
     private boolean mediaPlayerPrepared = false;
@@ -787,6 +798,7 @@ public class BackgroundReaderService extends Service {
     public void onDestroy() {
         persistOfflineQueuePosition(true);
         queueEpoch.incrementAndGet();
+        cancelPendingOfflineGap();
         mainHandler.removeCallbacks(progressRunnable);
         mainHandler.removeCallbacks(waitingNextChunkWatchdog);
         clearStreamSessions();
@@ -957,7 +969,8 @@ public class BackgroundReaderService extends Service {
             url,
             headers,
             bodyJson,
-            startTimeMs
+            startTimeMs,
+            0
         );
         mainHandler.post(() -> {
             clearOfflineQueueState();
@@ -1039,6 +1052,28 @@ public class BackgroundReaderService extends Service {
         String title,
         String subtitle
     ) {
+        return queueNextTtsStreamSync(
+            playbackId,
+            afterPlaybackId,
+            url,
+            headers,
+            bodyJson,
+            title,
+            subtitle,
+            0
+        );
+    }
+
+    public StreamStartOutcome queueNextTtsStreamSync(
+        String playbackId,
+        String afterPlaybackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String title,
+        String subtitle,
+        int transitionPauseMs
+    ) {
         if (playbackId == null || playbackId.isEmpty() || afterPlaybackId == null || afterPlaybackId.isEmpty()) {
             return new StreamStartOutcome(false, true, 0, "", "", "Missing playbackId");
         }
@@ -1050,7 +1085,8 @@ public class BackgroundReaderService extends Service {
             url,
             headers,
             bodyJson,
-            0
+            0,
+            transitionPauseMs
         );
         final AtomicReference<Boolean> acceptedRef = new AtomicReference<>(false);
         final CountDownLatch acceptLatch = new CountDownLatch(1);
@@ -1318,12 +1354,13 @@ public class BackgroundReaderService extends Service {
                     if (pcm.length > 0) {
                         boolean isFirst;
                         synchronized (session.lock) {
-                            session.blocks.add(pcm);
-                            session.totalReceivedBytes += pcm.length;
                             isFirst = !session.firstAudioReceived;
                             if (isFirst) {
+                                applyPcm16FadeInInPlace(pcm, 192);
                                 session.firstAudioReceived = true;
                             }
+                            session.blocks.add(pcm);
+                            session.totalReceivedBytes += pcm.length;
                             session.lock.notifyAll();
                         }
                         if (isFirst) {
@@ -1403,6 +1440,10 @@ public class BackgroundReaderService extends Service {
                 long readCursor = 0L;
                 int blockIndex = 0;
                 long blockBaseOffset = 0L;
+                long preGapBytesRemaining = session.initialSeekMs > 0
+                    ? 0L
+                    : (((long) session.preGapMs * 48L) & ~1L);
+                final byte[] silenceScratch = new byte[2048];
 
                 while (!session.cancelled && activeStreamSession == session) {
                     byte[] nextSlice = null;
@@ -1413,6 +1454,7 @@ public class BackgroundReaderService extends Service {
 
                     synchronized (session.lock) {
                         if (session.pendingSeekBytes >= 0) {
+                            preGapBytesRemaining = 0L;
                             long targetBytes = session.pendingSeekBytes & ~1L;
                             if (targetBytes > session.totalReceivedBytes && !session.networkCompleted) {
                                 readCursor = session.totalReceivedBytes;
@@ -1460,7 +1502,11 @@ public class BackgroundReaderService extends Service {
                             }
                         } catch (Exception ignored) {
                         }
-                        if (readCursor < session.totalReceivedBytes && blockIndex < session.blocks.size()) {
+                        if (preGapBytesRemaining > 0L) {
+                            nextSlice = silenceScratch;
+                            sliceStart = 0;
+                            sliceLen = (int) Math.min((long) silenceScratch.length, preGapBytesRemaining);
+                        } else if (readCursor < session.totalReceivedBytes && blockIndex < session.blocks.size()) {
                             byte[] currentBlock = session.blocks.get(blockIndex);
                             int offsetInBlock = (int) (readCursor - blockBaseOffset);
                             if (offsetInBlock >= currentBlock.length) {
@@ -1481,6 +1527,12 @@ public class BackgroundReaderService extends Service {
                     }
 
                     if (donePlayback) {
+                        if (!session.cancelled && activeStreamSession == session) {
+                            try {
+                                track.write(silenceScratch, 0, 768);
+                            } catch (Exception ignored) {
+                            }
+                        }
                         try {
                             track.stop();
                         } catch (Exception ignored) {
@@ -1496,8 +1548,12 @@ public class BackgroundReaderService extends Service {
                     if (nextSlice != null && sliceLen > 0) {
                         int written = track.write(nextSlice, sliceStart, sliceLen);
                         if (written > 0) {
-                            readCursor += written;
-                            session.playedCursorBytes = readCursor;
+                            if (nextSlice == silenceScratch) {
+                                preGapBytesRemaining = Math.max(0L, preGapBytesRemaining - written);
+                            } else {
+                                readCursor += written;
+                                session.playedCursorBytes = readCursor;
+                            }
                         } else if (written < 0) {
                             mainHandler.post(() -> handleStreamPlaybackErrorOnMain(session, "Lỗi ghi AudioTrack (" + written + ")."));
                             break;
@@ -1726,6 +1782,7 @@ public class BackgroundReaderService extends Service {
     ) {
         mainHandler.post(() -> {
             final long epoch = queueEpoch.incrementAndGet();
+            cancelPendingOfflineGap();
             clearSingleQueuedFile();
             clearStagedQueueFile();
             releasePlayerAndTempFile();
@@ -1801,6 +1858,7 @@ public class BackgroundReaderService extends Service {
                 return;
             }
             final long epoch = queueEpoch.incrementAndGet();
+            cancelPendingOfflineGap();
             releasePlayerAndTempFile();
             if (targetIndex < 0 || targetIndex >= queueItems.size()) {
                 clearOfflineQueueState();
@@ -2061,7 +2119,7 @@ public class BackgroundReaderService extends Service {
                 mainHandler.post(() -> {
                     if (
                         queueEpoch.get() != epoch ||
-                        nextIndex != queueCurrentIndex + 1 ||
+                        (nextIndex != queueCurrentIndex && nextIndex != queueCurrentIndex + 1) ||
                         !isOfflineQueueActive()
                     ) {
                         deleteFileQuietly(finalTempFile);
@@ -2284,14 +2342,41 @@ public class BackgroundReaderService extends Service {
 
     private void handlePlaybackCompletedOnMain(String finishedId) {
         if (isOfflineQueueActive()) {
+            OfflineQueueItem finishedItem = (queueCurrentIndex >= 0 && queueCurrentIndex < queueItems.size())
+                ? queueItems.get(queueCurrentIndex)
+                : null;
             int nextIndex = queueCurrentIndex + 1;
             if (nextIndex >= 0 && nextIndex < queueItems.size()) {
+                long pauseMs = finishedItem != null
+                    ? Math.max(0L, Math.min(3000L, finishedItem.pauseAfterMs))
+                    : 500L;
                 queueCurrentIndex = nextIndex;
                 lastKnownQueuePosMs = 0L;
                 persistOfflineQueuePosition(false);
-                String nextPlaybackId = UUID.randomUUID().toString();
+                final long expectedEpoch = queueEpoch.get();
+                final String nextPlaybackId = UUID.randomUUID().toString();
                 acquireWakeLocks();
-                loadAndPlayQueueIndex(nextIndex, 0, queueEpoch.get(), nextPlaybackId, true);
+                if (pauseMs <= 0L) {
+                    loadAndPlayQueueIndex(nextIndex, 0, expectedEpoch, nextPlaybackId, true);
+                    return;
+                }
+                cancelPendingOfflineGap();
+                offlineGapWaiting = true;
+                currentPlaybackId = nextPlaybackId;
+                prestageNextOfflineChunk(nextIndex, expectedEpoch);
+                pendingOfflineGapRunnable = () -> {
+                    offlineGapWaiting = false;
+                    pendingOfflineGapRunnable = null;
+                    if (
+                        queueEpoch.get() != expectedEpoch ||
+                        !isOfflineQueueActive() ||
+                        "paused".equals(currentState)
+                    ) {
+                        return;
+                    }
+                    loadAndPlayQueueIndex(nextIndex, 0, expectedEpoch, nextPlaybackId, true);
+                };
+                mainHandler.postDelayed(pendingOfflineGapRunnable, pauseMs);
                 return;
             }
             String endedSessionId = queueSessionId;
@@ -2472,6 +2557,7 @@ public class BackgroundReaderService extends Service {
         Runnable stopTask = () -> {
             persistOfflineQueuePosition(true);
             queueEpoch.incrementAndGet();
+            cancelPendingOfflineGap();
             mainHandler.removeCallbacks(progressRunnable);
             mainHandler.removeCallbacks(waitingNextChunkWatchdog);
             clearOfflineQueueState();
@@ -2553,6 +2639,7 @@ public class BackgroundReaderService extends Service {
         if (clearTransientFlag) {
             pausedByTransientAudioFocus = false;
         }
+        cancelPendingOfflineGap();
         mainHandler.removeCallbacks(progressRunnable);
         long posMs = Math.max(0L, lastKnownQueuePosMs);
         long durMs = lastDurationMs;
@@ -2659,6 +2746,31 @@ public class BackgroundReaderService extends Service {
                 updateNotification();
                 publishSnapshotOnMain();
             }
+        } else if (
+            mediaPlayer == null &&
+            isOfflineQueueActive() &&
+            queueCurrentIndex >= 0 &&
+            queueCurrentIndex < queueItems.size()
+        ) {
+            final long epoch = queueEpoch.incrementAndGet();
+            String nextPlaybackId = !currentPlaybackId.isEmpty()
+                ? currentPlaybackId
+                : UUID.randomUUID().toString();
+            requestAudioFocus();
+            acquireWakeLocks();
+            lastPlaybackErrorMessage = "";
+            currentState = "loading";
+            loadAndPlayQueueIndex(
+                queueCurrentIndex,
+                (int) Math.max(0L, lastKnownQueuePosMs),
+                epoch,
+                nextPlaybackId,
+                true
+            );
+            if (notifyJs) {
+                notifyMediaAction("play");
+            }
+            return true;
         } else if ("paused".equals(currentState)) {
             currentState = "idle";
             releaseWakeLocks();
@@ -2672,6 +2784,31 @@ public class BackgroundReaderService extends Service {
         return resumed;
     }
 
+    private void cancelPendingOfflineGap() {
+        offlineGapWaiting = false;
+        if (pendingOfflineGapRunnable != null) {
+            mainHandler.removeCallbacks(pendingOfflineGapRunnable);
+            pendingOfflineGapRunnable = null;
+        }
+    }
+
+    private static void applyPcm16FadeInInPlace(byte[] pcmBytes, int maxFadeSamples) {
+        if (pcmBytes == null || pcmBytes.length < 4 || maxFadeSamples <= 1) return;
+        int totalSamples = pcmBytes.length >> 1;
+        int fadeCount = Math.min(totalSamples / 2, maxFadeSamples);
+        for (int i = 0; i < fadeCount; i += 1) {
+            int offset = i << 1;
+            int low = pcmBytes[offset] & 0xFF;
+            int high = pcmBytes[offset + 1];
+            short sample = (short) ((high << 8) | low);
+            int scaled = Math.round(sample * ((float) (i + 1) / fadeCount));
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            pcmBytes[offset] = (byte) (scaled & 0xFF);
+            pcmBytes[offset + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+    }
+
     private void notifyMediaAction(String action) {
         Listener activeListener = listener;
         if (activeListener != null) {
@@ -2680,6 +2817,7 @@ public class BackgroundReaderService extends Service {
     }
 
     private void clearOfflineQueueState() {
+        cancelPendingOfflineGap();
         queueSessionId = "";
         queueFolderUri = "";
         queueBookDir = "";

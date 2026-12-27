@@ -449,6 +449,10 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         final String cleanAfterId = afterPlaybackId.trim();
         final String cleanUrl = url.trim();
         final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
+        Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
+        final int transitionPauseMs = transitionPauseObj != null
+            ? Math.max(0, Math.min(3000, transitionPauseObj))
+            : 0;
 
         streamExecutor.execute(() -> {
             try {
@@ -472,7 +476,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                     headersMap,
                     body,
                     title,
-                    subtitle
+                    subtitle,
+                    transitionPauseMs
                 );
                 JSObject res = buildStreamOutcomeResult(
                     cleanPlaybackId,
@@ -859,7 +864,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             String filePath = obj.optString("filePath", "");
             String subtitle = obj.optString("subtitle", "");
             long durationMs = obj.optLong("durationMs", 0L);
-            parsed.add(new BackgroundReaderService.OfflineQueueItem(index, filePath, subtitle, durationMs));
+            int pauseAfterMs = obj.has("pauseAfterMs") ? obj.optInt("pauseAfterMs", 500) : 500;
+            parsed.add(new BackgroundReaderService.OfflineQueueItem(index, filePath, subtitle, durationMs, pauseAfterMs));
         }
         return parsed;
     }

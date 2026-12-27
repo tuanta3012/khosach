@@ -729,7 +729,6 @@ export function buildPdfChapterStructureFromSanitizedText(
       chunkEnd: chunk.text.length,
       chapterTextLength: chunk.text.length,
     };
-    const lastSpan = sourceSpans[sourceSpans.length - 1] || firstSpan;
     const chunkIndexInChapter = chunkCountsPerChapter.get(firstSpan.chapterIndex) ?? 0;
     chunkCountsPerChapter.set(firstSpan.chapterIndex, chunkIndexInChapter + 1);
 
@@ -739,10 +738,23 @@ export function buildPdfChapterStructureFromSanitizedText(
       spineIndex: firstSpan.spineIndex,
       ...(firstSpan.chapterTitle ? { chapterTitle: firstSpan.chapterTitle } : {}),
       chunkIndexInChapter,
-      isChapterEnd: lastSpan.sourceEnd >= lastSpan.chapterTextLength,
+      isChapterEnd: false,
       sourceSpans: sourceSpans.length > 0 ? sourceSpans : [firstSpan],
     };
   });
+
+  for (let i = 0; i < chapterChunks.length; i += 1) {
+    const current = chapterChunks[i];
+    const next = chapterChunks[i + 1];
+    const lastSpan = current.sourceSpans[current.sourceSpans.length - 1];
+    const nextFirstSpan = next?.sourceSpans[0];
+    current.isChapterEnd = Boolean(
+      next &&
+      lastSpan &&
+      nextFirstSpan &&
+      lastSpan.chapterIndex !== nextFirstSpan.chapterIndex,
+    );
+  }
 
   return { chapterMetadata, chapterChunks };
 }

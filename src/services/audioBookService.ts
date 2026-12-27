@@ -240,6 +240,7 @@ export interface AudioBookChunkEntry {
   textHash?: string;
   singleVoiceFallbackTried?: boolean;
   translatedFromSource?: boolean;
+  isChapterEnd?: boolean;
   lastError?: string;
 }
 
@@ -948,6 +949,7 @@ function buildBlueprintFromChapterChunks(
       sourceEndOffset,
       chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.textLength ?? chunk.endOffset,
       sourceSpans: chunk.sourceSpans,
+      ...(chunk.isChapterEnd ? { isChapterEnd: true } : {}),
       textHash: computeChunkTextHash(chunk.text),
       durationMs: 0,
       status: 'pending',
@@ -1613,6 +1615,7 @@ export async function inspectAudioBookPackage(
         ...(typeof chunk.rewriteVersion === 'number' ? { rewriteVersion: chunk.rewriteVersion } : {}),
         ...(typeof chunk.textHash === 'string' ? { textHash: chunk.textHash } : {}),
         ...(chunk.translatedFromSource ? { translatedFromSource: true } : {}),
+        ...(chunk.isChapterEnd ? { isChapterEnd: true } : {}),
         ...(typeof chunk.lastError === 'string' && status === 'paused_400' ? { lastError: chunk.lastError } : {}),
       };
     });
@@ -2217,6 +2220,7 @@ function buildSplitChunkEntries(
       sourceEndOffset: last.sourceEnd,
       chapterTextLength: first.chapterTextLength,
       sourceSpans: halfSpans,
+      ...(subOffset === 1 && parentEntry.isChapterEnd ? { isChapterEnd: true } : {}),
       durationMs: 0,
       status: 'pending',
       filePath: '',

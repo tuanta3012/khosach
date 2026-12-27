@@ -5,6 +5,7 @@ import {
   buildOfflineQueueItems,
   computeChunkSyncPosition,
   formatOfflineChunkLabel,
+  resolveOfflineChunkPauseMs,
   resolveOfflineQueueResumeState,
   selectLatestAudioResumePosition,
 } from './offlineAudioQueueHelpers';
@@ -84,7 +85,7 @@ function makeManifest(): AudioBookManifest {
   };
 }
 
-test('buildOfflineQueueItems includes empty filePath for pending chunks and preserves duration/subtitle', () => {
+test('buildOfflineQueueItems includes empty filePath, pauseAfterMs, and preserves duration/subtitle', () => {
   const manifest = makeManifest();
   const items = buildOfflineQueueItems(manifest);
   assert.equal(items.length, 3);
@@ -93,14 +94,35 @@ test('buildOfflineQueueItems includes empty filePath for pending chunks and pres
     filePath: 'chunk_0000.m4a',
     subtitle: 'Đoạn 1/3 · Chương 1',
     durationMs: 10000,
+    pauseAfterMs: 500,
   });
   assert.deepEqual(items[1], {
     index: 1,
     filePath: '',
     subtitle: 'Đoạn 2/3 · Chương 1',
     durationMs: 0,
+    pauseAfterMs: 900,
   });
+  assert.equal(items[2]?.pauseAfterMs, 0);
   assert.equal(formatOfflineChunkLabel(manifest.chunks[2], 3), 'Đoạn 3/3 · Chương 2');
+});
+
+test('resolveOfflineChunkPauseMs distinguishes normal, chapter, copyright-split, and final transitions', () => {
+  const manifest = makeManifest();
+  const c0 = manifest.chunks[0];
+  const c1 = manifest.chunks[1];
+  const c2 = manifest.chunks[2];
+
+  assert.equal(resolveOfflineChunkPauseMs(c0, c1), 500);
+  assert.equal(resolveOfflineChunkPauseMs(c1, c2), 900);
+  assert.equal(resolveOfflineChunkPauseMs(c2, null), 0);
+
+  const splitLeft = { ...c0, parentChunkIndex: 10, splitDepth: 1, subIndex: 0 };
+  const splitRight = { ...c0, index: 1, parentChunkIndex: 10, splitDepth: 1, subIndex: 1 };
+  assert.equal(resolveOfflineChunkPauseMs(splitLeft, splitRight), 300);
+
+  const markedChapterEnd = { ...c0, isChapterEnd: true };
+  assert.equal(resolveOfflineChunkPauseMs(markedChapterEnd, c1), 900);
 });
 
 test('computeChunkSyncPosition calculates bounded fraction and character offset', () => {

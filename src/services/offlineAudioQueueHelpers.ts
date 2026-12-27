@@ -5,6 +5,11 @@ import type {
 } from '@khosach/ebook-folder-picker';
 import type { ReaderAudioResumePosition } from '../utils/readerProgressStorage';
 import type { AudioBookChunkEntry, AudioBookManifest } from './audioBookService';
+import {
+  CHAPTER_TRANSITION_PAUSE_MS,
+  COPYRIGHT_SPLIT_PAUSE_MS,
+  INTER_CHUNK_PAUSE_MS,
+} from './readerTextChunker';
 
 export function formatOfflineChunkLabel(
   chunk: Pick<AudioBookChunkEntry, 'index' | 'chapterTitle'>,
@@ -14,12 +19,43 @@ export function formatOfflineChunkLabel(
   return `Đoạn ${chunk.index + 1}/${safeTotal}${chunk.chapterTitle ? ` · ${chunk.chapterTitle}` : ''}`;
 }
 
+export function resolveOfflineChunkPauseMs(
+  chunk: AudioBookChunkEntry,
+  nextChunk: AudioBookChunkEntry | null | undefined,
+): number {
+  if (!nextChunk) return 0;
+  const isSiblingSplit =
+    ((chunk.splitDepth ?? 0) > 0 || (nextChunk.splitDepth ?? 0) > 0) &&
+    typeof chunk.parentChunkIndex === 'number' &&
+    chunk.parentChunkIndex === nextChunk.parentChunkIndex;
+  if (isSiblingSplit) {
+    return COPYRIGHT_SPLIT_PAUSE_MS;
+  }
+  if (chunk.isChapterEnd) {
+    return CHAPTER_TRANSITION_PAUSE_MS;
+  }
+  const prevLastSpan = chunk.sourceSpans?.[chunk.sourceSpans.length - 1];
+  const nextFirstSpan = nextChunk.sourceSpans?.[0];
+  if (prevLastSpan && nextFirstSpan) {
+    const endedPreviousChapter = prevLastSpan.chapterIndex !== nextFirstSpan.chapterIndex;
+    if (endedPreviousChapter) {
+      return CHAPTER_TRANSITION_PAUSE_MS;
+    }
+    return INTER_CHUNK_PAUSE_MS;
+  }
+  if (chunk.chapterIndex !== nextChunk.chapterIndex || chunk.spineIndex !== nextChunk.spineIndex) {
+    return CHAPTER_TRANSITION_PAUSE_MS;
+  }
+  return INTER_CHUNK_PAUSE_MS;
+}
+
 export function buildOfflineQueueItems(manifest: AudioBookManifest): OfflineAudioQueueItem[] {
-  return manifest.chunks.map((chunk) => ({
+  return manifest.chunks.map((chunk, idx) => ({
     index: chunk.index,
     filePath: chunk.status === 'done' && chunk.filePath ? chunk.filePath : '',
     subtitle: formatOfflineChunkLabel(chunk, manifest.totalChunks),
     durationMs: chunk.durationMs > 0 ? chunk.durationMs : 0,
+    pauseAfterMs: resolveOfflineChunkPauseMs(chunk, manifest.chunks[idx + 1]),
   }));
 }
 

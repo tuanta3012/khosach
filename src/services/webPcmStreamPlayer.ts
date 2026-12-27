@@ -453,6 +453,31 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
       let sseBuffer = '';
       let currentEventData: string[] = [];
 
+      const applyFadeIn = (samples: Float32Array) => {
+        const fadeCount = Math.min(samples.length, Math.round(sampleRate * 0.008));
+        for (let i = 0; i < fadeCount; i += 1) {
+          samples[i] *= (i + 1) / Math.max(1, fadeCount);
+        }
+      };
+
+      const applyTailFadeOut = () => {
+        if (pcmChunks.length === 0) return;
+        const lastIdx = pcmChunks.length - 1;
+        const lastChunk = pcmChunks[lastIdx];
+        const chunkStart = chunkOffsets[lastIdx] ?? 0;
+        const unscheduledCount = Math.max(0, totalSamples - scheduledThroughSample);
+        const fadeCount = Math.min(
+          lastChunk.length,
+          unscheduledCount,
+          Math.round(sampleRate * 0.012),
+        );
+        if (fadeCount <= 1 || chunkStart + lastChunk.length <= scheduledThroughSample) return;
+        for (let i = 0; i < fadeCount; i += 1) {
+          const sampleIndex = lastChunk.length - 1 - i;
+          lastChunk[sampleIndex] *= i / Math.max(1, fadeCount);
+        }
+      };
+
       const handlePayload = (payloadText: string): boolean => {
         const parsed = extractSseAudioBase64AndError(payloadText);
         if (parsed.error) {
@@ -463,19 +488,27 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
             stripWavHeader: !firstAudioReceived,
           });
           if (decoded.length > 0) {
+            const isInitialPacket = !firstAudioReceived;
+            if (isInitialPacket) {
+              applyFadeIn(decoded);
+            }
             chunkOffsets.push(totalSamples);
             pcmChunks.push(decoded);
             totalSamples += decoded.length;
-            if (!firstAudioReceived) {
+            if (isInitialPacket) {
               firstAudioReceived = true;
               settledFirstAudio = true;
               resolveFirstAudio();
             }
             notifySamplesUpdated();
-            triggerSchedule();
+            if (!parsed.done) {
+              triggerSchedule();
+            }
           }
         }
         if (parsed.done) {
+          applyTailFadeOut();
+          triggerSchedule();
           return true;
         }
         return false;
@@ -530,6 +563,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
         if (!firstAudioReceived) {
           throw new Error('Gemini TTS stream kết thúc nhưng không trả về âm thanh.');
         }
+        applyTailFadeOut();
         networkComplete = true;
         resolveNetworkComplete();
         notifySamplesUpdated();

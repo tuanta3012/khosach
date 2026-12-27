@@ -11,7 +11,7 @@ import {
   type OpenWebPcmStreamOptions,
   type WebPcmStreamHandle,
 } from './webPcmStreamPlayer';
-import { chunkReaderText } from './readerTextChunker';
+import { COPYRIGHT_SPLIT_PAUSE_MS, chunkReaderText } from './readerTextChunker';
 import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
@@ -2710,6 +2710,7 @@ export interface StreamOnlineReaderTtsOptions {
   priority?: GeminiRequestPriority;
   playbackId?: string;
   afterPlaybackId?: string;
+  transitionPauseMs?: number;
   title?: string;
   subtitle?: string;
   startTimeSec?: number;
@@ -2849,6 +2850,7 @@ export async function streamOnlineReaderTts(
     segOptions: {
       playbackId?: string;
       afterPlaybackId?: string;
+      transitionPauseMs?: number;
       startTimeSec?: number;
       subtitle: string;
     },
@@ -2905,6 +2907,9 @@ export async function streamOnlineReaderTts(
                   body: spec.body,
                   title,
                   subtitle: segOptions.subtitle,
+                  ...(segOptions.transitionPauseMs !== undefined
+                    ? { transitionPauseMs: segOptions.transitionPauseMs }
+                    : {}),
                 })
               : await startNativeStream({
                   playbackId: targetPlaybackId,
@@ -3028,6 +3033,7 @@ export async function streamOnlineReaderTts(
     return await dispatchStreamModels(initialSegments, effectiveSettings, models, text, {
       playbackId: options.playbackId,
       afterPlaybackId: options.afterPlaybackId,
+      transitionPauseMs: options.transitionPauseMs,
       startTimeSec: options.startTimeSec,
       subtitle,
     });
@@ -3047,6 +3053,7 @@ export async function streamOnlineReaderTts(
         {
           playbackId: options.playbackId,
           afterPlaybackId: options.afterPlaybackId,
+          transitionPauseMs: options.transitionPauseMs,
           startTimeSec: options.startTimeSec,
           subtitle,
         },
@@ -3090,6 +3097,7 @@ export async function streamOnlineReaderTts(
         {
           playbackId: options.playbackId,
           afterPlaybackId: options.afterPlaybackId,
+          transitionPauseMs: options.transitionPauseMs,
           startTimeSec: options.startTimeSec,
           subtitle,
         },
@@ -3110,6 +3118,7 @@ export async function streamOnlineReaderTts(
               {
                 playbackId: secondId,
                 ...(afterPlaybackId ? { afterPlaybackId } : {}),
+                transitionPauseMs: COPYRIGHT_SPLIT_PAUSE_MS,
                 subtitle,
               },
             );
