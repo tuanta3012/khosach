@@ -33,7 +33,9 @@ import {
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
+  splitTrailingPartialParagraph,
   type PdfOcrFallbackResult,
+  type TrailingParagraphCarry,
 } from './pdfOcrHelpers';
 import { log } from '../utils/logger';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
@@ -999,10 +1001,12 @@ export async function extractPdfPagesForAudioBook(
       skippedPagesSet.add(p);
     }
 
+    const ocrCountTotal = ocrPagesDone + cachedOcrHits;
     const sanitized = cleanPdfPagesWithMap(
       bodyPages.length > 0 ? bodyPages : cleanInputs,
       {
         stripChapterHeaders: true,
+        preserveBlankLineParagraphs: ocrCountTotal > 0,
       },
     );
 
@@ -1017,7 +1021,6 @@ export async function extractPdfPagesForAudioBook(
     }
 
     const skippedPages = Array.from(skippedPagesSet).sort((a, b) => a - b);
-    const ocrCountTotal = ocrPagesDone + cachedOcrHits;
     log.tts('audiobook.preprocess.pdf.complete', {
       bookId: params.bookId,
       totalPages,
@@ -1172,6 +1175,7 @@ export async function extractPdfPagesRollingForAudioBook(
     const allSkippedPagesSet = new Set<number>();
     const allBlockedPages: number[] = [];
     const lookbehindContext: Array<{ pageNumber: number; text: string }> = [];
+    let pendingParagraphCarry: TrailingParagraphCarry | null = null;
 
     const flushRollingOcrCache = async () => {
       if (ocrCacheDirtyCount > 0) {
@@ -1333,31 +1337,50 @@ export async function extractPdfPagesRollingForAudioBook(
         let chapterChunks: ChapterReaderTextChunk[] = [];
         let detectedLanguageSample = '';
 
-        if (emitPages.length > 0) {
+        if (emitPages.length > 0 || (isLastBatch && pendingParagraphCarry)) {
+          const rangeLabel = emitPages.length > 0
+            ? `${emitPages[0].pageNumber}–${emitPages[emitPages.length - 1].pageNumber}/${totalPages}`
+            : `${pendingParagraphCarry!.pageNumber}/${totalPages}`;
           params.onProgress?.({
             stage: 'cleaning',
             currentPage: Math.min(totalPages, cursorPage - 1),
             totalPages,
             ocrPagesCompleted: totalOcrNew + totalOcrCached,
             ocrPagesTotal: totalPages,
-            message: `Đang làm sạch trang ${emitPages[0].pageNumber}–${emitPages[emitPages.length - 1].pageNumber}/${totalPages}…`,
+            message: `Đang làm sạch trang ${rangeLabel}…`,
           });
-          const combinedForContext = [...lookbehindContext, ...emitPages];
+          const emitWithCarry = pendingParagraphCarry
+            ? [{ pageNumber: pendingParagraphCarry.pageNumber, text: pendingParagraphCarry.text }, ...emitPages]
+            : emitPages;
+          const combinedForContext = [...lookbehindContext, ...emitWithCarry];
           const sanitized = cleanPdfPagesWithMap(combinedForContext, {
             stripChapterHeaders: true,
+            preserveBlankLineParagraphs: batchOcrNew + batchOcrCached > 0 || Boolean(pendingParagraphCarry),
             emitPageRange: {
               startIndex: lookbehindContext.length,
               endIndex: combinedForContext.length - 1,
             },
           });
-          const built = buildPdfChapterStructureFromSanitizedText(
-            sanitized.text,
-            sanitized.pageMap,
-            outlineTitles,
-          );
-          chapterMetadata = built.chapterMetadata;
-          chapterChunks = built.chapterChunks;
-          detectedLanguageSample = sanitized.text.slice(0, 6000);
+          const fallbackPage =
+            emitPages[emitPages.length - 1]?.pageNumber ??
+            pendingParagraphCarry?.pageNumber ??
+            batchStartPage;
+          const split = splitTrailingPartialParagraph(sanitized.text, sanitized.pageMap, {
+            isLastSegment: isLastBatch,
+            fallbackPageNumber: fallbackPage,
+          });
+          pendingParagraphCarry = split.carry;
+
+          if (split.headText.trim()) {
+            const built = buildPdfChapterStructureFromSanitizedText(
+              split.headText,
+              split.headPageMap,
+              outlineTitles,
+            );
+            chapterMetadata = built.chapterMetadata;
+            chapterChunks = built.chapterChunks;
+            detectedLanguageSample = split.headText.slice(0, 6000);
+          }
 
           for (const item of emitPages) {
             lookbehindContext.push(item);

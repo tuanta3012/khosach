@@ -136,4 +136,25 @@ test('chunkReaderTextForOnline absorbs a tiny trailing stub on single scanned pa
   assert.equal(chunks[0].text.trim(), pageText.trim());
 });
 
+test('chunkReaderText keeps a paragraph-structured ~1600 word unit intact instead of cutting a tiny trailing stub', () => {
+  // 16 words/sentence * 25 sentences = 400 words/para; 4 paras = 1600 words (<= 1650)
+  const text = Array.from({ length: 4 }, (_, idx) => buildParagraph(idx + 1, 25)).join('\n\n');
+  const words = countWords(text);
+  assert.ok(words > READER_CHUNK_PARAGRAPH_MAX_WORDS && words <= 1650, `Expected ~1600 words, got ${words}`);
+  const chunks = chunkReaderText(text);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].endsAtParagraph, true);
+});
 
+test('chunkReaderText widens paragraph-only window to avoid cutting inside long paragraphs', () => {
+  // 4 long paragraphs of 800 words each (total 3200 words):
+  // No break exists inside [900..1450] (breaks are at 800, 1600, 2400, 3200).
+  const paragraphs = Array.from({ length: 4 }, (_, idx) => buildParagraph(idx + 1, 50));
+  const text = paragraphs.join('\n\n');
+  const chunks = chunkReaderText(text);
+  assert.equal(chunks.length, 2);
+  for (const chunk of chunks) {
+    assert.equal(chunk.endsAtParagraph, true);
+    assert.ok(chunk.text.includes('câu 50'), 'Chunk cut inside a long paragraph instead of waiting for paragraph end');
+  }
+});

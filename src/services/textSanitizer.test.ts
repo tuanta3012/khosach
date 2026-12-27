@@ -561,3 +561,38 @@ test('selectPdfBodyPages skips Mở đầu, Tiền truyện, Prologue, and Lời
   const result = selectPdfBodyPages(vnBookPages);
   assert.deepEqual(result.bodyPages.map((p) => p.pageNumber), [6, 7]);
 });
+
+test('cleanPdfPagesWithMap preserves real OCR blank-line paragraphs and joins mid-sentence page wraps', () => {
+  const pages = [
+    {
+      pageNumber: 1,
+      text: [
+        'Ông ta nói rất chậm rãi.',
+        'Trong căn phòng nhỏ (có lẽ vì trời lạnh)',
+        'mọi người đều lắng nghe:',
+        'đó là lời dặn cuối cùng.',
+        '',
+        'Đoạn thứ hai bắt đầu tại đây và còn kéo dài',
+      ].join('\n'),
+    },
+    {
+      pageNumber: 2,
+      text: [
+        'sang đầu trang tiếp theo.',
+        '',
+        '— Cậu hiểu rồi chứ?',
+      ].join('\n'),
+    },
+  ];
+
+  const result = cleanPdfPagesWithMap(pages, { preserveBlankLineParagraphs: true });
+  assert.equal(
+    result.text,
+    [
+      'Ông ta nói rất chậm rãi. Trong căn phòng nhỏ (có lẽ vì trời lạnh) mọi người đều lắng nghe: đó là lời dặn cuối cùng.',
+      'Đoạn thứ hai bắt đầu tại đây và còn kéo dài sang đầu trang tiếp theo.',
+      '– Cậu hiểu rồi chứ?',
+    ].join('\n\n'),
+  );
+  assert.equal(result.text.length, result.pageMap.length);
+});

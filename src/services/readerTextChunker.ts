@@ -52,6 +52,7 @@ export const READER_CHUNK_TARGET_WORDS = 1200;
 export const READER_CHUNK_MAX_WORDS = 1300;
 export const READER_CHUNK_PARAGRAPH_MIN_WORDS = 900;
 export const READER_CHUNK_PARAGRAPH_MAX_WORDS = 1450;
+export const READER_CHUNK_PARAGRAPH_SINGLE_MAX_WORDS = 1650;
 
 export const INTER_CHUNK_PAUSE_MS = 500;
 export const CHAPTER_TRANSITION_PAUSE_MS = 900;
@@ -396,241 +397,272 @@ function chunkChapterTextBalanced(
   const paraMaxWords = allowParagraphFlex ? Math.max(maxWords, READER_CHUNK_PARAGRAPH_MAX_WORDS) : maxWords;
 
   const totalWords = countWordsFrom(text, firstStart);
-  const wordRanges = buildWordRanges(text);
-  const initialChunkCount = Math.max(
-    1,
-    Math.ceil(totalWords / paraMaxWords),
-    Math.ceil((text.length - firstStart) / maxLength),
-  );
-  const maximumChunkCount = Math.max(initialChunkCount, Math.floor(totalWords / paraMinWords));
-
-  for (
-    let chunkCount = initialChunkCount;
-    chunkCount <= Math.max(1, maximumChunkCount);
-    chunkCount += 1
+  if (
+    allowParagraphFlex &&
+    totalWords <= READER_CHUNK_PARAGRAPH_SINGLE_MAX_WORDS &&
+    text.length - firstStart <= maxLength
   ) {
-    const result: ReaderTextChunk[] = [];
-    let start = firstStart;
-    let remainingWords = totalWords;
-    let failed = false;
+    const singleText = text.slice(firstStart).trimEnd();
+    if (singleText && hasSpeakableCharacters(singleText)) {
+      return [
+        {
+          text: singleText,
+          startOffset: firstStart,
+          endOffset: firstStart + singleText.length,
+          endsAtParagraph: true,
+        },
+      ];
+    }
+    return [];
+  }
 
-    for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
-      while (start < text.length && /\s/.test(text[start])) start += 1;
-      if (start >= text.length) {
-        failed = true;
-        break;
-      }
+  const wordRanges = buildWordRanges(text);
 
-      const chunksLeft = chunkCount - chunkIndex;
-      const remainingCharacters = text.length - start;
-      let end = text.length;
+  const tryPartition = (
+    effectiveParaMinWords: number,
+    effectiveParaMaxWords: number,
+    paragraphOnly: boolean,
+  ): ReaderTextChunk[] | null => {
+    const startCount = Math.max(
+      1,
+      Math.ceil(totalWords / effectiveParaMaxWords),
+      Math.ceil((text.length - firstStart) / maxLength),
+    );
+    const endCount = Math.max(startCount, Math.floor(totalWords / effectiveParaMinWords));
+    for (let chunkCount = startCount; chunkCount <= Math.max(1, endCount); chunkCount += 1) {
+      const result: ReaderTextChunk[] = [];
+      let start = firstStart;
+      let remainingWords = totalWords;
+      let failed = false;
 
-      if (chunksLeft === 1) {
+      for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+        while (start < text.length && /\s/.test(text[start])) start += 1;
+        if (start >= text.length) {
+          failed = true;
+          break;
+        }
+
+        const chunksLeft = chunkCount - chunkIndex;
+        const remainingCharacters = text.length - start;
+        let end = text.length;
+
+        if (chunksLeft === 1) {
+          if (
+            remainingWords > effectiveParaMaxWords ||
+            remainingCharacters > maxLength ||
+            (chunkCount > 1 && totalWords >= chunkCount * effectiveParaMinWords && remainingWords < effectiveParaMinWords)
+          ) {
+            failed = true;
+            break;
+          }
+        } else {
+          const strictChunkMinWords = Math.max(
+            minWords,
+            remainingWords - (chunksLeft - 1) * maxWords,
+          );
+          const strictTrailingMinWords = totalWords >= chunkCount * minWords
+            ? (chunksLeft - 1) * minWords
+            : chunksLeft === 2
+              ? 1
+              : (chunksLeft - 2) * minWords + 1;
+          const strictChunkMaxWords = Math.min(
+            maxWords,
+            remainingWords - strictTrailingMinWords,
+          );
+
+          const paraChunkMinWords = Math.max(
+            effectiveParaMinWords,
+            remainingWords - (chunksLeft - 1) * effectiveParaMaxWords,
+          );
+          const paraTrailingMinWords = totalWords >= chunkCount * effectiveParaMinWords
+            ? (chunksLeft - 1) * effectiveParaMinWords
+            : chunksLeft === 2
+              ? 1
+              : (chunksLeft - 2) * effectiveParaMinWords + 1;
+          const paraChunkMaxWords = Math.min(
+            effectiveParaMaxWords,
+            remainingWords - paraTrailingMinWords,
+          );
+
+          if (paraChunkMinWords > paraChunkMaxWords) {
+            failed = true;
+            break;
+          }
+
+          const minimumCharsToFitRemainder = Math.max(
+            0,
+            remainingCharacters - (chunksLeft - 1) * maxLength,
+          );
+          const paraMinWordEnd = findWordBoundary(text, start, paraChunkMinWords).end;
+          const paraMaxWordEnd = findWordBoundary(text, start, paraChunkMaxWords).end;
+          const paraMinEnd = Math.max(paraMinWordEnd, start + minimumCharsToFitRemainder);
+          const paraMaxEnd = Math.min(start + maxLength, paraMaxWordEnd);
+          if (paraMinEnd > paraMaxEnd) {
+            failed = true;
+            break;
+          }
+
+          const strictCanRun = !paragraphOnly && strictChunkMinWords <= strictChunkMaxWords;
+          const strictMinEnd = strictCanRun
+            ? Math.max(findWordBoundary(text, start, strictChunkMinWords).end, start + minimumCharsToFitRemainder)
+            : paraMinEnd;
+          const strictMaxEnd = strictCanRun
+            ? Math.min(start + maxLength, findWordBoundary(text, start, strictChunkMaxWords).end)
+            : paraMinEnd - 1;
+
+          const chunkTargetWords = Math.min(
+            paraChunkMaxWords,
+            Math.max(
+              paraChunkMinWords,
+              Math.ceil(remainingWords / chunksLeft),
+            ),
+          );
+          const targetCharacters = Math.min(
+            maxLength,
+            Math.max(minLength, Math.ceil(remainingCharacters / chunksLeft)),
+          );
+
+          let bestDoubleParaEnd = -1;
+          let bestDoubleParaScore = Number.POSITIVE_INFINITY;
+          let bestBalancedParaEnd = -1;
+          let bestBalancedParaScore = Number.POSITIVE_INFINITY;
+          let bestAnyParaEnd = -1;
+          let bestAnyParaScore = Number.POSITIVE_INFINITY;
+          let bestBalancedEnd = -1;
+          let bestBalancedScore = Number.POSITIVE_INFINITY;
+          let bestAnyEnd = -1;
+          let bestAnyScore = Number.POSITIVE_INFINITY;
+
+          const quoteState = createQuoteScanState();
+          for (let index = start; index < paraMaxEnd; index += 1) {
+            stepQuoteScanState(quoteState, text[index]);
+            if (!isCompleteSentenceEnd(text, index)) continue;
+            const candidateEnd = resolveSentenceBreakEnd(text, index);
+            if (candidateEnd < paraMinEnd || candidateEnd > paraMaxEnd) continue;
+
+            const candidateWords = countIndexedWordsBetween(text, wordRanges, start, candidateEnd);
+            const extraQuoteSlice = candidateEnd > index + 1 ? text.slice(index + 1, candidateEnd) : '';
+            const quoteBalanced = isQuoteStateBalanced(quoteState, extraQuoteSlice);
+            const score =
+              Math.abs(candidateWords - chunkTargetWords) * 10 +
+              Math.abs(candidateEnd - start - targetCharacters) / 10;
+
+            const paraBreak = allowParagraphFlex ? getParagraphBreakAfter(text, candidateEnd) : null;
+            if (paraBreak && candidateWords >= paraChunkMinWords && candidateWords <= paraChunkMaxWords) {
+              if (paraBreak === 'double' && quoteBalanced && score < bestDoubleParaScore) {
+                bestDoubleParaEnd = candidateEnd;
+                bestDoubleParaScore = score;
+              }
+              if (quoteBalanced && score < bestBalancedParaScore) {
+                bestBalancedParaEnd = candidateEnd;
+                bestBalancedParaScore = score;
+              }
+              if (score < bestAnyParaScore) {
+                bestAnyParaEnd = candidateEnd;
+                bestAnyParaScore = score;
+              }
+            }
+
+            if (
+              strictCanRun &&
+              candidateEnd >= strictMinEnd &&
+              candidateEnd <= strictMaxEnd &&
+              candidateWords >= strictChunkMinWords &&
+              candidateWords <= strictChunkMaxWords
+            ) {
+              if (score < bestAnyScore) {
+                bestAnyEnd = candidateEnd;
+                bestAnyScore = score;
+              }
+              if (quoteBalanced && score < bestBalancedScore) {
+                bestBalancedEnd = candidateEnd;
+                bestBalancedScore = score;
+              }
+            }
+          }
+
+          end =
+            bestDoubleParaEnd > 0
+              ? bestDoubleParaEnd
+              : bestBalancedParaEnd > 0
+                ? bestBalancedParaEnd
+                : bestAnyParaEnd > 0
+                  ? bestAnyParaEnd
+                  : paragraphOnly
+                    ? -1
+                    : bestBalancedEnd > 0
+                      ? bestBalancedEnd
+                      : bestAnyEnd;
+
+          if (end < 0 && strictCanRun && strictMinEnd <= strictMaxEnd) {
+            const targetEnd = Math.min(
+              strictMaxEnd,
+              findWordBoundary(text, start, Math.min(strictChunkMaxWords, Math.max(strictChunkMinWords, chunkTargetWords))).end,
+            );
+            let bestWordEnd = -1;
+            let bestWordScore = Number.POSITIVE_INFINITY;
+            for (let index = strictMinEnd; index <= targetEnd; index += 1) {
+              if (index < text.length && !/\s/.test(text[index]) && !CJK_SCRIPT_CHAR_REGEX.test(text[index])) continue;
+              const candidateWords = countIndexedWordsBetween(text, wordRanges, start, index);
+              if (candidateWords < strictChunkMinWords || candidateWords > strictChunkMaxWords) continue;
+              const score =
+                Math.abs(candidateWords - chunkTargetWords) * 10 +
+                Math.abs(index - start - targetCharacters) / 10;
+              if (score < bestWordScore) {
+                bestWordEnd = index;
+                bestWordScore = score;
+              }
+            }
+            end = bestWordEnd;
+          }
+
+          if (end < paraMinEnd || end > paraMaxEnd) {
+            failed = true;
+            break;
+          }
+        }
+
+        while (end > start && /\s/.test(text[end - 1])) end -= 1;
+        const chunkText = text.slice(start, end);
+        const chunkWords = countWordsBetween(text, start, end);
         if (
-          remainingWords > paraMaxWords ||
-          remainingCharacters > maxLength ||
-          (chunkCount > 1 && totalWords >= chunkCount * paraMinWords && remainingWords < paraMinWords)
+          !chunkText.trim() ||
+          chunkWords > effectiveParaMaxWords ||
+          chunkText.length > maxLength ||
+          (chunkCount > 1 &&
+            totalWords >= chunkCount * effectiveParaMinWords &&
+            chunkIndex === chunkCount - 1 &&
+            chunkWords < effectiveParaMinWords)
         ) {
           failed = true;
           break;
         }
-      } else {
-        const strictChunkMinWords = Math.max(
-          minWords,
-          remainingWords - (chunksLeft - 1) * maxWords,
-        );
-        const strictTrailingMinWords = totalWords >= chunkCount * minWords
-          ? (chunksLeft - 1) * minWords
-          : chunksLeft === 2
-            ? 1
-            : (chunksLeft - 2) * minWords + 1;
-        const strictChunkMaxWords = Math.min(
-          maxWords,
-          remainingWords - strictTrailingMinWords,
-        );
-
-        const paraChunkMinWords = Math.max(
-          paraMinWords,
-          remainingWords - (chunksLeft - 1) * paraMaxWords,
-        );
-        const paraTrailingMinWords = totalWords >= chunkCount * paraMinWords
-          ? (chunksLeft - 1) * paraMinWords
-          : chunksLeft === 2
-            ? 1
-            : (chunksLeft - 2) * paraMinWords + 1;
-        const paraChunkMaxWords = Math.min(
-          paraMaxWords,
-          remainingWords - paraTrailingMinWords,
-        );
-
-        if (paraChunkMinWords > paraChunkMaxWords) {
-          failed = true;
-          break;
-        }
-
-        const minimumCharsToFitRemainder = Math.max(
-          0,
-          remainingCharacters - (chunksLeft - 1) * maxLength,
-        );
-        const paraMinWordEnd = findWordBoundary(text, start, paraChunkMinWords).end;
-        const paraMaxWordEnd = findWordBoundary(text, start, paraChunkMaxWords).end;
-        const paraMinEnd = Math.max(paraMinWordEnd, start + minimumCharsToFitRemainder);
-        const paraMaxEnd = Math.min(start + maxLength, paraMaxWordEnd);
-        if (paraMinEnd > paraMaxEnd) {
-          failed = true;
-          break;
-        }
-
-        const strictCanRun = strictChunkMinWords <= strictChunkMaxWords;
-        const strictMinEnd = strictCanRun
-          ? Math.max(findWordBoundary(text, start, strictChunkMinWords).end, start + minimumCharsToFitRemainder)
-          : paraMinEnd;
-        const strictMaxEnd = strictCanRun
-          ? Math.min(start + maxLength, findWordBoundary(text, start, strictChunkMaxWords).end)
-          : paraMinEnd - 1;
-
-        const chunkTargetWords = Math.min(
-          paraChunkMaxWords,
-          Math.max(
-            paraChunkMinWords,
-            Math.ceil(remainingWords / chunksLeft),
-          ),
-        );
-        const targetCharacters = Math.min(
-          maxLength,
-          Math.max(minLength, Math.ceil(remainingCharacters / chunksLeft)),
-        );
-
-        let bestDoubleParaEnd = -1;
-        let bestDoubleParaScore = Number.POSITIVE_INFINITY;
-        let bestBalancedParaEnd = -1;
-        let bestBalancedParaScore = Number.POSITIVE_INFINITY;
-        let bestAnyParaEnd = -1;
-        let bestAnyParaScore = Number.POSITIVE_INFINITY;
-        let bestBalancedEnd = -1;
-        let bestBalancedScore = Number.POSITIVE_INFINITY;
-        let bestAnyEnd = -1;
-        let bestAnyScore = Number.POSITIVE_INFINITY;
-
-        const quoteState = createQuoteScanState();
-        for (let index = start; index < paraMaxEnd; index += 1) {
-          stepQuoteScanState(quoteState, text[index]);
-          if (!isCompleteSentenceEnd(text, index)) continue;
-          const candidateEnd = resolveSentenceBreakEnd(text, index);
-          if (candidateEnd < paraMinEnd || candidateEnd > paraMaxEnd) continue;
-
-          const candidateWords = countIndexedWordsBetween(text, wordRanges, start, candidateEnd);
-          const extraQuoteSlice = candidateEnd > index + 1 ? text.slice(index + 1, candidateEnd) : '';
-          const quoteBalanced = isQuoteStateBalanced(quoteState, extraQuoteSlice);
-          const score =
-            Math.abs(candidateWords - chunkTargetWords) * 10 +
-            Math.abs(candidateEnd - start - targetCharacters) / 10;
-
-          const paraBreak = allowParagraphFlex ? getParagraphBreakAfter(text, candidateEnd) : null;
-          if (paraBreak && candidateWords >= paraChunkMinWords && candidateWords <= paraChunkMaxWords) {
-            if (paraBreak === 'double' && quoteBalanced && score < bestDoubleParaScore) {
-              bestDoubleParaEnd = candidateEnd;
-              bestDoubleParaScore = score;
-            }
-            if (quoteBalanced && score < bestBalancedParaScore) {
-              bestBalancedParaEnd = candidateEnd;
-              bestBalancedParaScore = score;
-            }
-            if (score < bestAnyParaScore) {
-              bestAnyParaEnd = candidateEnd;
-              bestAnyParaScore = score;
-            }
-          }
-
-          if (
-            strictCanRun &&
-            candidateEnd >= strictMinEnd &&
-            candidateEnd <= strictMaxEnd &&
-            candidateWords >= strictChunkMinWords &&
-            candidateWords <= strictChunkMaxWords
-          ) {
-            if (score < bestAnyScore) {
-              bestAnyEnd = candidateEnd;
-              bestAnyScore = score;
-            }
-            if (quoteBalanced && score < bestBalancedScore) {
-              bestBalancedEnd = candidateEnd;
-              bestBalancedScore = score;
-            }
-          }
-        }
-
-        end =
-          bestDoubleParaEnd > 0
-            ? bestDoubleParaEnd
-            : bestBalancedParaEnd > 0
-              ? bestBalancedParaEnd
-              : bestAnyParaEnd > 0
-                ? bestAnyParaEnd
-                : bestBalancedEnd > 0
-                  ? bestBalancedEnd
-                  : bestAnyEnd;
-
-        if (end < 0 && strictCanRun && strictMinEnd <= strictMaxEnd) {
-          const targetEnd = Math.min(
-            strictMaxEnd,
-            findWordBoundary(text, start, Math.min(strictChunkMaxWords, Math.max(strictChunkMinWords, chunkTargetWords))).end,
-          );
-          let bestWordEnd = -1;
-          let bestWordScore = Number.POSITIVE_INFINITY;
-          for (let index = strictMinEnd; index <= targetEnd; index += 1) {
-            if (index < text.length && !/\s/.test(text[index]) && !CJK_SCRIPT_CHAR_REGEX.test(text[index])) continue;
-            const candidateWords = countIndexedWordsBetween(text, wordRanges, start, index);
-            if (candidateWords < strictChunkMinWords || candidateWords > strictChunkMaxWords) continue;
-            const score =
-              Math.abs(candidateWords - chunkTargetWords) * 10 +
-              Math.abs(index - start - targetCharacters) / 10;
-            if (score < bestWordScore) {
-              bestWordEnd = index;
-              bestWordScore = score;
-            }
-          }
-          end = bestWordEnd;
-        }
-
-        if (end < paraMinEnd || end > paraMaxEnd) {
-          failed = true;
-          break;
-        }
+        result.push({
+          text: chunkText,
+          startOffset: start,
+          endOffset: end,
+          endsAtParagraph: doesChunkEndAtParagraph(text, end),
+        });
+        remainingWords -= chunkWords;
+        start = end;
       }
 
-      while (end > start && /\s/.test(text[end - 1])) end -= 1;
-      const chunkText = text.slice(start, end);
-      const chunkWords = countWordsBetween(text, start, end);
-      if (
-        !chunkText.trim() ||
-        chunkWords > paraMaxWords ||
-        chunkText.length > maxLength ||
-        (chunkCount > 1 &&
-          totalWords >= chunkCount * paraMinWords &&
-          chunkIndex === chunkCount - 1 &&
-          chunkWords < paraMinWords)
-      ) {
-        failed = true;
-        break;
+      while (start < text.length && /\s/.test(text[start])) start += 1;
+      if (!failed && start >= text.length && result.length === chunkCount) {
+        return result.filter((chunk) => hasSpeakableCharacters(chunk.text));
       }
-      result.push({
-        text: chunkText,
-        startOffset: start,
-        endOffset: end,
-        endsAtParagraph: doesChunkEndAtParagraph(text, end),
-      });
-      remainingWords -= chunkWords;
-      start = end;
     }
+    return null;
+  };
 
-    while (start < text.length && /\s/.test(text[start])) start += 1;
-    if (!failed && start >= text.length && result.length === chunkCount) {
-      return result.filter((chunk) => hasSpeakableCharacters(chunk.text));
-    }
+  if (allowParagraphFlex) {
+    const strictParaResult = tryPartition(paraMinWords, paraMaxWords, true);
+    if (strictParaResult) return strictParaResult;
+    const wideParaResult = tryPartition(Math.min(paraMinWords, 700), Math.max(paraMaxWords, 1650), true);
+    if (wideParaResult) return wideParaResult;
   }
 
-  return null;
+  return tryPartition(paraMinWords, paraMaxWords, false);
 }
 
 /**

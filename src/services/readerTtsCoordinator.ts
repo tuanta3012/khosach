@@ -105,7 +105,7 @@ export interface TtsModelLimits {
   maxInFlightPerKey: number;
 }
 
-export const CONSECUTIVE_ERROR_DECAY_MS = 10 * 60_000;
+export const CONSECUTIVE_ERROR_DECAY_MS = 90_000;
 
 export interface TtsChannelState {
   timestamps60s: number[];
@@ -1018,6 +1018,7 @@ export class TtsApiCoordinator {
     priority: GeminiRequestPriority = 'normal',
     requestId?: string,
     onAcquired?: () => void,
+    failFastOnCooldown = false,
   ): Promise<ApiKeySlot | null> {
     const resolveKeys = () => [
       ...new Set((typeof keys === 'function' ? keys() : keys || this.keyProvider?.() || []).filter(Boolean)),
@@ -1137,6 +1138,10 @@ export class TtsApiCoordinator {
         totalKeys: uniqueKeys.length,
         candidateKeysCount: candidates.length,
       });
+
+      if (failFastOnCooldown && !anyBusy) {
+        return null;
+      }
 
       if (anyBusy) {
         await this.waitForLaneChange(model, signal, priority, earliestUnlockMs === null
@@ -1596,6 +1601,7 @@ export class TtsApiCoordinator {
                 hasPendingDispatch = false;
               }
             },
+            params.taskType === 'cover_grounding',
           );
         } finally {
           if (hasPendingDispatch) {
@@ -1703,6 +1709,11 @@ export class TtsApiCoordinator {
           }
           if (failureKind === 'AUTH') {
             permanentlyExcluded.add(key);
+          } else if (
+            params.taskType === 'cover_grounding' &&
+            (failureKind === 'RPM' || failureKind === 'TPM')
+          ) {
+            roundFailed.add(key);
           } else if (failureKind === 'TRANSIENT' || failureKind === 'OTHER') {
             const transientCount = (transientFailuresByKey.get(key) || 0) + 1;
             transientFailuresByKey.set(key, transientCount);

@@ -608,6 +608,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [manualVoiceLocked, setManualVoiceLocked] = useState(false);
   const [activeVoiceRole, setActiveVoiceRole] = useState<TtsVoiceRole>('narratorVoice');
   const voicePreviewActiveRef = useRef(false);
+  const voicePreviewUsedInSettingsRef = useRef(false);
+  const ttsSettingsOpenedDraftRef = useRef<ReaderTtsSettings | null>(null);
   const [isVoicePreviewing, setIsVoicePreviewing] = useState(false);
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
@@ -2544,7 +2546,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     let cursor = initialSource.id;
 
     // Khi mới bấm Play trên PDF scan, giữ 1 unit để phát ngay lập tức;
-    // khi đang nghe liên tục (prefetch), chỉ gom thêm nếu unit OCR vừa tạo vẫn quá ngắn (< 750 từ).
+    // khi đang nghe liên tục (prefetch), gom thêm nếu unit OCR vừa tạo vẫn chưa đủ 1.200 từ.
     if (!initialSource.usesOcr) {
       while (combinedWordCount < 1500) {
         const adjacent = await engine.getAdjacentTextUnit(cursor, direction, {
@@ -2557,7 +2559,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         combinedWordCount += countWords(adjacent.text);
         if (adjacent.usesOcr) break;
       }
-    } else if (!isSessionStart && combinedWordCount < 750) {
+    } else if (!isSessionStart && combinedWordCount < 1200) {
       const adjacent = await engine.getAdjacentTextUnit(cursor, direction, {
         signal: speechAbortRef.current?.signal,
       });
@@ -6498,26 +6500,62 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
   applyNativeSnapshotOnPauseRef.current = applyNativeSnapshotOnPause;
 
+  const hasTtsVoiceSettingsChanged = (a: ReaderTtsSettings, b: ReaderTtsSettings): boolean => (
+    a.mode !== b.mode ||
+    a.region !== b.region ||
+    a.presetId !== b.presetId ||
+    a.presetManuallySelected !== b.presetManuallySelected ||
+    a.stylePrompt !== b.stylePrompt ||
+    a.singleVoice !== b.singleVoice ||
+    a.characterVoice !== b.characterVoice ||
+    a.stylePreset !== b.stylePreset ||
+    a.narratorVoice !== b.narratorVoice ||
+    a.character1Voice !== b.character1Voice ||
+    a.character2Voice !== b.character2Voice ||
+    a.style !== b.style ||
+    (a.languageOverride || 'auto') !== (b.languageOverride || 'auto') ||
+    (a.foreignGender || 'female') !== (b.foreignGender || 'female')
+  );
+
+  const pauseActivePlaybackInPlace = async (pausedMessage = 'Đã tạm dừng.') => {
+    allowTtsPrefetchRef.current = false;
+    adjacentUnitAbortRef.current?.abort();
+    adjacentUnitAbortRef.current = null;
+    clearPrefetchedStream();
+    if (isNativeBackgroundAudio) {
+      await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+      const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
+      await applyNativeSnapshotOnPause(snap);
+    } else {
+      speechStreamRef.current?.pause();
+      speechAudioRef.current?.pause();
+      persistCurrentProgressImmediate();
+      void flushPendingLibraryJsonProgressSync(folderUri);
+      void flushPendingFirestoreProgressSync();
+    }
+    updateTtsPlayerState('paused', pausedMessage);
+  };
+
+  const pauseLoadingPlaybackSafely = async (pausedMessage = 'Đã tạm dừng.') => {
+    speechAbortRef.current?.abort();
+    speechAbortRef.current = null;
+    pauseAfterCurrentChunkDownloadRef.current = false;
+    allowTtsPrefetchRef.current = false;
+    clearPrefetchedStream();
+    pausedAudioStaleRef.current = true;
+    persistCurrentProgressImmediate();
+    clearTtsAudio();
+    if (isNativeBackgroundAudio) {
+      await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+    }
+    updateTtsPlayerState('paused', pausedMessage);
+  };
+
   const toggleTtsPlayback = async () => {
     recordLibraryTabInteraction('ebook', Date.now());
     if (ttsPlayerStatusRef.current === 'playing') {
       log.tts('player.pause.request', { format });
-      allowTtsPrefetchRef.current = false;
-      adjacentUnitAbortRef.current?.abort();
-      adjacentUnitAbortRef.current = null;
-      clearPrefetchedStream();
-      if (isNativeBackgroundAudio) {
-        await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
-        const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
-        await applyNativeSnapshotOnPause(snap);
-      } else {
-        speechStreamRef.current?.pause();
-        speechAudioRef.current?.pause();
-        persistCurrentProgressImmediate();
-        void flushPendingLibraryJsonProgressSync(folderUri);
-        void flushPendingFirestoreProgressSync();
-      }
-      updateTtsPlayerState('paused', 'Đã tạm dừng.');
+      await pauseActivePlaybackInPlace('Đã tạm dừng.');
       return;
     }
     if (ttsPlayerStatusRef.current === 'loading') {
@@ -6536,18 +6574,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       log.tts('player.pause-during-load.request', { format });
-      speechAbortRef.current?.abort();
-      speechAbortRef.current = null;
-      pauseAfterCurrentChunkDownloadRef.current = false;
-      allowTtsPrefetchRef.current = false;
-      clearPrefetchedStream();
-      pausedAudioStaleRef.current = true;
-      persistCurrentProgressImmediate();
-      clearTtsAudio();
-      if (isNativeBackgroundAudio) {
-        await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
-      }
-      updateTtsPlayerState('paused', 'Đã tạm dừng.');
+      await pauseLoadingPlaybackSafely('Đã tạm dừng.');
       return;
     }
     if (
@@ -6585,10 +6612,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         updateTtsPlayerState('playing', 'Đang phát.');
       } catch (error) {
-        updateTtsPlayerState(
-          'error',
-          error instanceof Error ? error.message : 'Không thể tiếp tục phát âm thanh.',
-        );
+        log.tts('player.resume.fallback-replay', {
+          format,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        pausedAudioStaleRef.current = true;
+        speechAbortRef.current?.abort();
+        speechAbortRef.current = null;
+        clearTtsAudio();
+        updateTtsPlayerState('paused', 'Đang nạp lại đoạn hiện tại…');
+        await startReadingAloud();
       }
       return;
     }
@@ -6808,6 +6841,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
         ];
     voicePreviewActiveRef.current = true;
+    voicePreviewUsedInSettingsRef.current = true;
     setIsVoicePreviewing(true);
     log.tts('voice-preview.start', {
       format,
@@ -6895,13 +6929,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   };
 
   const openTtsSettings = () => {
-    if (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading') {
-      cancelTtsSession(false, 'paused', 'Đã tạm dừng để cấu hình giọng đọc.');
+    voicePreviewUsedInSettingsRef.current = false;
+    if (ttsPlayerStatusRef.current === 'playing') {
+      void pauseActivePlaybackInPlace('Đã tạm dừng để cấu hình giọng đọc.');
+    } else if (ttsPlayerStatusRef.current === 'loading') {
+      void pauseLoadingPlaybackSafely('Đã tạm dừng để cấu hình giọng đọc.');
     }
     const suggestedPreset = suggestTtsVoicePreset(category);
     const settings = !ttsSettings.presetManuallySelected && suggestedPreset
       ? applyReaderVoicePreset(ttsSettings, suggestedPreset.id, false)
       : { ...ttsSettings };
+    ttsSettingsOpenedDraftRef.current = settings;
     setDraftTtsSettings(settings);
     setManualVoiceLocked(false);
     if (settings.mode === 'dialogue') {
@@ -7433,29 +7471,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const saveDraftTtsSettings = () => {
     try {
       const previous = ttsSettingsRef.current;
-      const onlyAutoLightsOutChanged =
-        (previous.autoLightsOut !== false) !== (draftTtsSettings.autoLightsOut !== false) &&
-        previous.mode === draftTtsSettings.mode &&
-        previous.region === draftTtsSettings.region &&
-        previous.presetId === draftTtsSettings.presetId &&
-        previous.presetManuallySelected === draftTtsSettings.presetManuallySelected &&
-        previous.stylePrompt === draftTtsSettings.stylePrompt &&
-        previous.singleVoice === draftTtsSettings.singleVoice &&
-        previous.characterVoice === draftTtsSettings.characterVoice &&
-        previous.stylePreset === draftTtsSettings.stylePreset &&
-        previous.narratorVoice === draftTtsSettings.narratorVoice &&
-        previous.character1Voice === draftTtsSettings.character1Voice &&
-        previous.character2Voice === draftTtsSettings.character2Voice &&
-        previous.style === draftTtsSettings.style &&
-        (previous.languageOverride || 'auto') === (draftTtsSettings.languageOverride || 'auto') &&
-        (previous.foreignGender || 'female') === (draftTtsSettings.foreignGender || 'female');
+      const openedBaseline = ttsSettingsOpenedDraftRef.current;
+      const autoLightsOutChanged =
+        (previous.autoLightsOut !== false) !== (draftTtsSettings.autoLightsOut !== false);
+      const voiceChangedFromPrevious = hasTtsVoiceSettingsChanged(previous, draftTtsSettings);
+      const voiceChangedFromOpened = openedBaseline
+        ? hasTtsVoiceSettingsChanged(openedBaseline, draftTtsSettings)
+        : voiceChangedFromPrevious;
+      const noVoiceChange =
+        !voiceChangedFromPrevious ||
+        (!voiceChangedFromOpened && !manualVoiceLocked);
 
-      if (onlyAutoLightsOutChanged) {
-        saveReaderTtsSettings(draftTtsSettings);
-        setTtsSettings(draftTtsSettings);
-        ttsSettingsRef.current = draftTtsSettings;
+      if (noVoiceChange && !voicePreviewUsedInSettingsRef.current) {
+        stopVoicePreview();
+        if (autoLightsOutChanged) {
+          const merged = { ...previous, autoLightsOut: draftTtsSettings.autoLightsOut };
+          saveReaderTtsSettings(merged);
+          setTtsSettings(merged);
+          ttsSettingsRef.current = merged;
+          onTtsPrefsChanged?.();
+        }
+        if (ttsPlayerStatusRef.current === 'paused') {
+          updateTtsPlayerState('paused', 'Đã tạm dừng — bấm Phát để nghe tiếp.');
+        }
         setTtsSettingsOpen(false);
-        onTtsPrefsChanged?.();
         return;
       }
 

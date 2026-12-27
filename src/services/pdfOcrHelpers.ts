@@ -106,10 +106,95 @@ export function mergeOverlappingOcrBands(bandTexts: string[]): string {
       ? nextLines.slice(dropNextUpToLine + 1).join('\n').trim()
       : cleanedBands[b];
     if (dedupedNext) {
-      merged = `${merged}\n\n${dedupedNext}`;
+      const mergedTrimmed = merged.trimEnd();
+      const endsWithBrokenHyphen = /[^\s\-–—][-\u00AD]$/.test(mergedTrimmed);
+      const startsWithLowercase = /^[a-zà-ỹđ]/u.test(dedupedNext);
+      const startsWithContinuationPunct = /^[,;:.)\]}]/u.test(dedupedNext);
+      const endsWithSentencePunct = /[.!?…。！？]["”’»\)\]]*$/.test(mergedTrimmed);
+      const endsWithClausePunct = /[,;]$/.test(mergedTrimmed);
+
+      if (endsWithBrokenHyphen && startsWithLowercase) {
+        merged = `${mergedTrimmed.slice(0, -1)}${dedupedNext}`;
+      } else if (
+        !endsWithSentencePunct &&
+        (startsWithLowercase || startsWithContinuationPunct || endsWithClausePunct)
+      ) {
+        merged = `${mergedTrimmed} ${dedupedNext}`;
+      } else {
+        merged = `${merged}\n\n${dedupedNext}`;
+      }
     }
   }
   return merged.trim();
+}
+
+export interface TrailingParagraphCarry {
+  pageNumber: number;
+  text: string;
+}
+
+export interface SplitTrailingParagraphResult {
+  headText: string;
+  headPageMap: Array<number | null>;
+  carry: TrailingParagraphCarry | null;
+}
+
+const COMPLETE_SENTENCE_TAIL_REGEX = /[.!?…。！？]["”’»\)\]]*$/;
+
+/**
+ * When a scanned PDF unit/batch ends mid-sentence before the next page, hold back the trailing
+ * incomplete paragraph (only when earlier paragraphs exist in the same batch) so it can be merged
+ * intact with the start of the next batch/unit.
+ */
+export function splitTrailingPartialParagraph(
+  text: string,
+  pageMap: Array<number | null>,
+  options: { isLastSegment: boolean; fallbackPageNumber: number },
+): SplitTrailingParagraphResult {
+  if (options.isLastSegment || !text.trim()) {
+    return { headText: text, headPageMap: pageMap, carry: null };
+  }
+  let trimmedEnd = text.length;
+  while (trimmedEnd > 0 && /\s/.test(text[trimmedEnd - 1])) trimmedEnd -= 1;
+  const trimmedText = text.slice(0, trimmedEnd);
+  if (!trimmedText || COMPLETE_SENTENCE_TAIL_REGEX.test(trimmedText)) {
+    return { headText: text, headPageMap: pageMap, carry: null };
+  }
+
+  const breakIndex = trimmedText.lastIndexOf('\n\n');
+  if (breakIndex <= 0) {
+    return { headText: text, headPageMap: pageMap, carry: null };
+  }
+
+  let headEnd = breakIndex;
+  while (headEnd > 0 && /\s/.test(trimmedText[headEnd - 1])) headEnd -= 1;
+  let tailStart = breakIndex + 2;
+  while (tailStart < trimmedEnd && /\s/.test(trimmedText[tailStart])) tailStart += 1;
+
+  if (headEnd <= 0 || tailStart >= trimmedEnd) {
+    return { headText: text, headPageMap: pageMap, carry: null };
+  }
+
+  const tailText = trimmedText.slice(tailStart);
+  let tailPageNumber: number | null = null;
+  for (let i = tailStart; i < trimmedEnd; i += 1) {
+    if (pageMap[i]) {
+      tailPageNumber = pageMap[i];
+      break;
+    }
+  }
+  if (!tailPageNumber) {
+    tailPageNumber = options.fallbackPageNumber;
+  }
+
+  return {
+    headText: trimmedText.slice(0, headEnd),
+    headPageMap: pageMap.slice(0, headEnd),
+    carry: {
+      pageNumber: tailPageNumber,
+      text: tailText,
+    },
+  };
 }
 
 export async function runPdfOcrWithRecitationFallback(params: {
@@ -451,9 +536,9 @@ export async function collectPdfTextUnitPages(
         probePage += direction;
       }
     } else {
-      const maxCachedPages = 3;
-      const targetCachedChars = 4200;
-      const softMaxChars = 5400;
+      const maxCachedPages = 5;
+      const targetCachedChars = 6800;
+      const softMaxChars = 8600;
       let probePage = firstNonEmptyPage + direction;
       while (
         collectedPages.length < maxCachedPages &&
@@ -475,7 +560,7 @@ export async function collectPdfTextUnitPages(
           probePage += direction;
           continue;
         }
-        if (roughLength >= 3600 && roughLength + raw.length > softMaxChars) {
+        if (roughLength >= 5600 && roughLength + raw.length > softMaxChars) {
           break;
         }
         appendCollectedPage(probePage, raw.length);
@@ -483,12 +568,12 @@ export async function collectPdfTextUnitPages(
       }
     }
   } else {
-    // Chế độ prefetch / background khi nghe liên tục: gom 3-4 trang (~4.200 ký tự ≈ 4-5 phút)
-    // và OCR song song theo lô (tối đa 3 luồng đồng thời) để tránh chunk ngắn ~60-90s.
-    const maxPagesPerUnit = 4;
-    const targetRawChars = 4200;
-    const softMaxRawChars = 5400;
-    const minBeforeSoftStop = 3600;
+    // Chế độ prefetch / background khi nghe liên tục: gom tối đa 6 trang (~6.800 ký tự ≈ 1.100–1.300 từ)
+    // và OCR song song theo lô (tối đa 3 luồng đồng thời) để đủ ngữ cảnh chia tròn đoạn văn.
+    const maxPagesPerUnit = 6;
+    const targetRawChars = 6800;
+    const softMaxRawChars = 8600;
+    const minBeforeSoftStop = 5600;
     const batchConcurrency = 3;
     let probePage = firstNonEmptyPage + direction;
     let hitSoftCap = false;

@@ -55,7 +55,6 @@ import {
   saveLocalIgnoredDuplicatePairs,
   syncIgnoredDuplicatePairsWithDrive,
   SpreadsheetInfo,
-  saveUserApiKeyToSheetConfig,
   saveZLibraryConfigToSheetConfig,
   fetchUserApiKeysFromSheetConfig,
   fetchAllSharedApiKeys,
@@ -451,27 +450,6 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   const handleToggleShareKeys = async (val: boolean) => {
     setShareKeys(val);
     await onSaveSettings({ ...settings, shareGeminiKeys: val });
-    if (
-      currentUser &&
-      (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR') &&
-      currentUser.email &&
-      spreadsheetInfo?.id
-    ) {
-      const keysToSync = apiKeys.length > 0 ? apiKeys : getStoredGeminiApiKeys();
-      getAccessToken().then(async (token) => {
-        if (token && spreadsheetInfo?.id) {
-          await saveUserApiKeyToSheetConfig(
-            token,
-            spreadsheetInfo.id,
-            currentUser.email,
-            keysToSync,
-            val,
-            currentUser.userRole
-          );
-          showToast(val ? 'Đã bật chia sẻ key vào kho chung!' : 'Đã tắt chia sẻ key.', 'info');
-        }
-      }).catch(() => {});
-    }
   };
 
   const getCleanKeys = () => {
@@ -524,6 +502,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   ).size;
 
   const handleAddKey = async () => {
+    if (isTestingKeyGroup) return;
     const parsedCandidates = newKeyInput
       .split(/[,\r\n]+/)
       .map((item) => item.trim())
@@ -536,34 +515,9 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setApiKeys(updatedKeys);
     setNewKeyInput(updatedKeys.join('\n'));
     setKeyTestSummary('');
-    await onSaveSettings({ ...settings, geminiApiKeys: updatedKeys });
-
-    // Tự động đồng bộ lên Google Sheet Config nếu người dùng là Admin hoặc Editor
-    if (
-      currentUser &&
-      (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR') &&
-      currentUser.email &&
-      spreadsheetInfo?.id
-    ) {
-      getAccessToken().then(async (token) => {
-        if (token && spreadsheetInfo?.id) {
-          const synced = await saveUserApiKeyToSheetConfig(
-            token,
-            spreadsheetInfo.id,
-            currentUser.email,
-            updatedKeys,
-            shareKeys,
-            currentUser.userRole
-          );
-          if (synced) {
-            showToast('Đã lưu & đồng bộ API Key lên Google Sheet!', 'success');
-          }
-        }
-      }).catch(() => {});
-    }
-
     setIsTestingKeyGroup(true);
     try {
+      await onSaveSettings({ ...settings, geminiApiKeys: updatedKeys });
       const results = await testAllGeminiApiKeys(updatedKeys);
       const successfulKeys = updatedKeys.filter((key) => results[key]?.success);
       const failedResults = updatedKeys
@@ -592,29 +546,6 @@ export const SettingsModal: FC<SettingsModalProps> = ({
     setNewKeyInput('');
     setKeyTestSummary('');
     await onSaveSettings({ ...settings, geminiApiKeys: updatedKeys });
-
-    if (
-      currentUser &&
-      (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR') &&
-      currentUser.email &&
-      spreadsheetInfo?.id
-    ) {
-      getAccessToken().then(async (token) => {
-        if (token && spreadsheetInfo?.id) {
-          const synced = await saveUserApiKeyToSheetConfig(
-            token,
-            spreadsheetInfo.id,
-            currentUser.email,
-            updatedKeys,
-            shareKeys,
-            currentUser.userRole
-          );
-          if (!synced) throw new Error('Không đồng bộ được nhóm API Key lên Google Sheet.');
-        }
-      }).catch((error: unknown) => {
-        log.error('[Settings] Không thể đồng bộ nhóm Gemini API Key sau khi xóa:', error);
-      });
-    }
     showToast('Đã xóa toàn bộ Gemini API Key cá nhân.', 'info');
   };
 

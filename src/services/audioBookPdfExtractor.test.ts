@@ -5,6 +5,7 @@ import {
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
+  splitTrailingPartialParagraph,
 } from './pdfOcrHelpers';
 import { selectScannedPdfCachedFrontMatterPages } from './textSanitizer';
 import {
@@ -255,7 +256,7 @@ test('collectPdfTextUnitPages batches multiple scanned pages in parallel for pre
 
   assert.ok(res);
   assert.ok(maxInFlight >= 2, `Expected concurrent OCR batching, got maxInFlight=${maxInFlight}`);
-  assert.deepEqual(res.collectedPages, [11, 12, 14]);
+  assert.deepEqual(res.collectedPages, [11, 12, 14, 15, 16]);
   assert.equal(res.skippedPages.has(13), true);
 });
 
@@ -310,4 +311,86 @@ test('buildPdfOcrCacheKey and isPdfOcrCacheRecordCompatible validate folder, boo
   assert.equal(isPdfOcrCacheRecordCompatible(validRecord, 121, 'fp-abc'), false);
   assert.equal(isPdfOcrCacheRecordCompatible(validRecord, 120, 'fp-other'), false);
   assert.equal(isPdfOcrCacheRecordCompatible(null, 120, 'fp-abc'), false);
+});
+
+test('mergeOverlappingOcrBands joins mid-sentence lowercase, clause punctuation, and broken hyphens without breaking paragraphs', () => {
+  assert.equal(
+    mergeOverlappingOcrBands([
+      'Anh ấy bước ra ngoài hiên rồi đứng lặng',
+      'nhìn những hạt mưa rơi trên mái ngói.',
+    ]),
+    'Anh ấy bước ra ngoài hiên rồi đứng lặng nhìn những hạt mưa rơi trên mái ngói.',
+  );
+
+  assert.equal(
+    mergeOverlappingOcrBands([
+      'The narrator described a remark-',
+      'able journey across the sea.',
+    ]),
+    'The narrator described a remarkable journey across the sea.',
+  );
+
+  assert.equal(
+    mergeOverlappingOcrBands([
+      'Buổi sáng hôm ấy trời trong,',
+      'Gió nhẹ từ phía sông thổi lên.',
+    ]),
+    'Buổi sáng hôm ấy trời trong, Gió nhẹ từ phía sông thổi lên.',
+  );
+});
+
+test('splitTrailingPartialParagraph holds back incomplete trailing paragraph cleanly and preserves complete or final segments', () => {
+  const sample = 'Đoạn một đã hoàn chỉnh.\n\nĐoạn hai đang viết dở sang trang';
+  const pageMap = Array.from({ length: sample.length }, (_, idx) => (idx < 25 ? 10 : 11));
+  const split = splitTrailingPartialParagraph(sample, pageMap, {
+    isLastSegment: false,
+    fallbackPageNumber: 11,
+  });
+  assert.equal(split.headText, 'Đoạn một đã hoàn chỉnh.');
+  assert.equal(split.headPageMap.length, split.headText.length);
+  assert.deepEqual(split.carry, {
+    pageNumber: 11,
+    text: 'Đoạn hai đang viết dở sang trang',
+  });
+
+  const complete = 'Đoạn một đã hoàn chỉnh.\n\nĐoạn hai cũng đã kết thúc.';
+  const completeMap = Array.from({ length: complete.length }, () => 12);
+  const completeSplit = splitTrailingPartialParagraph(complete, completeMap, {
+    isLastSegment: false,
+    fallbackPageNumber: 12,
+  });
+  assert.equal(completeSplit.carry, null);
+  assert.equal(completeSplit.headText, complete);
+
+  const lastSplit = splitTrailingPartialParagraph(sample, pageMap, {
+    isLastSegment: true,
+    fallbackPageNumber: 11,
+  });
+  assert.equal(lastSplit.carry, null);
+  assert.equal(lastSplit.headText, sample);
+
+  const singlePara = 'Một đoạn duy nhất chưa kết thúc ở cuối trang';
+  const singleMap = Array.from({ length: singlePara.length }, () => 15);
+  const singleSplit = splitTrailingPartialParagraph(singlePara, singleMap, {
+    isLastSegment: false,
+    fallbackPageNumber: 15,
+  });
+  assert.equal(singleSplit.carry, null);
+  assert.equal(singleSplit.headText, singlePara);
+});
+
+test('collectPdfTextUnitPages collects up to 6 scanned pages (~6800 chars) during prefetch for full-paragraph chunking', async () => {
+  const res = await collectPdfTextUnitPages({
+    anchorPage: 1,
+    direction: 1,
+    totalPages: 20,
+    ocrPriority: 'prefetch',
+    extractPage: async () => ({
+      text: 'A'.repeat(1350),
+      usedLiveOcr: true,
+      isScannedOcr: true,
+    }),
+  });
+  assert.ok(res);
+  assert.deepEqual(res.collectedPages, [1, 2, 3, 4, 5, 6]);
 });

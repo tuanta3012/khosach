@@ -1042,7 +1042,10 @@ export function createStreamingCoverQueue(
               break;
             }
             groundingQueue.unshift(book);
-            const waitMs = Math.min(60_000, Math.max(12_000, ground.retryAfterMs || 22_000));
+            const waitMs =
+              keys.length >= 4 && (ground.quotaKind === 'RPM' || ground.quotaKind === 'TPM')
+                ? 4_000
+                : Math.min(60_000, Math.max(12_000, ground.retryAfterMs || 22_000));
             groundingCooldownUntil = Math.max(groundingCooldownUntil, Date.now() + waitMs);
             continue;
           }
@@ -1122,7 +1125,7 @@ export function createStreamingCoverQueue(
     }
 
     const keysCount = getKeysFn().length;
-    const maxAiHint = aiFallbackDisabled ? 0 : Math.max(1, Math.min(3, Math.floor(Math.max(1, keysCount) / 2)));
+    const maxAiHint = aiFallbackDisabled ? 0 : Math.max(1, Math.min(4, Math.floor(Math.max(1, keysCount) / 2)));
     while (
       activeAiHintWorkers < maxAiHint &&
       !aiFallbackDisabled &&

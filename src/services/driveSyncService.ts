@@ -1456,6 +1456,29 @@ async function initializeSheetHeaders(
 const sheetOptimizationInFlight = new Map<string, Promise<boolean>>();
 const sheetOptimizationDone = new Set<string>();
 
+const SHEET_COLUMNS_OPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function hasSheetColumnsOptimizedCache(spreadsheetId: string): boolean {
+  if (!spreadsheetId) return false;
+  if (sheetOptimizationDone.has(spreadsheetId)) return true;
+  try {
+    const storageKey = `sheet_columns_optimized_v3_${spreadsheetId}`;
+    const savedRaw = localStorage.getItem(storageKey);
+    if (savedRaw) {
+      const savedAt = savedRaw === 'true' ? Date.now() : Number(savedRaw);
+      if (Number.isFinite(savedAt) && Date.now() - savedAt < SHEET_COLUMNS_OPT_TTL_MS) {
+        sheetOptimizationDone.add(spreadsheetId);
+        return true;
+      }
+    }
+    if (sessionStorage.getItem(storageKey)) {
+      sheetOptimizationDone.add(spreadsheetId);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 export async function applySheetColumnVisibility(
   accessToken: string,
   spreadsheetId: string,
@@ -1463,25 +1486,9 @@ export async function applySheetColumnVisibility(
 ): Promise<boolean> {
   if (!accessToken || !spreadsheetId) return false;
   if (!force) {
-    if (sheetOptimizationDone.has(spreadsheetId)) {
+    if (hasSheetColumnsOptimizedCache(spreadsheetId)) {
       return true;
     }
-    try {
-      const storageKey = `sheet_columns_optimized_v3_${spreadsheetId}`;
-      const savedRaw = localStorage.getItem(storageKey);
-      if (savedRaw) {
-        const savedAt = savedRaw === 'true' ? Date.now() : Number(savedRaw);
-        const TTL_MS = 7 * 24 * 60 * 60 * 1000;
-        if (Number.isFinite(savedAt) && Date.now() - savedAt < TTL_MS) {
-          sheetOptimizationDone.add(spreadsheetId);
-          return true;
-        }
-      }
-      if (sessionStorage.getItem(storageKey)) {
-        sheetOptimizationDone.add(spreadsheetId);
-        return true;
-      }
-    } catch {}
     const inFlight = sheetOptimizationInFlight.get(spreadsheetId);
     if (inFlight) {
       return inFlight;
@@ -1962,8 +1969,7 @@ export async function saveBooksToGoogleSheet(
 
   // Tự động kiểm tra và đảm bảo các cột hiển thị được tối ưu
   try {
-    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`);
-    if (!isOptimized) {
+    if (!hasSheetColumnsOptimizedCache(spreadsheetId)) {
       applySheetColumnVisibility(accessToken, spreadsheetId).catch(() => {});
     }
   } catch {}
@@ -3265,8 +3271,7 @@ export async function syncBooksTwoWay(
 
   // Tự động đảm bảo các cột hiển thị trên Google Sheet được tối ưu (chỉ hiện 4 cột chính)
   try {
-    const isOptimized = sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`);
-    if (!isOptimized) {
+    if (!hasSheetColumnsOptimizedCache(spreadsheetId)) {
       applySheetColumnVisibility(accessToken, spreadsheetId).catch(() => {});
     }
   } catch {}

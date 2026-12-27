@@ -42,7 +42,11 @@ import {
   writePdfOcrCache,
   type PdfOcrCacheRecord,
 } from './audioBookPdfExtractor';
-import { collectPdfTextUnitPages } from './pdfOcrHelpers';
+import {
+  collectPdfTextUnitPages,
+  splitTrailingPartialParagraph,
+  type TrailingParagraphCarry,
+} from './pdfOcrHelpers';
 import {
   readLocalPdfOcrCache,
   writeLocalPdfOcrCache,
@@ -3313,6 +3317,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private ocrCacheWritePromise: Promise<void> | null = null;
   private ocrCacheWriteDirty = false;
   private fullPageRecitationCount = 0;
+  private readonly pendingUnitCarry = new Map<number, TrailingParagraphCarry>();
 
   private pagesRoot: HTMLDivElement | null = null;
   private readonly pageSlots = new Map<number, HTMLDivElement>();
@@ -3464,6 +3469,7 @@ class PdfReaderEngine implements BookReaderEngine {
     this.rawPageTextCache.clear();
     this.ocrCache = null;
     this.ocrCacheLoadPromise = null;
+    this.pendingUnitCarry.clear();
     this.frontMatterSkippedPagesCache = null;
     this.canvas.width = 0;
     this.canvas.height = 0;
@@ -4309,11 +4315,37 @@ class PdfReaderEngine implements BookReaderEngine {
       });
     }
 
-    const sanitized = cleanPdfPagesWithMap(contextPages, {
+    if (ocrPriority === 'playback') {
+      this.pendingUnitCarry.clear();
+    }
+
+    let incomingCarry: TrailingParagraphCarry | null = null;
+    if (direction > 0 && ocrPriority !== 'playback') {
+      if (this.pendingUnitCarry.has(unitStartPage)) {
+        incomingCarry = this.pendingUnitCarry.get(unitStartPage) || null;
+        this.pendingUnitCarry.delete(unitStartPage);
+      } else if (this.pendingUnitCarry.has(anchorPage)) {
+        incomingCarry = this.pendingUnitCarry.get(anchorPage) || null;
+        this.pendingUnitCarry.delete(anchorPage);
+      }
+    }
+
+    const prefixCount = unitStartPage - contextStart;
+    const carrySlot = incomingCarry
+      ? [{ pageNumber: incomingCarry.pageNumber, text: incomingCarry.text }]
+      : [];
+    const contextPagesWithCarry = [
+      ...contextPages.slice(0, prefixCount),
+      ...carrySlot,
+      ...contextPages.slice(prefixCount),
+    ];
+
+    const sanitized = cleanPdfPagesWithMap(contextPagesWithCarry, {
       stripChapterHeaders: true,
+      preserveBlankLineParagraphs: isScannedUnit || Boolean(incomingCarry),
       emitPageRange: {
-        startIndex: unitStartPage - contextStart,
-        endIndex: unitEndPage - contextStart,
+        startIndex: prefixCount,
+        endIndex: prefixCount + carrySlot.length + (unitEndPage - unitStartPage),
       },
     });
 
@@ -4325,9 +4357,31 @@ class PdfReaderEngine implements BookReaderEngine {
       return null;
     }
 
+    let finalText = sanitized.text;
+    let finalPageMap = sanitized.pageMap;
+
+    const currentPageScrollFrac =
+      direction > 0 && firstNonEmptyPage === this.currentPage
+        ? this.getPageIntraScrollFraction(firstNonEmptyPage)
+        : 0;
+
+    if (direction > 0 && isScannedUnit && unitEndPage < document.numPages && currentPageScrollFrac <= 0.015) {
+      const split = splitTrailingPartialParagraph(sanitized.text, sanitized.pageMap, {
+        isLastSegment: false,
+        fallbackPageNumber: unitEndPage,
+      });
+      if (split.carry && split.headText.trim()) {
+        finalText = split.headText;
+        finalPageMap = split.headPageMap;
+        this.pendingUnitCarry.set(unitEndPage + 1, split.carry);
+      } else {
+        this.pendingUnitCarry.delete(unitEndPage + 1);
+      }
+    }
+
     const pageSpans = new Map<number, { start: number; end: number }>();
-    for (let idx = 0; idx < sanitized.pageMap.length; idx += 1) {
-      const pageNum = sanitized.pageMap[idx];
+    for (let idx = 0; idx < finalPageMap.length; idx += 1) {
+      const pageNum = finalPageMap[idx];
       if (!pageNum) continue;
       const existing = pageSpans.get(pageNum);
       if (!existing) {
@@ -4345,13 +4399,9 @@ class PdfReaderEngine implements BookReaderEngine {
       }))
       .sort((a, b) => a.startOffset - b.startOffset);
 
-    const text = sanitized.text;
+    const text = finalText;
     const totalPages = document.numPages;
 
-    const currentPageScrollFrac =
-      direction > 0 && firstNonEmptyPage === this.currentPage
-        ? this.getPageIntraScrollFraction(firstNonEmptyPage)
-        : 0;
     let jumpedFromFrontMatter = anchorPage <= 25 && direction > 0 && firstNonEmptyPage > anchorPage;
     if (
       !jumpedFromFrontMatter &&
@@ -4415,17 +4465,17 @@ class PdfReaderEngine implements BookReaderEngine {
       ...(pageSpansArray.length > 0 ? { pageSpans: pageSpansArray } : {}),
       positionAtOffset: async (offset) => {
         const clamped = Math.min(Math.max(0, offset), Math.max(0, text.length - 1));
-        let pageNumber = sanitized.pageMap[clamped] || null;
+        let pageNumber = finalPageMap[clamped] || null;
         if (!pageNumber) {
-          for (let i = clamped; i < sanitized.pageMap.length; i += 1) {
-            if (sanitized.pageMap[i]) {
-              pageNumber = sanitized.pageMap[i];
+          for (let i = clamped; i < finalPageMap.length; i += 1) {
+            if (finalPageMap[i]) {
+              pageNumber = finalPageMap[i];
               break;
             }
           }
           for (let i = clamped; !pageNumber && i >= 0; i -= 1) {
-            if (sanitized.pageMap[i]) {
-              pageNumber = sanitized.pageMap[i];
+            if (finalPageMap[i]) {
+              pageNumber = finalPageMap[i];
               break;
             }
           }

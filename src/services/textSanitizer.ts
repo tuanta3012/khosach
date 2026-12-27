@@ -24,6 +24,8 @@ export interface PdfCleanOptions extends SpeechNormalizeOptions {
   edgeLineCount?: number;
   /** Optional index range [startIndex, endIndex] (inclusive) within `pages` to emit while using all pages as context. */
   emitPageRange?: { startIndex: number; endIndex: number };
+  /** When true (e.g. OCR output instructed to separate paragraphs with blank lines), trust blank lines instead of breaking on every sentence-ending line inside the same page. */
+  preserveBlankLineParagraphs?: boolean;
 }
 
 export interface PdfSanitizedResult {
@@ -1001,7 +1003,12 @@ export function cleanPdfPagesWithMap(
   const emitEnd = Math.min(parsedPages.length - 1, options.emitPageRange?.endIndex ?? parsedPages.length - 1);
 
   let removedHeadersFooters = 0;
-  const lineEntries: Array<{ text: string; pageNumber: number; isBlank: boolean }> = [];
+  const lineEntries: Array<{
+    text: string;
+    pageNumber: number;
+    isBlank: boolean;
+    pageHasBlankLines: boolean;
+  }> = [];
 
   for (let p = emitStart; p <= emitEnd; p += 1) {
     const page = parsedPages[p];
@@ -1054,11 +1061,14 @@ export function cleanPdfPagesWithMap(
     while (keptLines.length > 0 && keptLines[0].trim() === '') keptLines.shift();
     while (keptLines.length > 0 && keptLines[keptLines.length - 1].trim() === '') keptLines.pop();
 
+    const pageHasBlankLines = keptLines.some((line) => line.trim() === '');
+
     for (const line of keptLines) {
       lineEntries.push({
         text: line.trim(),
         pageNumber: page.pageNumber,
         isBlank: line.trim() === '',
+        pageHasBlankLines,
       });
     }
   }
@@ -1075,6 +1085,8 @@ export function cleanPdfPagesWithMap(
   };
 
   let lastNonBlankText = '';
+  let lastNonBlankPageNumber: number | null = null;
+  let lastNonBlankPageHasBlankLines = false;
   let lastNonBlankHadBlankAfter = false;
 
   for (let i = 0; i < lineEntries.length; i += 1) {
@@ -1087,12 +1099,15 @@ export function cleanPdfPagesWithMap(
     if (!lastNonBlankText) {
       appendChars(entry.text, entry.pageNumber);
       lastNonBlankText = entry.text;
+      lastNonBlankPageNumber = entry.pageNumber;
+      lastNonBlankPageHasBlankLines = entry.pageHasBlankLines;
       lastNonBlankHadBlankAfter = false;
       continue;
     }
 
     const prevLine = lastNonBlankText;
     const nextLine = entry.text;
+    const isPageBoundary = lastNonBlankPageNumber !== null && lastNonBlankPageNumber !== entry.pageNumber;
 
     // Kiểm tra ngắt từ bằng dấu gạch nối ở cuối dòng trước (chữ + '-' hoặc soft-hyphen)
     const endsWithBrokenHyphen = /[^\s\-–—][-\u00AD]$/.test(prevLine);
@@ -1104,6 +1119,8 @@ export function cleanPdfPagesWithMap(
       joinedPageMap.pop();
       appendChars(nextLine, entry.pageNumber);
       lastNonBlankText = prevLine.slice(0, -1) + nextLine;
+      lastNonBlankPageNumber = entry.pageNumber;
+      lastNonBlankPageHasBlankLines = entry.pageHasBlankLines;
       lastNonBlankHadBlankAfter = false;
       continue;
     }
@@ -1121,6 +1138,8 @@ export function cleanPdfPagesWithMap(
         for (let k = 0; k < cutLen; k += 1) joinedPageMap.pop();
         appendChars(nextLine, entry.pageNumber);
         lastNonBlankText = nextLine;
+        lastNonBlankPageNumber = entry.pageNumber;
+        lastNonBlankPageHasBlankLines = entry.pageHasBlankLines;
         lastNonBlankHadBlankAfter = false;
         continue;
       }
@@ -1140,14 +1159,25 @@ export function cleanPdfPagesWithMap(
         appendChars(': ', entry.pageNumber);
         appendChars(nextLine, entry.pageNumber);
         lastNonBlankText = `${prevLine.replace(/[:.\-–—\s]+$/, '')}: ${nextLine}`;
+        lastNonBlankPageNumber = entry.pageNumber;
+        lastNonBlankPageHasBlankLines = entry.pageHasBlankLines;
         lastNonBlankHadBlankAfter = false;
         continue;
       }
     }
 
+    // Với nguồn OCR có dòng trống phân đoạn thật: trong cùng một trang chỉ ngắt đoạn theo dòng trống
+    // (không ngắt giả khi một dòng tình cờ kết thúc bằng dấu chấm/hai chấm/ngoặc giữa đoạn).
+    // Ở ranh giới chuyển trang vẫn tách đoạn nếu trang trước khép lại bằng câu hoàn chỉnh.
+    const shouldBreakOnSentenceEnd = options.preserveBlankLineParagraphs
+      ? isPageBoundary
+        ? NARRATION_SENTENCE_END_REGEX.test(prevLine)
+        : !lastNonBlankPageHasBlankLines && SENTENCE_END_REGEX.test(prevLine)
+      : SENTENCE_END_REGEX.test(prevLine);
+
     const shouldKeepLineBreak =
       lastNonBlankHadBlankAfter ||
-      SENTENCE_END_REGEX.test(prevLine) ||
+      shouldBreakOnSentenceEnd ||
       isChapterHeadingLine(prevLine) ||
       isChapterHeadingLine(nextLine) ||
       (options.stripChapterHeaders &&
@@ -1170,6 +1200,8 @@ export function cleanPdfPagesWithMap(
     }
 
     lastNonBlankText = nextLine;
+    lastNonBlankPageNumber = entry.pageNumber;
+    lastNonBlankPageHasBlankLines = entry.pageHasBlankLines;
     lastNonBlankHadBlankAfter = false;
   }
 

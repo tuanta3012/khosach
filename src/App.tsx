@@ -5421,11 +5421,19 @@ export default function App() {
 
   // Lưu cài đặt
   const handleSaveSettings = async (newSettings: LibrarySettings) => {
+    const prevKeys = (settings.geminiApiKeys || getStoredGeminiApiKeys()).map((k) => k.trim()).filter(Boolean);
+    const nextKeys = (newSettings.geminiApiKeys || getStoredGeminiApiKeys()).map((k) => k.trim()).filter(Boolean);
+    const keysChanged =
+      prevKeys.length !== nextKeys.length ||
+      prevKeys.some((key, idx) => key !== nextKeys[idx]);
+    const shareChanged = Boolean(settings.shareGeminiKeys) !== Boolean(newSettings.shareGeminiKeys);
+
     saveLocalSettings(newSettings);
     setSettings(newSettings);
 
-    // Đồng bộ API Key lên Google Sheet Config nếu người dùng là Admin hoặc Editor
+    // Chỉ đồng bộ API Key lên Google Sheet Config khi danh sách key hoặc cờ chia sẻ thực sự thay đổi
     if (
+      (keysChanged || shareChanged) &&
       currentUser &&
       (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR') &&
       currentUser.email &&
@@ -5434,18 +5442,24 @@ export default function App() {
       try {
         const token = await getAccessToken();
         if (token) {
-          const updatedKeys = newSettings.geminiApiKeys || getStoredGeminiApiKeys();
           const synced = await saveUserApiKeyToSheetConfig(
             token,
             spreadsheetInfo.id,
             currentUser.email,
-            updatedKeys,
+            nextKeys,
             newSettings.shareGeminiKeys ?? false,
             currentUser.userRole
           );
           if (synced) {
             log.info('[Settings] Đã lưu & đồng bộ API Key lên Sheet Config thành công');
-            showToast('Đã lưu cấu hình & đồng bộ API Key lên Google Sheet!', 'success');
+            showToast(
+              keysChanged
+                ? 'Đã lưu cấu hình & đồng bộ API Key lên Google Sheet!'
+                : newSettings.shareGeminiKeys
+                  ? 'Đã bật chia sẻ key vào kho chung!'
+                  : 'Đã tắt chia sẻ key.',
+              'success',
+            );
             return;
           }
         }
@@ -5454,7 +5468,9 @@ export default function App() {
       }
     }
 
-    showToast('Đã lưu cấu hình cài đặt thành công!', 'success');
+    if (keysChanged || shareChanged) {
+      showToast('Đã lưu cấu hình cài đặt thành công!', 'success');
+    }
   };
 
   const currentCategories = settings.categoriesList && settings.categoriesList.length > 0

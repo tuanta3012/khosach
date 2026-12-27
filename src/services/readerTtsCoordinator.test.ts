@@ -1495,3 +1495,35 @@ test('caps pdf_ocr single-model transient retries to 1 attempt per key', async (
   );
   assert.deepEqual(attemptedKeys, ['ocr-k1', 'ocr-k2']);
 });
+
+test('fails fast on RPM cooldown for cover_grounding instead of looping infinitely', async () => {
+  let now = Date.parse('2026-12-26T06:00:00Z');
+  const sleepCalls: number[] = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      sleepCalls.push(ms);
+      now += ms;
+    },
+    random: () => 0,
+  });
+
+  let attempts = 0;
+  await assert.rejects(
+    coordinator.executeAcrossModels({
+      keys: ['ground-k1'],
+      models: [DIALOGUE_MODEL],
+      estimatedTokens: 2_000,
+      taskType: 'cover_grounding',
+      execute: async () => {
+        attempts += 1;
+        throw classifyTtsApiError(429, { error: 'Rate limit exceeded', failureKind: 'RPM' });
+      },
+    }),
+    /RPM\/TPM|Rate limit/i,
+  );
+
+  assert.equal(attempts, 1);
+  assert.equal(sleepCalls.length, 0);
+});

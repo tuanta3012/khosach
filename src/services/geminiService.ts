@@ -3097,8 +3097,15 @@ IMAGE_URL: <URL ảnh bìa trực tiếp kết thúc bằng .jpg/.png/.webp nế
       const orderedKeys = preferredKey && keys.includes(preferredKey)
         ? [preferredKey, ...keys.filter((key) => key !== preferredKey)]
         : keys;
+      const primaryModel = FAILOVER_CHAIN[0];
+      const readyOrderedKeys = primaryModel
+        ? [
+            ...orderedKeys.filter((key) => !geminiApiCoordinator.isChannelCoolingDown(key, primaryModel)),
+            ...orderedKeys.filter((key) => geminiApiCoordinator.isChannelCoolingDown(key, primaryModel)),
+          ]
+        : orderedKeys;
       // Chỉ dùng tối đa 1-2 key mỗi lần gọi Grounding để lỗi 429 của Google Search Grounding không khóa toàn bộ pool key.
-      const scopedKeys = orderedKeys.slice(0, orderedKeys.length >= 4 ? 1 : Math.min(2, orderedKeys.length));
+      const scopedKeys = readyOrderedKeys.slice(0, readyOrderedKeys.length >= 4 ? 1 : Math.min(2, readyOrderedKeys.length));
       const { result: response } = await geminiApiCoordinator.executeAcrossModels({
         keys: scopedKeys,
         models: FAILOVER_CHAIN,
