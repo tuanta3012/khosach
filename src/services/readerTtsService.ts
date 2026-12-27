@@ -3939,6 +3939,26 @@ export async function blobToBase64(blob: Blob): Promise<string> {
   return btoa(binary);
 }
 
+export function ensureCompleteChunkEndingForSpeech(rawText: string): string {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/^(.*?)([\"”’»\)\]」』》']*)$/);
+  const body = (match?.[1] ?? trimmed).trimEnd();
+  const closers = match?.[2] ?? '';
+  if (!body) return trimmed;
+  if (/[.!?\u2026。！？]$/.test(body)) {
+    return `${body}${closers}`;
+  }
+  const isCjkOnly =
+    !/[A-Za-zÀ-ỹ]/.test(body) &&
+    /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]/.test(body);
+  const terminalMark = isCjkOnly ? '。' : '.';
+  if (/[,;:–—\-、，；：]$/.test(body)) {
+    return `${body.replace(/[,;:–—\-、，；：\s]+$/, terminalMark)}${closers}`;
+  }
+  return `${body}${terminalMark}${closers}`;
+}
+
 function buildTtsPayload(
   segments: ReaderDialogueSegment[],
   settings: ReaderTtsSettings,
@@ -3954,7 +3974,8 @@ function buildTtsPayload(
   };
   const toApiSpeaker = (speaker: ReaderDialogueSegment['speaker']) =>
     speaker === 'Character1' || speaker === 'Character2' ? 'Character 1' : 'Narrator';
-  const content = segments.map((segment) => {
+  const lastSegmentIndex = segments.length - 1;
+  const content = segments.map((segment, index) => {
     const speakerVoice = multiSpeaker ? voiceFor(segment.speaker) : settings.singleVoice;
     const speakerRole: ReaderTtsSpeakerRole = !multiSpeaker
       ? 'single'
@@ -3962,9 +3983,11 @@ function buildTtsPayload(
         ? 'narrator'
         : 'character';
     const effectiveStyle = buildEffectiveTtsStyle(settings, speakerVoice, speakerRole);
+    const segmentText =
+      index === lastSegmentIndex ? ensureCompleteChunkEndingForSpeech(segment.text) : segment.text;
     return {
       type: 'text',
-      text: segment.text,
+      text: segmentText,
       annotations: [{
         type: 'speech_metadata',
         style: effectiveStyle,

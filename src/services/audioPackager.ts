@@ -447,10 +447,9 @@ export function shapeMonoPcm16SpeechBoundaries(
   const sampleCount = alignedBytes >> 1;
   const srcView = new DataView(monoPcm.buffer, monoPcm.byteOffset, alignedBytes);
 
-  const silenceThreshold = 96; // ~-50 dBFS dead-air floor
+  const silenceThreshold = 96; // ~-50 dBFS dead-air floor for conservative leading trim only
   const minClipForTrimSamples = Math.round(safeRate * 0.5);
   let sliceStartSample = 0;
-  let sliceEndSample = sampleCount;
 
   if (sampleCount >= minClipForTrimSamples) {
     let firstAudible = -1;
@@ -460,48 +459,38 @@ export function shapeMonoPcm16SpeechBoundaries(
         break;
       }
     }
-    let lastAudible = -1;
-    for (let i = sampleCount - 1; i >= Math.max(0, firstAudible); i -= 1) {
-      if (Math.abs(srcView.getInt16(i * 2, true)) > silenceThreshold) {
-        lastAudible = i;
-        break;
-      }
-    }
 
-    if (firstAudible >= 0 && lastAudible > firstAudible) {
-      const maxLeadSilence = Math.round(safeRate * 0.12);
-      const keepLeadSilence = Math.round(safeRate * 0.05);
+    if (firstAudible >= 0) {
+      const maxLeadSilence = Math.round(safeRate * 0.2);
+      const keepLeadSilence = Math.round(safeRate * 0.08);
       if (firstAudible > maxLeadSilence) {
         sliceStartSample = firstAudible - keepLeadSilence;
-      }
-
-      const trailingSilence = sampleCount - 1 - lastAudible;
-      const maxTrailSilence = Math.round(safeRate * 0.18);
-      const keepTrailSilence = Math.round(safeRate * 0.12);
-      if (trailingSilence > maxTrailSilence) {
-        sliceEndSample = Math.min(sampleCount, lastAudible + 1 + keepTrailSilence);
       }
     }
   }
 
-  const outSamples = Math.max(2, sliceEndSample - sliceStartSample);
-  const out = new Uint8Array(outSamples * 2);
-  out.set(monoPcm.subarray(sliceStartSample * 2, sliceEndSample * 2), 0);
+  // Giữ nguyên 100% phần đuôi âm thanh gốc (hơi thở, phụ âm cuối, thanh trầm),
+  // chỉ nối thêm 4ms triệt xung DC (nếu cần) + 160ms đệm lặng tinh khiết ở phía sau.
+  const keptSamples = Math.max(2, sampleCount - sliceStartSample);
+  const lastOriginalSample = srcView.getInt16((sampleCount - 1) * 2, true);
+  const declickRampSamples = lastOriginalSample !== 0 ? Math.max(1, Math.round(safeRate * 0.004)) : 0;
+  const tailCushionSamples = Math.round(safeRate * 0.16);
+  const totalOutSamples = keptSamples + declickRampSamples + tailCushionSamples;
+
+  const out = new Uint8Array(totalOutSamples * 2);
+  out.set(monoPcm.subarray(sliceStartSample * 2, sampleCount * 2), 0);
   const outView = new DataView(out.buffer);
 
-  const fadeInSamples = Math.min(Math.floor(outSamples / 4), Math.round(safeRate * 0.008));
+  const fadeInSamples = Math.min(Math.floor(keptSamples / 4), Math.round(safeRate * 0.008));
   for (let i = 0; i < fadeInSamples; i += 1) {
     const sample = outView.getInt16(i * 2, true);
     const gain = (i + 1) / Math.max(1, fadeInSamples);
     outView.setInt16(i * 2, Math.round(sample * gain), true);
   }
 
-  const fadeOutSamples = Math.min(Math.floor(outSamples / 4), Math.round(safeRate * 0.012));
-  for (let i = 0; i < fadeOutSamples; i += 1) {
-    const idx = outSamples - 1 - i;
-    const sample = outView.getInt16(idx * 2, true);
-    const gain = i / Math.max(1, fadeOutSamples);
-    outView.setInt16(idx * 2, Math.round(sample * gain), true);
+  for (let i = 0; i < declickRampSamples; i += 1) {
+    const gain = Math.max(0, 1 - (i + 1) / declickRampSamples);
+    outView.setInt16((keptSamples + i) * 2, Math.round(lastOriginalSample * gain), true);
   }
 
   return out;

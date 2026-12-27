@@ -460,22 +460,27 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
         }
       };
 
-      const applyTailFadeOut = () => {
-        if (pcmChunks.length === 0) return;
-        const lastIdx = pcmChunks.length - 1;
-        const lastChunk = pcmChunks[lastIdx];
-        const chunkStart = chunkOffsets[lastIdx] ?? 0;
-        const unscheduledCount = Math.max(0, totalSamples - scheduledThroughSample);
-        const fadeCount = Math.min(
-          lastChunk.length,
-          unscheduledCount,
-          Math.round(sampleRate * 0.012),
-        );
-        if (fadeCount <= 1 || chunkStart + lastChunk.length <= scheduledThroughSample) return;
-        for (let i = 0; i < fadeCount; i += 1) {
-          const sampleIndex = lastChunk.length - 1 - i;
-          lastChunk[sampleIndex] *= i / Math.max(1, fadeCount);
+      let tailCushionAppended = false;
+      const appendSilentTailCushion = () => {
+        if (tailCushionAppended || pcmChunks.length === 0) return;
+        tailCushionAppended = true;
+        let lastSample = 0;
+        for (let idx = pcmChunks.length - 1; idx >= 0; idx -= 1) {
+          const ch = pcmChunks[idx];
+          if (ch.length > 0) {
+            lastSample = ch[ch.length - 1];
+            break;
+          }
         }
+        const declickSamples = Math.abs(lastSample) > 1e-4 ? Math.max(1, Math.round(sampleRate * 0.004)) : 0;
+        const padSamples = Math.round(sampleRate * 0.14);
+        const tailBuffer = new Float32Array(declickSamples + padSamples);
+        for (let i = 0; i < declickSamples; i += 1) {
+          tailBuffer[i] = lastSample * Math.max(0, 1 - (i + 1) / declickSamples);
+        }
+        chunkOffsets.push(totalSamples);
+        pcmChunks.push(tailBuffer);
+        totalSamples += tailBuffer.length;
       };
 
       const handlePayload = (payloadText: string): boolean => {
@@ -507,7 +512,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
           }
         }
         if (parsed.done) {
-          applyTailFadeOut();
+          appendSilentTailCushion();
           triggerSchedule();
           return true;
         }
@@ -563,7 +568,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
         if (!firstAudioReceived) {
           throw new Error('Gemini TTS stream kết thúc nhưng không trả về âm thanh.');
         }
-        applyTailFadeOut();
+        appendSilentTailCushion();
         networkComplete = true;
         resolveNetworkComplete();
         notifySamplesUpdated();

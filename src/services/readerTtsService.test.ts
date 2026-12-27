@@ -18,6 +18,7 @@ import {
   COPYRIGHT_REWRITE_TEMPERATURE,
   CopyrightRetryFailedError,
   createReaderTtsAudioCacheKey,
+  ensureCompleteChunkEndingForSpeech,
   formatAudioBookChunkCacheKey,
   generateReaderTtsAudio,
   MAX_TTS_STYLE_LENGTH,
@@ -1431,4 +1432,17 @@ test('prefetchReaderDialogueSegments caches dialogue segmentation for subsequent
   assert.equal(cachedSegments.length, 5);
   assert.equal(cachedSegments[1].speaker, 'Character1');
 });
+
+test('ensureCompleteChunkEndingForSpeech closes incomplete final clauses cleanly without altering existing terminal punctuation', () => {
+  assert.equal(ensureCompleteChunkEndingForSpeech('Anh bước ra khỏi phòng.'), 'Anh bước ra khỏi phòng.');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Thật sao?!'), 'Thật sao?!');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Cô khẽ nói…'), 'Cô khẽ nói…');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Anh bước ra khỏi phòng'), 'Anh bước ra khỏi phòng.');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Sau đó,'), 'Sau đó.');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Cô thì thầm: "Em đi đây,"'), 'Cô thì thầm: "Em đi đây."');
+  assert.equal(ensureCompleteChunkEndingForSpeech('Cô nói: "Đi thôi"'), 'Cô nói: "Đi thôi."');
+  assert.equal(ensureCompleteChunkEndingForSpeech('我们继续前进'), '我们继续前进。');
+  assert.equal(ensureCompleteChunkEndingForSpeech('   '), '');
+});
+
 

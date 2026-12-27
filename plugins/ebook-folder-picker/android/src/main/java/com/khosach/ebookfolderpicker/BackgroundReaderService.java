@@ -1443,6 +1443,8 @@ public class BackgroundReaderService extends Service {
                 long preGapBytesRemaining = session.initialSeekMs > 0
                     ? 0L
                     : (((long) session.preGapMs * 48L) & ~1L);
+                long headOriginAfterFlush = 0L;
+                long framesWrittenSinceFlush = 0L;
                 final byte[] silenceScratch = new byte[2048];
 
                 while (!session.cancelled && activeStreamSession == session) {
@@ -1479,6 +1481,8 @@ public class BackgroundReaderService extends Service {
                             try {
                                 track.pause();
                                 track.flush();
+                                headOriginAfterFlush = ((long) track.getPlaybackHeadPosition()) & 0xFFFFFFFFL;
+                                framesWrittenSinceFlush = 0L;
                                 if (!session.paused) {
                                     track.play();
                                 }
@@ -1528,16 +1532,104 @@ public class BackgroundReaderService extends Service {
 
                     if (donePlayback) {
                         if (!session.cancelled && activeStreamSession == session) {
-                            try {
-                                track.write(silenceScratch, 0, 768);
-                            } catch (Exception ignored) {
+                            int lastPcmSample = 0;
+                            synchronized (session.lock) {
+                                if (!session.blocks.isEmpty()) {
+                                    byte[] lastBlk = session.blocks.get(session.blocks.size() - 1);
+                                    if (lastBlk.length >= 2) {
+                                        int lo = lastBlk[lastBlk.length - 2] & 0xFF;
+                                        int hi = lastBlk[lastBlk.length - 1];
+                                        lastPcmSample = (short) ((hi << 8) | lo);
+                                    }
+                                }
+                            }
+                            if (lastPcmSample != 0) {
+                                final int declickSamples = 96; // 4ms @ 24kHz
+                                byte[] declickTail = new byte[declickSamples * 2];
+                                for (int sIdx = 0; sIdx < declickSamples; sIdx += 1) {
+                                    double gain = Math.max(0.0, 1.0 - (double) (sIdx + 1) / (double) declickSamples);
+                                    short val = (short) Math.round(lastPcmSample * gain);
+                                    declickTail[sIdx * 2] = (byte) (val & 0xFF);
+                                    declickTail[sIdx * 2 + 1] = (byte) ((val >> 8) & 0xFF);
+                                }
+                                try {
+                                    int writtenDeclick = track.write(declickTail, 0, declickTail.length);
+                                    if (writtenDeclick > 0) {
+                                        framesWrittenSinceFlush += (writtenDeclick / 2);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            int padRemainingBytes = 5760; // 120ms zero-PCM @ 24kHz mono 16-bit
+                            while (padRemainingBytes > 0 && !session.cancelled && activeStreamSession == session) {
+                                int slicePad = Math.min(silenceScratch.length, padRemainingBytes);
+                                try {
+                                    int writtenPad = track.write(silenceScratch, 0, slicePad);
+                                    if (writtenPad <= 0) break;
+                                    framesWrittenSinceFlush += (writtenPad / 2);
+                                    padRemainingBytes -= writtenPad;
+                                } catch (Exception ignored) {
+                                    break;
+                                }
                             }
                         }
                         try {
                             track.stop();
                         } catch (Exception ignored) {
                         }
-                        mainHandler.post(() -> handleStreamPlaybackCompletedOnMain(session));
+                        boolean resumedBySeek = false;
+                        long maxDrainActiveMs = Math.max(600L, ((long) bufferBytes / 48L) + 450L);
+                        long activeDrainElapsedMs = 0L;
+                        long lastDrainTickMs = android.os.SystemClock.elapsedRealtime();
+                        while (!session.cancelled && activeStreamSession == session) {
+                            if (session.pendingSeekBytes >= 0L) {
+                                resumedBySeek = true;
+                                break;
+                            }
+                            long nowTickMs = android.os.SystemClock.elapsedRealtime();
+                            long deltaMs = Math.max(0L, nowTickMs - lastDrainTickMs);
+                            lastDrainTickMs = nowTickMs;
+
+                            if (session.paused) {
+                                try {
+                                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                                        track.pause();
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                                synchronized (session.lock) {
+                                    session.lock.wait(150L);
+                                }
+                                continue;
+                            }
+                            try {
+                                int st = track.getPlayState();
+                                if (st != AudioTrack.PLAYSTATE_STOPPED && st != AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.play();
+                                    track.stop();
+                                }
+                            } catch (Exception ignored) {
+                            }
+
+                            long currentHead = ((long) track.getPlaybackHeadPosition()) & 0xFFFFFFFFL;
+                            long playedFramesSinceFlush = currentHead >= headOriginAfterFlush
+                                ? (currentHead - headOriginAfterFlush)
+                                : currentHead;
+                            if (playedFramesSinceFlush >= framesWrittenSinceFlush) {
+                                break;
+                            }
+                            activeDrainElapsedMs += deltaMs;
+                            if (activeDrainElapsedMs >= maxDrainActiveMs) {
+                                break;
+                            }
+                            Thread.sleep(15L);
+                        }
+                        if (resumedBySeek) {
+                            continue;
+                        }
+                        if (!session.cancelled && activeStreamSession == session) {
+                            mainHandler.post(() -> handleStreamPlaybackCompletedOnMain(session));
+                        }
                         break;
                     }
                     if (midStreamError != null) {
@@ -1548,6 +1640,7 @@ public class BackgroundReaderService extends Service {
                     if (nextSlice != null && sliceLen > 0) {
                         int written = track.write(nextSlice, sliceStart, sliceLen);
                         if (written > 0) {
+                            framesWrittenSinceFlush += (written / 2);
                             if (nextSlice == silenceScratch) {
                                 preGapBytesRemaining = Math.max(0L, preGapBytesRemaining - written);
                             } else {
