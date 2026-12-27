@@ -139,11 +139,6 @@ interface SettingsModalProps {
       deferEbookUiUpdate?: boolean;
     },
   ) => Promise<void>;
-  onFinalizeEbookWriteback?: (
-    bookIds: string[],
-    onProgress?: (completed: number, total: number) => void,
-    preserveCoverIds?: string[],
-  ) => Promise<void>;
   onSyncDriveNow?: () => Promise<void>;
   onBatchStateChange?: (active: boolean) => void;
   onBatchDeleteBooks?: (
@@ -183,7 +178,6 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   isLibraryScanning = false,
   onRefreshEbookLibrary,
   onBatchUpdateBooks,
-  onFinalizeEbookWriteback,
   onSyncDriveNow,
   onBatchStateChange,
   onBatchDeleteBooks,
@@ -731,9 +725,6 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
     const normalizeStartedAt = Date.now();
     let hasLocalUpdates = false;
-    const updatedEbookIds = new Set<string>();
-    const updatedCoverEbookIds = new Set<string>();
-    const deferEpubWriteback = maintenanceTarget === 'ebook' && Boolean(onFinalizeEbookWriteback);
     const recordProgressBooks = (updatedBooks: BookRecord[]) => {
       setNormalizationProgressBookOverrides((current) => {
         const next = new Map(current);
@@ -779,19 +770,11 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           updatePendingProposalCovers(coverMap);
           pendingReviewAccumulatorRef.current = loadTargetPendingReviews();
         },
-        onPersistBooks: async (updates, meta) => {
+        onPersistBooks: async (updates) => {
           if (!updates || updates.length === 0) return;
-          if (deferEpubWriteback) {
-            if (meta.reason === 'cover') {
-              updates.forEach((book) => updatedCoverEbookIds.add(book.id));
-            } else if (activeFields.some((f) => f !== 'cover_url')) {
-              updates.forEach((book) => updatedEbookIds.add(book.id));
-            }
-          }
           await onBatchUpdateBooks(updates, {
             skipSync: true,
-            skipEpubWriteback: deferEpubWriteback,
-            deferEbookUiUpdate: deferEpubWriteback,
+            skipEpubWriteback: true,
           });
           recordProgressBooks(updates);
           hasLocalUpdates = true;
@@ -858,18 +841,6 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         showToast(`Lỗi chuẩn hóa: ${err?.message || String(err)}`, 'error');
       }
     } finally {
-      if (deferEpubWriteback && updatedEbookIds.size > 0) {
-        setCurrentBatchText(`Đã xếp ${updatedEbookIds.size} EPUB vào hàng đợi đồng bộ nền.`);
-        void onFinalizeEbookWriteback?.(
-          Array.from(updatedEbookIds),
-          (completed, total) => setCurrentBatchText(`Đồng bộ EPUB nền: ${completed}/${total}...`),
-          Array.from(updatedCoverEbookIds),
-        ).catch((error) => {
-          const message = error instanceof Error ? error.message : String(error);
-          log.error('[Normalize] Không thể ghi metadata EPUB sau hiệu chỉnh:', error);
-          showToast(`Metadata đã lưu trong JSON nhưng ghi vào EPUB chưa hoàn tất: ${message}`, 'warning');
-        });
-      }
       setNormalizationProgressBookOverrides(new Map());
       setNormalizeRunProgress(null);
       onBatchStateChange?.(false);

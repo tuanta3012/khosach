@@ -117,6 +117,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
   totalPages: number;
   abortSignal?: AbortSignal;
   priority?: 'playback' | 'prefetch' | 'interactive' | 'normal' | 'background';
+  preferBandsFirst?: boolean;
   onStatus?: (message: string) => void;
   renderedFull?: PdfOcrRenderedImage;
   renderFullFn: () => Promise<PdfOcrRenderedImage>;
@@ -126,6 +127,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
   ) => Promise<PdfOcrRenderedImage[]>;
   ocrPageFn: (callParams: PdfOcrCallParams) => Promise<{ text: string }>;
   onRenderComplete?: (info: { phase: 'full' | 'bands'; durationMs: number; totalBytes: number }) => void;
+  onFullPageRecitationBlocked?: () => void;
   onSplitTriggered?: () => void;
   onRecovered?: (info: {
     usedFallback: 'bands' | 'paraphrase';
@@ -153,19 +155,22 @@ export async function runPdfOcrWithRecitationFallback(params: {
     throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
   }
 
-  try {
-    const fullResult = await params.ocrPageFn({
-      imageBase64: fullImage.base64,
-      imageMimeType: fullImage.mimeType,
-      pageNumber: params.pageNumber,
-      totalPages: params.totalPages,
-      abortSignal: params.abortSignal,
-      priority: params.priority,
-    });
-    return { text: (fullResult.text || '').trim() };
-  } catch (error) {
-    if (params.abortSignal?.aborted || !isRecitationBlockedError(error)) {
-      throw error;
+  if (!params.preferBandsFirst) {
+    try {
+      const fullResult = await params.ocrPageFn({
+        imageBase64: fullImage.base64,
+        imageMimeType: fullImage.mimeType,
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+        abortSignal: params.abortSignal,
+        priority: params.priority,
+      });
+      return { text: (fullResult.text || '').trim() };
+    } catch (error) {
+      if (params.abortSignal?.aborted || !isRecitationBlockedError(error)) {
+        throw error;
+      }
+      params.onFullPageRecitationBlocked?.();
     }
   }
 

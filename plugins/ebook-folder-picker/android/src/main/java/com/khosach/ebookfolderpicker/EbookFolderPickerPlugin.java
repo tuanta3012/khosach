@@ -528,7 +528,7 @@ public class EbookFolderPickerPlugin extends Plugin {
                                     boolean isValidName =
                                         name.equals("ebook-library.json") ||
                                         (name.startsWith("ebook-library_") && name.endsWith(".json"));
-                                    if (isValidName && !lower.contains("conflict")) {
+                                    if (isValidName && !lower.contains("conflict") && !lower.endsWith(".tmp.json") && !lower.contains(".tmp.")) {
                                         filesArray.put(name);
                                     }
                                 }

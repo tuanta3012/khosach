@@ -15,11 +15,13 @@ import {
   areSyncedRecentEbooksEqual,
   buildSyncedRecentEbooksFromBooks,
   canSafelyDeleteLegacyLibraryFile,
+  classifyEpubWritebackError,
   enqueueEbookLibraryOperation,
   getEbookFilesRemovedFromLibrary,
   getEpubMetadataSignature,
   getTombstonedLocalFilesToDelete,
   isEpubMetadataComplete,
+  isRecoverableEpubWritebackError,
   loadCachedEbookLibrary,
   loadEbookLibrary,
   mergeDeletedBookTombstones,
@@ -1576,3 +1578,23 @@ test('mergeDeletedBookTombstones normalizes casing and slashes and keeps newest 
   );
 });
 
+test('classifyEpubWritebackError and isRecoverableEpubWritebackError treat duplicate entry and invalid LFH as non-recoverable invalid_archive', () => {
+  const dupError = classifyEpubWritebackError(new Error('Duplicate entry name: OEBPS/chapter1.xhtml'));
+  assert.equal(dupError.kind, 'invalid_archive');
+  assert.equal(isRecoverableEpubWritebackError(`[${dupError.kind}] ${dupError.userMessage}`), false);
+  assert.equal(isRecoverableEpubWritebackError('Duplicate entry name: OEBPS/chapter1.xhtml'), false);
+
+  const lfhError = classifyEpubWritebackError(new Error('Entry at offset zero has invalid LFH signature 0'));
+  assert.equal(lfhError.kind, 'invalid_archive');
+  assert.equal(isRecoverableEpubWritebackError(`[${lfhError.kind}] ${lfhError.userMessage}`), false);
+  assert.equal(isRecoverableEpubWritebackError('Entry at offset zero has invalid LFH signature 0'), false);
+
+  const localHeaderError = classifyEpubWritebackError(new Error('Corrupt local file header'));
+  assert.equal(localHeaderError.kind, 'invalid_archive');
+  assert.equal(isRecoverableEpubWritebackError(`[${localHeaderError.kind}] ${localHeaderError.userMessage}`), false);
+  assert.equal(isRecoverableEpubWritebackError('Corrupt local file header'), false);
+
+  const ioError = classifyEpubWritebackError(new Error('Temporary storage timeout'));
+  assert.equal(ioError.kind, 'io_error');
+  assert.equal(isRecoverableEpubWritebackError(`[${ioError.kind}] ${ioError.userMessage}`), true);
+});

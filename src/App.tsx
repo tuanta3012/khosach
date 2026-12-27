@@ -170,7 +170,6 @@ import {
   getEpubMetadataSignature,
   getScannedEbookPaths,
   getTombstonedLocalFilesToDelete,
-  isEpubMetadataComplete,
   isSupportedEbookPath,
   loadCachedEbookLibrary,
   loadCurrentDeviceEbookLibrary,
@@ -190,9 +189,6 @@ import {
   saveEbookLibrary,
   copySharedMetadata,
   verifyAndDeleteLegacyLibraryFile,
-  writeEpubMetadataToSource,
-  classifyEpubWritebackError,
-  isRecoverableEpubWritebackError,
 } from './services/ebookLibraryService';
 import {
   ZLIBRARY_QUOTA_CHANGED_EVENT,
@@ -316,21 +312,6 @@ async function cleanupDeletedBookAudioArtifacts(
   return errors;
 }
 
-function getEbookWritebackCandidateIds(books: EbookRecord[]): string[] {
-  return books
-    .filter((book) =>
-      book.format === 'epub' && (
-        book.metadataWritebackStatus === 'pending' ||
-        (
-          (book.metadataWritebackStatus === 'synced' || book.metadataWritebackStatus === 'error') &&
-          Boolean(book.metadataWritebackSignature) &&
-          book.metadataWritebackSignature !== getEpubMetadataSignature(book)
-        )
-      ),
-    )
-    .map((book) => book.id);
-}
-
 export default function App() {
   const { showToast } = useToast();
   const [currentTab, setCurrentTab] = useState<NavTabType>('table');
@@ -362,7 +343,6 @@ export default function App() {
   );
   const ebookLibraryGenerationRef = useRef(0);
   const ebookBooksRef = useRef(ebookBooks);
-  const ebookWritebackQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingDeletingPathsRef = useRef(new Set<string>());
   const pendingDeleteRetryTimerRef = useRef<number | null>(null);
   const pendingDeleteRetryAttemptRef = useRef(0);
@@ -723,175 +703,6 @@ export default function App() {
   const [isScanningEbooks, setIsScanningEbooks] = useState(false);
   const [settings, setSettings] = useState<LibrarySettings>(() => loadLocalSettings());
 
-  const writeBackCompletedEbooks = useCallback(async (
-    booksToWrite: EbookRecord[],
-    onlyBookIds?: ReadonlySet<string>,
-    approvedProposalIds: ReadonlySet<string> = new Set(),
-    onProgress?: (completed: number, total: number) => void,
-    preserveCoverIds: ReadonlySet<string> = new Set(),
-  ): Promise<EbookRecord[]> => {
-    if (Capacitor.getPlatform() !== 'android') return booksToWrite;
-    const generation = ebookLibraryGenerationRef.current;
-    const folderUri = loadLocalEbookSelection().folderUri;
-    if (!folderUri) return booksToWrite;
-
-    const pendingProposalIds = new Set(
-      loadPendingTitleAuthorProposalsForCollection(
-        'ebook',
-        new Set(booksToWrite.map((book) => book.id)),
-      )
-        .filter((proposal) => proposal.titleChanged || proposal.authorChanged)
-        .map((proposal) => proposal.bookId),
-    );
-    const eligibleCandidates = booksToWrite.filter((book) => {
-      if (book.format !== 'epub') return false;
-      if (pendingDeletingPathsRef.current.has(normalizePath(book.filePath))) return false;
-      if (onlyBookIds && !onlyBookIds.has(book.id)) return false;
-      if (!isEpubMetadataComplete(book)) return false;
-      if (pendingProposalIds.has(book.id) && !approvedProposalIds.has(book.id)) return false;
-      const signature = getEpubMetadataSignature(book);
-      if (
-        book.metadataWritebackStatus === 'error' &&
-        book.metadataWritebackSignature === signature
-      ) return false;
-      return book.metadataWritebackStatus !== 'synced' || book.metadataWritebackSignature !== signature;
-    });
-    const candidates = eligibleCandidates;
-    if (candidates.length === 0) return booksToWrite;
-    onProgress?.(0, candidates.length);
-
-    const writebackPatches = new Map<string, Partial<EbookRecord>>();
-    candidates.forEach((candidate) => {
-      writebackPatches.set(candidate.id, {
-        metadataWritebackStatus: 'pending',
-        metadataWritebackError: undefined,
-      });
-    });
-    await persistEbookWritebackPatches(folderUri, generation, writebackPatches);
-    if (!isEbookLibraryOperationCurrent(generation)) return [];
-    writebackPatches.clear();
-
-    let succeeded = 0;
-    let unchanged = 0;
-    let failed = 0;
-    let completed = 0;
-    for (const candidate of candidates) {
-      if (!isEbookLibraryOperationCurrent(generation)) return [];
-      const latestCandidate = ebookBooksRef.current.find((book) => book.id === candidate.id);
-      if (
-        !latestCandidate ||
-        pendingDeletingPathsRef.current.has(normalizePath(latestCandidate.filePath)) ||
-        getEpubMetadataSignature(latestCandidate) !== getEpubMetadataSignature(candidate) ||
-        latestCandidate.filePath !== candidate.filePath
-      ) {
-        completed++;
-        if (completed % 10 === 0 || completed === candidates.length) {
-          if (writebackPatches.size > 0) {
-            await persistEbookWritebackPatches(folderUri, generation, writebackPatches);
-            writebackPatches.clear();
-          }
-          onProgress?.(completed, candidates.length);
-        }
-        continue;
-      }
-      try {
-        const result = await writeEpubMetadataToSource(folderUri, latestCandidate, {
-          updateCover: !preserveCoverIds.has(candidate.id),
-        });
-        const latestAfterWrite = ebookBooksRef.current.find((book) => book.id === candidate.id);
-        if (
-          latestAfterWrite &&
-          getEpubMetadataSignature(latestAfterWrite) === getEpubMetadataSignature(latestCandidate)
-        ) {
-          writebackPatches.set(candidate.id, {
-            fileModifiedAt: result.modifiedAt || latestAfterWrite.fileModifiedAt,
-            metadataWritebackStatus: 'synced',
-            metadataWritebackSignature: getEpubMetadataSignature(latestCandidate),
-            metadataWritebackError: undefined,
-          });
-          if (result.written) succeeded++;
-          else unchanged++;
-        }
-      } catch (error) {
-        const classified = classifyEpubWritebackError(error);
-        const message = `[${classified.kind}] ${classified.userMessage}`;
-        const latestAfterFailure = ebookBooksRef.current.find((book) => book.id === candidate.id);
-        if (
-          latestAfterFailure &&
-          getEpubMetadataSignature(latestAfterFailure) === getEpubMetadataSignature(latestCandidate)
-        ) {
-          writebackPatches.set(candidate.id, {
-            metadataWritebackStatus: 'error',
-            metadataWritebackSignature: getEpubMetadataSignature(latestCandidate),
-            metadataWritebackError: message,
-          });
-        }
-        failed++;
-        log.warn(`[EpubMetadata] Không ghi được metadata vào ${candidate.filePath} (${classified.kind}):`, error);
-      }
-
-      completed++;
-      if (completed % 10 === 0 || completed === candidates.length) {
-        if (writebackPatches.size > 0) {
-          await persistEbookWritebackPatches(folderUri, generation, writebackPatches);
-          writebackPatches.clear();
-        }
-        if (!isEbookLibraryOperationCurrent(generation)) return [];
-        onProgress?.(completed, candidates.length);
-      }
-    }
-
-    if (writebackPatches.size > 0) {
-      await persistEbookWritebackPatches(folderUri, generation, writebackPatches);
-      writebackPatches.clear();
-    }
-    const updatedBooks = ebookBooksRef.current;
-    if (failed > 0) {
-      showToast(
-        `Đã cập nhật ${succeeded} EPUB; ${unchanged} tệp đã khớp nên không ghi lại; ${failed} lỗi được lưu để xử lý sau.`,
-        'warning',
-      );
-    } else if (succeeded > 0) {
-      showToast(
-        `Đã ghi metadata vào ${succeeded} EPUB; ${unchanged} tệp đã khớp nên không cần ghi lại.`,
-        'success',
-      );
-    }
-    return updatedBooks;
-  }, [isEbookLibraryOperationCurrent, persistEbookWritebackPatches, showToast]);
-
-  const writeBackCompletedEbookIds = useCallback(async (
-    bookIds: string[],
-    onProgress?: (completed: number, total: number) => void,
-    approvedProposalIds: string[] = [],
-    preserveCoverIds: string[] = [],
-  ) => {
-    if (bookIds.length === 0) return;
-    const generation = ebookLibraryGenerationRef.current;
-    const updateTask = ebookWritebackQueueRef.current.then(async () => {
-      try {
-        if (!isEbookLibraryOperationCurrent(generation)) return;
-        const updatedBooks = await writeBackCompletedEbooks(
-          ebookBooksRef.current,
-          new Set(bookIds),
-          new Set(approvedProposalIds),
-          onProgress,
-          new Set(preserveCoverIds),
-        );
-        if (!isEbookLibraryOperationCurrent(generation)) return;
-        ebookBooksRef.current = updatedBooks;
-        setEbookBooks(updatedBooks);
-      } catch (error) {
-        log.error('[EpubMetadata] Không thể ghi metadata EPUB:', error);
-        showToast(
-          `Metadata đã lưu trong JSON nhưng chưa ghi được vào EPUB: ${error instanceof Error ? error.message : String(error)}`,
-          'warning',
-        );
-      }
-    });
-    ebookWritebackQueueRef.current = updateTask.then(() => undefined, () => undefined);
-  }, [isEbookLibraryOperationCurrent, showToast, writeBackCompletedEbooks]);
-
   useEffect(() => {
     if (!isEbookLibraryHydrated) return;
     const paired = ebookBooks.filter((ebook) => ebook.pairedBookId);
@@ -1210,10 +1021,6 @@ export default function App() {
         if (selectionKey) {
           saveCachedEbookLibrary(selectionKey, finalBooks);
         }
-        const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-        if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
-          void writeBackCompletedEbookIds(pendingWritebackIds);
-        }
         if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
           showToast(
             `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
@@ -1367,11 +1174,7 @@ export default function App() {
             const existing = existingByPath.get(relativePath.replace(/\\/g, '/').toLocaleLowerCase());
             if (!existing) return true;
             const scannedTimestamp = fileModifiedAt[`${folderName}/${relativePath}`] || fileModifiedAt[relativePath];
-            const hasRecoverableError =
-              existing.metadataWritebackStatus === 'error' &&
-              isRecoverableEpubWritebackError(existing.metadataWritebackError);
             return !existing.fileModifiedAt ||
-              hasRecoverableError ||
               Boolean(scannedTimestamp && scannedTimestamp !== existing.fileModifiedAt);
           });
         if (pathsToRead.length > 0) {
@@ -1654,10 +1457,6 @@ export default function App() {
       if (selectionKey) {
         saveCachedEbookLibrary(selectionKey, finalBooks);
       }
-      const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-      if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
-        void writeBackCompletedEbookIds(pendingWritebackIds);
-      }
       ebookScanStartedThisLaunchRef.current = true;
       return finalBooks;
     })();
@@ -1680,7 +1479,7 @@ export default function App() {
         ebookRefreshPromiseRef.current = null;
       }
     }
-  }, [isEbookLibraryHydrated, isEbookLibraryOperationCurrent, showToast, writeBackCompletedEbookIds]);
+  }, [isEbookLibraryHydrated, isEbookLibraryOperationCurrent, showToast]);
 
   const reconcileActiveEbookPairs = useCallback(async (
     paperBooks: BookRecord[],
@@ -1753,12 +1552,8 @@ export default function App() {
         'warning',
       );
     }
-    const pendingWritebackIds = getEbookWritebackCandidateIds(finalBooks);
-    if (pendingWritebackIds.length > 0 && !readerFileRef.current) {
-      void writeBackCompletedEbookIds(pendingWritebackIds);
-    }
     return savedPapers;
-  }, [filterActiveEbookRecords, isEbookLibraryOperationCurrent, showToast, writeBackCompletedEbookIds]);
+  }, [filterActiveEbookRecords, isEbookLibraryOperationCurrent, showToast]);
 
   const handleDisconnectEbookLibrary = useCallback(() => {
     if (
@@ -4530,14 +4325,7 @@ export default function App() {
             );
           }
         } finally {
-          if (updatedEbookIds.size > 0) {
-            void writeBackCompletedEbookIds(
-              Array.from(updatedEbookIds),
-              undefined,
-              [],
-              Array.from(updatedCoverEbookIds),
-            );
-          } else if (hasUpdatedBooks && isEbookLibraryOperationCurrent(ebookGeneration)) {
+          if (hasUpdatedBooks && isEbookLibraryOperationCurrent(ebookGeneration)) {
             setEbookBooks(ebookBooksRef.current);
           }
           ebookAutoNormalizeRunningRef.current = false;
@@ -4586,7 +4374,6 @@ export default function App() {
     isAutoNormalizing,
     isLoading,
     showToast,
-    writeBackCompletedEbookIds,
     isEbookLibraryOperationCurrent,
   ]);
 
@@ -4696,7 +4483,6 @@ export default function App() {
       });
       ebookBooksRef.current = updatedEbooks;
       setEbookBooks(updatedEbooks);
-      void writeBackCompletedEbookIds(pairedEbooksToUpdate.map((ebook) => ebook.id));
     }
 
     const listChanged =
@@ -4819,7 +4605,6 @@ export default function App() {
     ebookBooksRef.current = savedNextEbooks;
     setEbookBooks(savedNextEbooks);
     recordLibraryTabInteraction('ebook', Date.now());
-    void writeBackCompletedEbookIds([nextEbook.id]);
 
     if (pairedPaper) {
       const updatedPaper = { ...pairedPaper, ...copySharedMetadata(book), updated_at: Date.now() };
@@ -4974,7 +4759,6 @@ export default function App() {
   ) => {
     const ebookGeneration = ebookLibraryGenerationRef.current;
     const ebookIdsAtRequest = new Set(ebookBooksRef.current.map((ebook) => ebook.id));
-    const writebackIds = new Set<string>();
     if (updatedBooksList.some((book) => book.is_ai_normalized === false)) {
       autoNormalizeCooldownRef.current.clear();
       ebookAutoNormalizeCooldownRef.current.clear();
@@ -5063,14 +4847,6 @@ export default function App() {
           effectiveDeletedBooks,
         );
         const stillCurrent = isEbookLibraryOperationCurrent(ebookGeneration);
-        if (stillCurrent && !options?.skipEpubWriteback) {
-          ebookUpdateMap.forEach((_book, id) => writebackIds.add(id));
-          for (const ebook of currentEbooks) {
-            if (ebook.pairedBookId && paperUpdateMap.has(ebook.pairedBookId)) {
-              writebackIds.add(ebook.id);
-            }
-          }
-        }
         const finalEbooks = filterActiveEbookRecords(savedLib.books, effectiveDeletedBooks);
         if (stillCurrent) ebookBooksRef.current = finalEbooks;
         if (stillCurrent && !options?.deferEbookUiUpdate) {
@@ -5110,13 +4886,6 @@ export default function App() {
           });
       }
     });
-    if (writebackIds.size > 0) {
-      void writeBackCompletedEbookIds(
-        Array.from(writebackIds),
-        undefined,
-        options?.approvedProposalIds || [],
-      );
-    }
   };
 
   // Xóa hàng loạt (Dọn trùng lặp / Dọn nhiều cuốn)
@@ -6123,8 +5892,6 @@ export default function App() {
         isLibraryScanning={isScanningEbooks}
         onRefreshEbookLibrary={refreshEbookLibrary}
         onBatchUpdateBooks={handleBatchUpdateBooks}
-        onFinalizeEbookWriteback={(bookIds, onProgress, preserveCoverIds) =>
-          writeBackCompletedEbookIds(bookIds, onProgress, [], preserveCoverIds)}
         onSyncDriveNow={syncDriveNow}
         onBatchStateChange={(active) => {
           isBatchTaskActiveRef.current = active;
@@ -6183,10 +5950,6 @@ export default function App() {
               void flushPendingFirestoreProgressSync();
               void flushPendingFirestoreStateSync();
               setReaderFile(null);
-              const pendingWritebackIds = getEbookWritebackCandidateIds(ebookBooksRef.current);
-              if (pendingWritebackIds.length > 0) {
-                void writeBackCompletedEbookIds(pendingWritebackIds);
-              }
             }}
             onReaderOpened={handleReaderOpened}
             onAudioBookStatusChanged={handleAudioBookStatusChanged}

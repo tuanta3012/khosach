@@ -43,6 +43,10 @@ import {
   type PdfOcrCacheRecord,
 } from './audioBookPdfExtractor';
 import { collectPdfTextUnitPages } from './pdfOcrHelpers';
+import {
+  readLocalPdfOcrCache,
+  writeLocalPdfOcrCache,
+} from './pdfOcrLocalCache';
 import { defaultAudioBookStorage } from './audioBookStorage';
 import { getEffectiveGeminiKeys } from './geminiService';
 
@@ -3308,6 +3312,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private ocrCacheLoadPromise: Promise<PdfOcrCacheRecord> | null = null;
   private ocrCacheWritePromise: Promise<void> | null = null;
   private ocrCacheWriteDirty = false;
+  private fullPageRecitationCount = 0;
 
   private pagesRoot: HTMLDivElement | null = null;
   private readonly pageSlots = new Map<number, HTMLDivElement>();
@@ -3725,25 +3730,52 @@ class PdfReaderEngine implements BookReaderEngine {
     if (this.ocrCacheLoadPromise) return this.ocrCacheLoadPromise;
     const document = this.document;
     const totalPages = document?.numPages || 0;
+    const folderUri = this.pdfOcrContext?.folderUri;
+    const bookDir = this.pdfOcrContext?.bookDir;
     const loadStartedAt = Date.now();
-    this.ocrCacheLoadPromise = readPdfOcrCache(
-      defaultAudioBookStorage,
-      this.pdfOcrContext?.folderUri,
-      this.pdfOcrContext?.bookDir,
-      totalPages,
-      this.pdfFingerprint,
-    ).then((loaded) => {
+    this.ocrCacheLoadPromise = (async (): Promise<PdfOcrCacheRecord> => {
+      const local = await readLocalPdfOcrCache(
+        folderUri,
+        bookDir,
+        totalPages,
+        this.pdfFingerprint,
+      );
+      if (local) {
+        this.ocrCache = local;
+        const durationMs = Math.max(0, Date.now() - loadStartedAt);
+        if (durationMs >= 200) {
+          log.tts('pdf.ocr-cache.load', {
+            source: 'local',
+            durationMs,
+            cachedPages: Object.keys(local.pages).length,
+            totalPages,
+          });
+        }
+        return local;
+      }
+
+      const loaded = await readPdfOcrCache(
+        defaultAudioBookStorage,
+        folderUri,
+        bookDir,
+        totalPages,
+        this.pdfFingerprint,
+      );
       this.ocrCache = loaded;
+      if (Object.keys(loaded.pages).length > 0) {
+        void writeLocalPdfOcrCache(folderUri, bookDir, loaded);
+      }
       const durationMs = Math.max(0, Date.now() - loadStartedAt);
       if (durationMs >= 200) {
         log.tts('pdf.ocr-cache.load', {
+          source: 'saf',
           durationMs,
           cachedPages: Object.keys(loaded.pages).length,
           totalPages,
         });
       }
       return loaded;
-    }).catch(() => {
+    })().catch(() => {
       const empty: PdfOcrCacheRecord = {
         version: 1,
         totalPages,
@@ -3761,11 +3793,12 @@ class PdfReaderEngine implements BookReaderEngine {
     const bookDir = this.pdfOcrContext?.bookDir;
     const folderUri = this.pdfOcrContext?.folderUri;
     if (!bookDir || !this.ocrCache) return;
+    const snapshot = this.ocrCache;
+    void writeLocalPdfOcrCache(folderUri, bookDir, snapshot);
     if (this.ocrCacheWritePromise) {
       this.ocrCacheWriteDirty = true;
       return;
     }
-    const snapshot = this.ocrCache;
     this.ocrCacheWritePromise = writePdfOcrCache(
       defaultAudioBookStorage,
       folderUri,
@@ -4157,6 +4190,10 @@ class PdfReaderEngine implements BookReaderEngine {
       totalPages: document.numPages,
       abortSignal: options?.signal,
       priority: options?.ocrPriority ?? 'playback',
+      preferBandsFirst: this.fullPageRecitationCount >= 2,
+      onFullPageRecitationBlocked: () => {
+        this.fullPageRecitationCount += 1;
+      },
       onStatus: notifyStatus,
     });
     const extractedText = (ocrResult.text || '').trim();

@@ -1467,7 +1467,17 @@ export async function applySheetColumnVisibility(
       return true;
     }
     try {
-      if (sessionStorage.getItem(`sheet_columns_optimized_v3_${spreadsheetId}`)) {
+      const storageKey = `sheet_columns_optimized_v3_${spreadsheetId}`;
+      const savedRaw = localStorage.getItem(storageKey);
+      if (savedRaw) {
+        const savedAt = savedRaw === 'true' ? Date.now() : Number(savedRaw);
+        const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+        if (Number.isFinite(savedAt) && Date.now() - savedAt < TTL_MS) {
+          sheetOptimizationDone.add(spreadsheetId);
+          return true;
+        }
+      }
+      if (sessionStorage.getItem(storageKey)) {
         sheetOptimizationDone.add(spreadsheetId);
         return true;
       }
@@ -1670,7 +1680,9 @@ export async function applySheetColumnVisibility(
       sheetOptimizationDone.add(spreadsheetId);
       recordNetworkActivity();
       try {
-        sessionStorage.setItem(`sheet_columns_optimized_v3_${spreadsheetId}`, 'true');
+        const storageKey = `sheet_columns_optimized_v3_${spreadsheetId}`;
+        localStorage.setItem(storageKey, String(Date.now()));
+        sessionStorage.setItem(storageKey, 'true');
       } catch {}
       return true;
     } else {

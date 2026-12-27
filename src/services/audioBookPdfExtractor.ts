@@ -514,6 +514,8 @@ export async function ocrScannedPdfPageWithFallback(params: {
   totalPages: number;
   abortSignal?: AbortSignal;
   priority?: GeminiRequestPriority;
+  preferBandsFirst?: boolean;
+  onFullPageRecitationBlocked?: () => void;
   onStatus?: (message: string) => void;
   renderedFull?: { base64: string; mimeType: 'image/jpeg' | 'image/png' };
   renderFullFn?: (
@@ -536,6 +538,8 @@ export async function ocrScannedPdfPageWithFallback(params: {
     totalPages: params.totalPages,
     abortSignal: params.abortSignal,
     priority: params.priority,
+    preferBandsFirst: params.preferBandsFirst,
+    onFullPageRecitationBlocked: params.onFullPageRecitationBlocked,
     onStatus: params.onStatus,
     renderedFull: params.renderedFull,
     renderFullFn: () => renderFull(params.pdfDoc, params.pageNumber),

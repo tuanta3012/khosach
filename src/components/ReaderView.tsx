@@ -546,6 +546,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const pendingAdjacentUnitRef = useRef<
     Map<string, Promise<{ unit: PreparedReaderUnit; index: number } | null>>
   >(new Map());
+  const adjacentUnitAbortRef = useRef<AbortController | null>(null);
   const translatedTailByHashRef = useRef<Map<string, string>>(new Map());
   const ttsPlayerStatusRef = useRef<TtsPlayerStatus>('idle');
   const activePlaybackModeRef = useRef<'online' | 'offline' | null>(null);
@@ -1135,6 +1136,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     pausedAudioStaleRef.current = false;
     preloadedOfflineChunkRef.current = null;
     clearTtsAudio();
+    adjacentUnitAbortRef.current?.abort();
+    adjacentUnitAbortRef.current = null;
     pendingAdjacentUnitRef.current.clear();
     if (isNativeBackgroundAudio) {
       void BackgroundReaderAudio.stopSession().catch(() => undefined);
@@ -2770,6 +2773,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     direction: -1 | 1,
     options?: { suppressStatusUpdates?: boolean },
   ): Promise<{ unit: PreparedReaderUnit; index: number } | null> => {
+    const isBackgroundPrefetch = Boolean(options?.suppressStatusUpdates);
+    const createScopedSignal = () => {
+      if (!isBackgroundPrefetch) {
+        return { signal: speechAbortRef.current?.signal, cleanup: () => undefined };
+      }
+      adjacentUnitAbortRef.current?.abort();
+      const childController = new AbortController();
+      const parentSignal = speechAbortRef.current?.signal;
+      const onParentAbort = () => childController.abort();
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          childController.abort();
+        } else {
+          parentSignal.addEventListener('abort', onParentAbort, { once: true });
+        }
+      }
+      adjacentUnitAbortRef.current = childController;
+      return {
+        signal: childController.signal,
+        cleanup: () => {
+          parentSignal?.removeEventListener('abort', onParentAbort);
+          if (adjacentUnitAbortRef.current === childController) {
+            adjacentUnitAbortRef.current = null;
+          }
+        },
+      };
+    };
+
     const units = ttsUnitsRef.current;
     if (direction > 0) {
       if (units[unitIndex + 1]) return { unit: units[unitIndex + 1], index: unitIndex + 1 };
@@ -2779,6 +2810,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const existingPending = pendingAdjacentUnitRef.current.get(pendingKey);
       if (existingPending) return existingPending;
 
+      const scoped = createScopedSignal();
       const loadPromise = (async () => {
         try {
           const next = await findNextNonEmptyPreparedUnit({
@@ -2786,7 +2818,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             direction: 1,
             getAdjacentSource: async (sourceId) =>
               (await engineRef.current?.getAdjacentTextUnit(sourceId, 1, {
-                signal: speechAbortRef.current?.signal,
+                signal: scoped.signal,
                 onStatus: (message) => {
                   if (
                     !options?.suppressStatusUpdates &&
@@ -2824,6 +2856,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ttsUnitsRef.current.push(next);
           return { unit: next, index: ttsUnitsRef.current.length - 1 };
         } finally {
+          scoped.cleanup();
           pendingAdjacentUnitRef.current.delete(pendingKey);
         }
       })();
@@ -2841,6 +2874,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const existingPending = pendingAdjacentUnitRef.current.get(pendingKey);
     if (existingPending) return existingPending;
 
+    const scoped = createScopedSignal();
     const loadPromise = (async () => {
       try {
         const previous = await findNextNonEmptyPreparedUnit({
@@ -2848,7 +2882,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           direction: -1,
           getAdjacentSource: async (sourceId) =>
             (await engineRef.current?.getAdjacentTextUnit(sourceId, -1, {
-              signal: speechAbortRef.current?.signal,
+              signal: scoped.signal,
             })) ?? null,
           prepareUnit: (source) => prepareReaderUnit(source, source.startOffset, false, -1),
         });
@@ -2860,6 +2894,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         };
         return { unit: previous, index: 0 };
       } finally {
+        scoped.cleanup();
         pendingAdjacentUnitRef.current.delete(pendingKey);
       }
     })();
@@ -5431,7 +5466,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             lookaheadNextTargetPromise = getAdjacentChunk(cursor, 1, {
               suppressStatusUpdates: true,
             }).catch((error) => {
-              if (!controller.signal.aborted) {
+              const isAbortError =
+                error instanceof DOMException
+                  ? error.name === 'AbortError'
+                  : (error as { name?: string } | null)?.name === 'AbortError';
+              if (!controller.signal.aborted && !isAbortError) {
                 log.warn('[Reader TTS] Không thể nạp trước đoạn tiếp theo:', error);
               }
               return null;
@@ -6464,6 +6503,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (ttsPlayerStatusRef.current === 'playing') {
       log.tts('player.pause.request', { format });
       allowTtsPrefetchRef.current = false;
+      adjacentUnitAbortRef.current?.abort();
+      adjacentUnitAbortRef.current = null;
       clearPrefetchedStream();
       if (isNativeBackgroundAudio) {
         await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
@@ -7428,6 +7469,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       onlineChunkProgressLockRef.current = null;
       pauseAfterCurrentChunkDownloadRef.current = false;
       allowTtsPrefetchRef.current = false;
+      adjacentUnitAbortRef.current?.abort();
+      adjacentUnitAbortRef.current = null;
       pausedAudioStaleRef.current = true;
       preloadedOfflineChunkRef.current = null;
       clearTtsAudio();
@@ -7792,6 +7835,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   useEffect(() => () => {
     chunkNavCoordinatorRef.current.dispose();
+    adjacentUnitAbortRef.current?.abort();
+    adjacentUnitAbortRef.current = null;
     speechAbortRef.current?.abort();
     speechStreamRef.current?.abort();
     speechStreamRef.current = null;

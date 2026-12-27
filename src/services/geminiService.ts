@@ -2647,13 +2647,17 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     priority: params.priority ?? 'background',
     execute: async (activeKey, activeModel, attempt) => {
       const attemptStart = Date.now();
+      const ocrTimeoutMs =
+        params.priority === 'prefetch' || params.priority === 'background'
+          ? 15_000
+          : 24_000;
       try {
         return await callServerGeminiGenerate({
           key: activeKey,
           model: activeModel,
           contents,
           config,
-          timeoutMs: 24_000,
+          timeoutMs: ocrTimeoutMs,
           abortSignal: params.abortSignal,
         });
       } catch (attemptError) {

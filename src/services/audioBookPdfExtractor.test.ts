@@ -7,6 +7,10 @@ import {
   runPdfOcrWithRecitationFallback,
 } from './pdfOcrHelpers';
 import { selectScannedPdfCachedFrontMatterPages } from './textSanitizer';
+import {
+  buildPdfOcrCacheKey,
+  isPdfOcrCacheRecordCompatible,
+} from './pdfOcrLocalCache';
 
 function makeRecitationError(): Error & { contentBlockedReason: string } {
   const err = new Error(
@@ -255,3 +259,55 @@ test('collectPdfTextUnitPages batches multiple scanned pages in parallel for pre
   assert.equal(res.skippedPages.has(13), true);
 });
 
+test('runPdfOcrWithRecitationFallback notifies onFullPageRecitationBlocked and skips full page when preferBandsFirst is true', async () => {
+  let blockedCallbackCount = 0;
+  await runPdfOcrWithRecitationFallback({
+    pageNumber: 55,
+    totalPages: 100,
+    renderFullFn: async () => ({ base64: 'FULL_55', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands) =>
+      bands.map((_, idx) => ({ base64: `B_${idx}`, mimeType: 'image/jpeg' })),
+    ocrPageFn: async (p) => {
+      if (p.imageBase64 === 'FULL_55') throw makeRecitationError();
+      return { text: `Đoạn ${p.imageBase64}` };
+    },
+    onFullPageRecitationBlocked: () => {
+      blockedCallbackCount += 1;
+    },
+  });
+  assert.equal(blockedCallbackCount, 1);
+
+  const calls: string[] = [];
+  const bandFirstRes = await runPdfOcrWithRecitationFallback({
+    pageNumber: 56,
+    totalPages: 100,
+    preferBandsFirst: true,
+    renderFullFn: async () => ({ base64: 'FULL_56', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands) =>
+      bands.map((_, idx) => ({ base64: `BF_${idx}`, mimeType: 'image/jpeg' })),
+    ocrPageFn: async (p) => {
+      calls.push(p.imageBase64);
+      return { text: p.imageBase64 === 'BF_0' ? 'Nửa đầu.' : 'Nửa sau.' };
+    },
+  });
+  assert.deepEqual(calls.sort(), ['BF_0', 'BF_1']);
+  assert.equal(bandFirstRes.usedFallback, 'bands');
+  assert.equal(bandFirstRes.text, 'Nửa đầu.\n\nNửa sau.');
+});
+
+test('buildPdfOcrCacheKey and isPdfOcrCacheRecordCompatible validate folder, bookDir, totalPages, and fingerprint', () => {
+  assert.equal(buildPdfOcrCacheKey('content://tree/1', 'books/a'), 'content://tree/1::books/a');
+  assert.equal(buildPdfOcrCacheKey(undefined, 'books/a'), '__web__::books/a');
+
+  const validRecord = {
+    version: 1 as const,
+    totalPages: 120,
+    fingerprint: 'fp-abc',
+    updatedAt: 1000,
+    pages: { '1': { text: 'Xin chào', updatedAt: 1000 } },
+  };
+  assert.equal(isPdfOcrCacheRecordCompatible(validRecord, 120, 'fp-abc'), true);
+  assert.equal(isPdfOcrCacheRecordCompatible(validRecord, 121, 'fp-abc'), false);
+  assert.equal(isPdfOcrCacheRecordCompatible(validRecord, 120, 'fp-other'), false);
+  assert.equal(isPdfOcrCacheRecordCompatible(null, 120, 'fp-abc'), false);
+});

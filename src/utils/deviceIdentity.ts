@@ -87,7 +87,10 @@ export function buildDeviceLibraryFileName(deviceName: string, shortDeviceId: st
 export function isValidDeviceLibraryFileName(fileName: string): boolean {
   const trimmed = (fileName || '').trim();
   if (!/^ebook-library_[A-Za-z0-9._-]+\.json$/.test(trimmed)) return false;
-  return !trimmed.toLowerCase().includes('conflict');
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('conflict')) return false;
+  if (lower.endsWith('.tmp.json') || lower.includes('.tmp.')) return false;
+  return true;
 }
 
 export function getCachedDeviceIdSync(): string {

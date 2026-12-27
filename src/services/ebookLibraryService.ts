@@ -1841,7 +1841,7 @@ export function classifyEpubWritebackError(error: unknown): {
       userMessage: 'Thư mục SAF hiện tại chỉ cho phép đọc, không hỗ trợ ghi ngược EPUB.',
     };
   }
-  if (/zip|opf|corrupt|invalid epub|container\.xml/.test(lower)) {
+  if (/zip|opf|corrupt|invalid epub|container\.xml|duplicate entry name|invalid lfh signature|local file header/.test(lower)) {
     return {
       kind: 'invalid_archive',
       userMessage: 'Cấu trúc tệp EPUB/OPF không hợp lệ để cập nhật metadata.',
@@ -1859,7 +1859,7 @@ export function isRecoverableEpubWritebackError(errorMessage?: string): boolean 
   if (/^\[(invalid_archive|saf_read_only)\]/i.test(trimmed)) return false;
   if (/^\[(file_missing|permission_denied|io_error)\]/i.test(trimmed)) return true;
   const lower = trimmed.toLowerCase();
-  if (/cấu trúc tệp epub\/opf không hợp lệ|chỉ cho phép đọc|zip|opf|corrupt|invalid epub|container\.xml|read.?only|not writable/.test(lower)) {
+  if (/cấu trúc tệp epub\/opf không hợp lệ|chỉ cho phép đọc|zip|opf|corrupt|invalid epub|container\.xml|duplicate entry name|invalid lfh signature|local file header|read.?only|not writable/.test(lower)) {
     return false;
   }
   return true;

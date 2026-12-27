@@ -20,6 +20,7 @@ export function compareVersions(v1: string, v2: string): number {
 }
 
 const AUTO_UPDATE_COOLDOWN_MS = 60_000;
+const AUTO_UPDATE_STORAGE_KEY = 'khosach_auto_update_last_check_v1';
 let autoUpdateInFlightPromise: Promise<{
   result: { hasUpdate: boolean; currentVersion: string; latestVersion: string };
   latestInfo: UpdateInfo | null;
@@ -29,6 +30,16 @@ let lastAutoUpdateCache: {
   result: { hasUpdate: boolean; currentVersion: string; latestVersion: string };
   latestInfo: UpdateInfo | null;
 } | null = null;
+
+function readLastAutoUpdateTimestamp(): number {
+  if (lastAutoUpdateCompletedAt > 0) return lastAutoUpdateCompletedAt;
+  try {
+    const raw = Number(localStorage.getItem(AUTO_UPDATE_STORAGE_KEY) || '0');
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function useAutoUpdate() {
   const [isChecking, setIsChecking] = useState(false);
@@ -47,11 +58,18 @@ export function useAutoUpdate() {
     }
 
     const now = Date.now();
-    if (!isManual && lastAutoUpdateCache && now - lastAutoUpdateCompletedAt < AUTO_UPDATE_COOLDOWN_MS) {
-      if (lastAutoUpdateCache.latestInfo) {
+    const lastCheckAt = readLastAutoUpdateTimestamp();
+    if (!isManual && now - lastCheckAt < AUTO_UPDATE_COOLDOWN_MS) {
+      if (lastAutoUpdateCache?.latestInfo) {
         setUpdateInfo(lastAutoUpdateCache.latestInfo);
       }
-      return lastAutoUpdateCache.result;
+      return (
+        lastAutoUpdateCache?.result ?? {
+          hasUpdate: false,
+          currentVersion: CURRENT_APP_VERSION,
+          latestVersion: CURRENT_APP_VERSION,
+        }
+      );
     }
 
     setIsChecking(true);
@@ -117,6 +135,9 @@ export function useAutoUpdate() {
           if (fetchSucceeded) {
             lastAutoUpdateCompletedAt = Date.now();
             lastAutoUpdateCache = { result, latestInfo };
+            try {
+              localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, String(lastAutoUpdateCompletedAt));
+            } catch {}
           }
           return { result, latestInfo };
         })().finally(() => {

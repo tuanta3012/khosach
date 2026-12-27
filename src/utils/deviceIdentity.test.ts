@@ -30,6 +30,8 @@ test('buildDeviceLibraryFileName and isValidDeviceLibraryFileName enforce confli
   assert.equal(isValidDeviceLibraryFileName(fileName), true);
   assert.equal(isValidDeviceLibraryFileName('ebook-library.json'), false);
   assert.equal(isValidDeviceLibraryFileName('ebook-library_Phone_sync-conflict.json'), false);
+  assert.equal(isValidDeviceLibraryFileName('ebook-library_2506BPN68G_4b0b01ac.json.tmp.json'), false);
+  assert.equal(isValidDeviceLibraryFileName('ebook-library_Phone_a1b2c3d4.tmp.json'), false);
 });
 
 test('getOrResolveDeviceIdentity persists deterministic filename in localStorage across calls', async () => {
