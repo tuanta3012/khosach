@@ -6,6 +6,7 @@ export interface PdfOcrImageBand {
 export interface PdfOcrRenderedImage {
   base64: string;
   mimeType: 'image/jpeg' | 'image/png';
+  isBlank?: boolean;
 }
 
 export interface PdfOcrFallbackResult {
@@ -29,6 +30,100 @@ export const DEFAULT_OCR_HALF_BANDS: PdfOcrImageBand[] = [
   { startRatio: 0, endRatio: 0.54 },
   { startRatio: 0.46, endRatio: 1 },
 ];
+
+export function isDefaultOcrHalfBands(bands: PdfOcrImageBand[]): boolean {
+  return (
+    bands.length === 2 &&
+    Math.abs(bands[0].startRatio - DEFAULT_OCR_HALF_BANDS[0].startRatio) < 0.001 &&
+    Math.abs(bands[0].endRatio - DEFAULT_OCR_HALF_BANDS[0].endRatio) < 0.001 &&
+    Math.abs(bands[1].startRatio - DEFAULT_OCR_HALF_BANDS[1].startRatio) < 0.001 &&
+    Math.abs(bands[1].endRatio - DEFAULT_OCR_HALF_BANDS[1].endRatio) < 0.001
+  );
+}
+
+/**
+ * Tìm khe trắng sạch nhất (ưu tiên khoảng trống giữa 2 đoạn văn, sau đó tới khe giữa 2 dòng)
+ * trong vùng 34%–66% chiều cao trang để cắt đôi trang với phần chồng lấn = 0.
+ * Nếu không tìm thấy khe trắng đủ rõ, tự lùi về DEFAULT_OCR_HALF_BANDS (chồng 8%).
+ */
+export function findWhitespaceSplitBandsFromRowMetrics(
+  rowInkFractions: ArrayLike<number>,
+  pageHeightPx: number,
+): PdfOcrImageBand[] {
+  const totalRows = rowInkFractions.length;
+  if (totalRows < 24 || pageHeightPx < 80) {
+    return DEFAULT_OCR_HALF_BANDS;
+  }
+
+  const minSearchRow = Math.max(0, Math.floor(totalRows * 0.34));
+  const maxSearchRow = Math.min(totalRows - 1, Math.ceil(totalRows * 0.66));
+  if (maxSearchRow - minSearchRow < 8) {
+    return DEFAULT_OCR_HALF_BANDS;
+  }
+
+  const MAX_EMPTY_ROW_INK = 0.008;
+  const pxPerRow = pageHeightPx / totalRows;
+  const minLineGapPx = 4;
+  const minParagraphGapPx = Math.max(14, pageHeightPx * 0.011);
+
+  interface GapCandidate {
+    startRow: number;
+    endRow: number;
+    gapPx: number;
+    midRatio: number;
+  }
+
+  const gaps: GapCandidate[] = [];
+  let runStart = -1;
+  for (let r = minSearchRow; r <= maxSearchRow; r += 1) {
+    const isWhitespaceRow = (rowInkFractions[r] ?? 1) <= MAX_EMPTY_ROW_INK;
+    if (isWhitespaceRow) {
+      if (runStart < 0) runStart = r;
+    } else if (runStart >= 0) {
+      const endRow = r - 1;
+      const gapPx = (endRow - runStart + 1) * pxPerRow;
+      if (gapPx >= minLineGapPx) {
+        const midRatio = (runStart + endRow + 1) / (2 * totalRows);
+        gaps.push({ startRow: runStart, endRow, gapPx, midRatio });
+      }
+      runStart = -1;
+    }
+  }
+  if (runStart >= 0) {
+    const endRow = maxSearchRow;
+    const gapPx = (endRow - runStart + 1) * pxPerRow;
+    if (gapPx >= minLineGapPx) {
+      const midRatio = (runStart + endRow + 1) / (2 * totalRows);
+      gaps.push({ startRow: runStart, endRow, gapPx, midRatio });
+    }
+  }
+
+  if (gaps.length === 0) {
+    return DEFAULT_OCR_HALF_BANDS;
+  }
+
+  const paragraphGaps = gaps.filter((g) => g.gapPx >= minParagraphGapPx);
+  const candidates = paragraphGaps.length > 0 ? paragraphGaps : gaps;
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+  for (const gap of candidates) {
+    const distFromCenterPx = Math.abs(gap.midRatio - 0.5) * pageHeightPx;
+    const score = paragraphGaps.length > 0
+      ? Math.min(gap.gapPx, 44) * 2.5 - distFromCenterPx * 0.25
+      : Math.min(gap.gapPx, 12) * 1.5 - distFromCenterPx;
+    if (score > bestScore) {
+      bestScore = score;
+      best = gap;
+    }
+  }
+
+  const clampedSplit = Math.round(Math.max(0.3, Math.min(0.7, best.midRatio)) * 10_000) / 10_000;
+  return [
+    { startRatio: 0, endRatio: clampedSplit },
+    { startRatio: clampedSplit, endRatio: 1 },
+  ];
+}
 
 export function isRecitationBlockedError(error: unknown): boolean {
   if (!error) return false;
@@ -404,20 +499,20 @@ export async function runPdfOcrWithRecitationFallback(params: {
   }
 
   let fullImage = params.renderedFull;
-  if (!fullImage) {
-    const renderStart = Date.now();
-    fullImage = await params.renderFullFn();
-    params.onRenderComplete?.({
-      phase: 'full',
-      durationMs: Math.max(0, Date.now() - renderStart),
-      totalBytes: fullImage.base64.length,
-    });
-  }
-  if (params.abortSignal?.aborted) {
-    throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
-  }
-
   if (!params.preferBandsFirst) {
+    if (!fullImage) {
+      const renderStart = Date.now();
+      fullImage = await params.renderFullFn();
+      params.onRenderComplete?.({
+        phase: 'full',
+        durationMs: Math.max(0, Date.now() - renderStart),
+        totalBytes: fullImage.base64.length,
+      });
+    }
+    if (params.abortSignal?.aborted) {
+      throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
+    }
+
     try {
       const fullResult = await params.ocrPageFn({
         imageBase64: fullImage.base64,
@@ -464,7 +559,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
       throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
     }
     const halfImg = halfImages[halfIdx];
-    if (!halfImg?.base64) {
+    if (!halfImg?.base64 || halfImg.isBlank) {
       return { text: '', usedParaphrase: false, blocked: false };
     }
     const partLabel = `section ${halfIdx + 1}/2`;

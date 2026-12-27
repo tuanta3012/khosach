@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   collectPdfTextUnitPages,
+  DEFAULT_OCR_HALF_BANDS,
+  findWhitespaceSplitBandsFromRowMetrics,
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
@@ -204,6 +206,61 @@ test('runPdfOcrWithRecitationFallback passes fullImage to renderBandsFn and runs
   assert.equal(receivedFullBase64, 'FULL_IMG_26');
   assert.equal(maxConcurrentBandCalls, 2);
   assert.equal(res.text, 'Đoạn nửa trên.\n\nĐoạn nửa dưới.');
+});
+
+test('findWhitespaceSplitBandsFromRowMetrics prefers paragraph gaps with zero overlap and falls back when dense', () => {
+  const height = 1000;
+  const rows = new Float32Array(height).fill(0.18); // text lines everywhere by default
+  // Inter-line gap right at exact center (5px)
+  for (let y = 498; y <= 502; y += 1) rows[y] = 0;
+  // Clear paragraph gap slightly above center (26px from y=410..435)
+  for (let y = 410; y <= 435; y += 1) rows[y] = 0;
+
+  const bands = findWhitespaceSplitBandsFromRowMetrics(rows, height);
+  assert.equal(bands.length, 2);
+  assert.equal(bands[0].startRatio, 0);
+  assert.equal(bands[0].endRatio, bands[1].startRatio);
+  assert.equal(bands[1].endRatio, 1);
+  assert.ok(bands[0].endRatio > 0.41 && bands[0].endRatio < 0.44);
+
+  // When only line gaps exist, picks cleanest line gap closest to center
+  const lineOnlyRows = new Float32Array(height).fill(0.18);
+  for (let y = 495; y <= 500; y += 1) lineOnlyRows[y] = 0;
+  const lineBands = findWhitespaceSplitBandsFromRowMetrics(lineOnlyRows, height);
+  assert.equal(lineBands[0].endRatio, lineBands[1].startRatio);
+  assert.ok(Math.abs(lineBands[0].endRatio - 0.5) < 0.01);
+
+  // When center has no clean whitespace gap (e.g. solid illustration/skew), falls back to default 8% overlap
+  const denseRows = new Float32Array(height).fill(0.2);
+  assert.deepEqual(findWhitespaceSplitBandsFromRowMetrics(denseRows, height), DEFAULT_OCR_HALF_BANDS);
+});
+
+test('runPdfOcrWithRecitationFallback skips renderFullFn when preferBandsFirst is true and skips blank bands', async () => {
+  let renderFullCalls = 0;
+  const ocrCalledBands: string[] = [];
+
+  const res = await runPdfOcrWithRecitationFallback({
+    pageNumber: 91,
+    totalPages: 200,
+    preferBandsFirst: true,
+    renderFullFn: async () => {
+      renderFullCalls += 1;
+      return { base64: 'FULL_91', mimeType: 'image/jpeg' };
+    },
+    renderBandsFn: async () => [
+      { base64: 'TOP_ONLY', mimeType: 'image/jpeg' },
+      { base64: '', mimeType: 'image/jpeg', isBlank: true },
+    ],
+    ocrPageFn: async (p) => {
+      ocrCalledBands.push(p.imageBase64);
+      return { text: 'Đoạn kết cuối chương nằm ở nửa trên trang.' };
+    },
+  });
+
+  assert.equal(renderFullCalls, 0);
+  assert.deepEqual(ocrCalledBands, ['TOP_ONLY']);
+  assert.equal(res.text, 'Đoạn kết cuối chương nằm ở nửa trên trang.');
+  assert.equal(res.usedFallback, 'bands');
 });
 
 test('selectScannedPdfCachedFrontMatterPages only skips cached frontmatter and never skips un-OCR pages or body pages', () => {

@@ -24,6 +24,11 @@ import {
   PdfParserRuntimeAdapter,
   yieldToEventLoopFast,
 } from './pdfDigitalParserCore';
+import {
+  findWhitespaceSplitBandsFromRowMetrics,
+  isDefaultOcrHalfBands,
+  type PdfOcrRenderedImage,
+} from './pdfOcrHelpers';
 import type {
   PdfExportCanvasLike,
   PdfExportDrawable,
@@ -384,11 +389,88 @@ export interface PdfVisionImageBand {
   endRatio: number;
 }
 
+function measureCanvasRowInkMetrics(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+): Float32Array | null {
+  if (width < 20 || height < 24 || typeof ctx.getImageData !== 'function') {
+    return null;
+  }
+  const marginX = Math.max(0, Math.floor(width * 0.1));
+  const scanWidth = Math.max(1, Math.min(width - marginX, Math.ceil(width * 0.8)));
+  const xStep = Math.max(1, Math.floor(scanWidth / 220));
+
+  try {
+    const imgData = ctx.getImageData(marginX, 0, scanWidth, height);
+    const pixels = imgData.data;
+
+    // Ước lượng độ sáng nền trang từ mẫu thưa vùng giữa để thích ứng cả giấy ngả vàng/xám nhẹ
+    const bgSamples: number[] = [];
+    const bgYStart = Math.floor(height * 0.2);
+    const bgYEnd = Math.ceil(height * 0.8);
+    const bgYStep = Math.max(1, Math.floor((bgYEnd - bgYStart) / 24));
+    const bgXStep = Math.max(1, Math.floor(scanWidth / 16));
+    for (let y = bgYStart; y < bgYEnd; y += bgYStep) {
+      const rowOffset = y * scanWidth * 4;
+      for (let x = 0; x < scanWidth; x += bgXStep) {
+        const idx = rowOffset + x * 4;
+        const lum = (pixels[idx] * 77 + pixels[idx + 1] * 150 + pixels[idx + 2] * 29) >> 8;
+        bgSamples.push(lum);
+      }
+    }
+    bgSamples.sort((a, b) => a - b);
+    const pageBgLum =
+      bgSamples.length > 0 ? bgSamples[Math.floor(bgSamples.length * 0.85)] : 250;
+    const inkLumThreshold = Math.max(150, Math.min(232, pageBgLum - 28));
+
+    const rowInkFractions = new Float32Array(height);
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * scanWidth * 4;
+      let sampleCount = 0;
+      let darkCount = 0;
+      for (let x = 0; x < scanWidth; x += xStep) {
+        const idx = rowOffset + x * 4;
+        const lum = (pixels[idx] * 77 + pixels[idx + 1] * 150 + pixels[idx + 2] * 29) >> 8;
+        sampleCount += 1;
+        if (lum < inkLumThreshold) {
+          darkCount += 1;
+        }
+      }
+      rowInkFractions[y] = sampleCount > 0 ? darkCount / sampleCount : 0;
+    }
+    return rowInkFractions;
+  } catch {
+    return null;
+  }
+}
+
+function bandHasVisibleInk(
+  rowInkFractions: Float32Array | null,
+  startY: number,
+  endY: number,
+): boolean {
+  if (!rowInkFractions) return true;
+  const clampedStart = Math.max(0, Math.min(rowInkFractions.length - 1, startY));
+  const clampedEnd = Math.max(clampedStart + 1, Math.min(rowInkFractions.length, endY));
+  const bandRows = clampedEnd - clampedStart;
+  if (bandRows <= 4) return true;
+
+  let inkRows = 0;
+  for (let y = clampedStart; y < clampedEnd; y += 1) {
+    if (rowInkFractions[y] >= 0.004) {
+      inkRows += 1;
+      if (inkRows >= 3) return true;
+    }
+  }
+  return false;
+}
+
 export async function renderPdfPageBandsForVision(
   pdfDoc: pdfjsLib.PDFDocumentProxy,
   pageNumber: number,
   bands: PdfVisionImageBand[],
-): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }>> {
+): Promise<PdfOcrRenderedImage[]> {
   if (!bands.length) return [];
   const page = await pdfDoc.getPage(pageNumber);
   const baseVp = page.getViewport({ scale: 1 });
@@ -414,13 +496,24 @@ export async function renderPdfPageBandsForVision(
       intent: 'print',
     }).promise;
 
-    const results: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
-    for (const band of bands) {
+    const rowInkFractions = measureCanvasRowInkMetrics(ctx, canvas.width, canvas.height);
+    const resolvedBands =
+      rowInkFractions && isDefaultOcrHalfBands(bands)
+        ? findWhitespaceSplitBandsFromRowMetrics(rowInkFractions, canvas.height)
+        : bands;
+
+    const results: PdfOcrRenderedImage[] = [];
+    for (const band of resolvedBands) {
       const clampedStart = Math.max(0, Math.min(0.98, band.startRatio));
       const clampedEnd = Math.max(clampedStart + 0.02, Math.min(1, band.endRatio));
       const sy = Math.floor(canvas.height * clampedStart);
       const ey = Math.min(canvas.height, Math.ceil(canvas.height * clampedEnd));
       const sh = Math.max(1, ey - sy);
+
+      if (!bandHasVisibleInk(rowInkFractions, sy, ey)) {
+        results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
+        continue;
+      }
 
       const bandCanvas = document.createElement('canvas');
       bandCanvas.width = canvas.width;
@@ -453,7 +546,7 @@ export async function renderPdfPageBandsForVision(
 export async function cropRenderedImageToBands(
   image: { base64: string; mimeType: 'image/jpeg' | 'image/png' },
   bands: PdfVisionImageBand[],
-): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }> | null> {
+): Promise<PdfOcrRenderedImage[] | null> {
   if (!bands.length || !image.base64) return null;
   if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
 
@@ -477,13 +570,43 @@ export async function cropRenderedImageToBands(
     const height = img.naturalHeight || img.height;
     if (width <= 0 || height <= 0) return null;
 
-    const results: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
-    for (const band of bands) {
+    let rowInkFractions: Float32Array | null = null;
+    const needsScan = isDefaultOcrHalfBands(bands) || bands.length >= 2;
+    if (needsScan) {
+      const scanCanvas = document.createElement('canvas');
+      scanCanvas.width = width;
+      scanCanvas.height = height;
+      try {
+        const sctx = scanCanvas.getContext('2d');
+        if (sctx) {
+          sctx.fillStyle = '#ffffff';
+          sctx.fillRect(0, 0, width, height);
+          sctx.drawImage(img, 0, 0, width, height);
+          rowInkFractions = measureCanvasRowInkMetrics(sctx, width, height);
+        }
+      } finally {
+        scanCanvas.width = 0;
+        scanCanvas.height = 0;
+      }
+    }
+
+    const resolvedBands =
+      rowInkFractions && isDefaultOcrHalfBands(bands)
+        ? findWhitespaceSplitBandsFromRowMetrics(rowInkFractions, height)
+        : bands;
+
+    const results: PdfOcrRenderedImage[] = [];
+    for (const band of resolvedBands) {
       const clampedStart = Math.max(0, Math.min(0.98, band.startRatio));
       const clampedEnd = Math.max(clampedStart + 0.02, Math.min(1, band.endRatio));
       const sy = Math.floor(height * clampedStart);
       const ey = Math.min(height, Math.ceil(height * clampedEnd));
       const sh = Math.max(1, ey - sy);
+
+      if (!bandHasVisibleInk(rowInkFractions, sy, ey)) {
+        results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
+        continue;
+      }
 
       const bandCanvas = document.createElement('canvas');
       bandCanvas.width = width;
