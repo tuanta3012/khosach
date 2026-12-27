@@ -735,7 +735,7 @@ export async function handleTokenErrorAndReauthorize(): Promise<string | null> {
       log.info('[GoogleAuth] Bắt được mã lỗi xác thực token. Tiến hành kiểm tra token...');
       // 1. Trên Native Android: Silent refresh qua Google Play Services không cần popup
       if (Capacitor.isNativePlatform()) {
-        const silentToken = await trySilentRefresh();
+        const silentToken = await trySilentRefresh(true);
         if (silentToken) {
           log.info('[GoogleAuth] Tự động ngầm Native thành công!');
           return silentToken;

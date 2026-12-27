@@ -1726,6 +1726,17 @@ export class TtsApiCoordinator {
             if (transientCount >= maxTransientAttemptsOnModel) {
               roundFailed.add(key);
             }
+            if (params.taskType === 'pdf_ocr') {
+              const totalOcrTransientFailures = Array.from(transientFailuresByKey.values()).reduce(
+                (sum, count) => sum + count,
+                0,
+              );
+              if (totalOcrTransientFailures >= Math.min(3, uniqueKeys.length)) {
+                for (const candidateKey of uniqueKeys) {
+                  roundFailed.add(candidateKey);
+                }
+              }
+            }
           }
           if (
             failureKind === 'TRANSIENT' &&

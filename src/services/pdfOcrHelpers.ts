@@ -55,7 +55,168 @@ function normalizeBandOverlapLine(line: string): string {
     .trim();
 }
 
-export function mergeOverlappingOcrBands(bandTexts: string[]): string {
+interface OcrWordToken {
+  norm: string;
+  folded: string;
+  start: number;
+  end: number;
+}
+
+function foldVietnameseForOverlap(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd');
+}
+
+function tokenizeForOverlap(text: string): OcrWordToken[] {
+  const tokens: OcrWordToken[] = [];
+  const regex = /[\p{L}\p{N}]+/gu;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const norm = match[0].toLowerCase();
+    tokens.push({
+      norm,
+      folded: foldVietnameseForOverlap(norm),
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  return tokens;
+}
+
+function advancePastClosingPunctuation(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length && /[.,;:!?…。！？"”’»)\]]/.test(text[cursor])) {
+    cursor += 1;
+  }
+  while (cursor < text.length && /\s/.test(text[cursor])) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function findWordLevelOverlapCut(prevText: string, nextText: string): {
+  nextCutIndex: number;
+  matchedMidSentence: boolean;
+} | null {
+  const MAX_WINDOW_TOKENS = 90;
+  const allPrev = tokenizeForOverlap(prevText);
+  const allNext = tokenizeForOverlap(nextText);
+  if (allPrev.length === 0 || allNext.length === 0) return null;
+
+  const prevWin = allPrev.slice(Math.max(0, allPrev.length - MAX_WINDOW_TOKENS));
+  const nextWin = allNext.slice(0, Math.min(allNext.length, MAX_WINDOW_TOKENS));
+
+  const tryMatch = (
+    prevEndOffset: number,
+    nextStartOffset: number,
+    allowSingleMismatch: boolean,
+    minWords: number,
+    minChars: number,
+  ): { nextCutIndex: number; matchedLen: number; matchedMidSentence: boolean } | null => {
+    const pLen = prevWin.length - prevEndOffset;
+    const nLen = nextWin.length - nextStartOffset;
+    const maxK = Math.min(pLen, nLen);
+    for (let k = maxK; k >= minWords; k -= 1) {
+      let mismatches = 0;
+      let totalChars = 0;
+      let ok = true;
+      for (let j = 0; j < k; j += 1) {
+        const pTok = prevWin[pLen - k + j];
+        const nTok = nextWin[nextStartOffset + j];
+        totalChars += nTok.norm.length;
+        if (pTok.norm === nTok.norm) continue;
+        if (allowSingleMismatch && k >= 7 && pTok.folded === nTok.folded) {
+          continue;
+        }
+        if (allowSingleMismatch && k >= 7 && mismatches < 1 && j > 0 && j < k - 1) {
+          mismatches += 1;
+          continue;
+        }
+        ok = false;
+        break;
+      }
+      if (!ok || totalChars < minChars) continue;
+      const lastNextTok = nextWin[nextStartOffset + k - 1];
+      const lastPrevTok = prevWin[pLen - 1];
+      const nextCutIndex = advancePastClosingPunctuation(nextText, lastNextTok.end);
+      const prevTail = prevText.slice(lastPrevTok.end).trimStart();
+      const matchedMidSentence = !/^[.!?…。！？]/.test(prevTail);
+      return { nextCutIndex, matchedLen: k, matchedMidSentence };
+    }
+    return null;
+  };
+
+  // 1) Exact suffix-prefix match (handles paragraphs on a single line cleanly)
+  const exact = tryMatch(0, 0, false, 3, 12);
+  if (exact) return { nextCutIndex: exact.nextCutIndex, matchedMidSentence: exact.matchedMidSentence };
+
+  // 2) Allow 1 sliced/noisy token right at either image edge
+  const skipNextEdge = tryMatch(0, 1, false, 4, 16);
+  if (skipNextEdge) {
+    return { nextCutIndex: skipNextEdge.nextCutIndex, matchedMidSentence: skipNextEdge.matchedMidSentence };
+  }
+  const skipPrevEdge = tryMatch(1, 0, false, 4, 16);
+  if (skipPrevEdge) {
+    return { nextCutIndex: skipPrevEdge.nextCutIndex, matchedMidSentence: skipPrevEdge.matchedMidSentence };
+  }
+
+  // 3) Allow 1 OCR diacritic/typo difference inside a longer overlap (>= 7 words)
+  const fuzzy = tryMatch(0, 0, true, 7, 28)
+    || tryMatch(0, 1, true, 7, 28)
+    || tryMatch(1, 0, true, 7, 28);
+  if (fuzzy) return { nextCutIndex: fuzzy.nextCutIndex, matchedMidSentence: fuzzy.matchedMidSentence };
+
+  return null;
+}
+
+function trimMixedParaphraseOverlap(prevText: string, nextText: string): string {
+  const prevTailTokens = tokenizeForOverlap(prevText).slice(-80);
+  if (prevTailTokens.length < 5) return nextText;
+  const prevWordSet = new Set(
+    prevTailTokens.map((t) => t.folded).filter((w) => w.length >= 2),
+  );
+  if (prevWordSet.size < 4) return nextText;
+
+  // Split leading sentences in nextText while preserving offsets
+  const sentenceRegex = /[^.!?…。！？]+(?:[.!?…。！？]["”’»)\]]*|\n+|$)/g;
+  let match: RegExpExecArray | null;
+  let cutIndex = 0;
+  let sentencesChecked = 0;
+  while ((match = sentenceRegex.exec(nextText)) !== null && sentencesChecked < 4) {
+    const rawSentence = match[0];
+    const trimmed = rawSentence.trim();
+    if (!trimmed) {
+      cutIndex = match.index + rawSentence.length;
+      continue;
+    }
+    sentencesChecked += 1;
+    const words = tokenizeForOverlap(trimmed)
+      .map((t) => t.folded)
+      .filter((w) => w.length >= 2);
+    if (words.length < 4) break;
+    const uniqueWords = Array.from(new Set(words));
+    let shared = 0;
+    for (const w of uniqueWords) {
+      if (prevWordSet.has(w)) shared += 1;
+    }
+    const containment = shared / uniqueWords.length;
+    if ((shared >= 5 && containment >= 0.55) || (uniqueWords.length >= 4 && containment >= 0.7)) {
+      cutIndex = match.index + rawSentence.length;
+      continue;
+    }
+    break;
+  }
+
+  return cutIndex > 0 ? nextText.slice(cutIndex).trim() : nextText;
+}
+
+export function mergeOverlappingOcrBands(
+  bandTexts: string[],
+  options?: { hasMixedParaphrase?: boolean },
+): string {
   const cleanedBands = bandTexts
     .map((text) => String(text || '').replace(/\[EMPTY_PAGE\]/gi, '').trim())
     .filter(Boolean);
@@ -102,9 +263,21 @@ export function mergeOverlappingOcrBands(bandTexts: string[]): string {
       }
     }
 
-    const dedupedNext = dropNextUpToLine >= 0
+    let dedupedNext = dropNextUpToLine >= 0
       ? nextLines.slice(dropNextUpToLine + 1).join('\n').trim()
       : cleanedBands[b];
+    let joinedMidParagraph = false;
+
+    if (dropNextUpToLine < 0) {
+      const wordOverlap = findWordLevelOverlapCut(merged, cleanedBands[b]);
+      if (wordOverlap) {
+        dedupedNext = cleanedBands[b].slice(wordOverlap.nextCutIndex).trim();
+        joinedMidParagraph = wordOverlap.matchedMidSentence;
+      } else if (options?.hasMixedParaphrase) {
+        dedupedNext = trimMixedParaphraseOverlap(merged, cleanedBands[b]);
+      }
+    }
+
     if (dedupedNext) {
       const mergedTrimmed = merged.trimEnd();
       const endsWithBrokenHyphen = /[^\s\-–—][-\u00AD]$/.test(mergedTrimmed);
@@ -115,6 +288,10 @@ export function mergeOverlappingOcrBands(bandTexts: string[]): string {
 
       if (endsWithBrokenHyphen && startsWithLowercase) {
         merged = `${mergedTrimmed.slice(0, -1)}${dedupedNext}`;
+      } else if (
+        joinedMidParagraph && !endsWithSentencePunct
+      ) {
+        merged = `${mergedTrimmed} ${dedupedNext}`;
       } else if (
         !endsWithSentencePunct &&
         (startsWithLowercase || startsWithContinuationPunct || endsWithClausePunct)
@@ -345,8 +522,13 @@ export async function runPdfOcrWithRecitationFallback(params: {
     ? 'paraphrase'
     : 'bands';
   const hadBlockedSubBand = outcomes.some((o) => o.blocked);
+  const nonEmptyOutcomes = outcomes.filter((o) => o.text);
+  const hasMixedParaphrase =
+    nonEmptyOutcomes.length >= 2 &&
+    nonEmptyOutcomes.some((o) => o.usedParaphrase) &&
+    nonEmptyOutcomes.some((o) => !o.usedParaphrase);
 
-  const mergedText = mergeOverlappingOcrBands(collectedBands);
+  const mergedText = mergeOverlappingOcrBands(collectedBands, { hasMixedParaphrase });
   if (mergedText) {
     params.onRecovered?.({
       usedFallback,

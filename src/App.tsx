@@ -2778,8 +2778,10 @@ export default function App() {
       void flushPendingFirestoreStateSync();
     };
     const handleOnline = () => {
-      void flushPendingFirestoreProgressSync();
-      void flushPendingFirestoreStateSync();
+      void reconnectFirestoreNetwork(true).finally(() => {
+        void flushPendingFirestoreProgressSync();
+        void flushPendingFirestoreStateSync();
+      });
     };
     const handleQuotaChanged = () => {
       const zlibraryQuota = buildSyncedZLibraryQuotaState();

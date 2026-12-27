@@ -32,7 +32,7 @@ export function getFirebaseAppInstance() {
 /**
  * Khởi tạo lười (lazy) và dùng chung 1 Firestore instance duy nhất với:
  * - persistentLocalCache để chịu mất mạng & chuyển Foreground/Background trên Capacitor Android WebView
- * - experimentalAutoDetectLongPolling để ổn định kết nối RPC WebChannel
+ * - experimentalForceLongPolling để tránh lỗi bắt tay WebChannel RPC (`code=unavailable`) trên iframe/proxy/WebView
  */
 export function getSharedFirestore(): Firestore {
   if (cachedDb) return cachedDb;
@@ -48,7 +48,7 @@ export function getSharedFirestore(): Firestore {
           localCache: persistentLocalCache({
             tabManager: persistentMultipleTabManager(),
           }),
-          experimentalAutoDetectLongPolling: true,
+          experimentalForceLongPolling: true,
           ignoreUndefinedProperties: true,
         },
         FIRESTORE_DATABASE_ID,
@@ -67,7 +67,7 @@ export function getSharedFirestore(): Firestore {
       app,
       {
         localCache: memoryLocalCache(),
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
         ignoreUndefinedProperties: true,
       },
       FIRESTORE_DATABASE_ID,
@@ -188,11 +188,19 @@ export function createResilientFirestoreSubscription(
   let attempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let activeUnsub: Unsubscribe | null = null;
+  let onlineHandler: (() => void) | null = null;
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
       clearTimeout(retryTimer);
       retryTimer = null;
+    }
+  };
+
+  const clearOnlineListener = () => {
+    if (onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', onlineHandler);
+      onlineHandler = null;
     }
   };
 
@@ -210,6 +218,7 @@ export function createResilientFirestoreSubscription(
   const start = () => {
     if (disposed) return;
     clearRetryTimer();
+    clearOnlineListener();
     cleanupCurrent();
 
     activeUnsub = attach({
@@ -221,6 +230,24 @@ export function createResilientFirestoreSubscription(
           return false;
         }
         cleanupCurrent();
+        if (isDeviceOffline() && typeof window !== 'undefined') {
+          clearRetryTimer();
+          clearOnlineListener();
+          onlineHandler = () => {
+            clearOnlineListener();
+            if (!disposed) {
+              attempt = 0;
+              void reconnectFirestoreNetwork(true).finally(() => {
+                if (!disposed) start();
+              });
+            }
+          };
+          window.addEventListener('online', onlineHandler, { once: true });
+          log.debug(
+            `[Firestore] ${options?.label || 'listener'} đang ngoại tuyến, sẽ tự kết nối lại khi có mạng.`,
+          );
+          return true;
+        }
         const delayMs = computeExponentialBackoffMs(attempt, {
           baseMs: options?.baseMs ?? BASE_BACKOFF_MS,
           maxMs: options?.maxMs ?? MAX_BACKOFF_MS,
@@ -247,6 +274,7 @@ export function createResilientFirestoreSubscription(
   return () => {
     disposed = true;
     clearRetryTimer();
+    clearOnlineListener();
     cleanupCurrent();
   };
 }

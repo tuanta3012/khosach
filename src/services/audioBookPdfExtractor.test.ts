@@ -50,6 +50,39 @@ test('mergeOverlappingOcrBands deduplicates overlapping boundary lines cleanly',
 
   const withEmpty = mergeOverlappingOcrBands(['[EMPTY_PAGE]', 'Chỉ còn phần này.']);
   assert.equal(withEmpty, 'Chỉ còn phần này.');
+
+  // Single-line paragraphs with mid-paragraph suffix-prefix overlap (mirrors real Gemini OCR output)
+  const midParagraphOverlap = mergeOverlappingOcrBands([
+    'Tôi bước vào căn phòng yên tĩnh bên cạnh cửa sổ lớn. Ngoài trời mưa rơi tầm tã suốt cả buổi chiều lạnh giá.',
+    'Ngoài trời mưa rơi tầm tã suốt cả buổi chiều lạnh giá. Cô ấy quay lại nhìn tôi và khẽ mỉm cười.',
+  ]);
+  assert.equal(
+    midParagraphOverlap,
+    'Tôi bước vào căn phòng yên tĩnh bên cạnh cửa sổ lớn. Ngoài trời mưa rơi tầm tã suốt cả buổi chiều lạnh giá.\n\nCô ấy quay lại nhìn tôi và khẽ mỉm cười.',
+  );
+
+  // Mid-sentence overlap with a sliced edge token
+  const edgeFragmentOverlap = mergeOverlappingOcrBands([
+    'Ông ta mở cuốn sổ tay cũ kỹ rồi đọc to từng dòng ghi chép quan trọng',
+    'cũ kỹ rồi đọc to từng dòng ghi chép quan trọng của ngày hôm trước để mọi người cùng nghe.',
+  ]);
+  assert.equal(
+    edgeFragmentOverlap,
+    'Ông ta mở cuốn sổ tay cũ kỹ rồi đọc to từng dòng ghi chép quan trọng của ngày hôm trước để mọi người cùng nghe.',
+  );
+
+  // Mixed paraphrase + verbatim bands where wording differs slightly in the overlap zone
+  const mixedParaphrase = mergeOverlappingOcrBands(
+    [
+      'Người khách đi bộ suốt đêm trong rừng sâu lạnh giá và cuối cùng nhìn thấy ánh đèn nhỏ từ căn nhà gỗ bên bờ suối.',
+      'Cuối cùng người khách cũng nhìn thấy ánh đèn nhỏ từ căn nhà gỗ bên bờ suối. Ông vội bước tới gõ cửa thật khẽ.',
+    ],
+    { hasMixedParaphrase: true },
+  );
+  assert.equal(
+    mixedParaphrase,
+    'Người khách đi bộ suốt đêm trong rừng sâu lạnh giá và cuối cùng nhìn thấy ánh đèn nhỏ từ căn nhà gỗ bên bờ suối.\n\nÔng vội bước tới gõ cửa thật khẽ.',
+  );
 });
 
 test('runPdfOcrWithRecitationFallback splits blocked page into overlapping halves', async () => {
