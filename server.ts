@@ -1097,6 +1097,41 @@ async function startServer() {
     }
   });
 
+  // 5b. Proxy tìm bìa sách tiếng Việt từ Tiki Nhà Sách (miễn phí, không cần AI)
+  app.get('/api/covers/tiki', async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q || q.length > 200) {
+      res.json([]);
+      return;
+    }
+    try {
+      const targetUrl = `https://tiki.vn/api/v2/products?limit=6&category=8322&q=${encodeURIComponent(q)}`;
+      const upstream = await fetch(targetUrl, {
+        signal: AbortSignal.timeout(3800),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'application/json',
+        },
+      });
+      if (!upstream.ok) {
+        res.json([]);
+        return;
+      }
+      const payload = await upstream.json() as { data?: Array<Record<string, unknown>> };
+      const items = Array.isArray(payload?.data)
+        ? payload.data.slice(0, 6).map((item) => ({
+            name: typeof item.name === 'string' ? item.name : '',
+            author_name: typeof item.author_name === 'string' ? item.author_name : '',
+            thumbnail_url: typeof item.thumbnail_url === 'string' ? item.thumbnail_url : '',
+            url_path: typeof item.url_path === 'string' ? item.url_path : '',
+          }))
+        : [];
+      res.json(items);
+    } catch {
+      res.json([]);
+    }
+  });
+
   // 6. Proxy trích xuất og:image an toàn từ các trang sách uy tín khi dùng AI Search Grounding
   const ALLOWED_OG_HOSTS = new Set([
     'www.goodreads.com',
@@ -1110,6 +1145,22 @@ async function startServer() {
     'fahasa.com',
     'nxbkimdong.com.vn',
     'www.nxbkimdong.com.vn',
+    'alphabooks.vn',
+    'www.alphabooks.vn',
+    'thaihabooks.com',
+    'www.thaihabooks.com',
+    'firstnews.com.vn',
+    'www.firstnews.com.vn',
+    '1980books.vn',
+    'www.1980books.vn',
+    'nxbhanoi.com.vn',
+    'www.nxbhanoi.com.vn',
+    'nxbtonghop.vn',
+    'www.nxbtonghop.vn',
+    'minhlongbook.vn',
+    'www.minhlongbook.vn',
+    'omega.vn',
+    'www.omega.vn',
     'books.google.com',
     'books.google.com.vn',
     'openlibrary.org',

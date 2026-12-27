@@ -115,7 +115,6 @@ import {
   syncCategoriesListWithSheetConfig,
 } from './services/driveSyncService';
 import {
-  batchNormalize,
   getStoredGeminiApiKeys,
   saveStoredGeminiApiKeys,
   saveStoredSharedGeminiApiKeys,
@@ -124,31 +123,23 @@ import {
 import {
   isMetadataNotFound,
   METADATA_NOT_FOUND,
-  resolveMetadataCategory,
-  resolveMetadataText,
 } from './utils/metadataSentinel';
 import {
   getMissingAiFields,
-  groupBooksByMissingAiFields,
   isAiNormalizationCompleteForPair,
-  markAiFieldsComplete,
 } from './utils/normalizationProgress';
-import { batchFindBookCovers, PrecomputedCoverHint } from './services/bookCoverService';
+import { batchFindBookCovers } from './services/bookCoverService';
 import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
 import {
   loadPendingTitleAuthorProposalsForCollection,
   PENDING_REVIEWS_CHANGED_EVENT,
-  TitleAuthorProposal,
   updatePendingProposalCovers,
-  upsertPendingTitleAuthorProposals,
 } from './utils/pendingReviewStorage';
 import { checkAndHandleFirstLaunch } from './utils/cleanSlateService';
 import {
-  createBookRuleNormalizer,
-  getActiveLearnedRules,
-  guardAiProposalWithRules,
   syncStartupCloudRulesOnce,
 } from './services/curationLearningService';
+import { runUnifiedLibraryNormalization } from './services/libraryNormalizationService';
 import { 
   consumeAssignedFileForMember, 
   publishAssignedFilesForMembers,
@@ -2434,7 +2425,7 @@ export default function App() {
     });
     return savedRecord;
   }, [filterActiveEbookRecords]);
-  const autoNormalizeAttemptsRef = useRef(new Set<string>());
+  const autoNormalizeCooldownRef = useRef(new Map<string, number>());
   const activeSyncPromiseRef = useRef<Promise<BookRecord[]> | null>(null);
   const driveSyncOutcomeRef = useRef<'pending' | 'success' | 'skipped' | 'failed'>('skipped');
   const isBatchTaskActiveRef = useRef(false);
@@ -2446,7 +2437,7 @@ export default function App() {
   const ebookAutoNormalizeRunningRef = useRef(false);
   const ebookAutoNormalizeStopRef = useRef(false);
   const ebookAutoNormalizeAbortControllerRef = useRef<AbortController | null>(null);
-  const ebookAutoNormalizeAttemptsRef = useRef(new Set<string>());
+  const ebookAutoNormalizeCooldownRef = useRef(new Map<string, number>());
   const lastWorkspaceCheckAtRef = useRef(0);
   const lastRelayPollAtRef = useRef(0);
   const autoDiscoverInFlightRef = useRef<Promise<SpreadsheetInfo | null> | null>(null);
@@ -4001,10 +3992,28 @@ export default function App() {
     })();
   }, [appMode, currentUser]);
 
-  // 5. Tự động hiệu chỉnh toàn bộ kho sách ngầm (6 trường + ghi cột G Đã AI = Có, hoãn sync Drive tới khi xong hoặc tắt)
+  const pauseAutoNormalizeForManual = useCallback(async () => {
+    autoNormalizeStopRef.current = true;
+    ebookAutoNormalizeStopRef.current = true;
+    autoNormalizeAbortControllerRef.current?.abort();
+    ebookAutoNormalizeAbortControllerRef.current?.abort();
+
+    const deadline = Date.now() + 3000;
+    while (
+      (autoNormalizeRunningRef.current ||
+        ebookAutoNormalizeRunningRef.current ||
+        isBatchTaskActiveRef.current) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+  }, []);
+
+  // 5. Tự động hiệu chỉnh toàn bộ kho sách ngầm (Quy tắc cộng đồng miễn phí -> AI phần thiếu -> Bìa song song + nguồn Việt, tự động áp dụng Tên/Tác giả)
   useEffect(() => {
     if (!settings.autoNormalizePaperEnabled) {
       autoNormalizeStopRef.current = true;
+      autoNormalizeCooldownRef.current.clear();
       if (autoNormalizeAbortControllerRef.current) {
         autoNormalizeAbortControllerRef.current.abort();
         autoNormalizeAbortControllerRef.current = null;
@@ -4013,6 +4022,7 @@ export default function App() {
     }
     if (
       autoNormalizeRunningRef.current ||
+      ebookAutoNormalizeRunningRef.current ||
       isAutoNormalizing ||
       isLoading ||
       currentUserRef.current?.userRole === 'VIEWER'
@@ -4028,15 +4038,23 @@ export default function App() {
     const pairedEbooksByPaperId = new Map(
       ebookBooks.filter((ebook) => ebook.pairedBookId).map((ebook) => [ebook.pairedBookId!, ebook]),
     );
-    const pending = books.filter((book) => {
+    const now = Date.now();
+    const shouldSkipPaperBook = (book: BookRecord, missingFields: string[]): boolean => {
       if (
-        getMissingAiFields(book, activeFields).length === 0 ||
-        pendingProposalIds.has(book.id) ||
         isAiNormalizationCompleteForPair(book, pairedEbooksByPaperId.get(book.id), activeFields)
-      ) return false;
-      const missingFields = getMissingAiFields(book, activeFields).join(',');
-      const attemptKey = `${book.id}::${book.title}::${book.author || ''}::${missingFields}`;
-      return !autoNormalizeAttemptsRef.current.has(attemptKey);
+      ) {
+        return true;
+      }
+      const key = `${book.id}::${book.title}::${book.author || ''}::${missingFields.join(',')}`;
+      const cooldownUntil = autoNormalizeCooldownRef.current.get(key);
+      return Boolean(cooldownUntil && cooldownUntil > now);
+    };
+
+    const pending = books.filter((book) => {
+      if (pendingProposalIds.has(book.id)) return false;
+      const missingFields = getMissingAiFields(book, activeFields);
+      if (missingFields.length === 0) return false;
+      return !shouldSkipPaperBook(book, missingFields);
     });
     if (pending.length === 0) return;
 
@@ -4055,229 +4073,83 @@ export default function App() {
 
       const autoStartedAt = Date.now();
       let hasUpdatedBooks = false;
-      let autoProposalsAdded = 0;
-      const coverHintsMap = new Map<string, PrecomputedCoverHint>();
-      const booksNeedingCoverMap = new Map<string, BookRecord>();
-      const pendingProposalBookIds = new Set<string>();
-
-      const activeFields = resolveNormalizeFields(settings.normalizeFields);
-      const applyCover = activeFields.includes('cover_url');
-      let fieldsForCurrentBatch = activeFields;
 
       try {
         log.info(
-          `[AutoNormalize] Bắt đầu hiệu chỉnh tự động ngầm ${pending.length} cuốn • ` +
-            `trường=[${activeFields.join(', ')}] • model=gemini-3.5-flash-lite...`
+          `[AutoNormalize] Bắt đầu hiệu chỉnh tự động hợp nhất ${pending.length} cuốn • trường=[${activeFields.join(', ')}]...`,
         );
-        pending.forEach((book) => {
-          const missingFields = getMissingAiFields(book, activeFields).join(',');
-          const attemptKey = `${book.id}::${book.title}::${book.author || ''}::${missingFields}`;
-          autoNormalizeAttemptsRef.current.add(attemptKey);
+
+        const result = await runUnifiedLibraryNormalization({
+          mode: 'auto',
+          target: 'paper',
+          books,
+          selectedFields: activeFields,
+          categoriesList: settings.categoriesList,
+          pendingReviewIds: pendingProposalIds,
+          shouldSkipBook: shouldSkipPaperBook,
+          stopSignal: autoNormalizeStopRef,
+          abortSignal: abortController.signal,
+          onUpdateProposalCovers: (coverMap) => {
+            if (coverMap.size > 0) updatePendingProposalCovers(coverMap);
+          },
+          onPersistBooks: async (updates) => {
+            if (!updates || updates.length === 0) return;
+            hasUpdatedBooks = true;
+            const currentById = new Map(loadLocalBooks().map((b) => [b.id, b]));
+            const mergedUpdates = updates.map((update) => {
+              const current = currentById.get(update.id);
+              if (!current) return update;
+              const currentCover = (current.cover_url || '').trim();
+              const incomingCover = (update.cover_url || '').trim();
+              return {
+                ...current,
+                ...update,
+                ...(currentCover && !isMetadataNotFound(currentCover) && isMetadataNotFound(incomingCover)
+                  ? { cover_url: currentCover }
+                  : {}),
+                updated_at: Date.now(),
+              };
+            });
+            const saved = batchUpsertLocalBooks(mergedUpdates);
+            setBooks(saved);
+          },
         });
 
-        const allRulesForAuto = getActiveLearnedRules({ includeDisabled: true });
-        const activeRulesForAuto = allRulesForAuto.filter((r) => r.enabled !== false);
-        const applyRulesForAuto = createBookRuleNormalizer(activeRulesForAuto);
-        const bufferedAutoPaperUpdates = new Map<string, BookRecord>();
-        const bufferedAutoPaperProposals = new Map<string, TitleAuthorProposal>();
-        let lastPaperAutoFlushAt = Date.now();
-        let paperAutoFlushChain: Promise<void> = Promise.resolve();
-
-        const flushAutoPaperPhase1 = async (force = false) => {
-          const doFlush = async () => {
-            const now = Date.now();
-            const hasPending =
-              bufferedAutoPaperUpdates.size > 0 || bufferedAutoPaperProposals.size > 0;
-            if (!hasPending) return;
-            const shouldFlush =
-              force ||
-              bufferedAutoPaperUpdates.size >= 36 ||
-              bufferedAutoPaperProposals.size >= 36 ||
-              now - lastPaperAutoFlushAt >= 8000;
-            if (!shouldFlush) return;
-
-            lastPaperAutoFlushAt = now;
-            const proposalsBatch = Array.from(bufferedAutoPaperProposals.values());
-            bufferedAutoPaperProposals.clear();
-            const updatesBatch = Array.from(bufferedAutoPaperUpdates.values());
-            bufferedAutoPaperUpdates.clear();
-
-            if (proposalsBatch.length > 0) {
-              autoProposalsAdded += proposalsBatch.length;
-              upsertPendingTitleAuthorProposals(proposalsBatch);
-            }
-            if (updatesBatch.length > 0) {
-              hasUpdatedBooks = true;
-              const saved = batchUpsertLocalBooks(updatesBatch);
-              setBooks(saved);
-            }
-          };
-          const next = paperAutoFlushChain.then(doFlush, doFlush);
-          paperAutoFlushChain = next.catch(() => {});
-          return next;
-        };
-
-        const result: Awaited<ReturnType<typeof batchNormalize>> = {
-          normalized: [],
-          failedChunks: [],
-          stopped: false,
-          success: true,
-        };
-        try {
-          for (const group of groupBooksByMissingAiFields(pending, activeFields)) {
-            fieldsForCurrentBatch = group.fields;
-            const groupResult = await batchNormalize(group.books, {
-            categories: settings.categoriesList,
-            normalizeFields: group.fields,
-            stopSignal: autoNormalizeStopRef,
-            abortSignal: abortController.signal,
-            onChunkComplete: async (normalizedChunk) => {
-              if (!normalizedChunk || normalizedChunk.length === 0) return;
-              const currentLocal = loadLocalBooks();
-              const bookById = new Map(currentLocal.map((b) => [b.id, b]));
-
-              for (const found of normalizedChunk) {
-                const orig = bookById.get(found.id);
-                if (!orig) continue;
-
-                const ruleCleaned = applyRulesForAuto(orig);
-                const guardedAi = guardAiProposalWithRules(
-                  { title: (orig.title || '').trim(), author: (orig.author || '').trim() },
-                  {
-                    title: (found.title || ruleCleaned.title || orig.title).trim(),
-                    author: (found.author || ruleCleaned.author || orig.author || '').trim(),
-                  },
-                  allRulesForAuto,
-                );
-                const normTitle = guardedAi.title;
-                const normAuthor = guardedAi.author;
-                const nextTitle = !fieldsForCurrentBatch.includes('title')
-                  ? orig.title
-                  : (normTitle || ruleCleaned.title || orig.title);
-                const nextAuthor = !fieldsForCurrentBatch.includes('author')
-                  ? orig.author
-                  : (normAuthor || ruleCleaned.author || orig.author?.trim() || 'NONE');
-                const nextPublisher = fieldsForCurrentBatch.includes('publisher')
-                  ? resolveMetadataText(found.publisher, orig.publisher)
-                  : (orig.publisher || '');
-                const nextCategory = fieldsForCurrentBatch.includes('category')
-                  ? resolveMetadataCategory(found.category, ruleCleaned.category || orig.category)
-                  : (orig.category || 'Chung');
-                const nextSummary = fieldsForCurrentBatch.includes('summary')
-                  ? resolveMetadataText(found.summary, orig.summary)
-                  : (orig.summary || '');
-
-                coverHintsMap.set(orig.id, {
-                  alreadyAnalyzedByAi: true,
-                  ...(found.originalTitle ? { originalTitle: String(found.originalTitle).trim() } : {}),
-                  ...(found.isbn ? { isbn: String(found.isbn).trim() } : {}),
-                });
-
-                const existingCover = (orig.cover_url || '').trim();
-                const hasValidExistingCover = Boolean(existingCover && existingCover.toUpperCase() !== 'NONE');
-
-                const completedFields = fieldsForCurrentBatch.filter((field) =>
-                  !(field === 'cover_url' && !hasValidExistingCover),
-                );
-                const updatedBook: BookRecord = markAiFieldsComplete({
-                  ...orig,
-                  title: nextTitle,
-                  author: nextAuthor,
-                  category: nextCategory,
-                  publisher: nextPublisher,
-                  summary: nextSummary,
-                  ...(hasValidExistingCover ? { cover_url: existingCover } : {}),
-                  is_ai_normalized: true,
-                  updated_at: Date.now(),
-                }, completedFields);
-
-                if (fieldsForCurrentBatch.includes('cover_url') && !hasValidExistingCover) {
-                  booksNeedingCoverMap.set(orig.id, updatedBook);
-                }
-                bufferedAutoPaperUpdates.set(updatedBook.id, updatedBook);
-              }
-
-              await flushAutoPaperPhase1(false);
-            },
-            });
-            result.normalized.push(...groupResult.normalized);
-            result.failedChunks.push(...groupResult.failedChunks);
-            result.stopped = result.stopped || groupResult.stopped;
-            result.success = result.success && groupResult.success;
-            if (result.stopped || autoNormalizeStopRef.current || abortController.signal.aborted) break;
-          }
-        } finally {
-          await flushAutoPaperPhase1(true);
-        }
-
-        log.info(
-          `[AutoNormalize] Xong pha 1 sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)}s: ` +
-            `chuẩn hóa=${result.normalized.length}, đề xuất=${autoProposalsAdded}, thiếu bìa=${booksNeedingCoverMap.size}`
-        );
-
-        // Pha 2: Tự động tìm bìa song song qua thư mục mở cho các cuốn vừa hiệu chỉnh chưa có ảnh bìa (chỉ khi có chọn cover_url)
-        const missingCoverTargets = applyCover ? Array.from(booksNeedingCoverMap.values()) : [];
-        if (applyCover && !autoNormalizeStopRef.current && !abortController.signal.aborted && missingCoverTargets.length > 0) {
-          const phase2Started = Date.now();
-          const coverRes = await batchFindBookCovers(missingCoverTargets, {
-            overwriteExisting: false,
-            enrichSummary: false,
-            useAiFallback: false,
-            skipGrounding: true,
-            precomputedHints: coverHintsMap,
-            catalogWorkers: 12,
-            saveChunkSize: 30,
-            stopSignal: autoNormalizeStopRef,
-            onChunkSave: async (coverUpdates) => {
-              if (!coverUpdates || coverUpdates.length === 0) return;
-              hasUpdatedBooks = true;
-              const currentLocalById = new Map(loadLocalBooks().map((b) => [b.id, b]));
-              const coverMap = new Map<string, string>();
-              const safeCoverRecords = coverUpdates.map((cu) => {
-                if (cu.cover_url?.trim()) {
-                  coverMap.set(cu.id, cu.cover_url);
-                }
-                const latestLocal = currentLocalById.get(cu.id);
-                return {
-                  ...markAiFieldsComplete(cu, ['cover_url']),
-                  title: pendingProposalBookIds.has(cu.id)
-                    ? (latestLocal?.title || cu.title)
-                    : cu.title,
-                  author: pendingProposalBookIds.has(cu.id)
-                    ? (latestLocal?.author || cu.author)
-                    : cu.author,
-                  is_ai_normalized: true,
-                };
-              });
-              if (coverMap.size > 0) {
-                updatePendingProposalCovers(coverMap);
-              }
-              const saved = batchUpsertLocalBooks(safeCoverRecords);
-              setBooks(saved);
-            },
+        // Chỉ đặt cooldown cho các cuốn thực sự lỗi AI/thiếu key để tự thử lại sau
+        if (result.aiFailedBookIds.length > 0) {
+          const latestMap = new Map(loadLocalBooks().map((b) => [b.id, b]));
+          const cooldownMs = result.missingApiKey ? 10 * 60_000 : 3 * 60_000;
+          const cooldownUntil = Date.now() + cooldownMs;
+          result.aiFailedBookIds.forEach((failedId) => {
+            const book = latestMap.get(failedId);
+            if (!book) return;
+            const missingFields = getMissingAiFields(book, activeFields);
+            if (missingFields.length === 0) return;
+            const key = `${book.id}::${book.title}::${book.author || ''}::${missingFields.join(',')}`;
+            autoNormalizeCooldownRef.current.set(key, cooldownUntil);
           });
+        }
+
+        if (
+          (result.rulesSolvedCount > 0 || result.aiProcessedCount > 0 || result.coverFoundCount > 0) &&
+          !autoNormalizeStopRef.current
+        ) {
           log.info(
-            `[AutoNormalize] Xong pha 2 (bìa) sau ${((Date.now() - phase2Started) / 1000).toFixed(1)}s: cập nhật ${coverRes.updatedCount} bìa`
+            `[AutoNormalize] Hoàn tất sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)}s: ` +
+              `quy_tắc=${result.rulesSolvedCount}, AI=${result.aiProcessedCount}, bìa=${result.coverFoundCount}`,
           );
         }
 
-        if (autoProposalsAdded > 0) {
-          const totalPendingReviews = loadPendingTitleAuthorProposalsForCollection(
-            'paper',
-            new Set(loadLocalBooks().map((book) => book.id)),
-          ).length;
+        if (
+          result.aiFailedBookIds.length > 0 &&
+          !result.missingApiKey &&
+          !autoNormalizeStopRef.current &&
+          !abortController.signal.aborted
+        ) {
           showToast(
-            `✨ AI đã xử lý xong. Có ${totalPendingReviews} cuốn đổi tên/tác giả cần duyệt trong Cài đặt; các cuốn này chỉ được tính hoàn tất sau khi xử lý duyệt.`,
-            'info'
+            `Tự động hiệu chỉnh chưa xử lý được ${result.aiFailedBookIds.length} cuốn (sẽ tự thử lại sau hoặc bấm Hiệu chỉnh thủ công).`,
+            'warning',
           );
-        } else if (result.normalized.length > 0) {
-          log.info(
-            `[AutoNormalize] Đã xử lý AI ${result.normalized.length} cuốn trong ${((Date.now() - autoStartedAt) / 1000).toFixed(1)}s.`
-          );
-        }
-        if (result.failedChunks.length > 0 && !autoNormalizeStopRef.current && !abortController.signal.aborted) {
-          const failedCount = result.failedChunks.reduce((count, chunk) => count + chunk.bookIds.length, 0);
-          showToast(`Tự động hiệu chỉnh chưa xử lý được ${failedCount} cuốn. Có thể thử lại thủ công trong Cài đặt.`, 'warning');
         }
       } catch (err) {
         if (autoNormalizeStopRef.current || abortController.signal.aborted) {
@@ -4319,6 +4191,7 @@ export default function App() {
   useEffect(() => {
     if (!settings.autoNormalizeEbookEnabled) {
       ebookAutoNormalizeStopRef.current = true;
+      ebookAutoNormalizeCooldownRef.current.clear();
       ebookAutoNormalizeAbortControllerRef.current?.abort();
       ebookAutoNormalizeAbortControllerRef.current = null;
       return;
@@ -4337,16 +4210,23 @@ export default function App() {
       'ebook',
       new Set(ebookBooks.map((ebook) => ebook.id)),
     ).map((proposal) => proposal.bookId));
-    const pending = ebookBooks.filter((ebook) => {
+    const now = Date.now();
+    const shouldSkipEbook = (book: BookRecord, missingFields: string[]): boolean => {
+      const ebook = book as EbookRecord;
       const pairedPaper = ebook.pairedBookId ? papersById.get(ebook.pairedBookId) : undefined;
-      if (
-        getMissingAiFields(ebook, activeFields).length === 0 ||
-        pendingEbookReviewIds.has(ebook.id) ||
-        isAiNormalizationCompleteForPair(ebook, pairedPaper, activeFields)
-      ) return false;
-      const missingFields = getMissingAiFields(ebook, activeFields).join(',');
-      const attemptKey = `${ebook.id}::${ebook.title}::${ebook.author}::${missingFields}`;
-      return !ebookAutoNormalizeAttemptsRef.current.has(attemptKey);
+      if (isAiNormalizationCompleteForPair(ebook, pairedPaper, activeFields)) {
+        return true;
+      }
+      const key = `${ebook.id}::${ebook.title}::${ebook.author}::${missingFields.join(',')}`;
+      const cooldownUntil = ebookAutoNormalizeCooldownRef.current.get(key);
+      return Boolean(cooldownUntil && cooldownUntil > now);
+    };
+
+    const pending = ebookBooks.filter((ebook) => {
+      if (pendingEbookReviewIds.has(ebook.id)) return false;
+      const missingFields = getMissingAiFields(ebook, activeFields);
+      if (missingFields.length === 0) return false;
+      return !shouldSkipEbook(ebook, missingFields);
     });
     if (pending.length === 0) return;
 
@@ -4369,11 +4249,6 @@ export default function App() {
         let hasUpdatedPapers = false;
         const updatedEbookIds = new Set<string>();
         const updatedCoverEbookIds = new Set<string>();
-        const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
-        let fieldsForCurrentBatch = activeFields;
-        const coverHintsMap = new Map<string, PrecomputedCoverHint>();
-        const booksNeedingCover = new Map<string, EbookRecord>();
-        const pendingProposalBookIds = new Set<string>();
 
         const persistEbookUpdates = async (
           updates: BookRecord[],
@@ -4381,7 +4256,7 @@ export default function App() {
         ) => {
           if (updates.length === 0) return;
           const trackForEpubWriteback = options?.trackForEpubWriteback !== false &&
-            fieldsForCurrentBatch.some((field) => field !== 'cover_url');
+            activeFields.some((field) => field !== 'cover_url');
           if (trackForEpubWriteback) {
             updates.forEach((book) => updatedEbookIds.add(book.id));
           }
@@ -4399,7 +4274,7 @@ export default function App() {
             );
             const updatesById = new Map(updates.map((book) => [book.id, book]));
             const deviceId = getCachedDeviceIdSync() || undefined;
-            const now = Date.now();
+            const persistNow = Date.now();
             const nextEbooks = currentEbooks.map((ebook) => {
               const update = updatesById.get(ebook.id);
               return update
@@ -4409,7 +4284,7 @@ export default function App() {
                     filePath: ebook.filePath,
                     format: ebook.format,
                     fileAvailable: ebook.fileAvailable,
-                    metadataUpdatedAt: now,
+                    metadataUpdatedAt: persistNow,
                     ...(deviceId ? { metadataUpdatedBy: deviceId } : {}),
                   }
                 : ebook;
@@ -4449,174 +4324,54 @@ export default function App() {
         };
 
         try {
-          pending.forEach((ebook) => {
-            const missingFields = getMissingAiFields(ebook, activeFields).join(',');
-            ebookAutoNormalizeAttemptsRef.current.add(`${ebook.id}::${ebook.title}::${ebook.author}::${missingFields}`);
-          });
-          const allRulesForEbookAuto = getActiveLearnedRules({ includeDisabled: true });
-          const activeRulesForEbookAuto = allRulesForEbookAuto.filter((r) => r.enabled !== false);
-          const applyRulesForEbookAuto = createBookRuleNormalizer(activeRulesForEbookAuto);
-          const bufferedAutoEbookUpdates = new Map<string, EbookRecord>();
-          const bufferedAutoEbookProposals = new Map<string, TitleAuthorProposal>();
-          let lastEbookAutoFlushAt = Date.now();
-          let ebookAutoFlushChain: Promise<void> = Promise.resolve();
-
-          const flushAutoEbookPhase1 = async (force = false) => {
-            const doFlush = async () => {
-              const now = Date.now();
-              const hasPending =
-                bufferedAutoEbookUpdates.size > 0 || bufferedAutoEbookProposals.size > 0;
-              if (!hasPending) return;
-              const shouldFlush =
-                force ||
-                bufferedAutoEbookUpdates.size >= 36 ||
-                bufferedAutoEbookProposals.size >= 36 ||
-                now - lastEbookAutoFlushAt >= 8000;
-              if (!shouldFlush) return;
-
-              lastEbookAutoFlushAt = now;
-              const proposalsBatch = Array.from(bufferedAutoEbookProposals.values());
-              bufferedAutoEbookProposals.clear();
-              const updatesBatch = Array.from(bufferedAutoEbookUpdates.values());
-              bufferedAutoEbookUpdates.clear();
-
-              if (proposalsBatch.length > 0) upsertPendingTitleAuthorProposals(proposalsBatch);
-              if (updatesBatch.length > 0) await persistEbookUpdates(updatesBatch);
-            };
-            const next = ebookAutoFlushChain.then(doFlush, doFlush);
-            ebookAutoFlushChain = next.catch(() => {});
-            return next;
-          };
-
-          const result: Awaited<ReturnType<typeof batchNormalize>> = {
-            normalized: [],
-            failedChunks: [],
-            stopped: false,
-            success: true,
-          };
-          try {
-            for (const group of groupBooksByMissingAiFields(pending, activeFields)) {
-              fieldsForCurrentBatch = group.fields;
-              const groupResult = await batchNormalize(group.books, {
-              categories: settings.categoriesList,
-              normalizeFields: group.fields,
-              stopSignal: ebookAutoNormalizeStopRef,
-              abortSignal: abortController.signal,
-              onChunkComplete: async (normalizedChunk) => {
-                if (!normalizedChunk?.length) return;
-                const currentById = new Map(ebookBooksRef.current.map((ebook) => [ebook.id, ebook]));
-                for (const found of normalizedChunk) {
-                  const original = currentById.get(found.id);
-                  if (!original) continue;
-                  const ruleCleaned = applyRulesForEbookAuto(original);
-                  const guardedAi = guardAiProposalWithRules(
-                    { title: (original.title || '').trim(), author: (original.author || '').trim() },
-                    {
-                      title: (found.title || ruleCleaned.title || original.title).trim(),
-                      author: (found.author || ruleCleaned.author || original.author || '').trim(),
-                    },
-                    allRulesForEbookAuto,
-                  );
-                  const proposedTitle = guardedAi.title;
-                  const proposedAuthor = guardedAi.author;
-                  const existingCover = (original.cover_url || '').trim();
-                  const hasValidExistingCover = Boolean(
-                    existingCover && existingCover.toUpperCase() !== 'NONE',
-                  );
-                  const completedFields = fieldsForCurrentBatch.filter((field) =>
-                    !(field === 'cover_url' && !hasValidExistingCover),
-                  );
-                  const updated: EbookRecord = markAiFieldsComplete({
-                    ...original,
-                    title: fieldsForCurrentBatch.includes('title')
-                      ? (proposedTitle || ruleCleaned.title || original.title)
-                      : original.title,
-                    author: fieldsForCurrentBatch.includes('author')
-                      ? (proposedAuthor || ruleCleaned.author || original.author || 'NONE')
-                      : original.author,
-                    category: fieldsForCurrentBatch.includes('category')
-                      ? resolveMetadataCategory(found.category, ruleCleaned.category || original.category)
-                      : original.category,
-                    publisher: fieldsForCurrentBatch.includes('publisher')
-                      ? resolveMetadataText(found.publisher, original.publisher)
-                      : original.publisher,
-                    summary: fieldsForCurrentBatch.includes('summary')
-                      ? resolveMetadataText(found.summary, original.summary)
-                      : original.summary,
-                    is_ai_normalized: true,
-                    updated_at: Date.now(),
-                  }, completedFields);
-                  const cover = existingCover;
-                  if (cover && cover.toUpperCase() !== 'NONE') updated.cover_url = cover;
-                  coverHintsMap.set(original.id, {
-                    alreadyAnalyzedByAi: true,
-                    ...(found.originalTitle ? { originalTitle: String(found.originalTitle).trim() } : {}),
-                    ...(found.isbn ? { isbn: String(found.isbn).trim() } : {}),
-                  });
-                  if (
-                    fieldsForCurrentBatch.includes('cover_url') &&
-                    (!cover || cover.toUpperCase() === 'NONE')
-                  ) {
-                    booksNeedingCover.set(original.id, updated);
-                  }
-                  bufferedAutoEbookUpdates.set(updated.id, updated);
-                }
-                await flushAutoEbookPhase1(false);
-              },
+          const result = await runUnifiedLibraryNormalization({
+            mode: 'auto',
+            target: 'ebook',
+            books: ebookBooks,
+            selectedFields: activeFields,
+            categoriesList: settings.categoriesList,
+            pendingReviewIds: pendingEbookReviewIds,
+            shouldSkipBook: shouldSkipEbook,
+            stopSignal: ebookAutoNormalizeStopRef,
+            abortSignal: abortController.signal,
+            onUpdateProposalCovers: (coverMap) => {
+              if (coverMap.size > 0) updatePendingProposalCovers(coverMap);
+            },
+            onPersistBooks: async (updates, meta) => {
+              if (!updates || updates.length === 0) return;
+              if (meta.reason === 'cover') {
+                updates.forEach((cover) => updatedCoverEbookIds.add(cover.id));
+              }
+              await persistEbookUpdates(updates, {
+                trackForEpubWriteback: meta.reason !== 'cover',
               });
-              result.normalized.push(...groupResult.normalized);
-              result.failedChunks.push(...groupResult.failedChunks);
-              result.stopped = result.stopped || groupResult.stopped;
-              result.success = result.success && groupResult.success;
-              if (result.stopped || ebookAutoNormalizeStopRef.current || abortController.signal.aborted) break;
-            }
-          } finally {
-            await flushAutoEbookPhase1(true);
-          }
+            },
+          });
 
-          if (
-            activeFields.includes('cover_url') &&
-            booksNeedingCover.size > 0 &&
-            !ebookAutoNormalizeStopRef.current &&
-            !abortController.signal.aborted
-          ) {
-            await batchFindBookCovers(Array.from(booksNeedingCover.values()), {
-              overwriteExisting: false,
-              enrichSummary: false,
-              useAiFallback: false,
-              skipGrounding: true,
-              precomputedHints: coverHintsMap,
-              catalogWorkers: 12,
-              perBookSearchTimeoutMs: 4000,
-              parallelProbes: true,
-              saveChunkSize: 30,
-              stopSignal: ebookAutoNormalizeStopRef,
-              onChunkSave: async (coverUpdates) => {
-                coverUpdates.forEach((cover) => updatedCoverEbookIds.add(cover.id));
-                const coverMap = new Map<string, string>();
-                coverUpdates.forEach((cover) => {
-                  if (cover.cover_url?.trim()) coverMap.set(cover.id, cover.cover_url);
-                });
-                if (coverMap.size > 0) updatePendingProposalCovers(coverMap);
-                const latestEbooksById = new Map(ebookBooksRef.current.map((ebook) => [ebook.id, ebook]));
-                const updates = coverUpdates.map((cover) => markAiFieldsComplete({
-                  ...cover,
-                  ...(pendingProposalBookIds.has(cover.id)
-                    ? (() => {
-                        const latest = latestEbooksById.get(cover.id);
-                        return latest ? { title: latest.title, author: latest.author } : {};
-                      })()
-                    : {}),
-                  is_ai_normalized: true,
-                }, ['cover_url']));
-                await persistEbookUpdates(updates, { trackForEpubWriteback: false });
-              },
+          if (result.aiFailedBookIds.length > 0) {
+            const latestById = new Map(ebookBooksRef.current.map((e) => [e.id, e]));
+            const cooldownMs = result.missingApiKey ? 10 * 60_000 : 3 * 60_000;
+            const cooldownUntil = Date.now() + cooldownMs;
+            result.aiFailedBookIds.forEach((failedId) => {
+              const ebook = latestById.get(failedId);
+              if (!ebook) return;
+              const missingFields = getMissingAiFields(ebook, activeFields);
+              if (missingFields.length === 0) return;
+              const key = `${ebook.id}::${ebook.title}::${ebook.author}::${missingFields.join(',')}`;
+              ebookAutoNormalizeCooldownRef.current.set(key, cooldownUntil);
             });
           }
 
-          if (result.failedChunks.length > 0 && !ebookAutoNormalizeStopRef.current) {
-            const failedCount = result.failedChunks.reduce((count, chunk) => count + chunk.bookIds.length, 0);
-            showToast(`Tự động hiệu chỉnh ebook chưa xử lý được ${failedCount} cuốn.`, 'warning');
+          if (
+            result.aiFailedBookIds.length > 0 &&
+            !result.missingApiKey &&
+            !ebookAutoNormalizeStopRef.current &&
+            !abortController.signal.aborted
+          ) {
+            showToast(
+              `Tự động hiệu chỉnh ebook chưa xử lý được ${result.aiFailedBookIds.length} cuốn.`,
+              'warning',
+            );
           }
         } catch (error) {
           if (!ebookAutoNormalizeStopRef.current && !abortController.signal.aborted) {
@@ -4634,6 +4389,8 @@ export default function App() {
               [],
               Array.from(updatedCoverEbookIds),
             );
+          } else if (hasUpdatedBooks && isEbookLibraryOperationCurrent(ebookGeneration)) {
+            setEbookBooks(ebookBooksRef.current);
           }
           ebookAutoNormalizeRunningRef.current = false;
           isBatchTaskActiveRef.current = false;
@@ -5066,6 +4823,10 @@ export default function App() {
     const ebookGeneration = ebookLibraryGenerationRef.current;
     const ebookIdsAtRequest = new Set(ebookBooksRef.current.map((ebook) => ebook.id));
     const writebackIds = new Set<string>();
+    if (updatedBooksList.some((book) => book.is_ai_normalized === false)) {
+      autoNormalizeCooldownRef.current.clear();
+      ebookAutoNormalizeCooldownRef.current.clear();
+    }
     if (currentUser?.userRole === 'VIEWER') {
       showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền cập nhật sách!', 'warning');
       return;
@@ -6247,6 +6008,7 @@ export default function App() {
         onBatchDeleteBooks={handleBatchDeleteBooks}
         onClearLocalBooksOnly={handleClearLocalBooksOnly}
         isAutoNormalizing={isAutoNormalizing}
+        onPauseAutoNormalize={pauseAutoNormalizeForManual}
         appMode={appMode}
         onOpenFamilyShare={() => setIsFamilyShareModalOpen(true)}
         currentUser={currentUser}

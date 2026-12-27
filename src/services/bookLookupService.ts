@@ -859,6 +859,87 @@ async function searchWikipediaCoverCandidate(
   }
 }
 
+async function searchTikiCoverCandidates(
+  query: string,
+  refTitle: string,
+  refAuthor: string,
+  extraOriginalTitle = '',
+  deadlineAt?: number,
+): Promise<BookCoverCandidate[]> {
+  const cleanQ = query.trim();
+  if (!cleanQ) return [];
+  try {
+    const useNative = isNativePlatform();
+    const targetUrl = useNative
+      ? `https://tiki.vn/api/v2/products?limit=6&category=8322&q=${encodeURIComponent(cleanQ)}`
+      : `${API_BASE}/api/covers/tiki?q=${encodeURIComponent(cleanQ)}`;
+
+    const resp = await fetchWithRateLimit(targetUrl, 'Web', {
+      useNativeHttp: useNative,
+      timeoutMs: 3800,
+      deadlineAt,
+    });
+    if (!resp.ok) return [];
+
+    const rawPayload = await resp.json() as unknown;
+    const items: Array<Record<string, unknown>> = Array.isArray(rawPayload)
+      ? rawPayload
+      : (rawPayload && typeof rawPayload === 'object' && Array.isArray((rawPayload as { data?: unknown[] }).data))
+        ? ((rawPayload as { data: Array<Record<string, unknown>> }).data)
+        : [];
+
+    const refLower = refTitle.toLowerCase();
+    const candidates: BookCoverCandidate[] = [];
+    for (const item of items.slice(0, 6)) {
+      const candTitle = typeof item.name === 'string' ? item.name.trim() : '';
+      const rawThumb = typeof item.thumbnail_url === 'string' ? item.thumbnail_url.trim() : '';
+      if (!candTitle || !rawThumb) continue;
+
+      const candLower = candTitle.toLowerCase();
+      if (
+        (/\b(combo|bộ \d+ cuốn|bookmark|sổ tay|lịch bàn|túi vải)\b/i.test(candLower) &&
+          !/\b(combo|bộ)\b/i.test(refLower))
+      ) {
+        continue;
+      }
+
+      // Loại bỏ các nhãn khuyến mãi phổ biến trên tên sản phẩm Tiki trước khi chấm điểm
+      const cleanedCandTitle = candTitle
+        .replace(/\s*\((?:tái bản|bìa cứng|bìa mềm|tặng kèm|kèm bookmark)[^)]*\)\s*/gi, ' ')
+        .replace(/\s*[-–]\s*nhà xuất bản.*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const candAuthor = typeof item.author_name === 'string' ? item.author_name.trim() : '';
+      const score = scoreCoverMatch(
+        refTitle,
+        refAuthor,
+        cleanedCandTitle || candTitle,
+        candAuthor,
+        'Web',
+        extraOriginalTitle,
+      );
+      if (score < 64) continue;
+
+      const coverUrl = rawThumb
+        .replace(/^http:\/\//i, 'https://')
+        .replace(/\/cache\/\d+x\d+\//i, '/cache/w400/');
+      const urlPath = typeof item.url_path === 'string' ? item.url_path.trim() : '';
+      candidates.push({
+        coverUrl,
+        title: cleanedCandTitle || candTitle,
+        author: candAuthor || refAuthor,
+        provider: 'Web',
+        score: score + 4,
+        sourceUrl: urlPath ? `https://tiki.vn/${urlPath.replace(/^\/+/, '')}` : undefined,
+      });
+    }
+    return candidates;
+  } catch {
+    return [];
+  }
+}
+
 function deduplicateAndSortCandidates(list: BookCoverCandidate[]): BookCoverCandidate[] {
   const map = new Map<string, BookCoverCandidate>();
   for (const cand of list) {
@@ -936,7 +1017,8 @@ export async function findBookCoverCandidates(
   const primaryGoodreadsQuery = uniqueQueries[0] || '';
   const secondaryGoodreadsQuery = uniqueQueries[1] || '';
 
-  // Chạy song song Goodreads (truy vấn chính) + Open Library + Apple Books + Google Books + Wikipedia
+  // Chạy song song Goodreads (truy vấn chính) + Open Library + Apple Books (VN & quốc tế) + Google Books + Wikipedia + Tiki Nhà Sách
+  const isLikelyVietnamese = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i.test(cleanTitle);
   const primaryTasks: Array<Promise<BookCoverCandidate[]>> = [
     ...(primaryGoodreadsQuery
       ? [searchGoodreadsCoverCandidates(primaryGoodreadsQuery, cleanTitle, author, origTitle, deadlineAt)]
@@ -950,8 +1032,31 @@ export async function findBookCoverCandidates(
       origTitle,
       deadlineAt
     ),
+    ...(origTitle && isLikelyVietnamese
+      ? [
+          searchAppleBooksCoverCandidates(
+            [shortTitle || cleanTitle, cleanAuthor].filter(Boolean).join(' '),
+            cleanTitle,
+            author,
+            'vn',
+            origTitle,
+            deadlineAt,
+          ),
+        ]
+      : []),
     searchGoogleBooksCoverCandidates(shortTitle || cleanTitle, cleanAuthor, isbn || undefined, origTitle, deadlineAt),
     searchWikipediaCoverCandidate(cleanTitle, author, deadlineAt),
+    ...(isLikelyVietnamese || !origTitle
+      ? [
+          searchTikiCoverCandidates(
+            [shortTitle || cleanTitle, cleanAuthor].filter(Boolean).join(' '),
+            cleanTitle,
+            author,
+            origTitle,
+            deadlineAt,
+          ),
+        ]
+      : []),
   ];
 
   allCandidates.push(...await waitForCandidates(primaryTasks));

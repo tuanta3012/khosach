@@ -1,9 +1,11 @@
 import { log } from '../utils/logger';
-import { BookRecord, ConsensusRule, RuleSignal, RuleType } from '../types';
+import { BookRecord, ConsensusRule, NormalizeFieldKey, RuleSignal, RuleType } from '../types';
 import { extractBookMetadata, removeVietnameseTones } from '../utils/fuzzyMatcher';
 import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } from './driveSyncService';
 import { CURRENT_APP_VERSION } from '../version';
 import { createSafeRegex } from '../utils/safeRegex';
+import { isMetadataNotFound } from '../utils/metadataSentinel';
+import { getMissingAiFields, markAiFieldsComplete } from '../utils/normalizationProgress';
 
 export const LEARNED_RULES_STORAGE_KEY = 'library_learned_rules_v1';
 export const PENDING_RULE_UPDATES_STORAGE_KEY = 'library_pending_rule_updates_v1';
@@ -1698,4 +1700,246 @@ export function formatRulesForGeminiPrompt(activeRules: ConsensusRule[]): string
 
   if (lines.length === 0) return '';
   return `\nQUY TẮC CHUNG CỘNG ĐỒNG BẮT BUỘC TUÂN THỦ:\n${lines.join('\n')}\n`;
+}
+
+const VIETNAMESE_DIACRITIC_RE =
+  /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i;
+const EBOOK_EXT_RE = /\.(epub|pdf|mobi|azw3|txt|prc|fb2|djvu|cbz|cbr)$/i;
+const UNACCENTED_VN_TITLE_HINT_RE =
+  /\b(nha|nguoi|ngay|cuoc|phieu|luu|truyen|chuyen|sach|tap|viet|nam|khong|trong|cua|duong|tinh|yeu|doi|song|gio|mua|xuan|ha|thu|dong|than|ky|hanh|trinh|gia|kim|dac|nhan|tam|hoang|tu|mat|biec|so|do)\b/i;
+
+const UNKNOWN_AUTHOR_PLACEHOLDERS = new Set([
+  'chua ro',
+  'khuyet danh',
+  'nhieu tac gia',
+  'unknown',
+  'anonymous',
+  'dang cap nhat',
+  'chua cap nhat',
+  'n/a',
+  'na',
+  'various',
+  'none',
+]);
+
+const UNKNOWN_PUBLISHER_PLACEHOLDERS = new Set([
+  'chua ro',
+  'khong ro',
+  'unknown',
+  'n/a',
+  'na',
+  'dang cap nhat',
+  'none',
+]);
+
+function looksLikeUnaccentedVietnameseTitle(title: string): boolean {
+  if (!title || VIETNAMESE_DIACRITIC_RE.test(title)) return false;
+  const words = title.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  let hits = 0;
+  for (const word of words) {
+    if (UNACCENTED_VN_TITLE_HINT_RE.test(word)) hits += 1;
+  }
+  return hits >= 2 || (words.length === 2 && hits >= 1 && words.every((w) => w.length <= 6));
+}
+
+function isCommaAuthor(value: string): boolean {
+  const parts = value.split(',');
+  if (parts.length !== 2) return false;
+  const left = parts[0].trim();
+  const right = parts[1].trim();
+  return Boolean(left && right && left.split(/\s+/).length <= 3 && right.split(/\s+/).length <= 3);
+}
+
+export interface CommunityRulePrepassBookResult<T extends BookRecord> {
+  book: T;
+  changed: boolean;
+  rulesModifiedMetadata: boolean;
+  resolvedFields: NormalizeFieldKey[];
+  remainingMissingFields: NormalizeFieldKey[];
+}
+
+export interface CommunityRulePrepassOptions {
+  activeRules: ConsensusRule[];
+  targetFields: readonly NormalizeFieldKey[];
+  categoriesList?: readonly string[];
+}
+
+/**
+ * Tầng tiền xử lý 0 tốn AI:
+ * Chạy toàn bộ quy tắc cộng đồng cục bộ trước khi gọi Gemini, đồng thời đánh dấu hoàn tất
+ * các trường đã sạch hoặc đã được quy tắc xử lý trọn vẹn để chỉ gửi phần còn thiếu sang AI.
+ */
+export function createCommunityRulePrepass(options: CommunityRulePrepassOptions) {
+  const { activeRules, targetFields, categoriesList } = options;
+  const enabledRules = activeRules.filter((r) => r.enabled !== false);
+  const applyRules = createBookRuleNormalizer(enabledRules);
+
+  const hasAiGuideline = {
+    title: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'title'),
+    author: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'author'),
+    category: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'category'),
+    publisher: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'publisher'),
+  };
+
+  const hasActiveRuleId = (id: string) => enabledRules.some((r) => r.id === id);
+  const stripEnglishParenOn = hasActiveRuleId('rule_strip_english_parenthetical_titles');
+  const stripSourceTagsOn = hasActiveRuleId('rule_strip_source_tags');
+  const stripAuthorPrefixOn = hasActiveRuleId('rule_author_prefix_strip');
+  const stripAuthorEditorialOn = hasActiveRuleId('rule_author_editorial_strip');
+
+  const categoryCanonicalMap = new Map<string, string>();
+  if (categoriesList && categoriesList.length > 0) {
+    for (const cat of categoriesList) {
+      const clean = String(cat || '').trim();
+      if (!clean || clean.toLocaleLowerCase() === 'chung') continue;
+      categoryCanonicalMap.set(clean.toLocaleLowerCase(), clean);
+      categoryCanonicalMap.set(normalizePlain(clean), clean);
+    }
+  }
+
+  return <T extends BookRecord>(book: T): CommunityRulePrepassBookResult<T> => {
+    const missingBefore = getMissingAiFields(book, targetFields);
+    if (missingBefore.length === 0) {
+      return {
+        book,
+        changed: false,
+        rulesModifiedMetadata: false,
+        resolvedFields: [],
+        remainingMissingFields: [],
+      };
+    }
+
+    const ruleNormalized = applyRules(book);
+    const titleChangedByRule = ruleNormalized.title !== book.title;
+    const authorChangedByRule = ruleNormalized.author !== book.author;
+    const publisherChangedByRule = (ruleNormalized.publisher || '') !== (book.publisher || '');
+    const categoryChangedByRule = (ruleNormalized.category || 'Chung') !== (book.category || 'Chung');
+
+    let nextTitle = targetFields.includes('title') ? (ruleNormalized.title || '').trim() : book.title;
+    let nextAuthor = targetFields.includes('author') ? (ruleNormalized.author || '').trim() : book.author;
+    let nextPublisher = targetFields.includes('publisher') ? (ruleNormalized.publisher || '').trim() : (book.publisher || '');
+    let nextCategory = targetFields.includes('category') ? (ruleNormalized.category || 'Chung').trim() : (book.category || 'Chung');
+
+    if (targetFields.includes('category') && nextCategory && !isMetadataNotFound(nextCategory)) {
+      const matchedCanonical =
+        categoryCanonicalMap.get(nextCategory.toLocaleLowerCase()) ||
+        categoryCanonicalMap.get(normalizePlain(nextCategory));
+      if (matchedCanonical) {
+        nextCategory = matchedCanonical;
+      }
+    }
+
+    const resolvedFields: NormalizeFieldKey[] = [];
+
+    // 1. cover_url: chỉ coi như hoàn tất cục bộ nếu đã có URL/ảnh bìa thật hợp lệ
+    if (missingBefore.includes('cover_url')) {
+      const cover = (book.cover_url || '').trim();
+      if (cover && !isMetadataNotFound(cover)) {
+        resolvedFields.push('cover_url');
+      }
+    }
+
+    // 2. title: hoàn tất không tốn AI nếu sạch sau quy tắc cộng đồng & không bị AI_GUIDELINE chi phối
+    if (missingBefore.includes('title') && !hasAiGuideline.title && nextTitle && !isMetadataNotFound(nextTitle)) {
+      const titleStillDirty =
+        EBOOK_EXT_RE.test(nextTitle) ||
+        isAllUpperOrLower(nextTitle) ||
+        hasPunctuationDirt(nextTitle) ||
+        (stripSourceTagsOn && hasTrailingSourceTag(nextTitle)) ||
+        (stripEnglishParenOn && hasTrailingEnglishParen(nextTitle)) ||
+        looksLikeUnaccentedVietnameseTitle(nextTitle);
+
+      if (!titleStillDirty && (titleChangedByRule || VIETNAMESE_DIACRITIC_RE.test(nextTitle) || nextTitle.split(/\s+/).length >= 2)) {
+        resolvedFields.push('title');
+      }
+    }
+
+    // 3. author: hoàn tất không tốn AI nếu tên tác giả rõ ràng, không placeholder, không đảo họ-tên & không bị AI_GUIDELINE chi phối
+    if (missingBefore.includes('author') && !hasAiGuideline.author && nextAuthor && !isMetadataNotFound(nextAuthor)) {
+      const normAuthorPlain = normalizePlain(nextAuthor);
+      const isPlaceholder = !normAuthorPlain || UNKNOWN_AUTHOR_PLACEHOLDERS.has(normAuthorPlain);
+      const authorStillDirty =
+        isPlaceholder ||
+        isAllUpperOrLower(nextAuthor) ||
+        isCommaAuthor(nextAuthor) ||
+        (!authorChangedByRule && hasPunctuationDirt(nextAuthor)) ||
+        (stripAuthorPrefixOn && hasAuthorPrefix(nextAuthor)) ||
+        (stripAuthorEditorialOn && hasAuthorEditorial(nextAuthor));
+      if (!authorStillDirty) {
+        resolvedFields.push('author');
+      }
+    }
+
+    // 4. category: hoàn tất không tốn AI nếu quy tắc SET_CATEGORY gán hoặc sách đã có thể loại chuẩn xác
+    if (missingBefore.includes('category') && !hasAiGuideline.category && nextCategory && !isMetadataNotFound(nextCategory)) {
+      const isChung = nextCategory.toLocaleLowerCase() === 'chung';
+      const inKnownCategories =
+        categoryCanonicalMap.size === 0 ||
+        categoryCanonicalMap.has(nextCategory.toLocaleLowerCase()) ||
+        categoryCanonicalMap.has(normalizePlain(nextCategory));
+      if (!isChung && (categoryChangedByRule || inKnownCategories)) {
+        resolvedFields.push('category');
+      }
+    }
+
+    // 5. publisher: hoàn tất không tốn AI nếu đã có tên NXB hợp lệ hoặc vừa được quy tắc làm sạch
+    if (missingBefore.includes('publisher') && !hasAiGuideline.publisher && nextPublisher && !isMetadataNotFound(nextPublisher)) {
+      const normPub = normalizePlain(nextPublisher);
+      if (normPub && !UNKNOWN_PUBLISHER_PLACEHOLDERS.has(normPub) && (publisherChangedByRule || !hasPunctuationDirt(nextPublisher))) {
+        resolvedFields.push('publisher');
+      }
+    }
+
+    // 6. summary: hoàn tất không tốn AI nếu đã có đoạn tóm tắt tiếng Việt đủ nội dung
+    if (missingBefore.includes('summary')) {
+      const existingSummary = (book.summary || '').trim();
+      if (
+        existingSummary &&
+        !isMetadataNotFound(existingSummary) &&
+        existingSummary.length >= 40 &&
+        VIETNAMESE_DIACRITIC_RE.test(existingSummary)
+      ) {
+        resolvedFields.push('summary');
+      }
+    }
+
+    const rulesModifiedMetadata =
+      (targetFields.includes('title') && nextTitle !== book.title) ||
+      (targetFields.includes('author') && nextAuthor !== book.author) ||
+      (targetFields.includes('publisher') && nextPublisher !== (book.publisher || '')) ||
+      (targetFields.includes('category') && nextCategory !== (book.category || 'Chung'));
+
+    if (!rulesModifiedMetadata && resolvedFields.length === 0) {
+      return {
+        book,
+        changed: false,
+        rulesModifiedMetadata: false,
+        resolvedFields: [],
+        remainingMissingFields: missingBefore,
+      };
+    }
+
+    const patchedBook: T = {
+      ...book,
+      ...(targetFields.includes('title') && nextTitle ? { title: nextTitle } : {}),
+      ...(targetFields.includes('author') && nextAuthor ? { author: nextAuthor } : {}),
+      ...(targetFields.includes('publisher') ? { publisher: nextPublisher } : {}),
+      ...(targetFields.includes('category') ? { category: nextCategory } : {}),
+      updated_at: Date.now(),
+    };
+
+    const finalBook = resolvedFields.length > 0
+      ? markAiFieldsComplete(patchedBook, resolvedFields)
+      : patchedBook;
+    const remainingMissingFields = getMissingAiFields(finalBook, targetFields);
+
+    return {
+      book: finalBook,
+      changed: true,
+      rulesModifiedMetadata,
+      resolvedFields,
+      remainingMissingFields,
+    };
+  };
 }

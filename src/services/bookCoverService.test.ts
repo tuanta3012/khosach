@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { BookRecord } from '../types';
 import {
   createNotFoundCoverUpdate,
+  createStreamingCoverQueue,
   getBooksNeedingCoverSearch,
   pickFirstLoadableCover,
 } from './bookCoverService';
@@ -100,3 +101,92 @@ test('fetchWithRateLimit short-circuits expired deadlines without enqueueing or 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('createStreamingCoverQueue runs catalog lookup immediately, cascades to grounding og:image, and marks NONE only when all tiers exhaust', async () => {
+  const saved = new Map<string, BookRecord>();
+  const queue = createStreamingCoverQueue({
+    useAiFallback: true,
+    skipGrounding: false,
+    catalogWorkers: 2,
+    groundingWorkers: 1,
+    saveChunkSize: 1,
+    onChunkSave: async (batch) => {
+      batch.forEach((b) => saved.set(b.id, b));
+    },
+    deps: {
+      ensureGeminiAccessAvailable: async () => true,
+      getEffectiveGeminiKeys: () => ['test-key-1'],
+      findBookCoverCandidates: async (title) => {
+        if (title === 'Tắt Đèn') {
+          return [{
+            coverUrl: 'https://salt.tikicdn.com/tat-den.jpg',
+            title: 'Tắt Đèn',
+            author: 'Ngô Tất Tố',
+            provider: 'Web',
+            score: 88,
+          }];
+        }
+        return [];
+      },
+      pickFirstLoadableCover: async (candidates) => candidates[0] || null,
+      resolveBookCoverQueriesBatch: async () => [],
+      searchBookCoverWithGeminiGrounding: async (title) => {
+        if (title === 'Sách Việt Hiếm') {
+          return {
+            directImageUrls: [],
+            pageUrls: ['https://nxbtre.com.vn/sach-viet-hiem'],
+          };
+        }
+        return { directImageUrls: [], pageUrls: [] };
+      },
+      fetchOgImageFromBookPage: async (pageUrl) =>
+        pageUrl.includes('nxbtre.com.vn')
+          ? 'https://nxbtre.com.vn/images/sach-viet-hiem.jpg'
+          : '',
+    },
+  });
+
+  // First push 1 VN book via Tier 1
+  queue.enqueue([{ id: 'b1', title: 'Tắt Đèn', author: 'Ngô Tất Tố' }]);
+  // Later push a rare VN book (needs Tier 3 grounding og:image) and an unfindable book
+  queue.enqueue([
+    { id: 'b2', title: 'Sách Việt Hiếm', author: 'Tác giả A' },
+    { id: 'b3', title: 'Sách Không Tồn Tại XYZ', author: 'Unknown' },
+  ]);
+  queue.markInputComplete();
+
+  const summary = await queue.waitForIdle();
+  assert.equal(summary.queuedCount, 3);
+  assert.equal(summary.foundCount, 2);
+  assert.equal(summary.notFoundCount, 1);
+  assert.equal(saved.get('b1')?.cover_url, 'https://salt.tikicdn.com/tat-den.jpg');
+  assert.equal(saved.get('b2')?.cover_url, 'https://nxbtre.com.vn/images/sach-viet-hiem.jpg');
+  assert.equal(saved.get('b3')?.cover_url, 'NONE');
+});
+
+test('createStreamingCoverQueue does not write NONE sentinels when stopped early', async () => {
+  const stopSignal = { current: false };
+  const saved: BookRecord[] = [];
+  const queue = createStreamingCoverQueue({
+    useAiFallback: false,
+    skipGrounding: true,
+    stopSignal,
+    onChunkSave: async (batch) => {
+      saved.push(...batch);
+    },
+    deps: {
+      findBookCoverCandidates: async () => {
+        stopSignal.current = true;
+        return [];
+      },
+      pickFirstLoadableCover: async () => null,
+    },
+  });
+
+  queue.enqueue([{ id: 's1', title: 'Dừng Sớm', author: 'A' }]);
+  queue.markInputComplete();
+  const res = await queue.waitForIdle();
+  assert.equal(res.stopped, true);
+  assert.equal(saved.length, 0);
+});
+

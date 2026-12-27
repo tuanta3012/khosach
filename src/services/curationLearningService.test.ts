@@ -6,6 +6,7 @@ import {
   applyActiveRulesToBookRecord,
   buildSafeCustomConsensusRuleDraft,
   createBookRuleNormalizer,
+  createCommunityRulePrepass,
   createDistinctPairChecker,
   formatRulesForGeminiPrompt,
   getActiveLearnedRules,
@@ -479,4 +480,103 @@ test('saveCustomCommunityRuleAndSync saves locally, emits update event, and queu
     }
   }
 });
+
+test('createCommunityRulePrepass completes clean/rule-solvable books with 0 AI cost and defers semantic AI_GUIDELINE or unaccented VN titles', () => {
+  const stripTagRule: ConsensusRule = {
+    id: 'rule_strip_source_tags',
+    type: 'TITLE_NORMALIZATION',
+    title: 'Strip tags',
+    description: 'Strip (Z-Library)',
+    targetField: 'title',
+    pattern: '\\s*\\(Z-Library\\)',
+    action: 'STRIP',
+    source: 'COMMUNITY',
+    voteCount: 3,
+    confidenceRate: 0.99,
+    updatedAt: 1000,
+    enabled: true,
+  };
+  const setCategoryRule: ConsensusRule = {
+    id: 'rule_python_cat',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Python category',
+    description: 'Set Python to Khoa học & Công nghệ',
+    targetField: 'category',
+    pattern: '\\bpython\\b',
+    action: 'SET_CATEGORY',
+    value: 'Khoa học & Công nghệ',
+    source: 'COMMUNITY',
+    voteCount: 2,
+    confidenceRate: 0.98,
+    updatedAt: 1000,
+    enabled: true,
+  };
+  const semanticAuthorGuideline: ConsensusRule = {
+    id: 'rule_semantic_author',
+    type: 'CUSTOM_AI_RULE',
+    title: 'Giữ tên tác giả Nhật chuẩn',
+    description: 'Chuyển tên Hán Việt về La-tinh chuẩn',
+    targetField: 'author',
+    pattern: SEMANTIC_AI_GUIDELINE_PATTERN,
+    action: 'AI_GUIDELINE',
+    source: 'COMMUNITY',
+    voteCount: 2,
+    confidenceRate: 0.95,
+    updatedAt: 1000,
+    enabled: true,
+  };
+
+  const prepassWithoutSemantic = createCommunityRulePrepass({
+    activeRules: [stripTagRule, setCategoryRule],
+    targetFields: ['title', 'author', 'category', 'publisher', 'summary', 'cover_url'],
+  });
+
+  // 1) All 6 fields valid after tag strip + category rule -> 0 remainingMissingFields!
+  const solved = prepassWithoutSemantic(
+    makeBook({
+      id: 'pre-1',
+      title: 'Lập Trình Python Cơ Bản (Z-Library)',
+      author: 'Nguyễn Văn A',
+      category: 'Chung',
+      publisher: 'NXB Trẻ',
+      summary: 'Giáo trình thực hành Python từ cơ bản đến nâng cao cho người mới.',
+      cover_url: 'https://example.test/py.jpg',
+    }),
+  );
+  assert.equal(solved.changed, true);
+  assert.equal(solved.book.title, 'Lập Trình Python Cơ Bản');
+  assert.equal(solved.book.category, 'Khoa học & Công nghệ');
+  assert.deepEqual(solved.remainingMissingFields, []);
+  assert.equal(solved.book.is_ai_normalized, true);
+
+  // 2) Unaccented Vietnamese title stays in remainingMissingFields for Gemini accent restoration
+  const unaccented = prepassWithoutSemantic(
+    makeBook({
+      id: 'pre-2',
+      title: 'dat rung phuong nam nguoi mien tay',
+      author: 'Đoàn Giỏi',
+      category: 'Văn học',
+      publisher: 'NXB Kim Đồng',
+      summary: 'Hành trình của cậu bé An tại vùng đất phương Nam.',
+      cover_url: 'https://example.test/drpn.jpg',
+    }),
+  );
+  assert.ok(unaccented.remainingMissingFields.includes('title'));
+
+  // 3) Active AI_GUIDELINE on author keeps 'author' in remainingMissingFields so Gemini verifies semantics
+  const prepassWithSemantic = createCommunityRulePrepass({
+    activeRules: [stripTagRule, setCategoryRule, semanticAuthorGuideline],
+    targetFields: ['title', 'author'],
+  });
+  const deferredAuthor = prepassWithSemantic(
+    makeBook({
+      id: 'pre-3',
+      title: 'Tôi Là Con Mèo',
+      author: 'Hạ Mục Sấu Thạch',
+    }),
+  );
+  assert.ok(deferredAuthor.remainingMissingFields.includes('title') === false);
+  assert.ok(deferredAuthor.remainingMissingFields.includes('author'));
+});
+
 
