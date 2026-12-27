@@ -2404,9 +2404,9 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                       </button>
                     )}
                   </div>
-                  {currentBatchText && (
+                  {(currentBatchText || (isAutoNormalizing && !isNormalizing && pendingBooks.length > 0)) && (
                     <span className="text-[11px] font-medium text-[#653f96] truncate">
-                      {currentBatchText}
+                      {currentBatchText || 'AI tự động đang chạy ngầm...'}
                     </span>
                   )}
                 </div>

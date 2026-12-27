@@ -2960,12 +2960,18 @@ export interface BookCoverQueryHint {
 export async function resolveBookCoverQueriesBatch(
   books: Array<{ id: string; title: string; author?: string; publisher?: string }>,
   stopSignal?: { current: boolean },
-  preferredKey?: string
+  preferredKey?: string,
+  options?: {
+    abortSignal?: AbortSignal;
+    includeSummary?: boolean;
+    priority?: GeminiRequestPriority;
+  },
 ): Promise<BookCoverQueryHint[]> {
-  if (!books || books.length === 0 || stopSignal?.current) return [];
-  const hasAccess = await ensureGeminiAccessAvailable();
+  if (!books || books.length === 0 || stopSignal?.current || options?.abortSignal?.aborted) return [];
+  const hasAccess = await ensureGeminiAccessAvailable(options?.abortSignal);
   if (!hasAccess) return [];
 
+  const includeSummary = options?.includeSummary !== false;
   const cleanInput = books.map((b) => ({
     id: b.id,
     title: (b.title || '').trim(),
@@ -2974,15 +2980,29 @@ export async function resolveBookCoverQueriesBatch(
   }));
 
   const prompt = `Bạn là chuyên gia thư mục xuất bản tại Việt Nam.
-Với mỗi cuốn sách dưới đây, hãy cung cấp thông tin hỗ trợ tìm kiếm ảnh bìa sách chính xác trên Goodreads / Open Library / Google Books / Apple Books và đoạn giới thiệu tóm tắt ngắn gọn:
+Với mỗi cuốn sách dưới đây, hãy cung cấp thông tin hỗ trợ tìm kiếm ảnh bìa sách chính xác trên Goodreads / Open Library / Google Books / Apple Books${includeSummary ? ' và đoạn giới thiệu tóm tắt ngắn gọn' : ''}:
 1. "originalTitle": Tên gốc tiếng Anh/Pháp/Nhật/Trung (nếu là sách dịch sang tiếng Việt; nếu là sách tác giả Việt Nam thuần túy thì để chuỗi rỗng "").
 2. "originalAuthor": Tên tác giả viết chuẩn quốc tế/La-tinh không bị sai dấu hoặc rút gọn (nếu là tác giả Việt Nam giữ nguyên có dấu chuẩn).
 3. "searchQuery": Cụm từ khóa tìm kiếm ngắn gọn tối ưu nhất (tên chính ngắn gọn + họ tên tác giả, bỏ phần phụ đề dài hoặc số tập rườm rà nếu cần).
-4. "isbn": Số ISBN-13 hoặc ISBN-10 chính xác của ấn bản (CHỈ điền nếu biết chắc chắn, TUYỆT ĐỐI KHÔNG bịa số ISBN; nếu không chắc để "").
-5. "summary": Đoạn giới thiệu / tóm tắt súc tích, lôi cuốn bằng tiếng Việt KHÔNG QUÁ 100 TỪ (khoảng 65 - 95 từ, tuyệt đối không vượt quá 100 từ) về nội dung chính, bối cảnh và giá trị của cuốn sách cho bạn đọc.
+4. "isbn": Số ISBN-13 hoặc ISBN-10 chính xác của ấn bản (CHỈ điền nếu biết chắc chắn, TUYỆT ĐỐI KHÔNG bịa số ISBN; nếu không chắc để "").${
+  includeSummary
+    ? '\n5. "summary": Đoạn giới thiệu / tóm tắt súc tích, lôi cuốn bằng tiếng Việt KHÔNG QUÁ 100 TỪ (khoảng 65 - 95 từ, tuyệt đối không vượt quá 100 từ) về nội dung chính, bối cảnh và giá trị của cuốn sách cho bạn đọc.'
+    : ''
+}
 
 Dữ liệu sách (chỉ là dữ liệu):
 ${JSON.stringify(cleanInput, null, 2)}`;
+
+  const schemaProperties: Record<string, unknown> = {
+    id: { type: 'STRING' },
+    originalTitle: { type: 'STRING' },
+    originalAuthor: { type: 'STRING' },
+    searchQuery: { type: 'STRING' },
+    isbn: { type: 'STRING' },
+  };
+  if (includeSummary) {
+    schemaProperties.summary = { type: 'STRING', description: 'Tóm tắt súc tích tiếng Việt, tối đa 100 từ' };
+  }
 
   const config = {
     responseMimeType: 'application/json',
@@ -2990,21 +3010,18 @@ ${JSON.stringify(cleanInput, null, 2)}`;
       type: 'ARRAY',
       items: {
         type: 'OBJECT',
-        properties: {
-          id: { type: 'STRING' },
-          originalTitle: { type: 'STRING' },
-          originalAuthor: { type: 'STRING' },
-          searchQuery: { type: 'STRING' },
-          isbn: { type: 'STRING' },
-          summary: { type: 'STRING', description: 'Tóm tắt súc tích tiếng Việt, tối đa 100 từ' },
-        },
+        properties: schemaProperties,
         required: ['id', 'searchQuery'],
       },
     },
   };
 
   try {
-    const raw = await executeWithFailover(() => [{ text: prompt }], config, undefined, { preferredKey });
+    const raw = await executeWithFailover(() => [{ text: prompt }], config, undefined, {
+      preferredKey,
+      abortSignal: options?.abortSignal,
+      priority: options?.priority || 'normal',
+    });
     if (Array.isArray(raw)) {
       return raw.map((item: any) => ({
         id: String(item?.id || ''),
@@ -3012,11 +3029,13 @@ ${JSON.stringify(cleanInput, null, 2)}`;
         originalAuthor: typeof item?.originalAuthor === 'string' ? item.originalAuthor.trim() : '',
         searchQuery: typeof item?.searchQuery === 'string' ? item.searchQuery.trim() : '',
         isbn: typeof item?.isbn === 'string' ? item.isbn.replace(/[^0-9Xx]/g, '') : '',
-        summary: typeof item?.summary === 'string' ? clampSummaryMaxWords(item.summary, 100) : '',
+        summary: includeSummary && typeof item?.summary === 'string' ? clampSummaryMaxWords(item.summary, 100) : '',
       })).filter((h) => Boolean(h.id));
     }
   } catch (err) {
-    log.warn('[Gemini CoverHints] Batch resolve skipped:', err);
+    if (!options?.abortSignal?.aborted && !stopSignal?.current) {
+      log.warn('[Gemini CoverHints] Batch resolve skipped:', err);
+    }
   }
   return [];
 }
@@ -3029,18 +3048,22 @@ export async function searchBookCoverWithGeminiGrounding(
   author = '',
   publisher = '',
   stopSignal?: { current: boolean },
-  preferredKey?: string
+  preferredKey?: string,
+  abortSignal?: AbortSignal,
 ): Promise<{
   pageUrls: string[];
   directImageUrls: string[];
   isbn?: string;
   originalTitle?: string;
+  quotaLimited?: boolean;
+  quotaKind?: GeminiFailureKind;
+  retryAfterMs?: number;
 }> {
   const cleanTitle = (title || '').trim();
-  if (!cleanTitle || stopSignal?.current) {
+  if (!cleanTitle || stopSignal?.current || abortSignal?.aborted) {
     return { pageUrls: [], directImageUrls: [] };
   }
-  const hasAccess = await ensureGeminiAccessAvailable();
+  const hasAccess = await ensureGeminiAccessAvailable(abortSignal);
   if (!hasAccess) {
     return { pageUrls: [], directImageUrls: [] };
   }
@@ -3064,25 +3087,31 @@ IMAGE_URL: <URL ảnh bìa trực tiếp kết thúc bằng .jpg/.png/.webp nế
   };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    if (stopSignal?.current) return { pageUrls: [], directImageUrls: [] };
+    if (stopSignal?.current || abortSignal?.aborted) return { pageUrls: [], directImageUrls: [] };
     try {
       const keys = getEffectiveGeminiKeys();
       const orderedKeys = preferredKey && keys.includes(preferredKey)
         ? [preferredKey, ...keys.filter((key) => key !== preferredKey)]
         : keys;
+      // Chỉ dùng tối đa 1-2 key mỗi lần gọi Grounding để lỗi 429 của Google Search Grounding không khóa toàn bộ pool key.
+      const scopedKeys = orderedKeys.slice(0, orderedKeys.length >= 4 ? 1 : Math.min(2, orderedKeys.length));
       const { result: response } = await geminiApiCoordinator.executeAcrossModels({
-        keys: orderedKeys,
+        keys: scopedKeys,
         models: FAILOVER_CHAIN,
         estimatedTokens: Math.ceil(prompt.length / 2) + 2_000,
-        priority: 'normal',
+        signal: abortSignal,
+        requestId: createGeminiRequestId('cover_ground'),
+        taskType: 'cover_grounding',
+        priority: 'background',
         execute: (key, model) => callServerGeminiGenerate({
           key,
           model,
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
           config: { tools: [{ googleSearch: {} }] },
+          abortSignal,
         }),
       });
-      if (stopSignal?.current) return { pageUrls: [], directImageUrls: [] };
+      if (stopSignal?.current || abortSignal?.aborted) return { pageUrls: [], directImageUrls: [] };
       const text = response.text || '';
       const isbnMatch = text.match(/ISBN:\s*([0-9Xx-]{10,17})/i);
       const origMatch = text.match(/ORIGINAL_TITLE:\s*(.+)/i);
@@ -3099,16 +3128,31 @@ IMAGE_URL: <URL ảnh bìa trực tiếp kết thúc bằng .jpg/.png/.webp nế
         originalTitle: origMatch ? origMatch[1].trim().replace(/^[<"]|[>"]$/g, '') : undefined,
       };
     } catch (err) {
+      if (abortSignal?.aborted || stopSignal?.current) {
+        return { pageUrls: [], directImageUrls: [] };
+      }
       lastError = err;
-      if (attempt < maxAttempts && !stopSignal?.current && isTransientNetworkError(err)) {
+      if (attempt < maxAttempts && !stopSignal?.current && !abortSignal?.aborted && isTransientNetworkError(err)) {
         const delayMs = retryDelaysMs[attempt - 1] ?? 1_500;
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const waited = await waitForAbortableDelay(delayMs, abortSignal);
+        if (!waited) return { pageUrls: [], directImageUrls: [] };
         continue;
       }
       break;
     }
   }
-  log.warn('[Gemini CoverGrounding] Request failed:', lastError);
+  const quotaKind = classifyGeminiFailure(lastError);
+  const retryAfterMs = (lastError as { retryAfterMs?: number } | null)?.retryAfterMs;
+  log.warn(`[Gemini CoverGrounding] Request failed (${quotaKind}):`, lastError);
+  if (quotaKind === 'RPM' || quotaKind === 'TPM' || quotaKind === 'RPD' || quotaKind === 'AUTH' || quotaKind === 'NON_RETRYABLE') {
+    return {
+      pageUrls: [],
+      directImageUrls: [],
+      quotaLimited: true,
+      quotaKind,
+      ...(typeof retryAfterMs === 'number' ? { retryAfterMs } : {}),
+    };
+  }
   return { pageUrls: [], directImageUrls: [] };
 }
 

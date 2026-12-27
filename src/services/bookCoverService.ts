@@ -708,14 +708,35 @@ export function createStreamingCoverQueue(
   let activeCatalogWorkers = 0;
   let activeAiHintWorkers = 0;
   let activeGroundingWorkers = 0;
+  let activeDisabledDrainCount = 0;
   let aiFallbackDisabled = !useAiFallback;
   let groundingDisabled = !useAiFallback || skipGrounding;
   let aiAccessChecked = false;
   let aiAccessAvailable = false;
+  let aiHintBatchSeq = 0;
+  let groundingAttemptSeq = 0;
+  let groundingCooldownUntil = 0;
+  let consecutiveGroundingQuotaErrors = 0;
 
   let flushChain: Promise<void> = Promise.resolve();
   let idlePromise: Promise<StreamingCoverQueueResult> | null = null;
   let resolveIdle: ((res: StreamingCoverQueueResult) => void) | null = null;
+
+  const waitAbortable = (ms: number): Promise<boolean> => {
+    if (ms <= 0) return Promise.resolve(!isStopped());
+    if (isStopped()) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        abortSignal?.removeEventListener('abort', onAbort);
+        resolve(!isStopped());
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
 
   const emitProgress = (statusMessage?: string) => {
     const fallbackMessage =
@@ -786,6 +807,20 @@ export function createStreamingCoverQueue(
     await flushSaves(false);
   };
 
+  const drainDisabledGroundingQueue = async () => {
+    if (!groundingDisabled || groundingQueue.length === 0) return;
+    activeDisabledDrainCount += 1;
+    try {
+      const leftover = groundingQueue.splice(0, groundingQueue.length);
+      for (const book of leftover) {
+        await finalizeNotFound(book);
+      }
+    } finally {
+      activeDisabledDrainCount -= 1;
+      void tryFinish();
+    }
+  };
+
   const handleCatalogMiss = async (book: BookRecord) => {
     if (isStopped()) {
       totalProcessed += 1;
@@ -819,7 +854,8 @@ export function createStreamingCoverQueue(
       groundingQueue.length > 0 ||
       activeCatalogWorkers > 0 ||
       activeAiHintWorkers > 0 ||
-      activeGroundingWorkers > 0
+      activeGroundingWorkers > 0 ||
+      activeDisabledDrainCount > 0
     ) {
       return;
     }
@@ -827,6 +863,9 @@ export function createStreamingCoverQueue(
     if (resolveIdle) {
       const done = resolveIdle;
       resolveIdle = null;
+      log.info(
+        `[StreamingCover] Hoàn tất hàng đợi: tổng=${totalQueued}, khớp=${foundCount}, NONE=${notFoundCount}, dừng=${isStopped()}`,
+      );
       done({
         queuedCount: totalQueued,
         processedCount: totalProcessed,
@@ -886,14 +925,24 @@ export function createStreamingCoverQueue(
           break;
         }
         const keys = getKeysFn();
-        const pinnedKey = keys.length > 0 ? keys[0] : undefined;
+        const batchSeq = aiHintBatchSeq++;
+        const pinnedKey = keys.length > 0 ? keys[batchSeq % keys.length] : undefined;
+        const batchNeedsSummary = batch.some(
+          (b) => !b.summary || !b.summary.trim() || isMetadataNotFound(b.summary),
+        );
         const hints = await resolveQueriesBatchFn(
           batch.map((b) => ({ id: b.id, title: b.title, author: b.author, publisher: b.publisher })),
           stopSignal,
           pinnedKey,
+          {
+            abortSignal,
+            includeSummary: batchNeedsSummary,
+            priority: 'normal',
+          },
         ).catch(() => []);
         const hintById = new Map(hints.map((h) => [h.id, h]));
 
+        let pushedToGrounding = false;
         await Promise.all(
           batch.map(async (book) => {
             if (isStopped()) {
@@ -925,11 +974,15 @@ export function createStreamingCoverQueue(
               await recordFoundCover(book, best.coverUrl, hint?.summary);
             } else if (!groundingDisabled && !isStopped()) {
               groundingQueue.push(book);
+              pushedToGrounding = true;
             } else {
               await finalizeNotFound(book);
             }
           }),
         );
+        if (pushedToGrounding) {
+          pumpWorkers();
+        }
       }
     } finally {
       activeAiHintWorkers -= 1;
@@ -938,18 +991,23 @@ export function createStreamingCoverQueue(
     }
   };
 
-  const runGroundingWorker = async (workerIdx: number) => {
+  const runGroundingWorker = async (_workerIdx: number) => {
     activeGroundingWorkers += 1;
     try {
-      const keys = getKeysFn();
-      const pinnedKey = keys.length > 0 ? keys[workerIdx % keys.length] : undefined;
       while (groundingQueue.length > 0 && !isStopped() && !groundingDisabled) {
+        const cooldownRemain = groundingCooldownUntil - Date.now();
+        if (cooldownRemain > 0) {
+          const ok = await waitAbortable(Math.min(cooldownRemain, 65_000));
+          if (!ok || groundingDisabled) break;
+        }
         const book = groundingQueue.shift();
         if (!book) break;
         if (!(await ensureAiChecked())) {
           await finalizeNotFound(book);
           continue;
         }
+        const keys = getKeysFn();
+        const rotatedKey = keys.length > 0 ? keys[(groundingAttemptSeq++) % keys.length] : undefined;
         let verified: BookCoverCandidate | null = null;
         try {
           const ground = await searchGroundingFn(
@@ -957,8 +1015,39 @@ export function createStreamingCoverQueue(
             book.author || '',
             book.publisher || '',
             stopSignal,
-            pinnedKey,
+            rotatedKey,
+            abortSignal,
           );
+          if (isStopped()) {
+            totalProcessed += 1;
+            emitProgress();
+            break;
+          }
+          if (ground.quotaLimited) {
+            if (ground.quotaKind === 'NON_RETRYABLE') {
+              await finalizeNotFound(book);
+              continue;
+            }
+            consecutiveGroundingQuotaErrors += 1;
+            const hardStop =
+              ground.quotaKind === 'RPD' ||
+              ground.quotaKind === 'AUTH' ||
+              consecutiveGroundingQuotaErrors >= 3;
+            if (hardStop) {
+              groundingDisabled = true;
+              log.warn(
+                `[StreamingCover] Tạm tắt AI Grounding cho lô còn lại (${ground.quotaKind || 'QUOTA'}, lỗi liên tiếp=${consecutiveGroundingQuotaErrors}).`,
+              );
+              await finalizeNotFound(book);
+              break;
+            }
+            groundingQueue.unshift(book);
+            const waitMs = Math.min(60_000, Math.max(12_000, ground.retryAfterMs || 22_000));
+            groundingCooldownUntil = Math.max(groundingCooldownUntil, Date.now() + waitMs);
+            continue;
+          }
+          consecutiveGroundingQuotaErrors = 0;
+
           const extraCandidates: BookCoverCandidate[] = [];
           for (const url of ground.directImageUrls || []) {
             extraCandidates.push({
@@ -1009,10 +1098,7 @@ export function createStreamingCoverQueue(
       }
       // Nếu grounding bị tắt giữa chừng, giải phóng các sách còn lại trong hàng đợi grounding
       if (groundingDisabled && groundingQueue.length > 0) {
-        const leftover = groundingQueue.splice(0, groundingQueue.length);
-        for (const book of leftover) {
-          await finalizeNotFound(book);
-        }
+        await drainDisabledGroundingQueue();
       }
     } finally {
       activeGroundingWorkers -= 1;
@@ -1035,16 +1121,24 @@ export function createStreamingCoverQueue(
       void runCatalogWorker();
     }
 
-    if (
-      activeAiHintWorkers === 0 &&
+    const keysCount = getKeysFn().length;
+    const maxAiHint = aiFallbackDisabled ? 0 : Math.max(1, Math.min(3, Math.floor(Math.max(1, keysCount) / 2)));
+    while (
+      activeAiHintWorkers < maxAiHint &&
       !aiFallbackDisabled &&
       (aiHintQueue.length >= 10 || (inputCompleted && catalogQueue.length === 0 && activeCatalogWorkers === 0 && aiHintQueue.length > 0))
     ) {
       void drainAiHintPool();
     }
 
-    const keysCount = getKeysFn().length;
-    const maxGround = groundingDisabled ? 0 : Math.max(1, Math.min(groundingWorkers, Math.max(1, keysCount)));
+    if (groundingDisabled) {
+      if (groundingQueue.length > 0) {
+        void drainDisabledGroundingQueue();
+      }
+      return;
+    }
+
+    const maxGround = Math.max(1, Math.min(groundingWorkers, Math.max(1, keysCount)));
     while (activeGroundingWorkers < maxGround && groundingQueue.length > 0) {
       void runGroundingWorker(activeGroundingWorkers);
     }
@@ -1057,6 +1151,7 @@ export function createStreamingCoverQueue(
         hints.forEach((hint, id) => hintsMap.set(id, hint));
       }
       let added = 0;
+      const wasEmpty = totalQueued === 0;
       for (const book of books) {
         if (!book?.id || enqueuedIds.has(book.id)) continue;
         const cover = (book.cover_url || '').trim();
@@ -1067,6 +1162,11 @@ export function createStreamingCoverQueue(
         added += 1;
       }
       if (added > 0) {
+        if (wasEmpty) {
+          log.info(
+            `[StreamingCover] Bắt đầu hàng đợi tìm bìa song song: nhận ${added} cuốn đầu tiên (catalogWorkers=${catalogWorkers}, groundingWorkers=${groundingWorkers}, skipGrounding=${skipGrounding})`,
+          );
+        }
         emitProgress();
         pumpWorkers();
       }

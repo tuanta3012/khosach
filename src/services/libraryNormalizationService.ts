@@ -247,6 +247,10 @@ export async function runUnifiedLibraryNormalization(
   }
 
   aiTargetCount = aiPendingTargets.length;
+  log.info(
+    `[UnifiedNormalize] (${mode}/${target}) Phân loại ${candidates.length} cuốn: ` +
+      `quy_tắc_xong=${rulesSolvedCount}, chỉ_thiếu_bìa=${coverOnlyTargets.length}, cần_AI=${aiTargetCount}`,
+  );
 
   if (stage0Updates.length > 0 && !isStopped()) {
     await onPersistBooks(stage0Updates, { reason: 'rules' });
@@ -270,10 +274,10 @@ export async function runUnifiedLibraryNormalization(
         useAiFallback: true,
         skipGrounding: false,
         catalogWorkers: 12,
-        groundingWorkers: mode === 'auto' ? 2 : 3,
+        groundingWorkers: mode === 'auto' ? 1 : 2,
         perBookSearchTimeoutMs: 4500,
         parallelProbes: true,
-        saveChunkSize: mode === 'auto' ? 24 : 20,
+        saveChunkSize: mode === 'auto' ? 12 : 16,
         stopSignal,
         abortSignal,
         onProgress: (prog) => {
@@ -367,8 +371,8 @@ export async function runUnifiedLibraryNormalization(
           const hasPending = bufferedBookUpdates.size > 0 || bufferedProposals.size > 0;
           if (!hasPending) return;
           const thresholdReached =
-            bufferedBookUpdates.size >= 24 ||
-            bufferedProposals.size >= 24 ||
+            bufferedBookUpdates.size >= 12 ||
+            bufferedProposals.size >= 12 ||
             now - lastFlushAt >= 6000;
           if (!force && !thresholdReached) return;
 

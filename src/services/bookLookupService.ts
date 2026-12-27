@@ -140,9 +140,13 @@ function isGoogleBooksRateLimited(now = Date.now()): boolean {
 
 function recordGoogleBooksRateLimit(status: number): void {
   if (status !== 429) return;
-  const until = Date.now() + GOOGLE_BOOKS_RATE_LIMIT_COOLDOWN_MS;
+  const now = Date.now();
+  const wasLimited = now < googleBooksRateLimitedUntil;
+  const until = now + GOOGLE_BOOKS_RATE_LIMIT_COOLDOWN_MS;
   if (until > googleBooksRateLimitedUntil) {
     googleBooksRateLimitedUntil = until;
+  }
+  if (!wasLimited) {
     log.warn('[Book Lookup] Google Books trả về HTTP 429; tạm nghỉ gọi API trong 10 phút.');
   }
 }
@@ -154,7 +158,7 @@ const PROVIDER_MIN_INTERVAL_MS: Record<string, number> = {
   'Open Library': 550,
   Goodreads: 220,
   'Apple Books': 220,
-  'Google Books': 250,
+  'Google Books': 550,
   Wikipedia: 150,
   Web: 180,
 };
@@ -193,61 +197,82 @@ export async function fetchWithRateLimit(
   providerRequestQueues.set(providerKey, nextQueue);
   await previous;
 
+  let slotWaitMs = 0;
+  let slotReleased = false;
+  const releaseOnce = () => {
+    if (!slotReleased) {
+      slotReleased = true;
+      release();
+    }
+  };
+
   try {
-    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+    const now = Date.now();
+    if (deadlineAt !== undefined && now >= deadlineAt) {
+      return EXPIRED_DEADLINE_RESPONSE;
+    }
+    if (providerKey === 'Google Books' && isGoogleBooksRateLimited(now)) {
       return EXPIRED_DEADLINE_RESPONSE;
     }
 
-    const now = Date.now();
     const nextRequestAt = providerNextRequestAt.get(providerKey) || 0;
-    const delay = Math.max(0, nextRequestAt - now);
-    if (deadlineAt !== undefined && now + delay >= deadlineAt) {
-      return EXPIRED_DEADLINE_RESPONSE;
-    }
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+    const scheduledAt = Math.max(now, nextRequestAt);
+    slotWaitMs = Math.max(0, scheduledAt - now);
+    if (deadlineAt !== undefined && scheduledAt >= deadlineAt) {
       return EXPIRED_DEADLINE_RESPONSE;
     }
 
     const minInterval = PROVIDER_MIN_INTERVAL_MS[providerKey] ?? 250;
-    providerNextRequestAt.set(providerKey, Date.now() + minInterval);
-
-    const baseTimeoutMs = options?.timeoutMs || 4800;
-    const timeoutMs = deadlineAt !== undefined
-      ? Math.max(300, Math.min(baseTimeoutMs, deadlineAt - Date.now()))
-      : baseTimeoutMs;
-
-    if (options?.useNativeHttp && isNativePlatform()) {
-      const res = await CapacitorHttp.get({
-        url,
-        headers: {
-          Accept: 'application/json, text/html, */*',
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
-        },
-        connectTimeout: timeoutMs,
-        readTimeout: timeoutMs,
-      });
-      const ok = res.status >= 200 && res.status < 300;
-      return {
-        ok,
-        status: res.status,
-        json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
-        text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '')),
-      };
-    }
-
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-    try {
-      const resp = await fetch(url, {
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      return resp;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    providerNextRequestAt.set(providerKey, scheduledAt + minInterval);
   } finally {
-    release();
+    // Giải phóng mutex đặt lịch trước khi ngủ và gọi HTTP để nhiều worker có thể thực hiện I/O song song
+    releaseOnce();
+  }
+
+  if (slotWaitMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, slotWaitMs));
+  }
+  const afterWaitNow = Date.now();
+  if (deadlineAt !== undefined && afterWaitNow >= deadlineAt) {
+    return EXPIRED_DEADLINE_RESPONSE;
+  }
+  if (providerKey === 'Google Books' && isGoogleBooksRateLimited(afterWaitNow)) {
+    return EXPIRED_DEADLINE_RESPONSE;
+  }
+
+  const baseTimeoutMs = options?.timeoutMs || 4800;
+  const timeoutMs = deadlineAt !== undefined
+    ? Math.max(300, Math.min(baseTimeoutMs, deadlineAt - afterWaitNow))
+    : baseTimeoutMs;
+
+  if (options?.useNativeHttp && isNativePlatform()) {
+    const res = await CapacitorHttp.get({
+      url,
+      headers: {
+        Accept: 'application/json, text/html, */*',
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
+      },
+      connectTimeout: timeoutMs,
+      readTimeout: timeoutMs,
+    });
+    const ok = res.status >= 200 && res.status < 300;
+    return {
+      ok,
+      status: res.status,
+      json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
+      text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '')),
+    };
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch(url, {
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return resp;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

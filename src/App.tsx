@@ -4300,6 +4300,7 @@ export default function App() {
             );
             if (!isEbookLibraryOperationCurrent(ebookGeneration)) return;
             ebookBooksRef.current = filterActiveEbookRecords(savedLib.books, effectiveDeletedBooks);
+            setEbookBooks(ebookBooksRef.current);
             hasUpdatedBooks = true;
 
             const currentPapers = loadLocalBooks();
@@ -4324,6 +4325,9 @@ export default function App() {
         };
 
         try {
+          log.info(
+            `[EbookAutoNormalize] Bắt đầu hiệu chỉnh tự động ${pending.length}/${ebookBooks.length} ebook • trường=[${activeFields.join(', ')}]...`,
+          );
           const result = await runUnifiedLibraryNormalization({
             mode: 'auto',
             target: 'ebook',
@@ -4411,7 +4415,11 @@ export default function App() {
           }
           if (hasUpdatedBooks) {
             log.info(
-              `[EbookAutoNormalize] Hoàn tất ${pending.length} ebook sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)} giây.`,
+              `[EbookAutoNormalize] Hoàn tất ${pending.length} ebook sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)} giây (cập nhật_id=${updatedEbookIds.size}, bìa=${updatedCoverEbookIds.size}).`,
+            );
+          } else {
+            log.info(
+              `[EbookAutoNormalize] Kết thúc phiên kiểm tra ${pending.length} ebook sau ${((Date.now() - autoStartedAt) / 1000).toFixed(1)} giây (không có thay đổi mới).`,
             );
           }
         }

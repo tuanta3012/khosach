@@ -190,3 +190,82 @@ test('createStreamingCoverQueue does not write NONE sentinels when stopped early
   assert.equal(saved.length, 0);
 });
 
+test('fetchWithRateLimit releases queue lock before awaiting slow HTTP I/O so concurrent workers proceed in parallel', async () => {
+  const originalFetch = globalThis.fetch;
+  let activeFetches = 0;
+  let maxConcurrentFetches = 0;
+  globalThis.fetch = (async () => {
+    activeFetches += 1;
+    maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    activeFetches -= 1;
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await Promise.all([
+      fetchWithRateLimit('https://example.test/1', 'Wikipedia', { timeoutMs: 2000 }),
+      fetchWithRateLimit('https://example.test/2', 'Wikipedia', { timeoutMs: 2000 }),
+    ]);
+    assert.equal(maxConcurrentFetches, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('createStreamingCoverQueue omits redundant summary prompts for pre-summarized books and disables grounding cleanly on quota exhaustion', async () => {
+  const includeSummaryFlags: Array<boolean | undefined> = [];
+  const usedHintKeys: Array<string | undefined> = [];
+  let groundingCalls = 0;
+  const saved = new Map<string, BookRecord>();
+
+  const queue = createStreamingCoverQueue({
+    useAiFallback: true,
+    skipGrounding: false,
+    catalogWorkers: 3,
+    groundingWorkers: 2,
+    saveChunkSize: 1,
+    onChunkSave: async (batch) => {
+      batch.forEach((b) => saved.set(b.id, b));
+    },
+    deps: {
+      ensureGeminiAccessAvailable: async () => true,
+      getEffectiveGeminiKeys: () => ['k1', 'k2', 'k3', 'k4'],
+      findBookCoverCandidates: async () => [],
+      pickFirstLoadableCover: async () => null,
+      resolveBookCoverQueriesBatch: async (_books, _stop, preferredKey, opts) => {
+        usedHintKeys.push(preferredKey);
+        includeSummaryFlags.push(opts?.includeSummary);
+        return [];
+      },
+      searchBookCoverWithGeminiGrounding: async () => {
+        groundingCalls += 1;
+        return {
+          pageUrls: [],
+          directImageUrls: [],
+          quotaLimited: true,
+          quotaKind: 'RPD',
+        };
+      },
+    },
+  });
+
+  queue.enqueue([
+    { id: 'c1', title: 'Sách 1', author: 'TG 1', summary: 'Đã có tóm tắt.' },
+    { id: 'c2', title: 'Sách 2', author: 'TG 2', summary: 'Đã có tóm tắt.' },
+    { id: 'c3', title: 'Sách 3', author: 'TG 3', summary: 'Đã có tóm tắt.' },
+  ]);
+  queue.markInputComplete();
+
+  const summary = await queue.waitForIdle();
+  assert.equal(summary.queuedCount, 3);
+  assert.equal(summary.notFoundCount, 3);
+  assert.equal(includeSummaryFlags[0], false);
+  assert.equal(usedHintKeys[0], 'k1');
+  // RPD disables remaining grounding calls cleanly so it does not hammer all 3 books
+  assert.equal(groundingCalls, 1);
+  assert.equal(saved.get('c1')?.cover_url, 'NONE');
+  assert.equal(saved.get('c2')?.cover_url, 'NONE');
+  assert.equal(saved.get('c3')?.cover_url, 'NONE');
+});
+
