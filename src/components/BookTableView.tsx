@@ -1727,6 +1727,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         hasFailures ? 'warning' : result.pending ? 'info' : 'success',
                         hasFailures ? 10000 : 5000,
                       );
+                      setSelectedBookIds(new Set());
+                      setIsMultiSelectMode(false);
                     })
                     .catch((error) =>
                       showToast(error instanceof Error ? error.message : 'Lỗi xóa sách.', 'error'),
@@ -1734,8 +1736,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     .finally(() => {
                       setIsBatchDeleting(false);
                       setIsBatchDeleteConfirmOpen(false);
-                      setSelectedBookIds(new Set());
-                      setIsMultiSelectMode(false);
                     });
                 }}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl font-bold text-xs transition cursor-pointer flex items-center gap-1.5 shadow-sm"

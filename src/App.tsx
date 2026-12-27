@@ -250,6 +250,14 @@ import {
   subscribeUserSyncState,
 } from './services/firestoreStateSyncService';
 import { reconnectFirestoreNetwork } from './services/firebaseDb';
+import {
+  canStartDeleteDuringBatchState,
+  dequeuePendingEbookDeletes,
+  enqueuePendingEbookDeletes,
+  loadPendingEbookDeletes,
+  markPendingEbookDeletesFailed,
+  shouldKeepBatchLockAfterDeleteFinishes,
+} from './services/ebookPendingDeleteQueue';
 
 const BACKGROUND_SYNC_COOLDOWN_MS = 30 * 60 * 1000;
 const WORKSPACE_LINK_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -356,6 +364,9 @@ export default function App() {
   const ebookBooksRef = useRef(ebookBooks);
   const ebookWritebackQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingDeletingPathsRef = useRef(new Set<string>());
+  const pendingDeleteRetryTimerRef = useRef<number | null>(null);
+  const pendingDeleteRetryAttemptRef = useRef(0);
+  const pendingDeleteFlushInFlightRef = useRef(false);
   const ebookMutationEpochRef = useRef(0);
   const activeDeleteTasksCountRef = useRef(0);
   const isEbookLibraryOperationCurrent = useCallback((generation: number): boolean => {
@@ -734,6 +745,7 @@ export default function App() {
     );
     const eligibleCandidates = booksToWrite.filter((book) => {
       if (book.format !== 'epub') return false;
+      if (pendingDeletingPathsRef.current.has(normalizePath(book.filePath))) return false;
       if (onlyBookIds && !onlyBookIds.has(book.id)) return false;
       if (!isEpubMetadataComplete(book)) return false;
       if (pendingProposalIds.has(book.id) && !approvedProposalIds.has(book.id)) return false;
@@ -768,6 +780,7 @@ export default function App() {
       const latestCandidate = ebookBooksRef.current.find((book) => book.id === candidate.id);
       if (
         !latestCandidate ||
+        pendingDeletingPathsRef.current.has(normalizePath(latestCandidate.filePath)) ||
         getEpubMetadataSignature(latestCandidate) !== getEpubMetadataSignature(candidate) ||
         latestCandidate.filePath !== candidate.filePath
       ) {
@@ -1263,16 +1276,45 @@ export default function App() {
             hydratedBooks,
           );
           const legacyOrphanedPaths = getEbookFilesRemovedFromLibrary(currentLibrary, fileNames, folderName);
-          const orphanedPaths = Array.from(new Set([...tombstonedPaths, ...legacyOrphanedPaths]));
+          const queuedRetryPaths = loadPendingEbookDeletes(selection.folderUri).map((item) => item.filePath);
+          const orphanedPaths = Array.from(new Set([
+            ...tombstonedPaths,
+            ...legacyOrphanedPaths,
+            ...queuedRetryPaths,
+          ]));
+          const orphanedNormKeys = new Set(orphanedPaths.map(normalizePath));
           if (orphanedPaths.length > 0) {
+            enqueuePendingEbookDeletes(selection.folderUri, orphanedPaths);
+            let stillPendingCount = 0;
             try {
               const result = await EbookFolderPicker.deleteEbooks({
                 uri: selection.folderUri,
                 relativePaths: orphanedPaths,
               });
               const deletedPathKeys = new Set(result.deletedPaths.map(normalizePath));
-              for (const deletedPath of result.deletedPaths) {
-                void deleteEbookProgressFromFirestore(deletedPath).catch(() => {});
+              if (result.deletedPaths.length > 0) {
+                dequeuePendingEbookDeletes(selection.folderUri, result.deletedPaths);
+                removePathsFromLocalEbookSelection(deletedPathKeys);
+                for (const deletedPath of result.deletedPaths) {
+                  void deleteEbookProgressFromFirestore(deletedPath).catch(() => {});
+                }
+              }
+              const realFailures = result.failures.filter((f) => !/không tìm thấy tệp/i.test(f.error));
+              const alreadyMissing = result.failures
+                .filter((f) => /không tìm thấy tệp/i.test(f.error))
+                .map((f) => f.relativePath);
+              if (alreadyMissing.length > 0) {
+                dequeuePendingEbookDeletes(selection.folderUri, alreadyMissing);
+                alreadyMissing.forEach((p) => {
+                  deletedPathKeys.add(normalizePath(p));
+                  void deleteEbookProgressFromFirestore(p).catch(() => {});
+                });
+              }
+              if (realFailures.length > 0) {
+                markPendingEbookDeletesFailed(selection.folderUri, realFailures);
+                stillPendingCount = realFailures.length;
+                log.warn('[EbookLibrary] Chưa xóa được một số EPUB đã đánh dấu xóa, sẽ tự thử lại:', realFailures);
+                schedulePendingEbookDeleteRetryRef.current(selection.folderUri);
               }
               const folderPrefix = `${folderName}/`;
               fileNames = fileNames.filter((path) => {
@@ -1280,21 +1322,31 @@ export default function App() {
                 const relativePath = normalized.toLocaleLowerCase().startsWith(folderPrefix.toLocaleLowerCase())
                   ? normalized.slice(folderPrefix.length)
                   : normalized;
-                return !deletedPathKeys.has(normalizePath(relativePath));
+                const normRel = normalizePath(relativePath);
+                return !deletedPathKeys.has(normRel) && !orphanedNormKeys.has(normRel);
               });
-              if (result.failures.length > 0) {
-                log.warn('[EbookLibrary] Không xóa được một số EPUB đã bị xóa khỏi JSON:', result.failures);
+              if (stillPendingCount > 0) {
                 showToast(
-                  `Không xóa được ${result.failures.length} file EPUB đã bị xóa khỏi JSON; các file này sẽ được giữ lại trong danh sách.`,
+                  `Còn ${stillPendingCount} tệp đã xóa khỏi kho đang chờ tự động xóa lại ở nền.`,
                   'warning',
                 );
               }
             } catch (error) {
-              log.error('[EbookLibrary] Không thể xóa EPUB đã bị xóa khỏi JSON:', error);
-              showToast(
-                `Không thể đồng bộ file EPUB đã bị xóa khỏi JSON: ${error instanceof Error ? error.message : String(error)}`,
-                'warning',
+              const reason = error instanceof Error ? error.message : String(error);
+              markPendingEbookDeletesFailed(
+                selection.folderUri,
+                orphanedPaths.map((relativePath) => ({ relativePath, error: reason })),
               );
+              const folderPrefix = `${folderName}/`;
+              fileNames = fileNames.filter((path) => {
+                const normalized = path.replace(/\\/g, '/');
+                const relativePath = normalized.toLocaleLowerCase().startsWith(folderPrefix.toLocaleLowerCase())
+                  ? normalized.slice(folderPrefix.length)
+                  : normalized;
+                return !orphanedNormKeys.has(normalizePath(relativePath));
+              });
+              schedulePendingEbookDeleteRetryRef.current(selection.folderUri);
+              log.error('[EbookLibrary] Tạm chưa xóa được tệp đã đánh dấu xóa, giữ ẩn và tự thử lại:', error);
             }
           }
         }
@@ -1985,15 +2037,107 @@ export default function App() {
     }
   }, [readerFile, runCompletedAudioBookCleanupCheck]);
 
+  const flushPendingEbookDeleteQueue = useCallback(async (targetFolderUri?: string) => {
+    if (Capacitor.getPlatform() !== 'android') return;
+    if (pendingDeleteFlushInFlightRef.current) return;
+    const selection = loadLocalEbookSelection();
+    const folderUri = targetFolderUri || selection.folderUri || '';
+    if (!folderUri) return;
+    const queuedItems = loadPendingEbookDeletes(folderUri);
+    if (queuedItems.length === 0) {
+      pendingDeleteRetryAttemptRef.current = 0;
+      return;
+    }
+
+    pendingDeleteFlushInFlightRef.current = true;
+    try {
+      const result = await EbookFolderPicker.deleteEbooks({
+        uri: folderUri,
+        relativePaths: queuedItems.map((item) => item.filePath),
+      });
+      const succeededPaths = [...result.deletedPaths];
+      const realFailures: Array<{ relativePath: string; error: string }> = [];
+      for (const failure of result.failures) {
+        if (/không tìm thấy tệp/i.test(failure.error)) {
+          succeededPaths.push(failure.relativePath);
+        } else {
+          realFailures.push(failure);
+        }
+      }
+      if (succeededPaths.length > 0) {
+        dequeuePendingEbookDeletes(folderUri, succeededPaths);
+        removePathsFromLocalEbookSelection(new Set(succeededPaths.map(normalizePath)));
+        for (const deletedPath of succeededPaths) {
+          void deleteEbookProgressFromFirestore(deletedPath).catch(() => {});
+        }
+      }
+      if (realFailures.length > 0) {
+        markPendingEbookDeletesFailed(folderUri, realFailures);
+        schedulePendingEbookDeleteRetryRef.current(folderUri);
+        log.warn('[PendingDeleteQueue] Một số tệp vẫn chưa xóa được, sẽ tiếp tục tự thử lại:', realFailures);
+      } else {
+        pendingDeleteRetryAttemptRef.current = 0;
+        if (pendingDeleteRetryTimerRef.current !== null) {
+          window.clearTimeout(pendingDeleteRetryTimerRef.current);
+          pendingDeleteRetryTimerRef.current = null;
+        }
+        log.info(`[PendingDeleteQueue] Đã dọn xong ${succeededPaths.length} tệp EPUB đang chờ xóa.`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      markPendingEbookDeletesFailed(
+        folderUri,
+        queuedItems.map((item) => ({ relativePath: item.filePath, error: reason })),
+      );
+      schedulePendingEbookDeleteRetryRef.current(folderUri);
+      log.warn('[PendingDeleteQueue] Lỗi thử xóa lại hàng đợi tệp EPUB:', error);
+    } finally {
+      pendingDeleteFlushInFlightRef.current = false;
+    }
+  }, [removePathsFromLocalEbookSelection]);
+
+  const schedulePendingEbookDeleteRetry = useCallback((targetFolderUri?: string) => {
+    if (Capacitor.getPlatform() !== 'android') return;
+    const RETRY_DELAYS_MS = [2000, 6000, 15000, 35000] as const;
+    const attempt = pendingDeleteRetryAttemptRef.current;
+    if (attempt >= RETRY_DELAYS_MS.length) return;
+    if (pendingDeleteRetryTimerRef.current !== null) return;
+    const delayMs = RETRY_DELAYS_MS[attempt];
+    pendingDeleteRetryAttemptRef.current = attempt + 1;
+    pendingDeleteRetryTimerRef.current = window.setTimeout(() => {
+      pendingDeleteRetryTimerRef.current = null;
+      void flushPendingEbookDeleteQueue(targetFolderUri);
+    }, delayMs);
+  }, [flushPendingEbookDeleteQueue]);
+
+  const schedulePendingEbookDeleteRetryRef = useRef(schedulePendingEbookDeleteRetry);
+  useEffect(() => {
+    schedulePendingEbookDeleteRetryRef.current = schedulePendingEbookDeleteRetry;
+  }, [schedulePendingEbookDeleteRetry]);
+
+  useEffect(() => {
+    if (!isEbookLibraryHydrated) return;
+    pendingDeleteRetryAttemptRef.current = 0;
+    void flushPendingEbookDeleteQueue();
+  }, [isEbookLibraryHydrated, flushPendingEbookDeleteQueue]);
+
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         void runCompletedAudioBookCleanupCheck(false);
+        pendingDeleteRetryAttemptRef.current = 0;
+        void flushPendingEbookDeleteQueue();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [runCompletedAudioBookCleanupCheck]);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (pendingDeleteRetryTimerRef.current !== null) {
+        window.clearTimeout(pendingDeleteRetryTimerRef.current);
+        pendingDeleteRetryTimerRef.current = null;
+      }
+    };
+  }, [runCompletedAudioBookCleanupCheck, flushPendingEbookDeleteQueue]);
 
   const handleReaderOpened = useCallback(async (openedAt: number) => {
     recordLibraryTabInteraction('ebook', openedAt);
@@ -4991,7 +5135,14 @@ export default function App() {
     if (currentUser?.userRole === 'VIEWER') {
       throw new Error('Bạn đang ở chế độ CHỈ XEM, không có quyền xóa sách hàng loạt.');
     }
-    if (isBatchTaskActiveRef.current && activeDeleteTasksCountRef.current === 0) {
+    if (
+      !canStartDeleteDuringBatchState({
+        isBatchTaskActive: isBatchTaskActiveRef.current,
+        activeDeleteTasksCount: activeDeleteTasksCountRef.current,
+        isPaperAutoNormalizeRunning: autoNormalizeRunningRef.current,
+        isEbookAutoNormalizeRunning: ebookAutoNormalizeRunningRef.current,
+      })
+    ) {
       throw new Error('Hãy chờ tác vụ hàng loạt hiện tại hoàn tất trước khi xóa sách.');
     }
     if (idsToDelete.length === 0) {
@@ -5000,7 +5151,6 @@ export default function App() {
     const currentEbooks = ebookBooksRef.current;
     const currentPapers = loadLocalBooks();
     const deletePairedRecords = options?.deletePairedRecords !== false;
-    const currentEbookFilePaths = ebookFilePathsByBookId;
     const ebookIds = new Set(currentEbooks.map((ebook) => ebook.id));
     const paperIds = new Set(currentPapers.map((book) => book.id));
     const requestedIds = new Set(idsToDelete);
@@ -5035,14 +5185,12 @@ export default function App() {
       }
     }
     const initialPaperDeleteIds = new Set(paperDeleteCandidates);
-    const failedEbooks: EbookRecord[] = [];
     const preflightFailures: BookDeleteFailure[] = [];
     const ebooksEligibleForDeletion: EbookRecord[] = [];
     const ebooksNeedingFileDelete: EbookRecord[] = [];
     const ebooksMetadataOnlyDelete: EbookRecord[] = [];
     for (const ebook of ebooksToDelete) {
       if (Capacitor.getPlatform() === 'android' && ebook.fileAvailable && !folderUri) {
-        failedEbooks.push(ebook);
         preflightFailures.push({
           id: ebook.id,
           title: ebook.title,
@@ -5108,6 +5256,10 @@ export default function App() {
       | Promise<{ result: Awaited<ReturnType<typeof EbookFolderPicker.deleteEbooks>> } | { error: unknown }>
       | null = null;
     if (ebooksNeedingFileDelete.length > 0) {
+      enqueuePendingEbookDeletes(
+        folderUri,
+        ebooksNeedingFileDelete.map((ebook) => ebook.filePath),
+      );
       try {
         fileDeletionPromise = EbookFolderPicker.deleteEbooks({
           uri: folderUri,
@@ -5185,7 +5337,10 @@ export default function App() {
       : null;
 
     void (async () => {
-      const deletedEbookIds = new Set<string>(ebooksMetadataOnlyDelete.map((ebook) => ebook.id));
+      const deletedEbookIds = new Set<string>(ebooksEligibleForDeletion.map((ebook) => ebook.id));
+      const diskDeletedEbookIds = new Set<string>(ebooksMetadataOnlyDelete.map((ebook) => ebook.id));
+      const deferredDiskFailures: Array<{ relativePath: string; error: string }> = [];
+      const dequeuedPaths: string[] = [];
       const backgroundFailures = [...failures, ...preflightFailures];
       let jsonSaveError: string | undefined;
       let syncError: string | undefined;
@@ -5202,77 +5357,51 @@ export default function App() {
           for (const ebook of ebooksNeedingFileDelete) {
             const norm = normalizePath(ebook.filePath);
             if (deletedPaths.has(norm)) {
-              deletedEbookIds.add(ebook.id);
+              diskDeletedEbookIds.add(ebook.id);
+              dequeuedPaths.push(ebook.filePath);
               continue;
             }
             const reason = failuresByNormPath.get(norm) || 'Không nhận được kết quả xóa tệp EPUB.';
             if (/không tìm thấy tệp/i.test(reason)) {
-              // File đã không còn trên thiết bị; giữ quyết định xóa bản ghi + tombstone
-              deletedEbookIds.add(ebook.id);
+              // File đã không còn trên thiết bị; giữ quyết định xóa bản ghi + tombstone và gỡ khỏi hàng đợi
+              diskDeletedEbookIds.add(ebook.id);
+              dequeuedPaths.push(ebook.filePath);
               continue;
             }
-            log.error(`[DeleteBook] Không xóa được file EPUB ${ebook.filePath}: ${reason}`);
-            failedEbooks.push(ebook);
+            log.warn(`[DeleteBook] Tạm chưa xóa được file EPUB ${ebook.filePath}, giữ ẩn và đưa vào hàng đợi tự thử lại: ${reason}`);
+            deferredDiskFailures.push({ relativePath: ebook.filePath, error: reason });
             backgroundFailures.push({
               id: ebook.id,
               title: ebook.title,
               filePath: ebook.filePath,
-              reason,
+              reason: `Đã ẩn khỏi kho; đang chờ tự động xóa lại tệp EPUB (${reason}).`,
             });
           }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
-          log.error('[DeleteBook] Không thể xóa lô tệp EPUB:', error);
+          log.warn('[DeleteBook] Lỗi lệnh SAF xóa lô tệp EPUB, giữ ẩn và đưa vào hàng đợi tự thử lại:', error);
           ebooksNeedingFileDelete.forEach((ebook) => {
-            failedEbooks.push(ebook);
+            deferredDiskFailures.push({ relativePath: ebook.filePath, error: reason });
             backgroundFailures.push({
               id: ebook.id,
               title: ebook.title,
               filePath: ebook.filePath,
-              reason,
+              reason: `Đã ẩn khỏi kho; đang chờ tự động xóa lại tệp EPUB (${reason}).`,
             });
           });
         }
       }
 
-      const actualPaperDeleteIds = new Set(optimisticPaperDeleteIds);
-      for (const paperId of Array.from(actualPaperDeleteIds)) {
-        const pairedEbooks = currentEbooks.filter((ebook) => ebook.pairedBookId === paperId);
-        if (pairedEbooks.some((ebook) => !deletedEbookIds.has(ebook.id))) {
-          actualPaperDeleteIds.delete(paperId);
-          backgroundFailures.push({
-            id: paperId,
-            title: currentPapers.find((book) => book.id === paperId)?.title || paperId,
-            reason: 'Không xóa sách giấy ghép vì chưa xóa được EPUB nguồn.',
-          });
-        }
+      if (dequeuedPaths.length > 0 && folderUri) {
+        dequeuePendingEbookDeletes(folderUri, dequeuedPaths);
+      }
+      if (deferredDiskFailures.length > 0 && folderUri) {
+        markPendingEbookDeletesFailed(folderUri, deferredDiskFailures);
+        pendingDeleteRetryAttemptRef.current = 0;
+        schedulePendingEbookDeleteRetryRef.current(folderUri);
       }
 
-      const actuallyDeletedPaperIds = Array.from(actualPaperDeleteIds);
-      if (failedEbooks.length > 0) {
-        const failedNormPaths = new Set(failedEbooks.map((ebook) => normalizePath(ebook.filePath)));
-        failedNormPaths.forEach((norm) => pendingDeletingPathsRef.current.delete(norm));
-        const remainingEbooks = new Map(ebookBooksRef.current.map((ebook) => [ebook.id, ebook]));
-        failedEbooks.forEach((ebook) => remainingEbooks.set(ebook.id, ebook));
-        ebookBooksRef.current = Array.from(remainingEbooks.values());
-        setEbookBooks(ebookBooksRef.current);
-        if (selectionKey) saveCachedEbookLibrary(selectionKey, ebookBooksRef.current);
-      }
-      const papersToRestore = currentPapers.filter((book) =>
-        optimisticPaperDeleteIds.has(book.id) && !actualPaperDeleteIds.has(book.id),
-      );
-      if (papersToRestore.length > 0) {
-        setBooks(batchUpsertLocalBooks(papersToRestore));
-        setEbookBookIds((currentIds) =>
-          Array.from(new Set([...currentIds, ...papersToRestore.map((book) => book.id)])),
-        );
-        setEbookFilePathsByBookId((currentPaths) => {
-          const restoredPaths = papersToRestore
-            .filter((book) => currentEbookFilePaths[book.id])
-            .map((book) => [book.id, currentEbookFilePaths[book.id]] as const);
-          return { ...currentPaths, ...Object.fromEntries(restoredPaths) };
-        });
-      }
+      const actuallyDeletedPaperIds = Array.from(optimisticPaperDeleteIds);
       let optimisticSavedLibrary: EbookLibraryFile | null = null;
       if (optimisticJsonSyncPromise) {
         const syncOutcome = await optimisticJsonSyncPromise;
@@ -5286,51 +5415,37 @@ export default function App() {
         }
       }
 
-      for (const deletedId of deletedEbookIds) {
+      for (const deletedId of diskDeletedEbookIds) {
         const deletedEbook = currentEbooks.find((ebook) => ebook.id === deletedId);
         if (deletedEbook) {
           void deleteEbookProgressFromFirestore(deletedEbook.filePath).catch(() => {});
         }
       }
 
-      if (ebooksToDelete.length > 0 && (failedEbooks.length > 0 || jsonSaveError)) {
+      if (ebooksEligibleForDeletion.length > 0 && jsonSaveError) {
         try {
           await enqueueEbookLibraryOperation(folderUri, async () => {
             const library = await loadCurrentDeviceEbookLibrary(folderUri);
             const latestById = new Map(library.books.map((ebook) => [ebook.id, ebook]));
             deletedEbookIds.forEach((id) => latestById.delete(id));
-            failedEbooks.forEach((ebook) => latestById.set(ebook.id, ebook));
-            const deletedPaths = new Set(
-              Array.from(deletedEbookIds)
-                .map((id) => currentEbooks.find((ebook) => ebook.id === id)?.filePath)
-                .filter((path): path is string => Boolean(path))
-                .map(normalizePath),
+            const deletedNormPaths = new Set(
+              ebooksEligibleForDeletion.map((ebook) => normalizePath(ebook.filePath)),
             );
+            const recoveryTombstones: Record<string, DeletedEbookTombstone> = {};
+            for (const ebook of ebooksEligibleForDeletion) {
+              recoveryTombstones[normalizePath(ebook.filePath)] = {
+                filePath: ebook.filePath,
+                deletedAt: deletionTimestamp,
+                ...(deletedBy ? { deletedBy } : {}),
+              };
+            }
             const nextDeletedBooks = mergeDeletedBookTombstones(
               library.deletedBooks,
               getKnownRemoteSyncState()?.libraryCuration?.deletedBooks,
+              recoveryTombstones,
             );
-            const clearFailedPaths: string[] = [];
-            for (const failed of failedEbooks) {
-              const norm = normalizePath(failed.filePath);
-              delete nextDeletedBooks[norm];
-              clearFailedPaths.push(norm);
-            }
-            for (const deletedId of deletedEbookIds) {
-              const deletedEbook = currentEbooks.find((ebook) => ebook.id === deletedId);
-              if (deletedEbook) {
-                nextDeletedBooks[normalizePath(deletedEbook.filePath)] = {
-                  filePath: deletedEbook.filePath,
-                  deletedAt: deletionTimestamp,
-                  ...(deletedBy ? { deletedBy } : {}),
-                };
-              }
-            }
             const knownFilePaths = library.knownFilePaths
-              ? Array.from(new Set([
-                  ...library.knownFilePaths.filter((filePath) => !deletedPaths.has(normalizePath(filePath))),
-                  ...failedEbooks.map((ebook) => ebook.filePath),
-                ]))
+              ? library.knownFilePaths.filter((filePath) => !deletedNormPaths.has(normalizePath(filePath)))
               : undefined;
             const prunedRecoveryBooks = filterActiveEbookRecords(
               Array.from(latestById.values()),
@@ -5339,7 +5454,7 @@ export default function App() {
             const savedLibrary = await saveEbookLibrary(
               folderUri,
               prunedRecoveryBooks,
-              library.blockedFiles.filter((filePath) => !deletedPaths.has(normalizePath(filePath))),
+              library.blockedFiles.filter((filePath) => !deletedNormPaths.has(normalizePath(filePath))),
               Array.from(new Set([
                 ...library.ignoredDuplicatePairs,
                 ...(options?.ignoredDuplicatePairsToAdd || []),
@@ -5355,7 +5470,6 @@ export default function App() {
                   ignoredDuplicatePairs: savedLibrary.ignoredDuplicatePairs,
                   updatedAt: savedLibrary.updatedAt,
                 }),
-                ...(clearFailedPaths.length > 0 ? { clearDeletedPaths: clearFailedPaths } : {}),
                 ...(savedLibrary.recentEbooks ? { recentEbooks: savedLibrary.recentEbooks } : {}),
               },
               { immediate: true },
@@ -5365,7 +5479,7 @@ export default function App() {
           });
         } catch (error) {
           jsonSaveError = error instanceof Error ? error.message : String(error);
-          log.error('[DeleteBook] Không thể sửa JSON sau kết quả xóa SAF:', error);
+          log.error('[DeleteBook] Không thể ghi lại tombstone JSON sau lỗi lưu:', error);
         }
       }
 
@@ -5467,9 +5581,11 @@ export default function App() {
       .finally(() => {
         deletingNormPaths.forEach((norm) => pendingDeletingPathsRef.current.delete(norm));
         activeDeleteTasksCountRef.current = Math.max(0, activeDeleteTasksCountRef.current - 1);
-        if (activeDeleteTasksCountRef.current === 0) {
-          isBatchTaskActiveRef.current = false;
-        }
+        isBatchTaskActiveRef.current = shouldKeepBatchLockAfterDeleteFinishes({
+          activeDeleteTasksCount: activeDeleteTasksCountRef.current,
+          isPaperAutoNormalizeRunning: autoNormalizeRunningRef.current,
+          isEbookAutoNormalizeRunning: ebookAutoNormalizeRunningRef.current,
+        });
       });
     return {
       deletedIds: [...optimisticDeletedEbookIds, ...optimisticPaperDeleteIds],
