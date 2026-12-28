@@ -27,6 +27,7 @@ import {
   Play,
   RotateCcw,
   Sun,
+  Timer,
   Trash2,
   Volume2,
   X,
@@ -146,6 +147,18 @@ import {
   saveAudioBookCompressionMode,
   type AudioBookCompressionMode,
 } from '../services/audioPackager';
+import {
+  DEFAULT_SLEEP_TIMER_MINUTES,
+  cancelSleepTimer,
+  checkSleepTimerExpiration,
+  extendSleepTimer,
+  formatSleepTimerRemaining,
+  formatSleepTimerShortBadge,
+  getSleepTimerState,
+  startSleepTimer,
+  subscribeSleepTimer,
+  type SleepTimerState,
+} from '../services/sleepTimerService';
 import { log } from '../utils/logger';
 import { useKeepScreenAwake } from '../hooks/useKeepScreenAwake';
 import {
@@ -668,6 +681,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return getAudioBookAvailability(readCachedAudioBookManifest(folderUri, audioBookDir));
   });
   const [audioBookSheetOpen, setAudioBookSheetOpen] = useState(false);
+  const [sleepTimerModalOpen, setSleepTimerModalOpen] = useState(false);
+  const [sleepTimerMinutes, setSleepTimerMinutes] = useState(DEFAULT_SLEEP_TIMER_MINUTES);
+  const [sleepTimerState, setSleepTimerState] = useState<SleepTimerState>(getSleepTimerState);
+  const handleSleepTimerExpireRef = useRef<() => Promise<void>>(async () => undefined);
   const [audioBookDeleteConfirm, setAudioBookDeleteConfirm] = useState(false);
   const [downloadPrioritizeCurrent, setDownloadPrioritizeCurrent] = useState(true);
   const [audioBookCompressionMode, setAudioBookCompressionMode] = useState<AudioBookCompressionMode>(
@@ -953,7 +970,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ttsPlayerStatus,
     isVoicePreviewActive: isVoicePreviewing,
     screenDimmed,
-    isOverlayOpen: ttsSettingsOpen || audioBookSheetOpen || contentsOpen,
+    isOverlayOpen: ttsSettingsOpen || audioBookSheetOpen || contentsOpen || sleepTimerModalOpen,
     disableAutoLightsOut: ttsSettings.autoLightsOut === false || isTranslatedForeignViPlaybackActive,
   });
   autoLightsOutArmedRef.current = isAutoLightsOutArmed;
@@ -4067,6 +4084,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               await BackgroundReaderAudio.addListener('playbackProgress', (event) => {
                 if (event.playbackId !== activePlaybackId) return;
                 lastProgressEventAt = Date.now();
+                checkSleepTimerExpiration();
                 if (activeNativePlaybackRef.current?.playbackId === activePlaybackId) {
                   activeNativePlaybackRef.current.sawPlaying = true;
                 }
@@ -4586,6 +4604,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               await BackgroundReaderAudio.addListener('playbackProgress', (event) => {
                 if (event.playbackId !== activePlaybackId) return;
                 lastProgressEventAt = Date.now();
+                checkSleepTimerExpiration();
                 recordObservedDuration(activePlaybackId, event.duration);
                 if (activeNativePlaybackRef.current?.playbackId === activePlaybackId) {
                   activeNativePlaybackRef.current.sawPlaying = true;
@@ -5078,6 +5097,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }),
             await BackgroundReaderAudio.addListener('playbackProgress', (event) => {
               if (event.queueSessionId && event.queueSessionId !== queueSessionId) return;
+              checkSleepTimerExpiration();
               const matchesSession = event.queueSessionId === queueSessionId;
               let chunkChanged = false;
               if (matchesSession) {
@@ -6903,6 +6923,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     updateTtsPlayerState('paused', pausedMessage);
   };
 
+  const handleSleepTimerExpire = async () => {
+    log.info('[SleepTimer] Hết giờ hẹn tắt app, tiến hành dừng phát và thoát app...');
+    try {
+      if (ttsPlayerStatusRef.current === 'playing') {
+        await pauseActivePlaybackInPlace('Đã tạm dừng theo hẹn giờ tắt app.');
+      } else if (ttsPlayerStatusRef.current === 'loading') {
+        await pauseLoadingPlaybackSafely('Đã tạm dừng theo hẹn giờ tắt app.');
+      }
+    } catch (err) {
+      log.warn('[SleepTimer] Lỗi khi tạm dừng phát âm thanh:', err);
+    }
+
+    if (isNativeBackgroundAudio) {
+      try {
+        await BackgroundReaderAudio.stopSession();
+      } catch {}
+    }
+
+    syncAmbientBed('idle');
+
+    try {
+      await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+      await flushPendingLibraryJsonProgressSync(folderUri);
+      await flushPendingFirestoreProgressSync();
+    } catch (err) {
+      log.warn('[SleepTimer] Lỗi khi lưu tiến độ trước khi thoát app:', err);
+    }
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await CapApp.exitApp();
+      } catch (err) {
+        log.warn('[SleepTimer] Không thể thoát app qua CapApp.exitApp:', err);
+      }
+    } else {
+      updateTtsPlayerState('paused', 'Đã dừng nghe theo hẹn giờ tắt app.');
+    }
+  };
+  handleSleepTimerExpireRef.current = handleSleepTimerExpire;
+
   const toggleTtsPlayback = async () => {
     recordLibraryTabInteraction('ebook', Date.now());
     if (ttsPlayerStatusRef.current === 'playing') {
@@ -7764,6 +7824,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return true;
     });
   }, [ttsSettingsOpen]);
+
+  useEffect(() => {
+    return subscribeSleepTimer(setSleepTimerState);
+  }, []);
+
+  useEffect(() => {
+    if (!sleepTimerModalOpen) return;
+    return registerBackButtonHandler(() => {
+      setSleepTimerModalOpen(false);
+      return true;
+    });
+  }, [sleepTimerModalOpen]);
 
   const updateDraftTtsSettings = (updates: Partial<ReaderTtsSettings>) => {
     stopVoicePreview('Đã dừng nghe thử để áp dụng lựa chọn mới.');
@@ -8976,6 +9048,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setFullscreenPlayerActivityTick((tick) => tick + 1);
+                        setSleepTimerModalOpen(true);
+                      }}
+                      aria-label={
+                        sleepTimerState.isActive
+                          ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                          : 'Hẹn giờ tắt app'
+                      }
+                      title={
+                        sleepTimerState.isActive
+                          ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                          : 'Hẹn giờ tắt app'
+                      }
+                      className={`flex h-10 shrink-0 items-center justify-center rounded-xl transition ${
+                        sleepTimerState.isActive
+                          ? 'px-2 text-accent font-bold gap-1 bg-accent/15'
+                          : `w-9 ${fullscreenBarIconHoverClass}`
+                      }`}
+                    >
+                      <Timer className="h-4 w-4" />
+                      {sleepTimerState.isActive && (
+                        <span className="text-[10px] tabular-nums font-semibold">
+                          {formatSleepTimerShortBadge(sleepTimerState.remainingSeconds)}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => toggleOrSetControlsVisible(true)}
                       aria-label="Hiện thanh công cụ"
                       className={`flex h-10 w-9 shrink-0 items-center justify-center rounded-xl transition ${fullscreenBarIconHoverClass}`}
@@ -9030,6 +9131,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           ? 'Nghe offline'
                           : 'Nghe'}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFullscreenPlayerActivityTick((tick) => tick + 1);
+                      setSleepTimerModalOpen(true);
+                    }}
+                    aria-label={
+                      sleepTimerState.isActive
+                        ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                        : 'Hẹn giờ tắt app'
+                    }
+                    title={
+                      sleepTimerState.isActive
+                        ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                        : 'Hẹn giờ tắt app'
+                    }
+                    className={`flex h-9 shrink-0 items-center justify-center rounded-full transition ${
+                      sleepTimerState.isActive
+                        ? 'px-2.5 text-accent font-bold gap-1 bg-accent/15'
+                        : `w-9 ${fullscreenBarIconHoverClass}`
+                    }`}
+                  >
+                    <Timer className="h-3.5 w-3.5" />
+                    {sleepTimerState.isActive && (
+                      <span className="text-[10px] tabular-nums font-semibold">
+                        {formatSleepTimerShortBadge(sleepTimerState.remainingSeconds)}
+                      </span>
+                    )}
                   </button>
                   {isAudioBookFormat && isDownloadingAudioBook && (
                     <button
@@ -9205,6 +9335,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     }`}
                   >
                     <ChevronRight className="h-5 w-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSleepTimerModalOpen(true)}
+                    aria-label={
+                      sleepTimerState.isActive
+                        ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                        : 'Hẹn giờ tắt app'
+                    }
+                    title={
+                      sleepTimerState.isActive
+                        ? `Hẹn giờ tắt: còn ${formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}`
+                        : 'Hẹn giờ tắt app'
+                    }
+                    className={`relative flex h-10 shrink-0 items-center justify-center rounded-lg border transition ${
+                      sleepTimerState.isActive
+                        ? 'border-accent/40 bg-accent-soft text-accent font-bold px-2.5 gap-1.5'
+                        : theme === 'dark'
+                          ? 'border-[#3a332c] text-[#f0eae1] hover:bg-white/10 w-10'
+                          : theme === 'sepia'
+                            ? 'border-[#d2c2a3] text-[#433422] hover:bg-white/40 w-10'
+                            : 'border-line text-ink hover:bg-surface w-10'
+                    }`}
+                  >
+                    <Timer className="h-4 w-4" />
+                    {sleepTimerState.isActive && (
+                      <span className="text-[11px] tabular-nums font-semibold">
+                        {formatSleepTimerShortBadge(sleepTimerState.remainingSeconds)}
+                      </span>
+                    )}
                   </button>
                   {isAudioBookFormat && (
                     <button
@@ -10559,6 +10719,208 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   )}
                 </div>
               </footer>
+            </section>
+          </div>
+        );
+      })()}
+      {sleepTimerModalOpen && (() => {
+        const modalPalette = theme === 'dark'
+          ? {
+              panel: 'bg-[#1b1815] text-[#f0eae1]',
+              surface: 'bg-[#1b1815]',
+              raised: 'bg-[#24201c] border-[#332c25]',
+              border: 'border-[#332c25]',
+              muted: 'text-[#a39686]',
+              chipBg: 'bg-[#24201c]',
+              chipActive: 'bg-accent text-white font-bold',
+              chipIdle: 'text-[#c9bfb2] hover:bg-white/10',
+            }
+          : theme === 'sepia'
+            ? {
+                panel: 'bg-[#f4ecd8] text-[#433422]',
+                surface: 'bg-[#f4ecd8]',
+                raised: 'bg-[#ebe1c8]/85 border-[#d2c2a3]',
+                border: 'border-[#ddd0b4]',
+                muted: 'text-[#79694f]',
+                chipBg: 'bg-[#e6dac0]',
+                chipActive: 'bg-accent text-white font-bold',
+                chipIdle: 'text-[#5b4b36] hover:bg-white/40',
+              }
+            : {
+                panel: 'bg-surface text-ink',
+                surface: 'bg-surface',
+                raised: 'bg-surface-muted border-line',
+                border: 'border-line',
+                muted: 'text-ink-subtle',
+                chipBg: 'bg-surface-muted',
+                chipActive: 'bg-accent text-white font-bold',
+                chipIdle: 'text-ink-muted hover:bg-surface',
+              };
+
+        const PRESET_MINUTES = [15, 30, 45, 60, 90];
+
+        return (
+          <div
+            className="fixed inset-0 z-[125] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
+            onClick={() => setSleepTimerModalOpen(false)}
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sleep-timer-title"
+              onClick={(event) => event.stopPropagation()}
+              className={`flex max-h-[92dvh] w-full max-w-sm flex-col overflow-hidden rounded-t-3xl border shadow-2xl sm:rounded-2xl ${modalPalette.panel} ${modalPalette.border}`}
+              style={{ paddingBottom: 'calc(var(--sab) + 0.75rem)' }}
+            >
+              <header className={`flex items-center justify-between border-b px-4 py-3.5 ${modalPalette.border}`}>
+                <div className="flex items-center gap-2">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-soft text-accent">
+                    <Timer className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 id="sleep-timer-title" className="text-sm font-bold">
+                      Hẹn giờ tắt app
+                    </h3>
+                    <p className={`text-[11px] ${modalPalette.muted}`}>
+                      {sleepTimerState.isActive ? 'Đang đếm ngược để tắt' : 'Tự dừng phát và thoát app'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSleepTimerModalOpen(false)}
+                  aria-label="Đóng"
+                  className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${modalPalette.chipIdle}`}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </header>
+
+              <div className="p-4 space-y-4">
+                {sleepTimerState.isActive ? (
+                  <div className="space-y-4">
+                    <div className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center ${modalPalette.raised}`}>
+                      <span className="text-xs font-semibold text-accent uppercase tracking-wider">
+                        Thời gian còn lại
+                      </span>
+                      <span className="mt-1 text-3xl font-extrabold tabular-nums text-accent">
+                        {formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}
+                      </span>
+                      <p className={`mt-2 text-xs ${modalPalette.muted}`}>
+                        App sẽ tự động lưu vị trí, dừng đọc và thoát app sau khi hết giờ.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => extendSleepTimer(15)}
+                        className={`flex h-10 items-center justify-center rounded-xl border font-bold text-xs transition ${modalPalette.raised} hover:border-accent/40`}
+                      >
+                        +15 phút
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => extendSleepTimer(30)}
+                        className={`flex h-10 items-center justify-center rounded-xl border font-bold text-xs transition ${modalPalette.raised} hover:border-accent/40`}
+                      >
+                        +30 phút
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelSleepTimer();
+                      }}
+                      className="flex h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 text-xs font-bold text-rose-700 transition hover:bg-rose-100 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300"
+                    >
+                      Tắt hẹn giờ
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div>
+                      <label className={`block text-xs font-semibold mb-2 ${modalPalette.muted}`}>
+                        Chọn nhanh số phút
+                      </label>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {PRESET_MINUTES.map((m) => {
+                          const isSelected = sleepTimerMinutes === m;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setSleepTimerMinutes(m)}
+                              className={`flex h-9 items-center justify-center rounded-xl text-xs font-bold transition ${
+                                isSelected
+                                  ? modalPalette.chipActive
+                                  : `${modalPalette.chipBg} ${modalPalette.chipIdle}`
+                              }`}
+                            >
+                              {m}p
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className={`block text-xs font-semibold mb-2 ${modalPalette.muted}`}>
+                        Hoặc tùy chỉnh số phút
+                      </label>
+                      <div className={`flex items-center justify-between rounded-xl border p-1.5 ${modalPalette.raised}`}>
+                        <button
+                          type="button"
+                          onClick={() => setSleepTimerMinutes((curr) => Math.max(5, curr - 5))}
+                          aria-label="Giảm 5 phút"
+                          className={`flex h-9 w-10 items-center justify-center rounded-lg font-bold text-base transition ${modalPalette.chipIdle}`}
+                        >
+                          -
+                        </button>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="1"
+                            max="720"
+                            value={sleepTimerMinutes}
+                            onChange={(e) => {
+                              const val = parseInt(e.target.value, 10);
+                              if (!isNaN(val)) {
+                                setSleepTimerMinutes(Math.max(1, Math.min(720, val)));
+                              }
+                            }}
+                            className="w-16 bg-transparent text-center text-lg font-extrabold tabular-nums outline-hidden focus:ring-0"
+                          />
+                          <span className={`text-xs font-semibold ${modalPalette.muted}`}>phút</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSleepTimerMinutes((curr) => Math.min(720, curr + 5))}
+                          aria-label="Tăng 5 phút"
+                          className={`flex h-9 w-10 items-center justify-center rounded-lg font-bold text-base transition ${modalPalette.chipIdle}`}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        startSleepTimer(sleepTimerMinutes, () => {
+                          void handleSleepTimerExpireRef.current?.();
+                        });
+                        setSleepTimerModalOpen(false);
+                      }}
+                      className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-accent text-xs font-bold text-white shadow-sm transition hover:bg-accent-hover active:scale-[0.99]"
+                    >
+                      <Timer className="h-4 w-4" />
+                      <span>Bắt đầu hẹn giờ ({sleepTimerMinutes} phút)</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </section>
           </div>
         );
