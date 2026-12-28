@@ -18,7 +18,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 @CapacitorPlugin(name = "ScreenAwake")
 public class ScreenAwakePlugin extends Plugin {
-    private static final int DEFAULT_STATUS_BAR_COLOR = Color.parseColor("#2b170e");
+    private static final int DEFAULT_STATUS_BAR_COLOR = Color.parseColor("#110F0D");
 
     private boolean lightsOutActive = false;
     private boolean hasSavedWindowState = false;
@@ -138,6 +138,105 @@ public class ScreenAwakePlugin extends Plugin {
             }
             call.resolve();
         });
+    }
+
+    @PluginMethod
+    @SuppressWarnings("deprecation")
+    public void setSystemBars(PluginCall call) {
+        final String rawStatusColor = call.getString("statusBarColor");
+        final String rawNavColor = call.getString("navigationBarColor");
+        final Boolean lightStatusBars = call.getBoolean("lightStatusBars");
+        final Boolean lightNavigationBars = call.getBoolean("lightNavigationBars");
+
+        final Integer parsedStatusColor;
+        final Integer parsedNavColor;
+        try {
+            parsedStatusColor = parseSystemBarColor(rawStatusColor);
+            parsedNavColor = parseSystemBarColor(rawNavColor);
+        } catch (IllegalArgumentException ex) {
+            call.reject("Invalid system bar color provided.");
+            return;
+        }
+
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Android activity is unavailable.");
+            return;
+        }
+
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing()) {
+                call.reject("Android activity is finishing.");
+                return;
+            }
+
+            if (lightsOutActive) {
+                hasSavedWindowState = true;
+                if (parsedStatusColor != null) {
+                    savedStatusBarColor = parsedStatusColor;
+                }
+                if (parsedNavColor != null) {
+                    savedNavigationBarColor = parsedNavColor;
+                }
+                if (lightStatusBars != null) {
+                    savedLightStatusBars = lightStatusBars;
+                }
+                if (lightNavigationBars != null) {
+                    savedLightNavigationBars = lightNavigationBars;
+                }
+                savedStatusBarContrastEnforced = false;
+                savedNavigationBarContrastEnforced = false;
+                call.resolve();
+                return;
+            }
+
+            Window window = activity.getWindow();
+            View decorView = window.getDecorView();
+
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+            );
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+
+            if (parsedStatusColor != null) {
+                window.setStatusBarColor(parsedStatusColor);
+            }
+            if (parsedNavColor != null) {
+                window.setNavigationBarColor(parsedNavColor);
+                if (parsedNavColor != Color.TRANSPARENT) {
+                    decorView.setBackgroundColor(parsedNavColor);
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.setStatusBarContrastEnforced(false);
+                window.setNavigationBarContrastEnforced(false);
+            }
+
+            WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
+            if (controller != null) {
+                if (lightStatusBars != null) {
+                    controller.setAppearanceLightStatusBars(lightStatusBars);
+                }
+                if (lightNavigationBars != null) {
+                    controller.setAppearanceLightNavigationBars(lightNavigationBars);
+                }
+            }
+
+            call.resolve();
+        });
+    }
+
+    private Integer parseSystemBarColor(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
+        }
+        String normalized = raw.trim();
+        if ("transparent".equalsIgnoreCase(normalized)) {
+            return Color.TRANSPARENT;
+        }
+        return Color.parseColor(normalized);
     }
 
     private void cancelPendingRestore(View decorView) {

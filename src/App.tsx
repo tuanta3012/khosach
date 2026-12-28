@@ -2,7 +2,8 @@ import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 import { useKeepScreenAwake } from './hooks/useKeepScreenAwake';
-import { StatusBar, Style } from '@capacitor/status-bar';
+import { StatusBar } from '@capacitor/status-bar';
+import { syncCurrentNativeSystemBars } from './context/AppearanceContext';
 import {
   BookRecord,
   DeletedEbookTombstone,
@@ -3631,8 +3632,7 @@ export default function App() {
       try {
         if (Capacitor.isNativePlatform() || (typeof window !== 'undefined' && 'Capacitor' in window)) {
           await StatusBar.setOverlaysWebView({ overlay: false });
-          await StatusBar.setBackgroundColor({ color: '#2b170e' });
-          await StatusBar.setStyle({ style: Style.Dark });
+          await syncCurrentNativeSystemBars();
         }
       } catch {}
     };

@@ -1,8 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { StatusBar, Style } from '@capacitor/status-bar';
+import { ScreenAwake } from '@khosach/ebook-folder-picker';
 import {
   getChromeThemeColor,
+  getSystemBarAppearance,
   loadAppearancePreferences,
   resolveEffectiveTheme,
   saveThemeMode,
@@ -31,6 +33,37 @@ function getSystemPrefersDark(): boolean {
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+export async function syncNativeSystemBars(
+  uiStyle: UiStyle,
+  resolvedTheme: ResolvedTheme,
+): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  const bars = getSystemBarAppearance(uiStyle, resolvedTheme);
+
+  if (Capacitor.getPlatform() === 'android') {
+    const pluginWithBars = ScreenAwake as unknown as {
+      setSystemBars?: (options: {
+        statusBarColor?: string;
+        navigationBarColor?: string;
+        lightStatusBars?: boolean;
+        lightNavigationBars?: boolean;
+      }) => Promise<void>;
+    };
+    if (typeof pluginWithBars.setSystemBars === 'function') {
+      await pluginWithBars.setSystemBars(bars).catch(() => undefined);
+    }
+  }
+
+  await StatusBar.setBackgroundColor({ color: bars.statusBarColor }).catch(() => undefined);
+  await StatusBar.setStyle({ style: bars.lightStatusBars ? Style.Light : Style.Dark }).catch(() => undefined);
+}
+
+export async function syncCurrentNativeSystemBars(): Promise<void> {
+  const prefs = loadAppearancePreferences();
+  const resolved = resolveEffectiveTheme(prefs.uiStyle, prefs.themeMode, getSystemPrefersDark());
+  await syncNativeSystemBars(prefs.uiStyle, resolved);
+}
+
 function applyDocumentAppearance(uiStyle: UiStyle, resolvedTheme: ResolvedTheme) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
@@ -46,11 +79,7 @@ function applyDocumentAppearance(uiStyle: UiStyle, resolvedTheme: ResolvedTheme)
   }
   metaTag.setAttribute('content', metaColor);
 
-  if (Capacitor.isNativePlatform()) {
-    const isLightContent = uiStyle === 'classic' || resolvedTheme === 'dark';
-    void StatusBar.setBackgroundColor({ color: metaColor }).catch(() => undefined);
-    void StatusBar.setStyle({ style: isLightContent ? Style.Dark : Style.Light }).catch(() => undefined);
-  }
+  void syncNativeSystemBars(uiStyle, resolvedTheme);
 }
 
 export const AppearanceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

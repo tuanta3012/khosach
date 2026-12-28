@@ -11,7 +11,7 @@ const config: CapacitorConfig = {
   plugins: {
     StatusBar: {
       overlaysWebView: false,
-      backgroundColor: '#2b170e',
+      backgroundColor: '#110F0D',
       style: 'DARK',
     },
     GoogleAuth: {

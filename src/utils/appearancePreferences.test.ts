@@ -6,6 +6,7 @@ import {
   THEME_MODE_STORAGE_KEY,
   UI_STYLE_STORAGE_KEY,
   getChromeThemeColor,
+  getSystemBarAppearance,
   loadAppearancePreferences,
   normalizeThemeMode,
   normalizeUiStyle,
@@ -109,4 +110,31 @@ test('getChromeThemeColor returns exact system bar colors for classic, warm ligh
   assert.equal(getChromeThemeColor('classic', 'dark'), '#0284C7');
   assert.equal(getChromeThemeColor('warm', 'light'), '#F6F2EA');
   assert.equal(getChromeThemeColor('warm', 'dark'), '#110F0D');
+});
+
+test('getSystemBarAppearance returns matched status and navigation bar colors and icon polarity', () => {
+  assert.deepEqual(getSystemBarAppearance('classic', 'light'), {
+    statusBarColor: '#0284C7',
+    navigationBarColor: '#0284C7',
+    lightStatusBars: false,
+    lightNavigationBars: false,
+  });
+  assert.deepEqual(getSystemBarAppearance('classic', 'dark'), {
+    statusBarColor: '#0284C7',
+    navigationBarColor: '#0284C7',
+    lightStatusBars: false,
+    lightNavigationBars: false,
+  });
+  assert.deepEqual(getSystemBarAppearance('warm', 'light'), {
+    statusBarColor: '#F6F2EA',
+    navigationBarColor: '#F6F2EA',
+    lightStatusBars: true,
+    lightNavigationBars: true,
+  });
+  assert.deepEqual(getSystemBarAppearance('warm', 'dark'), {
+    statusBarColor: '#110F0D',
+    navigationBarColor: '#110F0D',
+    lightStatusBars: false,
+    lightNavigationBars: false,
+  });
 });

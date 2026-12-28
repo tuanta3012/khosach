@@ -4,6 +4,7 @@ import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { StatusBar, Style } from '@capacitor/status-bar';
+import { syncCurrentNativeSystemBars } from '../context/AppearanceContext';
 import {
   ArrowLeft,
   BookOpen,
@@ -722,8 +723,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } catch {}
       if (cancelled) return;
       try {
-        await StatusBar.setBackgroundColor({ color: '#2b170e' });
-        await StatusBar.setStyle({ style: Style.Dark });
+        await syncCurrentNativeSystemBars();
         await StatusBar.show();
       } catch {}
       if (cancelled) return;
@@ -811,14 +811,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             await ScreenAwake.setLightsOut({ enabled: false });
           } catch {}
           try {
-            await StatusBar.setBackgroundColor({ color: '#2b170e' });
-            await StatusBar.setStyle({ style: Style.Dark });
+            await syncCurrentNativeSystemBars();
             await StatusBar.show();
           } catch {}
         })();
+      } else if (Capacitor.isNativePlatform()) {
+        void syncCurrentNativeSystemBars();
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || screenDimmed) return;
+    if (theme === 'light') {
+      void syncCurrentNativeSystemBars();
+      return;
+    }
+
+    const isDarkTheme = theme === 'dark';
+    const statusColor = isDarkTheme ? '#110F0D' : '#ECE0C6';
+    const navColor = isDarkTheme ? '#110F0D' : '#F4ECD8';
+    const lightBars = !isDarkTheme;
+
+    if (Capacitor.getPlatform() === 'android') {
+      const pluginWithBars = ScreenAwake as unknown as {
+        setSystemBars?: (options: {
+          statusBarColor?: string;
+          navigationBarColor?: string;
+          lightStatusBars?: boolean;
+          lightNavigationBars?: boolean;
+        }) => Promise<void>;
+      };
+      if (typeof pluginWithBars.setSystemBars === 'function') {
+        void pluginWithBars
+          .setSystemBars({
+            statusBarColor: statusColor,
+            navigationBarColor: navColor,
+            lightStatusBars: lightBars,
+            lightNavigationBars: lightBars,
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    void StatusBar.setBackgroundColor({ color: statusColor }).catch(() => undefined);
+    void StatusBar.setStyle({ style: lightBars ? Style.Light : Style.Dark }).catch(() => undefined);
+  }, [theme, screenDimmed]);
 
   const isOfflineManifestCompatible = (manifest: AudioBookManifest | null | undefined): boolean =>
     doesOfflineManifestMatchActiveLanguage(

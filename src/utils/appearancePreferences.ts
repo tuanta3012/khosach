@@ -79,6 +79,13 @@ export function resolveEffectiveTheme(
   return themeMode;
 }
 
+export interface SystemBarAppearance {
+  statusBarColor: string;
+  navigationBarColor: string;
+  lightStatusBars: boolean;
+  lightNavigationBars: boolean;
+}
+
 export function getChromeThemeColor(
   uiStyle: UiStyle,
   resolvedTheme: ResolvedTheme,
@@ -88,3 +95,32 @@ export function getChromeThemeColor(
   }
   return resolvedTheme === 'dark' ? '#110F0D' : '#F6F2EA';
 }
+
+export function getSystemBarAppearance(
+  uiStyle: UiStyle,
+  resolvedTheme: ResolvedTheme,
+): SystemBarAppearance {
+  if (uiStyle === 'classic') {
+    return {
+      statusBarColor: '#0284C7',
+      navigationBarColor: '#0284C7',
+      lightStatusBars: false,
+      lightNavigationBars: false,
+    };
+  }
+  if (resolvedTheme === 'dark') {
+    return {
+      statusBarColor: '#110F0D',
+      navigationBarColor: '#110F0D',
+      lightStatusBars: false,
+      lightNavigationBars: false,
+    };
+  }
+  return {
+    statusBarColor: '#F6F2EA',
+    navigationBarColor: '#F6F2EA',
+    lightStatusBars: true,
+    lightNavigationBars: true,
+  };
+}
+
