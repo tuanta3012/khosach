@@ -18,6 +18,7 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
+import android.media.audiofx.DynamicsProcessing;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
@@ -85,7 +86,7 @@ public class BackgroundReaderService extends Service {
             this.filePath = filePath != null ? filePath : "";
             this.subtitle = subtitle != null ? subtitle : "";
             this.durationMs = Math.max(0L, durationMs);
-            this.pauseAfterMs = Math.max(0, Math.min(3000, pauseAfterMs));
+            this.pauseAfterMs = Math.max(0, Math.min(4000, pauseAfterMs));
         }
     }
 
@@ -268,6 +269,9 @@ public class BackgroundReaderService extends Service {
         volatile HttpURLConnection activeConnection = null;
         volatile AudioTrack activeAudioTrack = null;
 
+        final long createdAtMs;
+        volatile boolean hasAmbientDuckFocus = false;
+
         PcmStreamSession(
             String playbackId,
             String afterPlaybackId,
@@ -287,7 +291,8 @@ public class BackgroundReaderService extends Service {
             this.headers = headers;
             this.bodyJson = bodyJson;
             this.initialSeekMs = Math.max(0, initialSeekMs);
-            this.preGapMs = Math.max(0, Math.min(3000, preGapMs));
+            this.preGapMs = Math.max(0, Math.min(4000, preGapMs));
+            this.createdAtMs = android.os.SystemClock.elapsedRealtime();
             if (this.initialSeekMs > 0) {
                 this.pendingSeekBytes = ((long) this.initialSeekMs * 48L) & ~1L;
             }
@@ -354,7 +359,12 @@ public class BackgroundReaderService extends Service {
     }
 
     private static volatile AmbientConfig lastAmbientConfig = null;
+    private static volatile String pendingSessionTitle = null;
+    private static volatile String pendingSessionSubtitle = null;
+    private static volatile String pendingSessionState = null;
+
     private final AmbientBedEngine ambientBedEngine = new AmbientBedEngine();
+    private final SpeechPcmLeveler speechPcmLeveler = new SpeechPcmLeveler(STREAM_SAMPLE_RATE);
 
     private volatile PcmStreamSession activeStreamSession = null;
     private volatile PcmStreamSession queuedStreamSession = null;
@@ -362,6 +372,7 @@ public class BackgroundReaderService extends Service {
     private boolean offlineGapWaiting = false;
 
     private MediaPlayer mediaPlayer;
+    private DynamicsProcessing speechDynamicsProcessing = null;
     private boolean mediaPlayerPrepared = false;
     private boolean pauseRequestedBeforePrepared = false;
     private int pendingPrepareStartTimeMs = 0;
@@ -442,38 +453,42 @@ public class BackgroundReaderService extends Service {
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
             ambientBedEngine.setAudioFocusScale(0.35f);
+            float duckSpeechVol = 0.35f;
             if (mediaPlayer != null) {
                 try {
-                    mediaPlayer.setVolume(0.35f, 0.35f);
+                    mediaPlayer.setVolume(duckSpeechVol, duckSpeechVol);
                 } catch (Exception ignored) {
                 }
             }
             PcmStreamSession stream = activeStreamSession;
             if (stream != null) {
-                stream.volume = 0.35f;
+                stream.hasAmbientDuckFocus = true;
+                stream.volume = duckSpeechVol;
                 AudioTrack track = stream.activeAudioTrack;
                 if (track != null) {
                     try {
-                        track.setVolume(0.35f);
+                        track.setVolume(duckSpeechVol);
                     } catch (Exception ignored) {
                     }
                 }
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
             ambientBedEngine.setAudioFocusScale(1.0f);
+            float fullSpeechVol = resolveSpeechPlaybackVolume();
             if (mediaPlayer != null) {
                 try {
-                    mediaPlayer.setVolume(1.0f, 1.0f);
+                    mediaPlayer.setVolume(fullSpeechVol, fullSpeechVol);
                 } catch (Exception ignored) {
                 }
             }
             PcmStreamSession stream = activeStreamSession;
             if (stream != null) {
-                stream.volume = 1.0f;
+                stream.hasAmbientDuckFocus = false;
+                stream.volume = fullSpeechVol;
                 AudioTrack track = stream.activeAudioTrack;
                 if (track != null) {
                     try {
-                        track.setVolume(1.0f);
+                        track.setVolume(fullSpeechVol);
                     } catch (Exception ignored) {
                     }
                 }
@@ -779,6 +794,28 @@ public class BackgroundReaderService extends Service {
         return lastSnapshot;
     }
 
+    public static void setPendingSessionMetadata(
+        @Nullable String title,
+        @Nullable String subtitle,
+        @Nullable String state
+    ) {
+        if (title != null && !title.trim().isEmpty()) {
+            pendingSessionTitle = title.trim();
+        }
+        if (subtitle != null && !subtitle.trim().isEmpty()) {
+            pendingSessionSubtitle = subtitle.trim();
+        }
+        if (state != null && !state.trim().isEmpty()) {
+            pendingSessionState = state.trim();
+        }
+    }
+
+    public static void clearPendingSessionMetadata() {
+        pendingSessionTitle = null;
+        pendingSessionSubtitle = null;
+        pendingSessionState = null;
+    }
+
     public static void updateStaticAmbientConfig(
         boolean enabled,
         String preset,
@@ -845,9 +882,42 @@ public class BackgroundReaderService extends Service {
         ambientBedEngine.setPhase(resolveEffectiveAmbientPhaseLockedOnMain());
     }
 
+    private boolean isAmbientBedEnabled() {
+        AmbientConfig cfg = lastAmbientConfig;
+        return cfg != null && cfg.enabled;
+    }
+
+    private float resolveSpeechPlaybackVolume() {
+        // Slight headroom when mixing speech alongside ambient bed avoids AudioFlinger/OEM DRC pumping.
+        return isAmbientBedEnabled() ? 0.90f : 1.0f;
+    }
+
+    private void refreshSpeechMixerVolumesOnMain() {
+        float vol = resolveSpeechPlaybackVolume();
+        MediaPlayer player = mediaPlayer;
+        if (player != null) {
+            try {
+                player.setVolume(vol, vol);
+            } catch (Exception ignored) {
+            }
+        }
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.hasAmbientDuckFocus) {
+            stream.volume = vol;
+            AudioTrack track = stream.activeAudioTrack;
+            if (track != null) {
+                try {
+                    track.setVolume(vol);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     private void applyAmbientConfig(AmbientConfig cfg) {
         mainHandler.post(() -> {
             lastAmbientConfig = cfg;
+            refreshSpeechMixerVolumesOnMain();
             String effectivePhase = resolveEffectiveAmbientPhaseLockedOnMain();
             ambientBedEngine.updateConfig(
                 cfg.enabled,
@@ -869,6 +939,19 @@ public class BackgroundReaderService extends Service {
         createNotificationChannel();
         initMediaSession();
         initWakeLocks();
+        String pTitle = pendingSessionTitle;
+        String pSubtitle = pendingSessionSubtitle;
+        String pState = pendingSessionState;
+        if (pTitle != null && !pTitle.isEmpty()) currentTitle = pTitle;
+        if (pSubtitle != null && !pSubtitle.isEmpty()) currentSubtitle = pSubtitle;
+        if ("loading".equals(pState)) {
+            currentState = "loading";
+            stoppedByUserFlag = false;
+            acquireWakeLocks();
+            ensureForeground();
+            updateMediaSessionMetadataAndState();
+            updateNotification();
+        }
         AmbientConfig cfg = lastAmbientConfig;
         if (cfg != null) {
             applyAmbientConfig(cfg);
@@ -1083,6 +1166,19 @@ public class BackgroundReaderService extends Service {
         String subtitle,
         int startTimeMs
     ) {
+        return startTtsStreamSync(playbackId, url, headers, bodyJson, title, subtitle, startTimeMs, 0);
+    }
+
+    public StreamStartOutcome startTtsStreamSync(
+        String playbackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String title,
+        String subtitle,
+        int startTimeMs,
+        int transitionPauseMs
+    ) {
         final PcmStreamSession session = new PcmStreamSession(
             playbackId,
             "",
@@ -1092,8 +1188,11 @@ public class BackgroundReaderService extends Service {
             headers,
             bodyJson,
             startTimeMs,
-            0
+            transitionPauseMs
         );
+        session.volume = resolveSpeechPlaybackVolume();
+        session.preGapActive = transitionPauseMs > 0 && startTimeMs <= 0;
+        speechPcmLeveler.reset();
         mainHandler.post(() -> {
             clearOfflineQueueState();
             clearSingleQueuedFile();
@@ -1142,13 +1241,19 @@ public class BackgroundReaderService extends Service {
         if (session.firstAudioReceived) {
             return new StreamStartOutcome(true, false, 200, "", "", "");
         }
+        // Keep foreground session + ambient bed active in "loading" state so retries, key rotation,
+        // fallback models, and copyright rewrites happen under continuous music coverage;
+        // JS calls stopSession() if the error is ultimately fatal.
         mainHandler.post(() -> {
             if (activeStreamSession == session) {
                 activeStreamSession = null;
                 session.cancelAndRelease(streamNetExecutor);
-                if ("loading".equals(currentState) && playbackId.equals(currentPlaybackId)) {
-                    currentState = "idle";
-                    releaseWakeLocks();
+                if (!"paused".equals(currentState) && !"idle".equals(currentState)) {
+                    currentState = "loading";
+                    lastEndedPlaybackId = playbackId;
+                    acquireWakeLocks();
+                    mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+                    mainHandler.postDelayed(waitingNextChunkWatchdog, WAITING_NEXT_CHUNK_TIMEOUT_MS);
                     updateMediaSessionMetadataAndState();
                     updateNotification();
                     publishSnapshotOnMain();
@@ -1210,6 +1315,7 @@ public class BackgroundReaderService extends Service {
             0,
             transitionPauseMs
         );
+        session.volume = resolveSpeechPlaybackVolume();
         final AtomicReference<Boolean> acceptedRef = new AtomicReference<>(false);
         final CountDownLatch acceptLatch = new CountDownLatch(1);
         Runnable registerTask = () -> {
@@ -1554,6 +1660,7 @@ public class BackgroundReaderService extends Service {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
                 session.activeAudioTrack = track;
+                session.volume = session.hasAmbientDuckFocus ? 0.35f : resolveSpeechPlaybackVolume();
                 track.setVolume(session.volume);
                 if (!session.paused) {
                     track.play();
@@ -1562,12 +1669,20 @@ public class BackgroundReaderService extends Service {
                 long readCursor = 0L;
                 int blockIndex = 0;
                 long blockBaseOffset = 0L;
-                long preGapBytesRemaining = session.initialSeekMs > 0
-                    ? 0L
-                    : (((long) session.preGapMs * 48L) & ~1L);
+                long effectivePreGapMs = 0L;
+                if (session.initialSeekMs <= 0 && session.preGapMs > 0) {
+                    if (!session.afterPlaybackId.isEmpty()) {
+                        effectivePreGapMs = session.preGapMs;
+                    } else {
+                        long waitedMs = Math.max(0L, android.os.SystemClock.elapsedRealtime() - session.createdAtMs);
+                        effectivePreGapMs = Math.max(0L, (long) session.preGapMs - waitedMs);
+                    }
+                }
+                long preGapBytesRemaining = (effectivePreGapMs * 48L) & ~1L;
                 long headOriginAfterFlush = 0L;
                 long framesWrittenSinceFlush = 0L;
                 final byte[] silenceScratch = new byte[2048];
+                final byte[] leveledScratch = new byte[4096];
 
                 while (!session.cancelled && activeStreamSession == session) {
                     byte[] nextSlice = null;
@@ -1592,6 +1707,7 @@ public class BackgroundReaderService extends Service {
                             session.pendingSeekBytes = -1L;
                             readCursor = clamped;
                             session.playedCursorBytes = clamped;
+                            speechPcmLeveler.reset();
                             blockIndex = 0;
                             blockBaseOffset = 0L;
                             while (blockIndex < session.blocks.size()) {
@@ -1770,7 +1886,17 @@ public class BackgroundReaderService extends Service {
                         break;
                     }
                     if (nextSlice != null && sliceLen > 0) {
-                        int written = track.write(nextSlice, sliceStart, sliceLen);
+                        final byte[] writeBuffer;
+                        final int writeOffset;
+                        if (nextSlice == silenceScratch) {
+                            writeBuffer = silenceScratch;
+                            writeOffset = 0;
+                        } else {
+                            speechPcmLeveler.processPcm16LeInto(nextSlice, sliceStart, leveledScratch, sliceLen);
+                            writeBuffer = leveledScratch;
+                            writeOffset = 0;
+                        }
+                        int written = track.write(writeBuffer, writeOffset, sliceLen);
                         if (written > 0) {
                             framesWrittenSinceFlush += (written / 2);
                             if (nextSlice == silenceScratch) {
@@ -1839,6 +1965,8 @@ public class BackgroundReaderService extends Service {
             lastEndedPlaybackId = "";
             mainHandler.removeCallbacks(waitingNextChunkWatchdog);
             currentState = nextStream.firstAudioReceived ? "playing" : "loading";
+            nextStream.preGapActive = nextStream.initialSeekMs <= 0 && nextStream.preGapMs > 0;
+            nextStream.volume = resolveSpeechPlaybackVolume();
             activeStreamSession = nextStream;
             acquireWakeLocks();
             ensureForeground();
@@ -1869,8 +1997,11 @@ public class BackgroundReaderService extends Service {
         activeStreamSession = null;
         failedSession.cancelAndRelease(streamNetExecutor);
         lastPlaybackErrorMessage = errMessage != null ? errMessage : "Lỗi luồng phát âm thanh.";
-        currentState = "idle";
-        releaseWakeLocks();
+        currentState = "loading";
+        lastEndedPlaybackId = failedId != null ? failedId : "";
+        acquireWakeLocks();
+        mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+        mainHandler.postDelayed(waitingNextChunkWatchdog, WAITING_NEXT_CHUNK_TIMEOUT_MS);
         updateMediaSessionMetadataAndState();
         updateNotification();
         publishSnapshotOnMain();
@@ -2434,6 +2565,9 @@ public class BackgroundReaderService extends Service {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             );
+            float initialVol = resolveSpeechPlaybackVolume();
+            player.setVolume(initialVol, initialVol);
+            attachSpeechDynamicsProcessor(player);
             player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             if (fileUri != null) {
                 player.setDataSource(getApplicationContext(), fileUri);
@@ -2573,8 +2707,14 @@ public class BackgroundReaderService extends Service {
             int nextIndex = queueCurrentIndex + 1;
             if (nextIndex >= 0 && nextIndex < queueItems.size()) {
                 long pauseMs = finishedItem != null
-                    ? Math.max(0L, Math.min(3000L, finishedItem.pauseAfterMs))
+                    ? Math.max(0L, Math.min(4000L, finishedItem.pauseAfterMs))
                     : 500L;
+                if (isAmbientBedEnabled() && pauseMs > 0L) {
+                    long ambientMinPause = pauseMs >= 800L ? 2400L : 1400L;
+                    if (pauseMs < ambientMinPause) {
+                        pauseMs = ambientMinPause;
+                    }
+                }
                 queueCurrentIndex = nextIndex;
                 lastKnownQueuePosMs = 0L;
                 persistOfflineQueuePosition(false);
@@ -2799,6 +2939,8 @@ public class BackgroundReaderService extends Service {
             pausedByTransientAudioFocus = false;
             queueFinishedFlag = false;
             stoppedByUserFlag = stoppedByUser;
+            clearPendingSessionMetadata();
+            speechPcmLeveler.reset();
             releasePlayerAndTempFile();
             abandonAudioFocus();
             releaseWakeLocks();
@@ -3484,7 +3626,73 @@ public class BackgroundReaderService extends Service {
         return PendingIntent.getService(this, requestCode, intent, flags);
     }
 
+    private void attachSpeechDynamicsProcessor(MediaPlayer player) {
+        releaseSpeechDynamicsProcessor();
+        if (player == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return;
+        }
+        try {
+            int sessionId = player.getAudioSessionId();
+            if (sessionId <= 0) return;
+            DynamicsProcessing.Config config = new DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                1,
+                false,
+                0,
+                true,
+                1,
+                false,
+                0,
+                true
+            ).build();
+            DynamicsProcessing.Mbc mbc = config.getChannelByChannelIndex(0).getMbc();
+            mbc.setEnabled(true);
+            DynamicsProcessing.MbcBand band = mbc.getBand(0);
+            band.setEnabled(true);
+            band.setCutoffFrequency(20000.0f);
+            band.setAttackTime(35.0f);
+            band.setReleaseTime(260.0f);
+            band.setRatio(3.0f);
+            band.setThreshold(-22.0f);
+            band.setKneeWidth(10.0f);
+            band.setNoiseGateThreshold(-55.0f);
+            band.setExpanderRatio(1.0f);
+            band.setPreGain(0.0f);
+            band.setPostGain(2.0f);
+            DynamicsProcessing.Limiter limiter = config.getChannelByChannelIndex(0).getLimiter();
+            limiter.setEnabled(true);
+            limiter.setLinkGroup(0);
+            limiter.setAttackTime(2.0f);
+            limiter.setReleaseTime(80.0f);
+            limiter.setRatio(10.0f);
+            limiter.setThreshold(-3.0f);
+            limiter.setPostGain(0.0f);
+            DynamicsProcessing dp = new DynamicsProcessing(0, sessionId, config);
+            dp.setEnabled(true);
+            speechDynamicsProcessing = dp;
+        } catch (Throwable error) {
+            Log.w(TAG, "DynamicsProcessing speech leveling unavailable on device", error);
+            speechDynamicsProcessing = null;
+        }
+    }
+
+    private void releaseSpeechDynamicsProcessor() {
+        DynamicsProcessing dp = speechDynamicsProcessing;
+        speechDynamicsProcessing = null;
+        if (dp != null) {
+            try {
+                dp.setEnabled(false);
+            } catch (Exception ignored) {
+            }
+            try {
+                dp.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private void releasePlayerAndTempFile() {
+        releaseSpeechDynamicsProcessor();
         boolean wasPrepared = mediaPlayerPrepared;
         mediaPlayerPrepared = false;
         pauseRequestedBeforePrepared = false;

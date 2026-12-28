@@ -1721,7 +1721,10 @@ export class TtsApiCoordinator {
                 (sum, count) => sum + count,
                 0,
               );
-              const maxOcrKeyAttempts = Math.min(5, uniqueKeys.length);
+              const maxOcrKeyAttempts =
+                priority === 'playback' && uniqueKeys.length > 2
+                  ? 3
+                  : Math.min(5, uniqueKeys.length);
               if (totalOcrTransientFailures >= maxOcrKeyAttempts) {
                 for (const candidateKey of uniqueKeys) {
                   roundFailed.add(candidateKey);

@@ -143,11 +143,11 @@ test('plain and parenthesized foreign titles are never substituted for Vietnames
 });
 
 test('resolvePdfOcrTimeoutMs fails over fast on interactive playback when multiple keys exist', () => {
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 8 }), 13_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 8 }), 18_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 3, totalKeys: 8 }), 24_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 1 }), 22_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 1 }), 28_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'prefetch', attempt: 1, totalKeys: 8 }), 28_000);
-  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'background', attempt: 1, totalKeys: 8 }), 28_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 8 }), 10_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 8 }), 12_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 3, totalKeys: 8 }), 15_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 1 }), 20_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 1 }), 25_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'prefetch', attempt: 1, totalKeys: 8 }), 22_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'background', attempt: 1, totalKeys: 8 }), 22_000);
 });

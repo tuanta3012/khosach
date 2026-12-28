@@ -1,14 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AMBIENT_CHAPTER_TRANSITION_PAUSE_MS,
+  AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS,
+  AMBIENT_INTER_CHUNK_PAUSE_MS,
+  CHAPTER_TRANSITION_PAUSE_MS,
   chunkEpubChapters,
   chunkReaderText,
   chunkReaderTextForOnline,
+  COPYRIGHT_SPLIT_PAUSE_MS,
+  INTER_CHUNK_PAUSE_MS,
   READER_CHUNK_MAX_LENGTH,
   READER_CHUNK_MAX_WORDS,
   READER_CHUNK_MIN_WORDS,
   READER_CHUNK_PARAGRAPH_MAX_WORDS,
   READER_CHUNK_PARAGRAPH_MIN_WORDS,
+  resolveInterChunkPauseMsForAmbient,
 } from './readerTextChunker';
 
 function countWords(text: string): number {
@@ -158,3 +165,27 @@ test('chunkReaderText widens paragraph-only window to avoid cutting inside long 
     assert.ok(chunk.text.includes('câu 50'), 'Chunk cut inside a long paragraph instead of waiting for paragraph end');
   }
 });
+
+test('resolveInterChunkPauseMsForAmbient preserves snappy default gaps and expands ambient breathing gaps when enabled', () => {
+  assert.equal(resolveInterChunkPauseMsForAmbient(0, true), 0);
+  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, false), 500);
+  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, false), 900);
+  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, false), 300);
+
+  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, true), AMBIENT_INTER_CHUNK_PAUSE_MS);
+  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, true), AMBIENT_CHAPTER_TRANSITION_PAUSE_MS);
+  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, true), AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS);
+});
+
+
+test('resolveInterChunkPauseMsForAmbient preserves snappy default gaps and expands ambient breathing gaps when enabled', () => {
+  assert.equal(resolveInterChunkPauseMsForAmbient(0, true), 0);
+  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, false), 500);
+  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, false), 900);
+  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, false), 300);
+
+  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, true), AMBIENT_INTER_CHUNK_PAUSE_MS);
+  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, true), AMBIENT_CHAPTER_TRANSITION_PAUSE_MS);
+  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, true), AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS);
+});
+

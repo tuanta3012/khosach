@@ -2456,13 +2456,13 @@ export function resolvePdfOcrTimeoutMs(params: {
   const totalKeys = Math.max(1, Math.floor(params.totalKeys || 1));
   if (params.priority === 'playback') {
     if (totalKeys > 1) {
-      if (attempt === 1) return 13_000;
-      if (attempt === 2) return 18_000;
-      return 24_000;
+      if (attempt === 1) return 10_000;
+      if (attempt === 2) return 12_000;
+      return 15_000;
     }
-    return attempt === 1 ? 22_000 : 28_000;
+    return attempt === 1 ? 20_000 : 25_000;
   }
-  return 28_000;
+  return 22_000;
 }
 
 export async function ocrScannedPdfPageWithCoordinator(params: {

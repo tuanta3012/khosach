@@ -11,7 +11,11 @@ import {
   type OpenWebPcmStreamOptions,
   type WebPcmStreamHandle,
 } from './webPcmStreamPlayer';
-import { COPYRIGHT_SPLIT_PAUSE_MS, chunkReaderText } from './readerTextChunker';
+import {
+  COPYRIGHT_SPLIT_PAUSE_MS,
+  chunkReaderText,
+  resolveInterChunkPauseMsForAmbient,
+} from './readerTextChunker';
 import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
@@ -2638,6 +2642,8 @@ export interface StreamOnlineReaderTtsOptions {
   getChunkIndex?: () => number;
   getTotalChunks?: () => number;
   onModelSelected?: (model: string) => void;
+  onPhaseChange?: (phase: 'copyright_rewrite' | 'copyright_split', message: string) => void;
+  ambientBedEnabled?: boolean;
   enableCopyrightSplitFallback?: boolean;
   speechOptions?: SpeechNormalizeOptions;
   preferredModels?: string[];
@@ -2841,6 +2847,9 @@ export async function streamOnlineReaderTts(
                   ...(segOptions.startTimeSec && segOptions.startTimeSec > 0.05
                     ? { startTimeSec: segOptions.startTimeSec }
                     : {}),
+                  ...(segOptions.transitionPauseMs && segOptions.transitionPauseMs > 0
+                    ? { transitionPauseMs: segOptions.transitionPauseMs }
+                    : {}),
                 });
 
             if (signal?.aborted) {
@@ -2964,6 +2973,7 @@ export async function streamOnlineReaderTts(
 
     // Attempt full-chunk copyright rewrite -> fallback model stream
     try {
+      options.onPhaseChange?.('copyright_rewrite', 'Đang điều chỉnh đoạn đọc để tránh giới hạn bản quyền…');
       const rewritten = await rewriteTextOrDialogue(text, settings);
       const streamed = await dispatchStreamModels(
         rewritten.segments,
@@ -2996,6 +3006,7 @@ export async function streamOnlineReaderTts(
       if (!halves) {
         throw rewriteOrPostError;
       }
+      options.onPhaseChange?.('copyright_split', 'Đang tách đoạn và tạo lại âm thanh…');
       log.tts('tts.copyright_split.stream_created', {
         requestId,
         chunkIndex: options.chunkIndex,
@@ -3023,6 +3034,11 @@ export async function streamOnlineReaderTts(
         },
       );
 
+      const splitPauseMs = resolveInterChunkPauseMsForAmbient(
+        COPYRIGHT_SPLIT_PAUSE_MS,
+        options.ambientBedEnabled,
+      );
+
       if (leftStream.kind === 'native-stream') {
         return {
           ...leftStream,
@@ -3038,7 +3054,7 @@ export async function streamOnlineReaderTts(
               {
                 playbackId: secondId,
                 ...(afterPlaybackId ? { afterPlaybackId } : {}),
-                transitionPauseMs: COPYRIGHT_SPLIT_PAUSE_MS,
+                transitionPauseMs: splitPauseMs,
                 subtitle,
               },
             );

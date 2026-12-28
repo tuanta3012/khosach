@@ -63,6 +63,7 @@ export interface PdfOcrCacheRecord {
   totalPages: number;
   fingerprint?: string;
   preferBandsFirst?: boolean;
+  preferParaphraseFirst?: boolean;
   updatedAt: number;
   pages: Record<string, { text: string; updatedAt: number }>;
 }
@@ -489,6 +490,7 @@ export async function readPdfOcrCache(
       totalPages,
       ...(fingerprint ? { fingerprint } : parsed.fingerprint ? { fingerprint: parsed.fingerprint } : {}),
       ...(parsed.preferBandsFirst ? { preferBandsFirst: true } : {}),
+      ...(parsed.preferParaphraseFirst ? { preferParaphraseFirst: true } : {}),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       pages: { ...parsed.pages },
     };
@@ -518,7 +520,9 @@ export async function ocrScannedPdfPageWithFallback(params: {
   abortSignal?: AbortSignal;
   priority?: GeminiRequestPriority;
   preferBandsFirst?: boolean;
+  preferParaphraseFirst?: boolean;
   onFullPageRecitationBlocked?: () => void;
+  onParaphraseRequired?: () => void;
   onStatus?: (message: string) => void;
   renderedFull?: { base64: string; mimeType: 'image/jpeg' | 'image/png' };
   renderFullFn?: (
@@ -542,7 +546,9 @@ export async function ocrScannedPdfPageWithFallback(params: {
     abortSignal: params.abortSignal,
     priority: params.priority,
     preferBandsFirst: params.preferBandsFirst,
+    preferParaphraseFirst: params.preferParaphraseFirst,
     onFullPageRecitationBlocked: params.onFullPageRecitationBlocked,
+    onParaphraseRequired: params.onParaphraseRequired,
     onStatus: params.onStatus,
     renderedFull: params.renderedFull,
     renderFullFn: () => renderFull(params.pdfDoc, params.pageNumber),
@@ -1249,6 +1255,20 @@ export async function extractPdfPagesRollingForAudioBook(
                   totalPages,
                   abortSignal: params.signal,
                   priority: 'background',
+                  preferBandsFirst: ocrCache.preferBandsFirst === true,
+                  preferParaphraseFirst: ocrCache.preferParaphraseFirst === true,
+                  onFullPageRecitationBlocked: () => {
+                    if (!ocrCache.preferBandsFirst) {
+                      ocrCache.preferBandsFirst = true;
+                      ocrCacheDirtyCount += 1;
+                    }
+                  },
+                  onParaphraseRequired: () => {
+                    if (!ocrCache.preferParaphraseFirst) {
+                      ocrCache.preferParaphraseFirst = true;
+                      ocrCacheDirtyCount += 1;
+                    }
+                  },
                   onStatus: (message) => {
                     params.onProgress?.({
                       stage: 'ocr',

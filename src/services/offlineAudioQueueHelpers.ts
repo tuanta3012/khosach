@@ -9,6 +9,7 @@ import {
   CHAPTER_TRANSITION_PAUSE_MS,
   COPYRIGHT_SPLIT_PAUSE_MS,
   INTER_CHUNK_PAUSE_MS,
+  resolveInterChunkPauseMsForAmbient,
 } from './readerTextChunker';
 
 export function formatOfflineChunkLabel(
@@ -22,40 +23,46 @@ export function formatOfflineChunkLabel(
 export function resolveOfflineChunkPauseMs(
   chunk: AudioBookChunkEntry,
   nextChunk: AudioBookChunkEntry | null | undefined,
+  options?: { ambientBedEnabled?: boolean },
 ): number {
   if (!nextChunk) return 0;
+  let basePauseMs = INTER_CHUNK_PAUSE_MS;
   const isSiblingSplit =
     ((chunk.splitDepth ?? 0) > 0 || (nextChunk.splitDepth ?? 0) > 0) &&
     typeof chunk.parentChunkIndex === 'number' &&
     chunk.parentChunkIndex === nextChunk.parentChunkIndex;
   if (isSiblingSplit) {
-    return COPYRIGHT_SPLIT_PAUSE_MS;
-  }
-  if (chunk.isChapterEnd) {
-    return CHAPTER_TRANSITION_PAUSE_MS;
-  }
-  const prevLastSpan = chunk.sourceSpans?.[chunk.sourceSpans.length - 1];
-  const nextFirstSpan = nextChunk.sourceSpans?.[0];
-  if (prevLastSpan && nextFirstSpan) {
-    const endedPreviousChapter = prevLastSpan.chapterIndex !== nextFirstSpan.chapterIndex;
-    if (endedPreviousChapter) {
-      return CHAPTER_TRANSITION_PAUSE_MS;
+    basePauseMs = COPYRIGHT_SPLIT_PAUSE_MS;
+  } else if (chunk.isChapterEnd) {
+    basePauseMs = CHAPTER_TRANSITION_PAUSE_MS;
+  } else {
+    const prevLastSpan = chunk.sourceSpans?.[chunk.sourceSpans.length - 1];
+    const nextFirstSpan = nextChunk.sourceSpans?.[0];
+    if (prevLastSpan && nextFirstSpan) {
+      basePauseMs =
+        prevLastSpan.chapterIndex !== nextFirstSpan.chapterIndex
+          ? CHAPTER_TRANSITION_PAUSE_MS
+          : INTER_CHUNK_PAUSE_MS;
+    } else if (
+      chunk.chapterIndex !== nextChunk.chapterIndex ||
+      chunk.spineIndex !== nextChunk.spineIndex
+    ) {
+      basePauseMs = CHAPTER_TRANSITION_PAUSE_MS;
     }
-    return INTER_CHUNK_PAUSE_MS;
   }
-  if (chunk.chapterIndex !== nextChunk.chapterIndex || chunk.spineIndex !== nextChunk.spineIndex) {
-    return CHAPTER_TRANSITION_PAUSE_MS;
-  }
-  return INTER_CHUNK_PAUSE_MS;
+  return resolveInterChunkPauseMsForAmbient(basePauseMs, options?.ambientBedEnabled);
 }
 
-export function buildOfflineQueueItems(manifest: AudioBookManifest): OfflineAudioQueueItem[] {
+export function buildOfflineQueueItems(
+  manifest: AudioBookManifest,
+  options?: { ambientBedEnabled?: boolean },
+): OfflineAudioQueueItem[] {
   return manifest.chunks.map((chunk, idx) => ({
     index: chunk.index,
     filePath: chunk.status === 'done' && chunk.filePath ? chunk.filePath : '',
     subtitle: formatOfflineChunkLabel(chunk, manifest.totalChunks),
     durationMs: chunk.durationMs > 0 ? chunk.durationMs : 0,
-    pauseAfterMs: resolveOfflineChunkPauseMs(chunk, manifest.chunks[idx + 1]),
+    pauseAfterMs: resolveOfflineChunkPauseMs(chunk, manifest.chunks[idx + 1], options),
   }));
 }
 

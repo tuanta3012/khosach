@@ -3317,6 +3317,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private ocrCacheWritePromise: Promise<void> | null = null;
   private ocrCacheWriteDirty = false;
   private fullPageRecitationCount = 0;
+  private paraphraseRequiredCount = 0;
   private readonly pendingUnitCarry = new Map<number, TrailingParagraphCarry>();
 
   private pagesRoot: HTMLDivElement | null = null;
@@ -3751,6 +3752,9 @@ class PdfReaderEngine implements BookReaderEngine {
         if (local.preferBandsFirst) {
           this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
         }
+        if (local.preferParaphraseFirst) {
+          this.paraphraseRequiredCount = Math.max(this.paraphraseRequiredCount, 1);
+        }
         const durationMs = Math.max(0, Date.now() - loadStartedAt);
         if (durationMs >= 200) {
           log.tts('pdf.ocr-cache.load', {
@@ -3773,6 +3777,9 @@ class PdfReaderEngine implements BookReaderEngine {
       this.ocrCache = loaded;
       if (loaded.preferBandsFirst) {
         this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
+      }
+      if (loaded.preferParaphraseFirst) {
+        this.paraphraseRequiredCount = Math.max(this.paraphraseRequiredCount, 1);
       }
       if (Object.keys(loaded.pages).length > 0) {
         void writeLocalPdfOcrCache(folderUri, bookDir, loaded);
@@ -4203,10 +4210,18 @@ class PdfReaderEngine implements BookReaderEngine {
       abortSignal: options?.signal,
       priority: options?.ocrPriority ?? 'playback',
       preferBandsFirst: this.fullPageRecitationCount >= 1 || this.ocrCache?.preferBandsFirst === true,
+      preferParaphraseFirst: this.paraphraseRequiredCount >= 1 || this.ocrCache?.preferParaphraseFirst === true,
       onFullPageRecitationBlocked: () => {
         this.fullPageRecitationCount += 1;
         if (this.ocrCache) {
           this.ocrCache.preferBandsFirst = true;
+          this.scheduleOcrCachePersist();
+        }
+      },
+      onParaphraseRequired: () => {
+        this.paraphraseRequiredCount += 1;
+        if (this.ocrCache) {
+          this.ocrCache.preferParaphraseFirst = true;
           this.scheduleOcrCachePersist();
         }
       },

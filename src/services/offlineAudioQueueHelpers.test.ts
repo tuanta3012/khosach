@@ -123,6 +123,16 @@ test('resolveOfflineChunkPauseMs distinguishes normal, chapter, copyright-split,
 
   const markedChapterEnd = { ...c0, isChapterEnd: true };
   assert.equal(resolveOfflineChunkPauseMs(markedChapterEnd, c1), 900);
+
+  assert.equal(resolveOfflineChunkPauseMs(c0, c1, { ambientBedEnabled: true }), 1400);
+  assert.equal(resolveOfflineChunkPauseMs(c1, c2, { ambientBedEnabled: true }), 2400);
+  assert.equal(resolveOfflineChunkPauseMs(splitLeft, splitRight, { ambientBedEnabled: true }), 900);
+  assert.equal(resolveOfflineChunkPauseMs(c2, null, { ambientBedEnabled: true }), 0);
+
+  const ambientItems = buildOfflineQueueItems(manifest, { ambientBedEnabled: true });
+  assert.equal(ambientItems[0]?.pauseAfterMs, 1400);
+  assert.equal(ambientItems[1]?.pauseAfterMs, 2400);
+  assert.equal(ambientItems[2]?.pauseAfterMs, 0);
 });
 
 test('computeChunkSyncPosition calculates bounded fraction and character offset', () => {

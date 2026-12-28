@@ -1522,6 +1522,33 @@ test('caps pdf_ocr total transient retries to 5 keys across a large pool', async
   assert.equal(new Set(attemptedKeys).size, 5);
 });
 
+test('caps playback pdf_ocr total transient retries to 3 keys on multi-key pool for fast band split fallback', async () => {
+  let now = Date.parse('2026-12-26T06:00:00Z');
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => { now += ms; },
+    random: () => 0,
+  });
+
+  const attemptedKeys: string[] = [];
+  await assert.rejects(
+    coordinator.executeAcrossModels({
+      keys: ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8'],
+      models: [DIALOGUE_MODEL],
+      estimatedTokens: 1_000,
+      taskType: 'pdf_ocr',
+      priority: 'playback',
+      execute: async (key) => {
+        attemptedKeys.push(key);
+        throw classifyTtsApiError(503, { error: 'timeout' });
+      },
+    }),
+  );
+  assert.equal(attemptedKeys.length, 3);
+  assert.equal(new Set(attemptedKeys).size, 3);
+});
+
 test('fails fast on RPM cooldown for cover_grounding instead of looping infinitely', async () => {
   let now = Date.parse('2026-12-26T06:00:00Z');
   const sleepCalls: number[] = [];

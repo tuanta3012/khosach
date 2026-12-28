@@ -38,6 +38,8 @@ import {
   shouldArmAutoLightsOutTimer,
   shouldPreservePrefetchedAudioOnPause,
   shouldRetryOnlinePrefetch,
+  shouldSwitchOnlineTtsFallbackModel,
+  sliceOnlineChunkForContinuation,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
 import { doesLocationsCacheMatchFile } from './readerProgressStorage';
@@ -1339,5 +1341,53 @@ test('shouldPreservePrefetchedAudioOnPause keeps ready pre-queued chunks across 
   assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: false, failed: false }), false);
   assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: true, failed: true }), false);
   assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: true, failed: false }), true);
+});
+
+test('shouldSwitchOnlineTtsFallbackModel detects model overload/high-demand transient errors cleanly', () => {
+  assert.equal(
+    shouldSwitchOnlineTtsFallbackModel(
+      new Error('gemini-3.8-flash-tts is currently experiencing high demand. Spikes in demand are usually temporary.'),
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSwitchOnlineTtsFallbackModel(Object.assign(new Error('Service Unavailable'), { status: 503 })),
+    true,
+  );
+  assert.equal(
+    shouldSwitchOnlineTtsFallbackModel(Object.assign(new Error('Copyright'), { status: 400, quotaKind: 'NON_RETRYABLE' })),
+    false,
+  );
+  assert.equal(
+    shouldSwitchOnlineTtsFallbackModel(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+    false,
+  );
+});
+
+test('sliceOnlineChunkForContinuation advances to a sentence boundary near elapsed playback and skips tiny slices', () => {
+  const chunk = {
+    unitId: 'pdf:201',
+    startOffset: 1000,
+    endOffset: 1320,
+    resumeOffset: 1000,
+    text:
+      'Câu đầu tiên mở đầu đoạn văn khá dài để người nghe nắm được bối cảnh ban đầu. ' +
+      'Câu thứ hai tiếp tục diễn giải chi tiết cốt truyện quan trọng trong chương này. ' +
+      'Câu thứ ba mô tả cao trào cảm xúc và những diễn biến mới mẻ của nhân vật chính. ' +
+      'Câu thứ tư khép lại phần phân tích trước khi sang ý mới.',
+    sourceSpans: [{ unitId: 'pdf:201', spineIndex: 200, startOffset: 1000, endOffset: 1320 }],
+  };
+
+  // Near start (< 3s) -> full replay from start
+  assert.equal(sliceOnlineChunkForContinuation(chunk, 1.8, 30).continued, false);
+
+  // Mid-chunk interruption (~50% of 30s) -> resumes at a sentence boundary with updated offsets
+  const sliced = sliceOnlineChunkForContinuation(chunk, 15, 30);
+  assert.equal(sliced.continued, true);
+  assert.ok(sliced.sliceOffset > 50);
+  assert.equal(sliced.chunk.startOffset, 1000 + sliced.sliceOffset);
+  assert.equal(sliced.chunk.resumeOffset, 1000 + sliced.sliceOffset);
+  assert.ok(sliced.chunk.text.startsWith('Câu thứ '));
+  assert.equal(sliced.chunk.sourceSpans?.[0]?.startOffset, 1000 + sliced.sliceOffset);
 });
 

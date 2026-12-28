@@ -182,13 +182,23 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         String title = call.getString("title", "Kho sách");
         String subtitle = call.getString("subtitle", "Đang chuẩn bị trình đọc sách");
         String state = call.getString("state", "loading");
+        BackgroundReaderService.setPendingSessionMetadata(title, subtitle, state);
         requestNotificationPermissionIfNeeded();
         ensureServiceStarted();
-        BackgroundReaderService service = BackgroundReaderService.getInstance();
-        if (service != null) {
-            service.updateSessionState(title, subtitle, state);
+        final long requestGen = playbackGeneration.incrementAndGet();
+        BackgroundReaderService serviceNow = BackgroundReaderService.getInstance();
+        if (serviceNow != null) {
+            serviceNow.updateSessionState(title, subtitle, state);
+            call.resolve();
+            return;
         }
-        call.resolve();
+        executor.execute(() -> {
+            BackgroundReaderService service = waitForServiceInstance();
+            if (service != null && playbackGeneration.get() == requestGen) {
+                service.updateSessionState(title, subtitle, state);
+            }
+            call.resolve();
+        });
     }
 
     @PluginMethod
@@ -196,6 +206,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         String title = call.getString("title");
         String subtitle = call.getString("subtitle");
         String state = call.getString("state");
+        BackgroundReaderService.setPendingSessionMetadata(title, subtitle, state);
         BackgroundReaderService service = BackgroundReaderService.getInstance();
         if (service != null) {
             service.updateSessionState(title, subtitle, state);
@@ -356,6 +367,10 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         int startTimeMs = startTimeSecObj != null && startTimeSecObj > 0.05
             ? (int) Math.round(startTimeSecObj * 1000.0)
             : 0;
+        Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
+        final int transitionPauseMs = transitionPauseObj != null
+            ? Math.max(0, Math.min(4000, transitionPauseObj))
+            : 0;
 
         if (url == null || url.trim().isEmpty() || body == null || body.isEmpty()) {
             call.reject("Thiếu thông tin kết nối luồng âm thanh.");
@@ -393,7 +408,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                     body,
                     title,
                     subtitle,
-                    startTimeMs
+                    startTimeMs,
+                    transitionPauseMs
                 );
                 call.resolve(buildStreamOutcomeResult(
                     playbackId,
@@ -451,7 +467,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
         Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
         final int transitionPauseMs = transitionPauseObj != null
-            ? Math.max(0, Math.min(3000, transitionPauseObj))
+            ? Math.max(0, Math.min(4000, transitionPauseObj))
             : 0;
 
         streamExecutor.execute(() -> {
@@ -680,6 +696,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     @PluginMethod
     public void pauseAudio(PluginCall call) {
         playbackGeneration.incrementAndGet();
+        BackgroundReaderService.clearPendingSessionMetadata();
         BackgroundReaderService service = BackgroundReaderService.getInstance();
         if (service != null) {
             service.pausePlayback();
@@ -745,6 +762,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     @PluginMethod
     public void stopSession(PluginCall call) {
         playbackGeneration.incrementAndGet();
+        BackgroundReaderService.clearPendingSessionMetadata();
         BackgroundReaderService service = BackgroundReaderService.getInstance();
         if (service != null) {
             service.stopPlaybackAndService();

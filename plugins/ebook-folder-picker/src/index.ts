@@ -305,6 +305,7 @@ export interface BackgroundReaderTtsStreamOptions {
   title: string;
   subtitle: string;
   startTimeSec?: number;
+  transitionPauseMs?: number;
 }
 
 export interface BackgroundReaderTtsQueueStreamOptions {

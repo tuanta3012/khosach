@@ -1,5 +1,6 @@
 import { classifyTtsApiError } from './readerTtsCoordinator';
 import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
+import { SpeechPcmLeveler } from './speechAudioLeveler';
 
 export const PCM_STREAM_SAMPLE_RATE = 24_000;
 
@@ -230,6 +231,8 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
   let aborted = Boolean(options.signal?.aborted);
 
   let audioCtx: AudioContext | null = null;
+  let outputGainNode: GainNode | null = null;
+  const speechLeveler = new SpeechPcmLeveler({ sampleRate });
   const activeSources = new Set<AudioBufferSourceNode>();
   let scheduledThroughSample = 0;
   let nextScheduleTimeSec = 0;
@@ -303,6 +306,14 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
   const closeAudioContext = () => {
     stopScheduledSources();
     clearProgressTimer();
+    if (outputGainNode) {
+      try {
+        outputGainNode.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      outputGainNode = null;
+    }
     const ctx = audioCtx;
     audioCtx = null;
     if (ctx && ctx.state !== 'closed') {
@@ -385,7 +396,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
       buffer.copyToChannel(slice, 0);
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
-      source.connect(audioCtx.destination);
+      source.connect(outputGainNode ?? audioCtx.destination);
       const nowTime = audioCtx.currentTime;
       const startAt = Math.max(nowTime + 0.015, nextScheduleTimeSec);
       if (activeSources.size === 0 && startAt > nowTime + 0.03) {
@@ -494,6 +505,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
           });
           if (decoded.length > 0) {
             const isInitialPacket = !firstAudioReceived;
+            speechLeveler.processFloat32InPlace(decoded);
             if (isInitialPacket) {
               applyFadeIn(decoded);
             }
@@ -625,6 +637,9 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
 
     if (!audioCtx || audioCtx.state === 'closed') {
       audioCtx = new AudioCtxCtor({ sampleRate });
+      outputGainNode = audioCtx.createGain();
+      outputGainNode.gain.value = 0.9;
+      outputGainNode.connect(audioCtx.destination);
     }
     if (audioCtx.state === 'suspended') {
       await audioCtx.resume();

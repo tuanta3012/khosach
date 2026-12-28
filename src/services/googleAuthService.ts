@@ -105,6 +105,39 @@ export function isGoogleTokenValid(): boolean {
 }
 
 /**
+ * Kiểm tra JWT ID token đã hết hạn hoặc quá cũ (>55 phút) khiến Firebase Auth từ chối signInWithCredential
+ */
+export function isJwtTokenExpiredOrStale(
+  token: string | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const json =
+      typeof atob === 'function'
+        ? atob(padded)
+        : typeof Buffer !== 'undefined'
+          ? Buffer.from(padded, 'base64').toString('utf8')
+          : '';
+    if (!json) return false;
+    const payload = JSON.parse(json) as { exp?: unknown; iat?: unknown };
+    if (typeof payload.exp === 'number' && nowSec >= payload.exp - 60) {
+      return true;
+    }
+    if (typeof payload.iat === 'number' && nowSec - payload.iat >= 3300) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Xóa sạch token đã hết hạn khỏi bộ nhớ
  */
 export function clearExpiredGoogleSession() {
@@ -184,6 +217,14 @@ export async function trySilentRefresh(force = false): Promise<string | null> {
         const refreshResult = await GoogleAuth.refresh();
         if (refreshResult && refreshResult.accessToken) {
           const expiresAt = Date.now() + 3500 * 1000;
+          if (!refreshResult.idToken) {
+            try {
+              localStorage.removeItem(ID_TOKEN_KEY);
+              Preferences.remove({ key: ID_TOKEN_KEY }).catch(() => {});
+            } catch {
+              // ignore storage errors
+            }
+          }
           saveGoogleAuthSession({
             accessToken: refreshResult.accessToken,
             idToken: refreshResult.idToken || undefined,
@@ -790,22 +831,77 @@ export async function ensureFirebaseAuthUser(): Promise<User | null> {
 
       if (hydratedUser) return hydratedUser;
 
-      const idToken =
+      let idToken =
         typeof localStorage !== 'undefined' ? localStorage.getItem(ID_TOKEN_KEY) : null;
-      const accessToken =
+      let accessToken =
         cachedAccessToken ||
         (typeof localStorage !== 'undefined' ? localStorage.getItem(TOKEN_KEY) : null);
 
-      if (idToken || accessToken) {
+      let refreshedSilently = false;
+      if (idToken && isJwtTokenExpiredOrStale(idToken)) {
         try {
+          localStorage.removeItem(ID_TOKEN_KEY);
+          Preferences.remove({ key: ID_TOKEN_KEY }).catch(() => {});
+        } catch {
+          // ignore
+        }
+        idToken = null;
+        if (Capacitor.isNativePlatform()) {
+          refreshedSilently = true;
+          const freshAccess = await trySilentRefresh(true);
+          if (freshAccess) {
+            accessToken = freshAccess;
+          }
+          idToken =
+            typeof localStorage !== 'undefined' ? localStorage.getItem(ID_TOKEN_KEY) : null;
+        }
+      }
+
+      const validAccessToken = accessToken && isGoogleTokenValid() ? accessToken : null;
+      if (idToken || validAccessToken) {
+        const attemptSignIn = async (nextIdToken: string | null, nextAccessToken: string | null) => {
           const credential = runtime.authModule.GoogleAuthProvider.credential(
-            idToken || null,
-            accessToken && accessToken !== idToken ? accessToken : null,
+            nextIdToken || null,
+            nextAccessToken && nextAccessToken !== nextIdToken ? nextAccessToken : null,
           );
           const result = await runtime.authModule.signInWithCredential(runtime.auth, credential);
           return result.user;
+        };
+
+        try {
+          return await attemptSignIn(idToken, validAccessToken);
         } catch (err) {
-          log.warn('[GoogleAuth] Không thể khôi phục phiên Firebase Auth ngầm:', err);
+          const msg = err instanceof Error ? err.message : String(err);
+          const isStaleOrInvalid =
+            /stale|invalid-credential|token.*expired|credential/i.test(msg);
+          if (isStaleOrInvalid && idToken) {
+            try {
+              localStorage.removeItem(ID_TOKEN_KEY);
+              Preferences.remove({ key: ID_TOKEN_KEY }).catch(() => {});
+            } catch {
+              // ignore
+            }
+            idToken = null;
+            let retryAccessToken = validAccessToken;
+            if (!refreshedSilently && Capacitor.isNativePlatform()) {
+              refreshedSilently = true;
+              const freshAccess = await trySilentRefresh(true);
+              if (freshAccess) {
+                retryAccessToken = freshAccess;
+              }
+              idToken =
+                typeof localStorage !== 'undefined' ? localStorage.getItem(ID_TOKEN_KEY) : null;
+            }
+            if (idToken || retryAccessToken) {
+              try {
+                return await attemptSignIn(idToken, retryAccessToken);
+              } catch (retryErr) {
+                log.warn('[GoogleAuth] Không thể khôi phục phiên Firebase Auth ngầm:', retryErr);
+              }
+            }
+          } else {
+            log.warn('[GoogleAuth] Không thể khôi phục phiên Firebase Auth ngầm:', err);
+          }
         }
       }
 

@@ -556,3 +556,49 @@ test('isLikelyBlankEncodedPdfBand skips 3KB noise/empty bands while preserving r
   );
 });
 
+test('runPdfOcrWithRecitationFallback skips non-paraphrase pass when preferParaphraseFirst is true and emits onParaphraseRequired', async () => {
+  let paraphraseRequiredCalls = 0;
+  const bandCalls: Array<{ base64: string; paraphrase: boolean }> = [];
+
+  // First page discovers paraphrase is needed
+  const firstRes = await runPdfOcrWithRecitationFallback({
+    pageNumber: 202,
+    totalPages: 400,
+    preferBandsFirst: true,
+    renderFullFn: async () => ({ base64: 'FULL_202', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands) =>
+      bands.map((_, idx) => ({ base64: `P202_${idx}`, mimeType: 'image/jpeg' })),
+    ocrPageFn: async (p) => {
+      bandCalls.push({ base64: p.imageBase64, paraphrase: Boolean(p.paraphraseMode) });
+      if (!p.paraphraseMode) throw makeRecitationError();
+      return { text: `Diễn đạt ${p.imageBase64}` };
+    },
+    onParaphraseRequired: () => {
+      paraphraseRequiredCalls += 1;
+    },
+  });
+  assert.equal(paraphraseRequiredCalls, 1);
+  assert.equal(firstRes.usedFallback, 'paraphrase');
+  assert.equal(bandCalls.length, 4);
+
+  // Subsequent page with preferParaphraseFirst=true goes straight to paraphraseMode=true (2 calls instead of 4)
+  const nextCalls: Array<{ base64: string; paraphrase: boolean }> = [];
+  const secondRes = await runPdfOcrWithRecitationFallback({
+    pageNumber: 203,
+    totalPages: 400,
+    preferBandsFirst: true,
+    preferParaphraseFirst: true,
+    renderFullFn: async () => ({ base64: 'FULL_203', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands) =>
+      bands.map((_, idx) => ({ base64: `P203_${idx}`, mimeType: 'image/jpeg' })),
+    ocrPageFn: async (p) => {
+      nextCalls.push({ base64: p.imageBase64, paraphrase: Boolean(p.paraphraseMode) });
+      return { text: p.imageBase64 === 'P203_0' ? 'Nửa trên.' : 'Nửa dưới.' };
+    },
+  });
+  assert.equal(nextCalls.length, 2);
+  assert.ok(nextCalls.every((c) => c.paraphrase === true));
+  assert.equal(secondRes.usedFallback, 'paraphrase');
+  assert.equal(secondRes.text, 'Nửa trên.\n\nNửa dưới.');
+});
+

@@ -1192,3 +1192,110 @@ export function shouldPreservePrefetchedAudioOnPause(
   return Boolean(entry && entry.resolved && !entry.failed);
 }
 
+export function shouldSwitchOnlineTtsFallbackModel(error: unknown): boolean {
+  if (!error || !isTransientOnlineTtsPlaybackError(error)) {
+    return false;
+  }
+  const errObj = typeof error === 'object'
+    ? (error as { status?: number; message?: string })
+    : null;
+  if (errObj?.status === 503 || errObj?.status === 502 || errObj?.status === 504) {
+    return true;
+  }
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : String(errObj?.message || '');
+  return /high demand|overloaded|unavailable|resource.?exhausted|timeout|timed out/i.test(message);
+}
+
+export function sliceOnlineChunkForContinuation<
+  T extends {
+    text: string;
+    startOffset: number;
+    endOffset: number;
+    resumeOffset?: number;
+    sourceSpans?: OnlineChunkSourceSpan[];
+  },
+>(
+  chunk: T,
+  elapsedSec: number,
+  estimatedDurationSec: number,
+): { chunk: T; continued: boolean; sliceOffset: number } {
+  if (
+    !chunk.text ||
+    !Number.isFinite(elapsedSec) ||
+    !Number.isFinite(estimatedDurationSec) ||
+    elapsedSec < 3 ||
+    estimatedDurationSec <= 8
+  ) {
+    return { chunk, continued: false, sliceOffset: 0 };
+  }
+  const ratio = Math.min(0.88, Math.max(0, elapsedSec / estimatedDurationSec));
+  if (ratio < 0.08) {
+    return { chunk, continued: false, sliceOffset: 0 };
+  }
+  const targetLocalOffset = Math.floor(chunk.text.length * ratio);
+  const sentences = extractSentenceCheckpoints(chunk.text, 0);
+  let sliceLocalOffset = 0;
+  for (let i = 0; i < sentences.length; i += 1) {
+    if (sentences[i].startOffset <= targetLocalOffset) {
+      sliceLocalOffset = sentences[i].startOffset;
+    } else {
+      break;
+    }
+  }
+  if (sliceLocalOffset <= 0) {
+    return { chunk, continued: false, sliceOffset: 0 };
+  }
+  const tailRaw = chunk.text.slice(sliceLocalOffset);
+  const trimmedLeading = tailRaw.length - tailRaw.trimStart().length;
+  const actualSliceLocal = sliceLocalOffset + trimmedLeading;
+  const remainingText = chunk.text.slice(actualSliceLocal).trimEnd();
+  if (
+    remainingText.length < 40 ||
+    remainingText.length < Math.floor(chunk.text.length * 0.1)
+  ) {
+    return { chunk, continued: false, sliceOffset: 0 };
+  }
+
+  const nextStartOffset = chunk.startOffset + actualSliceLocal;
+  const nextResumeOffset = (chunk.resumeOffset ?? chunk.startOffset) + actualSliceLocal;
+  let nextSourceSpans = chunk.sourceSpans;
+  if (chunk.sourceSpans && chunk.sourceSpans.length > 0) {
+    let cursor = 0;
+    const filtered: OnlineChunkSourceSpan[] = [];
+    for (const span of chunk.sourceSpans) {
+      const spanLen = Math.max(0, span.endOffset - span.startOffset);
+      const spanGlobalStart = chunk.startOffset + cursor;
+      const spanGlobalEnd = spanGlobalStart + spanLen;
+      cursor += spanLen;
+      if (spanGlobalEnd <= nextStartOffset) continue;
+      if (spanGlobalStart < nextStartOffset) {
+        const delta = nextStartOffset - spanGlobalStart;
+        filtered.push({
+          ...span,
+          startOffset: span.startOffset + delta,
+        });
+      } else {
+        filtered.push(span);
+      }
+    }
+    if (filtered.length > 0) {
+      nextSourceSpans = filtered;
+    }
+  }
+
+  return {
+    continued: true,
+    sliceOffset: actualSliceLocal,
+    chunk: {
+      ...chunk,
+      text: remainingText,
+      startOffset: nextStartOffset,
+      resumeOffset: nextResumeOffset,
+      ...(nextSourceSpans ? { sourceSpans: nextSourceSpans } : {}),
+    },
+  };
+}

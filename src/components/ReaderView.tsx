@@ -94,9 +94,11 @@ import {
 } from '../services/readerTtsService';
 import type { WebPcmStreamHandle } from '../services/webPcmStreamPlayer';
 import {
+  AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS,
   CHAPTER_TRANSITION_PAUSE_MS,
   COPYRIGHT_SPLIT_PAUSE_MS,
   INTER_CHUNK_PAUSE_MS,
+  resolveInterChunkPauseMsForAmbient,
   type ReaderTextChunk,
 } from '../services/readerTextChunker';
 import { hasSpeakableCharacters, isChapterHeadingLine } from '../services/textSanitizer';
@@ -179,6 +181,8 @@ import {
   shouldArmAutoLightsOutTimer,
   shouldPreservePrefetchedAudioOnPause,
   shouldRetryOnlinePrefetch,
+  shouldSwitchOnlineTtsFallbackModel,
+  sliceOnlineChunkForContinuation,
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
   type OnlineChunkSourceSpan,
@@ -327,27 +331,31 @@ function createPlaybackUuid(): string {
 function resolveOnlineInterChunkPauseMs(
   currentChunk: PreparedReaderChunk,
   nextChunk: PreparedReaderChunk | null | undefined,
+  options?: { ambientBedEnabled?: boolean },
 ): number {
   if (!nextChunk) return 0;
+  let basePauseMs = INTER_CHUNK_PAUSE_MS;
   if (currentChunk.isChapterEnd) {
-    return CHAPTER_TRANSITION_PAUSE_MS;
+    basePauseMs = CHAPTER_TRANSITION_PAUSE_MS;
+  } else {
+    const currentLastUnitId =
+      currentChunk.sourceSpans?.[currentChunk.sourceSpans.length - 1]?.unitId ||
+      currentChunk.sourceUnitId ||
+      currentChunk.unitId;
+    const nextFirstUnitId =
+      nextChunk.sourceSpans?.[0]?.unitId ||
+      nextChunk.sourceUnitId ||
+      nextChunk.unitId;
+    if (currentLastUnitId && nextFirstUnitId && currentLastUnitId !== nextFirstUnitId) {
+      basePauseMs = CHAPTER_TRANSITION_PAUSE_MS;
+    } else {
+      const nextFirstLine = nextChunk.text.trimStart().split(/\r?\n/, 1)[0]?.trim() || '';
+      if (nextFirstLine && isChapterHeadingLine(nextFirstLine)) {
+        basePauseMs = CHAPTER_TRANSITION_PAUSE_MS;
+      }
+    }
   }
-  const currentLastUnitId =
-    currentChunk.sourceSpans?.[currentChunk.sourceSpans.length - 1]?.unitId ||
-    currentChunk.sourceUnitId ||
-    currentChunk.unitId;
-  const nextFirstUnitId =
-    nextChunk.sourceSpans?.[0]?.unitId ||
-    nextChunk.sourceUnitId ||
-    nextChunk.unitId;
-  if (currentLastUnitId && nextFirstUnitId && currentLastUnitId !== nextFirstUnitId) {
-    return CHAPTER_TRANSITION_PAUSE_MS;
-  }
-  const nextFirstLine = nextChunk.text.trimStart().split(/\r?\n/, 1)[0]?.trim() || '';
-  if (nextFirstLine && isChapterHeadingLine(nextFirstLine)) {
-    return CHAPTER_TRANSITION_PAUSE_MS;
-  }
-  return INTER_CHUNK_PAUSE_MS;
+  return resolveInterChunkPauseMsForAmbient(basePauseMs, options?.ambientBedEnabled);
 }
 
 function waitForTransitionPauseMs(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -1544,7 +1552,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             : {}),
         }).then(() => {
           const durationMs = Date.now() - startedAt;
-          if (durationMs >= 150) {
+          if (durationMs >= 1500) {
             log.debug(`[Reader][${attemptId}] phase=progress.save event=slow durationMs=${durationMs}`);
           }
         }).catch(reportSaveError);
@@ -2998,6 +3006,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     ttsPlayerStatusRef.current === 'loading'
                   ) {
                     updateTtsPlayerState('loading', message);
+                    if (isNativeBackgroundAudio) {
+                      void BackgroundReaderAudio.updateMetadata({
+                        title: safeTitle,
+                        subtitle: message,
+                        state: 'loading',
+                      }).catch(() => undefined);
+                    }
                   }
                 },
               })) ?? null,
@@ -3293,6 +3308,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           subtitle: label,
           chunkIndex,
           preferredModels: options?.preferredModels,
+          ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+          onPhaseChange: (_phase, message) => {
+            if (isPrefetch || signal.aborted) return;
+            updateTtsPlayerState('loading', message);
+            if (isNativeBackgroundAudio) {
+              void BackgroundReaderAudio.updateMetadata({
+                title: activeBookTitle,
+                subtitle: message,
+                state: 'loading',
+              }).catch(() => undefined);
+            }
+          },
           enableCopyrightSplitFallback: true,
         },
       );
@@ -3328,9 +3355,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     options?: {
       playbackId?: string;
       afterPlaybackId?: string;
+      transitionPauseMs?: number;
       bookTitle?: string;
       showAsNextChunk?: boolean;
       previousTranslatedTail?: string;
+      preferredModels?: string[];
     },
   ): {
     promise: Promise<OnlineTtsStreamResult>;
@@ -3342,7 +3371,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   } => {
     const key = getAudioKey(chunk);
     const prefetched = prefetchedAudioRef.current;
-    if (prefetched?.key === key && !prefetched.failed) {
+    if (prefetched?.key === key && !prefetched.failed && !options?.preferredModels) {
       prefetchedAudioRef.current = null;
       setTtsNextChunkProgress(null);
       return prefetched;
@@ -4213,6 +4242,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const audioUrl = URL.createObjectURL(audioBlob);
     speechAudioUrlRef.current = audioUrl;
     const audio = new Audio(audioUrl);
+    audio.volume = ttsSettingsRef.current.ambientBedEnabled === true ? 0.9 : 1.0;
     speechAudioRef.current = audio;
     return new Promise((resolve, reject) => {
       const cleanup = () => {
@@ -4730,10 +4760,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const secondOutcome = await secondHalfPromise;
       if (secondOutcome instanceof Error) throw secondOutcome;
       if (signal.aborted) return firstHalfDuration;
-      const remainingSplitPauseMs = COPYRIGHT_SPLIT_PAUSE_MS - (Date.now() - firstHalfEndedAtMs);
+      const splitPauseTargetMs =
+        ttsSettingsRef.current.ambientBedEnabled === true
+          ? AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS
+          : COPYRIGHT_SPLIT_PAUSE_MS;
+      const remainingSplitPauseMs = splitPauseTargetMs - (Date.now() - firstHalfEndedAtMs);
       if (remainingSplitPauseMs > 0) {
+        syncAmbientBed('between');
         const ok = await waitForTransitionPauseMs(remainingSplitPauseMs, signal);
         if (!ok || signal.aborted) return firstHalfDuration;
+        syncAmbientBed('playing');
       }
       return firstHalfDuration + await playWebHandle(secondOutcome, firstHalfDuration);
     }
@@ -5163,7 +5199,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             title: safeTitle,
             startChunkIndex: startIndex,
             ...(startTimeSec > 0.05 ? { startTimeSec } : {}),
-            items: buildOfflineQueueItems(offlineManifestRef.current || manifest),
+            items: buildOfflineQueueItems(offlineManifestRef.current || manifest, {
+              ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+            }),
           });
         } catch (error) {
           settleReject(error);
@@ -5437,13 +5475,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           setPlaybackProgress(initialUi);
         }
 
-        pausedAudioStaleRef.current = false;
-        playbackProgressSyncAtRef.current = 0;
-        updateTtsPlayerState(
-          'playing',
-          isOfflineSource ? 'Đang phát AudioBook offline.' : 'Đang phát (đoạn chưa tải dùng TTS trực tuyến).',
-        );
-
         if (pendingWebOfflinePause) {
           const remainingPauseMs =
             pendingWebOfflinePause.pauseMs - (Date.now() - pendingWebOfflinePause.endedAtMs);
@@ -5452,9 +5483,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             syncAmbientBed('between');
             const ok = await waitForTransitionPauseMs(remainingPauseMs, controller.signal);
             if (!ok || controller.signal.aborted) return;
-            syncAmbientBed('playing');
           }
         }
+
+        pausedAudioStaleRef.current = false;
+        playbackProgressSyncAtRef.current = 0;
+        updateTtsPlayerState(
+          'playing',
+          isOfflineSource ? 'Đang phát AudioBook offline.' : 'Đang phát (đoạn chưa tải dùng TTS trực tuyến).',
+        );
 
         await playReaderAudio(audioBlob, controller.signal, {
           subtitle: label,
@@ -5465,7 +5502,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           isCopyrightRewrite: chunk.isCopyrightRewrite,
         });
         if (controller.signal.aborted) return;
-        const pauseAfterMs = resolveOfflineChunkPauseMs(chunk, manifest.chunks[index + 1] ?? null);
+        const pauseAfterMs = resolveOfflineChunkPauseMs(chunk, manifest.chunks[index + 1] ?? null, {
+          ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+        });
         pendingWebOfflinePause = pauseAfterMs > 0
           ? { endedAtMs: Date.now(), pauseMs: pauseAfterMs }
           : null;
@@ -5536,7 +5575,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ttsCursorRef.current = cursor;
         const label = `Đoạn ${cursor.chunkIndex + 1}/${unit.chunks.length}`;
         setTtsChunkLabel(label);
-        syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
+        const initialLoopAmbientPhase = pendingOnlineTransitionPause
+          ? 'between'
+          : (ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading');
+        syncAmbientBed(initialLoopAmbientPhase, {
           text: chunk.text,
           subtitle: label,
           chunkIndex: cursor.chunkIndex,
@@ -5554,363 +5596,413 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           locator: chunk.locator,
           offset: chunk.resumeOffset,
         });
+        let activeChunk = chunk;
+        void saveTtsPosition(activeChunk);
+
+        const getRemainingTransitionPauseMs = () =>
+          pendingOnlineTransitionPause
+            ? Math.max(0, pendingOnlineTransitionPause.pauseMs - (Date.now() - pendingOnlineTransitionPause.endedAtMs))
+            : 0;
+
+        let streamedResult!: OnlineTtsStreamResult;
         let currentPlaybackId = createPlaybackUuid();
-        const chunkAudioEntry = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex, {
-          playbackId: currentPlaybackId,
-          bookTitle,
-        });
-        if (chunkAudioEntry.preAssignedPlaybackId) {
-          currentPlaybackId = chunkAudioEntry.preAssignedPlaybackId;
-        }
+        let actualDurationSec = 0;
+        let effectiveLengthRatio = 1;
+        let spokenLang = 'vi';
+        let paceProfileKey = '';
+        let activeBaseMsPerChar = getBaseMsPerCharacterForLanguage('vi');
+        let lookaheadNextTargetPromise: Promise<{
+          chunk: PreparedReaderChunk;
+          cursor: { unitIndex: number; chunkIndex: number };
+        } | null> | null = null;
+        let chunkRetryIndex = 0;
+        let retryPreferredModels: string[] | undefined;
 
-        void saveTtsPosition(chunk);
+        while (true) {
+          let currentAttemptEstimatedDurationSec = 0;
+          let streamObtained: OnlineTtsStreamResult | null = null;
+          let streamPhaseStarted = false;
+          try {
+            const transitionPauseMs = getRemainingTransitionPauseMs();
+            currentPlaybackId = createPlaybackUuid();
+            const chunkAudioEntry = getChunkAudio(
+              activeChunk,
+              controller.signal,
+              label,
+              cursor.chunkIndex,
+              {
+                playbackId: currentPlaybackId,
+                ...(transitionPauseMs > 0 ? { transitionPauseMs } : {}),
+                bookTitle,
+                ...(retryPreferredModels ? { preferredModels: retryPreferredModels } : {}),
+              },
+            );
+            if (chunkAudioEntry.preAssignedPlaybackId) {
+              currentPlaybackId = chunkAudioEntry.preAssignedPlaybackId;
+            }
 
-        if (!chunkAudioEntry.resolved && ttsPlayerStatusRef.current !== 'loading') {
-          updateTtsPlayerState('loading', 'Đang kết nối luồng âm thanh…');
-          if (isNativeBackgroundAudio) {
-            void BackgroundReaderAudio.updateMetadata({
-              title: bookTitle,
-              subtitle: `${label} · Đang kết nối…`,
-              state: 'loading',
-            }).catch(() => undefined);
-          }
-        }
-
-        currentChunkDownloadRef.current = true;
-        let streamedResult: OnlineTtsStreamResult;
-        try {
-          let activePromise = chunkAudioEntry.promise;
-          let retryIndex = 0;
-          while (true) {
-            try {
-              const candidate = await activePromise;
-              if (candidate.kind === 'native-stream' && candidate.targetNotActive) {
-                currentPlaybackId = createPlaybackUuid();
-                activePromise = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex, {
-                  playbackId: currentPlaybackId,
-                  bookTitle,
-                }).promise;
-                continue;
-              }
-              streamedResult = candidate;
-              break;
-            } catch (error) {
-              if (
-                controller.signal.aborted ||
-                retryIndex >= TRANSIENT_RETRY_DELAYS_MS.length ||
-                !isTransientOnlineTtsPlaybackError(error)
-              ) {
-                throw error;
-              }
-              const retryDelayMs = TRANSIENT_RETRY_DELAYS_MS[retryIndex];
-              retryIndex += 1;
-              const retryLabel = `${label} · Mạng gián đoạn, thử lại (${retryIndex}/${TRANSIENT_RETRY_DELAYS_MS.length})…`;
-              log.warn('[Reader TTS] Lỗi mạng tạm thời khi kết nối luồng online, sẽ thử lại:', {
-                chunkIndex: cursor.chunkIndex,
-                attempt: retryIndex,
-                delayMs: retryDelayMs,
-                message: error instanceof Error ? error.message : String(error),
-              });
-              updateTtsPlayerState('loading', retryLabel);
+            if (!chunkAudioEntry.resolved && ttsPlayerStatusRef.current !== 'loading') {
+              updateTtsPlayerState('loading', 'Đang kết nối luồng âm thanh…');
               if (isNativeBackgroundAudio) {
                 void BackgroundReaderAudio.updateMetadata({
                   title: bookTitle,
-                  subtitle: retryLabel,
+                  subtitle: `${label} · Đang kết nối…`,
                   state: 'loading',
                 }).catch(() => undefined);
               }
-              await waitRetryDelay(retryDelayMs);
-              currentPlaybackId = createPlaybackUuid();
-              activePromise = getChunkAudio(chunk, controller.signal, label, cursor.chunkIndex, {
-                playbackId: currentPlaybackId,
-                bookTitle,
-              }).promise;
             }
-          }
-        } finally {
-          currentChunkDownloadRef.current = false;
-        }
-        if (controller.signal.aborted) {
-          if (streamedResult.kind === 'web-stream') {
-            streamedResult.handle.abort();
-          } else {
-            void BackgroundReaderAudio.cancelTtsStream({ playbackId: streamedResult.playbackId }).catch(() => undefined);
-          }
-          return;
-        }
 
-        if (streamedResult.kind === 'native-stream') {
-          currentPlaybackId = streamedResult.playbackId;
-          nativePlaybackIdRef.current = streamedResult.playbackId;
-        }
-
-        pausedAudioStaleRef.current = false;
-        activeOnlineModelIdRef.current = streamedResult.model || '';
-        const shortModelLabel = formatTtsModelShortName(streamedResult.model);
-        setActiveOnlineTtsModel(shortModelLabel);
-        updateTtsPlayerState(
-          'playing',
-          shortModelLabel ? `Đang phát trực tiếp · ${shortModelLabel}` : 'Đang phát trực tiếp',
-        );
-        const isTranslatedOnlineSession = shouldTranslateForeignToVietnamese(
-          detectedBookLanguageRef.current,
-          ttsSettingsRef.current.languageOverride,
-        );
-        const spokenLang = isTranslatedOnlineSession
-          ? 'vi'
-          : (ttsSettingsRef.current.languageOverride || detectedBookLanguageRef.current || 'vi');
-        const effectiveLengthRatio = resolveEffectiveOnlineTextLengthRatio(
-          streamedResult.translationLengthRatio,
-          streamedResult.rewriteTextLengthRatio,
-        );
-        const paceProfileKey = resolveOnlinePaceProfileKey(
-          spokenLang,
-          getEffectiveTtsSettings(ttsSettingsRef.current).mode,
-          streamedResult.model,
-        );
-        const activeBaseMsPerChar =
-          onlinePlaybackMsPerCharacterMapRef.current[paceProfileKey] ??
-          getBaseMsPerCharacterForLanguage(spokenLang);
-        onlinePlaybackMsPerCharacterRef.current = activeBaseMsPerChar;
-        const estimatedDurationSec = estimateOnlinePlaybackDurationSec(
-          chunk.text.length * effectiveLengthRatio,
-          activeBaseMsPerChar,
-          spokenLang,
-        );
-        const currentChunkSourceHash = computeChunkTextHash(chunk.text);
-        const currentChunkTranslatedTail =
-          translatedTailByHashRef.current.get(currentChunkSourceHash) ||
-          lastTranslatedTailRef.current?.tail;
-        if (isTranslatedOnlineSession && currentChunkTranslatedTail) {
-          lastTranslatedTailRef.current = {
-            unitId: chunk.sourceUnitId || chunk.unitId,
-            chunkIndex: cursor.chunkIndex,
-            tail: currentChunkTranslatedTail,
-          };
-        }
-
-        type NextChunkTarget = {
-          chunk: PreparedReaderChunk;
-          cursor: { unitIndex: number; chunkIndex: number };
-        } | null;
-        let lookaheadNextTargetPromise: Promise<NextChunkTarget> | null = null;
-        let translationLookaheadStarted = false;
-        let audioLookaheadStarted = false;
-
-        const resolveNextTarget = (): Promise<NextChunkTarget> => {
-          if (!lookaheadNextTargetPromise) {
-            lookaheadNextTargetPromise = getAdjacentChunk(cursor, 1, {
-              suppressStatusUpdates: true,
-            }).catch((error) => {
-              const isAbortError =
-                error instanceof DOMException
-                  ? error.name === 'AbortError'
-                  : (error as { name?: string } | null)?.name === 'AbortError';
-              if (!controller.signal.aborted && !isAbortError) {
-                log.warn('[Reader TTS] Không thể nạp trước đoạn tiếp theo:', error);
-              }
-              return null;
-            });
-          }
-          return lookaheadNextTargetPromise;
-        };
-
-        const activeVoiceSettings = getEffectiveTtsSettings(ttsSettingsRef.current);
-        const isDialogueVoiceMode = activeVoiceSettings.mode === 'dialogue';
-
-        const startNextDialogueLookahead = (targetText: string, targetChunkIndex: number) => {
-          if (!isDialogueVoiceMode) return;
-          const dialogueAbort =
-            lookaheadDialogueAbortRef.current && !lookaheadDialogueAbortRef.current.signal.aborted
-              ? lookaheadDialogueAbortRef.current
-              : new AbortController();
-          lookaheadDialogueAbortRef.current = dialogueAbort;
-          const onSessionAbort = () => dialogueAbort.abort();
-          controller.signal.addEventListener('abort', onSessionAbort, { once: true });
-          void prefetchReaderDialogueSegments(
-            targetText,
-            getEffectiveTtsSettings(ttsSettingsRef.current),
-            dialogueAbort.signal,
-            targetChunkIndex,
-          )
-            .catch((error) => {
-              if (!dialogueAbort.signal.aborted && !controller.signal.aborted) {
-                log.warn('[Reader TTS] Phân vai hội thoại sớm chưa thành công, sẽ thử lại khi mở audio:', error);
-              }
-            })
-            .finally(() => {
-              controller.signal.removeEventListener('abort', onSessionAbort);
-            });
-        };
-
-        const startNextTranslationLookahead = () => {
-          if (translationLookaheadStarted) return;
-          translationLookaheadStarted = true;
-          void (async () => {
-            const nextTarget = await resolveNextTarget();
-            if (
-              !nextTarget ||
-              controller.signal.aborted ||
-              !allowTtsPrefetchRef.current ||
-              ttsPlayerStatusRef.current !== 'playing'
-            ) {
-              return;
-            }
-            const nextChunk = nextTarget.chunk;
-            const nextSourceLang = nextChunk.text.trim().length >= 60
-              ? syncDetectedBookLanguageFromText(nextChunk.text, { isBodyText: true })
-              : detectedBookLanguageRef.current;
-            if (!shouldTranslateForeignToVietnamese(nextSourceLang, ttsSettingsRef.current.languageOverride)) {
-              // Sách tiếng Việt / gốc (gồm PDF scan): chuẩn bị phân vai hội thoại sớm ở nền
-              startNextDialogueLookahead(nextChunk.text, nextTarget.cursor.chunkIndex);
-              return;
-            }
-            const lookaheadAbort =
-              lookaheadTranslationAbortRef.current && !lookaheadTranslationAbortRef.current.signal.aborted
-                ? lookaheadTranslationAbortRef.current
-                : new AbortController();
-            lookaheadTranslationAbortRef.current = lookaheadAbort;
-            const onSessionAbort = () => lookaheadAbort.abort();
-            controller.signal.addEventListener('abort', onSessionAbort, { once: true });
+            currentChunkDownloadRef.current = true;
             try {
-              const translated = await translateCleanChunkForTts({
-                bookId: resolvedBookId,
-                sourceText: nextChunk.text,
-                sourceLanguage: nextSourceLang,
-                profile: translationProfileRef.current,
-                openingSample: bookOpeningSampleRef.current || nextChunk.text,
-                bookTitle,
-                category,
-                chunkIndex: nextTarget.cursor.chunkIndex,
-                previousTranslatedTail: currentChunkTranslatedTail,
-                priority: 'prefetch',
-                signal: lookaheadAbort.signal,
-              });
-              if (!lookaheadAbort.signal.aborted) {
-                translationProfileRef.current = translated.profile;
-                setTranslationProfile(translated.profile);
-                translatedTailByHashRef.current.set(translated.sourceTextHash, translated.tailExcerpt);
-                startNextDialogueLookahead(translated.translatedText, nextTarget.cursor.chunkIndex);
+              const candidate = await chunkAudioEntry.promise;
+              if (candidate.kind === 'native-stream' && candidate.targetNotActive) {
+                continue;
               }
-            } catch (error) {
-              if (!lookaheadAbort.signal.aborted && !controller.signal.aborted) {
-                log.warn('[Reader TTS] Dịch trước đoạn tiếp theo không thành công, sẽ thử lại khi chuyển đoạn:', error);
-              }
+              streamObtained = candidate;
             } finally {
-              controller.signal.removeEventListener('abort', onSessionAbort);
+              currentChunkDownloadRef.current = false;
             }
-          })();
-        };
 
-        const startNextAudioLookahead = (afterPlaybackId?: string) => {
-          if (audioLookaheadStarted) return;
-          audioLookaheadStarted = true;
-          void (async () => {
-            const nextTarget = await resolveNextTarget();
-            if (
-              !nextTarget ||
-              controller.signal.aborted ||
-              !allowTtsPrefetchRef.current ||
-              ttsPlayerStatusRef.current !== 'playing'
-            ) {
+            if (controller.signal.aborted) {
+              if (streamObtained.kind === 'web-stream') {
+                streamObtained.handle.abort();
+              } else {
+                void BackgroundReaderAudio.cancelTtsStream({ playbackId: streamObtained.playbackId }).catch(() => undefined);
+              }
               return;
             }
-            const nextUnit = ttsUnitsRef.current[nextTarget.cursor.unitIndex];
-            const nextLabel = nextUnit
-              ? `Đoạn ${nextTarget.cursor.chunkIndex + 1}/${nextUnit.chunks.length}`
-              : 'Đoạn tiếp theo';
-            const transitionPauseMs = resolveOnlineInterChunkPauseMs(chunk, nextTarget.chunk);
-            prefetchNextChunkAudio(nextTarget.chunk, controller.signal, nextLabel, nextTarget.cursor.chunkIndex, {
-              afterPlaybackId,
-              transitionPauseMs,
-              bookTitle,
-              previousTranslatedTail: currentChunkTranslatedTail,
+
+            streamedResult = streamObtained;
+            if (streamedResult.kind === 'native-stream') {
+              currentPlaybackId = streamedResult.playbackId;
+              nativePlaybackIdRef.current = streamedResult.playbackId;
+            }
+
+            if (pendingOnlineTransitionPause) {
+              const remainingOnlinePauseMs = getRemainingTransitionPauseMs();
+              const alreadyPausedNatively =
+                streamedResult.kind === 'native-stream' && streamedResult.queued;
+              pendingOnlineTransitionPause = null;
+              if (!alreadyPausedNatively && streamedResult.kind === 'web-stream' && remainingOnlinePauseMs > 0) {
+                syncAmbientBed('between');
+                const ok = await waitForTransitionPauseMs(remainingOnlinePauseMs, controller.signal);
+                if (!ok || controller.signal.aborted) {
+                  streamedResult.handle.abort();
+                  return;
+                }
+              }
+            }
+
+            pausedAudioStaleRef.current = false;
+            activeOnlineModelIdRef.current = streamedResult.model || '';
+            const shortModelLabel = formatTtsModelShortName(streamedResult.model);
+            setActiveOnlineTtsModel(shortModelLabel);
+            updateTtsPlayerState(
+              'playing',
+              shortModelLabel ? `Đang phát trực tiếp · ${shortModelLabel}` : 'Đang phát trực tiếp',
+            );
+            const isTranslatedOnlineSession = shouldTranslateForeignToVietnamese(
+              detectedBookLanguageRef.current,
+              ttsSettingsRef.current.languageOverride,
+            );
+            spokenLang = isTranslatedOnlineSession
+              ? 'vi'
+              : (ttsSettingsRef.current.languageOverride || detectedBookLanguageRef.current || 'vi');
+            effectiveLengthRatio = resolveEffectiveOnlineTextLengthRatio(
+              streamedResult.translationLengthRatio,
+              streamedResult.rewriteTextLengthRatio,
+            );
+            paceProfileKey = resolveOnlinePaceProfileKey(
+              spokenLang,
+              getEffectiveTtsSettings(ttsSettingsRef.current).mode,
+              streamedResult.model,
+            );
+            activeBaseMsPerChar =
+              onlinePlaybackMsPerCharacterMapRef.current[paceProfileKey] ??
+              getBaseMsPerCharacterForLanguage(spokenLang);
+            onlinePlaybackMsPerCharacterRef.current = activeBaseMsPerChar;
+            const estimatedDurationSec = estimateOnlinePlaybackDurationSec(
+              activeChunk.text.length * effectiveLengthRatio,
+              activeBaseMsPerChar,
+              spokenLang,
+            );
+            currentAttemptEstimatedDurationSec = estimatedDurationSec;
+            const currentChunkSourceHash = computeChunkTextHash(activeChunk.text);
+            const currentChunkTranslatedTail =
+              translatedTailByHashRef.current.get(currentChunkSourceHash) ||
+              lastTranslatedTailRef.current?.tail;
+            if (isTranslatedOnlineSession && currentChunkTranslatedTail) {
+              lastTranslatedTailRef.current = {
+                unitId: activeChunk.sourceUnitId || activeChunk.unitId,
+                chunkIndex: cursor.chunkIndex,
+                tail: currentChunkTranslatedTail,
+              };
+            }
+
+            type NextChunkTarget = {
+              chunk: PreparedReaderChunk;
+              cursor: { unitIndex: number; chunkIndex: number };
+            } | null;
+            let translationLookaheadStarted = false;
+            let audioLookaheadStarted = false;
+
+            const resolveNextTarget = (): Promise<NextChunkTarget> => {
+              if (!lookaheadNextTargetPromise) {
+                lookaheadNextTargetPromise = getAdjacentChunk(cursor, 1, {
+                  suppressStatusUpdates: true,
+                }).catch((error) => {
+                  const isAbortError =
+                    error instanceof DOMException
+                      ? error.name === 'AbortError'
+                      : (error as { name?: string } | null)?.name === 'AbortError';
+                  if (!controller.signal.aborted && !isAbortError) {
+                    log.warn('[Reader TTS] Không thể nạp trước đoạn tiếp theo:', error);
+                  }
+                  return null;
+                });
+              }
+              return lookaheadNextTargetPromise;
+            };
+
+            const activeVoiceSettings = getEffectiveTtsSettings(ttsSettingsRef.current);
+            const isDialogueVoiceMode = activeVoiceSettings.mode === 'dialogue';
+
+            const startNextDialogueLookahead = (targetText: string, targetChunkIndex: number) => {
+              if (!isDialogueVoiceMode) return;
+              const dialogueAbort =
+                lookaheadDialogueAbortRef.current && !lookaheadDialogueAbortRef.current.signal.aborted
+                  ? lookaheadDialogueAbortRef.current
+                  : new AbortController();
+              lookaheadDialogueAbortRef.current = dialogueAbort;
+              const onSessionAbort = () => dialogueAbort.abort();
+              controller.signal.addEventListener('abort', onSessionAbort, { once: true });
+              void prefetchReaderDialogueSegments(
+                targetText,
+                getEffectiveTtsSettings(ttsSettingsRef.current),
+                dialogueAbort.signal,
+                targetChunkIndex,
+              )
+                .catch((error) => {
+                  if (!dialogueAbort.signal.aborted && !controller.signal.aborted) {
+                    log.warn('[Reader TTS] Phân vai hội thoại sớm chưa thành công, sẽ thử lại khi mở audio:', error);
+                  }
+                })
+                .finally(() => {
+                  controller.signal.removeEventListener('abort', onSessionAbort);
+                });
+            };
+
+            const startNextTranslationLookahead = () => {
+              if (translationLookaheadStarted) return;
+              translationLookaheadStarted = true;
+              void (async () => {
+                const nextTarget = await resolveNextTarget();
+                if (
+                  !nextTarget ||
+                  controller.signal.aborted ||
+                  !allowTtsPrefetchRef.current ||
+                  ttsPlayerStatusRef.current !== 'playing'
+                ) {
+                  return;
+                }
+                const nextChunk = nextTarget.chunk;
+                const nextSourceLang = nextChunk.text.trim().length >= 60
+                  ? syncDetectedBookLanguageFromText(nextChunk.text, { isBodyText: true })
+                  : detectedBookLanguageRef.current;
+                if (!shouldTranslateForeignToVietnamese(nextSourceLang, ttsSettingsRef.current.languageOverride)) {
+                  // Sách tiếng Việt / gốc (gồm PDF scan): chuẩn bị phân vai hội thoại sớm ở nền
+                  startNextDialogueLookahead(nextChunk.text, nextTarget.cursor.chunkIndex);
+                  return;
+                }
+                const lookaheadAbort =
+                  lookaheadTranslationAbortRef.current && !lookaheadTranslationAbortRef.current.signal.aborted
+                    ? lookaheadTranslationAbortRef.current
+                    : new AbortController();
+                lookaheadTranslationAbortRef.current = lookaheadAbort;
+                const onSessionAbort = () => lookaheadAbort.abort();
+                controller.signal.addEventListener('abort', onSessionAbort, { once: true });
+                try {
+                  const translated = await translateCleanChunkForTts({
+                    bookId: resolvedBookId,
+                    sourceText: nextChunk.text,
+                    sourceLanguage: nextSourceLang,
+                    profile: translationProfileRef.current,
+                    openingSample: bookOpeningSampleRef.current || nextChunk.text,
+                    bookTitle,
+                    category,
+                    chunkIndex: nextTarget.cursor.chunkIndex,
+                    previousTranslatedTail: currentChunkTranslatedTail,
+                    priority: 'prefetch',
+                    signal: lookaheadAbort.signal,
+                  });
+                  if (!lookaheadAbort.signal.aborted) {
+                    translationProfileRef.current = translated.profile;
+                    setTranslationProfile(translated.profile);
+                    translatedTailByHashRef.current.set(translated.sourceTextHash, translated.tailExcerpt);
+                    startNextDialogueLookahead(translated.translatedText, nextTarget.cursor.chunkIndex);
+                  }
+                } catch (error) {
+                  if (!lookaheadAbort.signal.aborted && !controller.signal.aborted) {
+                    log.warn('[Reader TTS] Dịch trước đoạn tiếp theo không thành công, sẽ thử lại khi chuyển đoạn:', error);
+                  }
+                } finally {
+                  controller.signal.removeEventListener('abort', onSessionAbort);
+                }
+              })();
+            };
+
+            const startNextAudioLookahead = (afterPlaybackId?: string) => {
+              if (audioLookaheadStarted) return;
+              audioLookaheadStarted = true;
+              void (async () => {
+                const nextTarget = await resolveNextTarget();
+                if (
+                  !nextTarget ||
+                  controller.signal.aborted ||
+                  !allowTtsPrefetchRef.current ||
+                  ttsPlayerStatusRef.current !== 'playing'
+                ) {
+                  return;
+                }
+                const nextUnit = ttsUnitsRef.current[nextTarget.cursor.unitIndex];
+                const nextLabel = nextUnit
+                  ? `Đoạn ${nextTarget.cursor.chunkIndex + 1}/${nextUnit.chunks.length}`
+                  : 'Đoạn tiếp theo';
+                const transitionPauseMs = resolveOnlineInterChunkPauseMs(activeChunk, nextTarget.chunk, {
+                  ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+                });
+                prefetchNextChunkAudio(nextTarget.chunk, controller.signal, nextLabel, nextTarget.cursor.chunkIndex, {
+                  afterPlaybackId,
+                  transitionPauseMs,
+                  bookTitle,
+                  previousTranslatedTail: currentChunkTranslatedTail,
+                });
+              })();
+            };
+
+            activeChunkPlaybackRef.current = {
+              currentTimeSec: 0,
+              durationSec: estimatedDurationSec,
+              activePlaybackId: currentPlaybackId,
+            };
+            streamPhaseStarted = true;
+
+            // Nạp trước unit/OCR (+ dịch/phân vai) ở đầu đoạn và nối âm thanh thích ứng ở cuối đoạn cho TẤT CẢ phiên nghe online
+            actualDurationSec = await playOnlineStreamSession(streamedResult, controller.signal, {
+              subtitle: label,
+              chunk: activeChunk,
+              unit,
+              estimatedDurationSec,
+              onPlaybackIdAssigned: (assignedId) => {
+                currentPlaybackId = assignedId;
+                activeChunkPlaybackRef.current.activePlaybackId = assignedId;
+              },
+              onPlaybackProgress: ({ currentTimeSec, durationSec, activePlaybackId, hasPendingSecondHalf }) => {
+                activeChunkPlaybackRef.current = {
+                  currentTimeSec,
+                  durationSec,
+                  activePlaybackId: activePlaybackId || currentPlaybackId,
+                };
+                const latencyMs = isDialogueVoiceMode
+                  ? firstAudioLatencyByModeRef.current.dialogue
+                  : firstAudioLatencyByModeRef.current.single;
+                const step = evaluateOnlineLookaheadStep({
+                  enabled: true,
+                  allowPrefetch: allowTtsPrefetchRef.current && ttsPlayerStatusRef.current === 'playing',
+                  currentTimeSec,
+                  durationSec,
+                  translationStarted: translationLookaheadStarted,
+                  audioStarted: audioLookaheadStarted,
+                  hasPendingSecondHalf,
+                  isDialogueMode: isDialogueVoiceMode,
+                  isTranslated: isTranslatedOnlineSession,
+                  firstAudioLatencyMs: latencyMs,
+                });
+                if (step.shouldStartTranslation) {
+                  startNextTranslationLookahead();
+                }
+                if (step.shouldStartAudio) {
+                  startNextAudioLookahead(activePlaybackId || currentPlaybackId);
+                }
+              },
             });
-          })();
-        };
-
-        activeChunkPlaybackRef.current = {
-          currentTimeSec: 0,
-          durationSec: estimatedDurationSec,
-          activePlaybackId: currentPlaybackId,
-        };
-
-        if (pendingOnlineTransitionPause) {
-          const remainingOnlinePauseMs =
-            pendingOnlineTransitionPause.pauseMs - (Date.now() - pendingOnlineTransitionPause.endedAtMs);
-          const alreadyPausedNatively =
-            streamedResult.kind === 'native-stream' && streamedResult.queued;
-          pendingOnlineTransitionPause = null;
-          if (!alreadyPausedNatively && streamedResult.kind === 'web-stream' && remainingOnlinePauseMs > 0) {
-            syncAmbientBed('between');
-            const ok = await waitForTransitionPauseMs(remainingOnlinePauseMs, controller.signal);
-            if (!ok || controller.signal.aborted) {
-              streamedResult.handle.abort();
-              return;
+            break;
+          } catch (error) {
+            if (streamObtained?.kind === 'web-stream') {
+              streamObtained.handle.abort();
             }
-            syncAmbientBed('playing');
+            if (
+              controller.signal.aborted ||
+              chunkRetryIndex >= TRANSIENT_RETRY_DELAYS_MS.length ||
+              !isTransientOnlineTtsPlaybackError(error)
+            ) {
+              throw error;
+            }
+            const retryDelayMs = TRANSIENT_RETRY_DELAYS_MS[chunkRetryIndex];
+            chunkRetryIndex += 1;
+
+            if (streamPhaseStarted) {
+              const playedSec = activeChunkPlaybackRef.current.currentTimeSec;
+              const sliced = sliceOnlineChunkForContinuation(
+                activeChunk,
+                playedSec,
+                currentAttemptEstimatedDurationSec,
+              );
+              if (sliced.continued) {
+                activeChunk = sliced.chunk;
+                onlineChunkProgressLockRef.current = null;
+                void saveTtsPosition(activeChunk);
+              }
+            }
+
+            const failedModel = streamObtained?.model || activeOnlineModelIdRef.current;
+            if (
+              shouldSwitchOnlineTtsFallbackModel(error) &&
+              (!failedModel || failedModel === PRIMARY_TTS_MODEL)
+            ) {
+              retryPreferredModels = [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL];
+            }
+
+            const retryLabel = `${label} · Kết nối tạm gián đoạn, thử lại (${chunkRetryIndex}/${TRANSIENT_RETRY_DELAYS_MS.length})…`;
+            log.warn('[Reader TTS] Lỗi tạm thời khi kết nối/phát luồng online, sẽ tự thử lại:', {
+              chunkIndex: cursor.chunkIndex,
+              attempt: chunkRetryIndex,
+              delayMs: retryDelayMs,
+              midStream: streamPhaseStarted,
+              fallbackModels: retryPreferredModels || null,
+              message: error instanceof Error ? error.message : String(error),
+            });
+            updateTtsPlayerState('loading', retryLabel);
+            if (isNativeBackgroundAudio) {
+              void BackgroundReaderAudio.updateMetadata({
+                title: bookTitle,
+                subtitle: retryLabel,
+                state: 'loading',
+              }).catch(() => undefined);
+            }
+            await waitRetryDelay(retryDelayMs);
           }
         }
-
-        // Nạp trước unit/OCR (+ dịch/phân vai) ở đầu đoạn và nối âm thanh thích ứng ở cuối đoạn cho TẤT CẢ phiên nghe online
-        const actualDurationSec = await playOnlineStreamSession(streamedResult, controller.signal, {
-          subtitle: label,
-          chunk,
-          unit,
-          estimatedDurationSec,
-          onPlaybackIdAssigned: (assignedId) => {
-            currentPlaybackId = assignedId;
-            activeChunkPlaybackRef.current.activePlaybackId = assignedId;
-          },
-          onPlaybackProgress: ({ currentTimeSec, durationSec, activePlaybackId, hasPendingSecondHalf }) => {
-            activeChunkPlaybackRef.current = {
-              currentTimeSec,
-              durationSec,
-              activePlaybackId: activePlaybackId || currentPlaybackId,
-            };
-            const latencyMs = isDialogueVoiceMode
-              ? firstAudioLatencyByModeRef.current.dialogue
-              : firstAudioLatencyByModeRef.current.single;
-            const step = evaluateOnlineLookaheadStep({
-              enabled: true,
-              allowPrefetch: allowTtsPrefetchRef.current && ttsPlayerStatusRef.current === 'playing',
-              currentTimeSec,
-              durationSec,
-              translationStarted: translationLookaheadStarted,
-              audioStarted: audioLookaheadStarted,
-              hasPendingSecondHalf,
-              isDialogueMode: isDialogueVoiceMode,
-              isTranslated: isTranslatedOnlineSession,
-              firstAudioLatencyMs: latencyMs,
-            });
-            if (step.shouldStartTranslation) {
-              startNextTranslationLookahead();
-            }
-            if (step.shouldStartAudio) {
-              startNextAudioLookahead(activePlaybackId || currentPlaybackId);
-            }
-          },
-        });
         if (controller.signal.aborted) return;
         const chunkEndedAtMs = Date.now();
         const updatedPaceRate = updateOnlinePlaybackMsPerCharacter(
           activeBaseMsPerChar,
           actualDurationSec,
-          chunk.text.length,
+          activeChunk.text.length,
           effectiveLengthRatio,
         );
         onlinePlaybackMsPerCharacterRef.current = updatedPaceRate;
         onlinePlaybackMsPerCharacterMapRef.current[paceProfileKey] = updatedPaceRate;
         saveLearnedOnlineMsPerCharMap(onlinePlaybackMsPerCharacterMapRef.current);
         if (actualDurationSec > 0) {
-          const sourceSpans = extractSentenceCheckpoints(chunk.text, chunk.startOffset);
+          const sourceSpans = extractSentenceCheckpoints(activeChunk.text, activeChunk.startOffset);
           const spokenSpans = streamedResult.spokenText
             ? extractSentenceCheckpoints(streamedResult.spokenText)
             : undefined;
           await syncLivePlaybackPosition(
             actualDurationSec,
             actualDurationSec,
-            chunk,
+            activeChunk,
             unit,
             undefined,
             streamedResult.isCopyrightRewrite,
@@ -5931,6 +6023,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               state: 'loading',
             }).catch(() => undefined);
           }
+        } else if (ttsSettingsRef.current.ambientBedEnabled === true) {
+          syncAmbientBed('between');
         }
 
         const next = (lookaheadNextTargetPromise ? await lookaheadNextTargetPromise : null) ??
@@ -5953,7 +6047,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
 
-        const nextTransitionPauseMs = resolveOnlineInterChunkPauseMs(chunk, next.chunk);
+        const nextTransitionPauseMs = resolveOnlineInterChunkPauseMs(activeChunk, next.chunk, {
+          ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+        });
         pendingOnlineTransitionPause = nextTransitionPauseMs > 0
           ? { endedAtMs: chunkEndedAtMs, pauseMs: nextTransitionPauseMs }
           : null;
@@ -6127,6 +6223,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onStatus: (message) => {
                   if (!controller.signal.aborted && !offlineManifestRef.current) {
                     updateTtsPlayerState('loading', message);
+                    if (isNativeBackgroundAudio) {
+                      void BackgroundReaderAudio.updateMetadata({
+                        title: safeTitle,
+                        subtitle: message,
+                        state: 'loading',
+                      }).catch(() => undefined);
+                    }
                   }
                 },
               })

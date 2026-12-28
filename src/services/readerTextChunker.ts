@@ -57,6 +57,24 @@ export const READER_CHUNK_PARAGRAPH_SINGLE_MAX_WORDS = 1650;
 export const INTER_CHUNK_PAUSE_MS = 500;
 export const CHAPTER_TRANSITION_PAUSE_MS = 900;
 export const COPYRIGHT_SPLIT_PAUSE_MS = 300;
+export const AMBIENT_INTER_CHUNK_PAUSE_MS = 1400;
+export const AMBIENT_CHAPTER_TRANSITION_PAUSE_MS = 2400;
+export const AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS = 900;
+
+export function resolveInterChunkPauseMsForAmbient(
+  basePauseMs: number,
+  ambientBedEnabled = false,
+): number {
+  if (basePauseMs <= 0) return 0;
+  if (!ambientBedEnabled) return basePauseMs;
+  if (basePauseMs >= CHAPTER_TRANSITION_PAUSE_MS) {
+    return Math.max(basePauseMs, AMBIENT_CHAPTER_TRANSITION_PAUSE_MS);
+  }
+  if (basePauseMs >= INTER_CHUNK_PAUSE_MS) {
+    return Math.max(basePauseMs, AMBIENT_INTER_CHUNK_PAUSE_MS);
+  }
+  return Math.max(basePauseMs, AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS);
+}
 
 const CJK_SCRIPT_CHAR_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
 const WORD_UNIT_REGEX =
@@ -910,6 +928,10 @@ export const TextChunker = {
   INTER_CHUNK_PAUSE_MS,
   CHAPTER_TRANSITION_PAUSE_MS,
   COPYRIGHT_SPLIT_PAUSE_MS,
+  AMBIENT_INTER_CHUNK_PAUSE_MS,
+  AMBIENT_CHAPTER_TRANSITION_PAUSE_MS,
+  AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS,
+  resolveInterChunkPauseMsForAmbient,
   ONLINE_FIRST_CHUNK_MIN_WORDS,
   ONLINE_FIRST_CHUNK_TARGET_WORDS,
   ONLINE_FIRST_CHUNK_MAX_WORDS,
