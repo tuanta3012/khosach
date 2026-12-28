@@ -93,6 +93,7 @@ export interface ReaderTtsSettings {
   languageOverride?: LanguageOverrideMode;
   foreignGender?: ForeignVoiceGender;
   autoLightsOut?: boolean;
+  ambientBedEnabled?: boolean;
 }
 
 export interface ReaderDialogueSegment {
@@ -440,6 +441,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   languageOverride: 'auto',
   foreignGender: DEFAULT_FOREIGN_VOICE_GENDER,
   autoLightsOut: true,
+  ambientBedEnabled: false,
 };
 
 export function resolveEffectiveTtsSettings(
@@ -1382,6 +1384,7 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
           : 'auto',
       foreignGender: stored.foreignGender === 'male' ? 'male' : 'female',
       autoLightsOut: stored.autoLightsOut !== false,
+      ambientBedEnabled: stored.ambientBedEnabled === true,
     };
   } catch (error) {
     log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -1410,6 +1413,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
           : ('auto' as const),
       foreignGender: settings.foreignGender === 'male' ? ('male' as const) : ('female' as const),
       autoLightsOut: settings.autoLightsOut !== false,
+      ambientBedEnabled: settings.ambientBedEnabled === true,
     };
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
   } catch (error) {

@@ -219,6 +219,13 @@ import {
   resolveOfflineQueueResumeState,
   selectLatestAudioResumePosition,
 } from '../services/offlineAudioQueueHelpers';
+import {
+  analyzeAmbientContext,
+  type AmbientContextDecision,
+  type AmbientPlaybackPhase,
+  type AmbientPresetId,
+} from '../services/ambientContextAnalyzer';
+import { ambientAudioService } from '../services/ambientAudioService';
 
 interface ReaderViewProps {
   title: string;
@@ -617,6 +624,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [isVoicePreviewing, setIsVoicePreviewing] = useState(false);
   const [ttsPlayerStatus, setTtsPlayerStatus] = useState<TtsPlayerStatus>('idle');
   const [ttsPlayerMessage, setTtsPlayerMessage] = useState('');
+  const ambientContextHistoryRef = useRef<{
+    preset?: AmbientPresetId;
+    chunksSinceSwitch: number;
+    lastDecision?: AmbientContextDecision;
+    lastChunkSig?: string;
+  }>({ chunksSinceSwitch: 0 });
+  const activeAmbientChunkMetaRef = useRef<{
+    text?: string;
+    subtitle?: string;
+    chunkIndex?: number;
+    totalChunks?: number;
+    isChapterEnd?: boolean;
+    isChapterOpening?: boolean;
+  }>({});
   const [textReadingFallbackNotice, setTextReadingFallbackNotice] = useState<string | null>(null);
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
   const [ttsNextChunkProgress, setTtsNextChunkProgress] = useState<{
@@ -1066,6 +1087,82 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
+  const syncAmbientBed = (
+    phase: AmbientPlaybackPhase,
+    overrides?: {
+      text?: string;
+      subtitle?: string;
+      chunkIndex?: number;
+      totalChunks?: number;
+      isChapterEnd?: boolean;
+      isChapterOpening?: boolean;
+      settingsOverride?: ReaderTtsSettings;
+      forceReanalyze?: boolean;
+    },
+  ) => {
+    if (overrides) {
+      const nextMeta = { ...activeAmbientChunkMetaRef.current };
+      if (overrides.text !== undefined) nextMeta.text = overrides.text;
+      if (overrides.subtitle !== undefined) nextMeta.subtitle = overrides.subtitle;
+      if (overrides.chunkIndex !== undefined) nextMeta.chunkIndex = overrides.chunkIndex;
+      if (overrides.totalChunks !== undefined) nextMeta.totalChunks = overrides.totalChunks;
+      if (overrides.isChapterEnd !== undefined) nextMeta.isChapterEnd = overrides.isChapterEnd;
+      if (overrides.isChapterOpening !== undefined) nextMeta.isChapterOpening = overrides.isChapterOpening;
+      activeAmbientChunkMetaRef.current = nextMeta;
+    }
+
+    const activeSettings = overrides?.settingsOverride || ttsSettingsRef.current;
+    const enabled = activeSettings.ambientBedEnabled === true;
+    const history = ambientContextHistoryRef.current;
+    const meta = activeAmbientChunkMetaRef.current;
+    const chunkSig = `${meta.chunkIndex ?? -1}:${meta.subtitle || ''}:${(meta.text || '').slice(0, 64)}`;
+
+    let decision = history.lastDecision;
+    const shouldAnalyze =
+      !decision ||
+      (enabled && (overrides?.forceReanalyze || chunkSig !== history.lastChunkSig));
+
+    if (shouldAnalyze) {
+      const effectiveVoice = activeSettings.mode === 'dialogue'
+        ? activeSettings.narratorVoice
+        : activeSettings.singleVoice;
+      const isTranslatedForeign = shouldTranslateForeignToVietnamese(
+        detectedBookLanguageRef.current,
+        activeSettings.languageOverride,
+      );
+      decision = analyzeAmbientContext({
+        category,
+        title: title || filePath.split('/').pop() || '',
+        presetId: activeSettings.presetId,
+        mode: activeSettings.mode,
+        voiceId: effectiveVoice,
+        character1Voice: activeSettings.character1Voice,
+        isTranslatedForeign,
+        text: meta.text,
+        subtitle: meta.subtitle,
+        chunkIndex: meta.chunkIndex,
+        totalChunks: meta.totalChunks,
+        isChapterEnd: meta.isChapterEnd,
+        isChapterOpening: meta.isChapterOpening,
+        previousPreset: history.preset,
+        chunksSinceSwitch: history.chunksSinceSwitch,
+      });
+      ambientContextHistoryRef.current = {
+        preset: decision.preset,
+        chunksSinceSwitch: decision.nextChunksSinceSwitch,
+        lastDecision: decision,
+        lastChunkSig: chunkSig,
+      };
+    }
+
+    if (!decision) return;
+    ambientAudioService.update({
+      enabled,
+      decision,
+      playbackPhase: phase,
+    });
+  };
+
   const updateTtsPlayerState = (nextStatus: TtsPlayerStatus, message: string) => {
     const previousStatus = ttsPlayerStatusRef.current;
     const previousMessage = ttsPlayerMessageRef.current;
@@ -1076,6 +1173,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ttsPlayerMessageRef.current = message;
     setTtsPlayerStatus(nextStatus);
     setTtsPlayerMessage(message);
+    if (nextStatus === 'loading') {
+      syncAmbientBed('loading');
+    } else if (nextStatus === 'playing') {
+      syncAmbientBed('playing');
+    } else if (nextStatus === 'paused') {
+      syncAmbientBed('paused');
+    } else {
+      syncAmbientBed('idle');
+    }
     log.tts('player.state', {
       from: previousStatus,
       to: nextStatus,
@@ -1103,6 +1209,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         },
       }).then((scripts) => {
         offlineScriptsRef.current = scripts;
+        if (scripts && (ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading')) {
+          const curIdx = offlineChunkIndexRef.current;
+          const curChunk = offlineManifestRef.current?.chunks[curIdx];
+          const curScript = scripts[curIdx] || '';
+          if (curChunk && curScript) {
+            syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
+              text: curScript,
+              subtitle: curChunk.chapterTitle || ttsChunkLabel,
+              chunkIndex: curChunk.index,
+              totalChunks: manifest.totalChunks,
+              isChapterEnd: curChunk.chapterTextLength > 0 && curChunk.charEnd >= curChunk.chapterTextLength,
+              isChapterOpening: curChunk.charStart === 0,
+              forceReanalyze: true,
+            });
+          }
+        }
         return scripts;
       }).finally(() => {
         offlineScriptsLoadingRef.current = null;
@@ -1188,6 +1310,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (isNativeBackgroundAudio) {
       void BackgroundReaderAudio.stopSession().catch(() => undefined);
     }
+    ambientAudioService.stop();
     clearPrefetchedStream();
     if (clearCursor || nextStatus === 'idle' || nextStatus === 'finished' || nextStatus === 'error') {
       activePlaybackModeRef.current = null;
@@ -4711,6 +4834,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (label) {
           setTtsChunkLabel(label);
         }
+        if (startedChunk) {
+          const scriptText = offlineScriptsRef.current?.[startedChunk.index] || '';
+          syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
+            text: scriptText,
+            subtitle: startedChunk.chapterTitle || label,
+            chunkIndex: startedChunk.index,
+            totalChunks: liveManifest.totalChunks,
+            isChapterEnd:
+              startedChunk.chapterTextLength > 0 &&
+              startedChunk.charEnd >= startedChunk.chapterTextLength,
+            isChapterOpening: startedChunk.charStart === 0,
+            forceReanalyze: true,
+          });
+        }
 
         const durSec =
           durationSec && durationSec > 0
@@ -5003,6 +5140,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             return;
           }
 
+          const initialChunk = (offlineManifestRef.current || manifest).chunks[startIndex];
+          if (initialChunk) {
+            syncAmbientBed('loading', {
+              text: offlineScriptsRef.current?.[initialChunk.index] || '',
+              subtitle: initialChunk.chapterTitle || formatOfflineChunkLabel(initialChunk, manifest.totalChunks),
+              chunkIndex: initialChunk.index,
+              totalChunks: manifest.totalChunks,
+              isChapterEnd:
+                initialChunk.chapterTextLength > 0 &&
+                initialChunk.charEnd >= initialChunk.chapterTextLength,
+              isChapterOpening: initialChunk.charStart === 0,
+              forceReanalyze: true,
+            });
+          }
+
           await BackgroundReaderAudio.playOfflineQueue({
             queueSessionId,
             initialPlaybackId,
@@ -5100,6 +5252,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         bypassNativeQueueIndex = null;
         const label = formatOfflineChunkLabel(chunk, manifest.totalChunks);
         setTtsChunkLabel(label);
+        syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
+          text: offlineScriptsRef.current?.[chunk.index] || '',
+          subtitle: chunk.chapterTitle || label,
+          chunkIndex: chunk.index,
+          totalChunks: manifest.totalChunks,
+          isChapterEnd: chunk.chapterTextLength > 0 && chunk.charEnd >= chunk.chapterTextLength,
+          isChapterOpening: chunk.charStart === 0,
+          forceReanalyze: true,
+        });
 
         const effectiveFraction = startSec > 0 && chunk.durationMs > 0
           ? Math.min(0.95, (startSec * 1000) / chunk.durationMs)
@@ -5288,8 +5449,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             pendingWebOfflinePause.pauseMs - (Date.now() - pendingWebOfflinePause.endedAtMs);
           pendingWebOfflinePause = null;
           if (remainingPauseMs > 0) {
+            syncAmbientBed('between');
             const ok = await waitForTransitionPauseMs(remainingPauseMs, controller.signal);
             if (!ok || controller.signal.aborted) return;
+            syncAmbientBed('playing');
           }
         }
 
@@ -5373,6 +5536,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ttsCursorRef.current = cursor;
         const label = `Đoạn ${cursor.chunkIndex + 1}/${unit.chunks.length}`;
         setTtsChunkLabel(label);
+        syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
+          text: chunk.text,
+          subtitle: label,
+          chunkIndex: cursor.chunkIndex,
+          totalChunks: unit.chunks.length,
+          isChapterEnd: Boolean(chunk.isChapterEnd),
+          isChapterOpening: cursor.chunkIndex === 0 && chunk.resumeOffset === 0,
+          forceReanalyze: true,
+        });
         log.tts('playlist.chunk.start', {
           format,
           sourceId: unit.source.id,
@@ -5670,11 +5842,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             streamedResult.kind === 'native-stream' && streamedResult.queued;
           pendingOnlineTransitionPause = null;
           if (!alreadyPausedNatively && streamedResult.kind === 'web-stream' && remainingOnlinePauseMs > 0) {
+            syncAmbientBed('between');
             const ok = await waitForTransitionPauseMs(remainingOnlinePauseMs, controller.signal);
             if (!ok || controller.signal.aborted) {
               streamedResult.handle.abort();
               return;
             }
+            syncAmbientBed('playing');
           }
         }
 
@@ -7550,6 +7724,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const openedBaseline = ttsSettingsOpenedDraftRef.current;
       const autoLightsOutChanged =
         (previous.autoLightsOut !== false) !== (draftTtsSettings.autoLightsOut !== false);
+      const ambientBedChanged =
+        Boolean(previous.ambientBedEnabled) !== Boolean(draftTtsSettings.ambientBedEnabled);
       const voiceChangedFromPrevious = hasTtsVoiceSettingsChanged(previous, draftTtsSettings);
       const voiceChangedFromOpened = openedBaseline
         ? hasTtsVoiceSettingsChanged(openedBaseline, draftTtsSettings)
@@ -7560,11 +7736,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if (noVoiceChange && !voicePreviewUsedInSettingsRef.current) {
         stopVoicePreview();
-        if (autoLightsOutChanged) {
-          const merged = { ...previous, autoLightsOut: draftTtsSettings.autoLightsOut };
+        if (autoLightsOutChanged || ambientBedChanged) {
+          const merged: ReaderTtsSettings = {
+            ...previous,
+            autoLightsOut: draftTtsSettings.autoLightsOut,
+            ambientBedEnabled: draftTtsSettings.ambientBedEnabled === true,
+          };
           saveReaderTtsSettings(merged);
           setTtsSettings(merged);
           ttsSettingsRef.current = merged;
+          if (ambientBedChanged) {
+            const livePhase: AmbientPlaybackPhase =
+              ttsPlayerStatusRef.current === 'playing'
+                ? 'playing'
+                : ttsPlayerStatusRef.current === 'loading'
+                  ? 'loading'
+                  : ttsPlayerStatusRef.current === 'paused'
+                    ? 'paused'
+                    : 'idle';
+            syncAmbientBed(livePhase, { settingsOverride: merged, forceReanalyze: true });
+          }
           onTtsPrefsChanged?.();
         }
         if (ttsPlayerStatusRef.current === 'paused') {
@@ -7575,6 +7766,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       stopVoicePreview();
+      ambientAudioService.stop();
       chunkNavCoordinatorRef.current.invalidate();
       speechAbortRef.current?.abort();
       speechAbortRef.current = null;
@@ -7972,6 +8164,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       speechAudioUrlRef.current = null;
     }
     clearPrefetchedStream();
+    ambientAudioService.stop();
     if (isNativeBackgroundAudio) {
       void BackgroundReaderAudio.stopSession().catch(() => undefined);
     }
@@ -9325,6 +9518,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
                         draftTtsSettings.autoLightsOut !== false ? 'translate-x-6' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                  <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>Nhạc nền khi nghe</div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={draftTtsSettings.ambientBedEnabled === true}
+                    aria-label="Nhạc nền khi nghe"
+                    onClick={() =>
+                      updateDraftTtsSettings({
+                        ambientBedEnabled: draftTtsSettings.ambientBedEnabled !== true,
+                      })
+                    }
+                    className={`relative inline-flex h-7 w-12 shrink-0 touch-manipulation items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                      draftTtsSettings.ambientBedEnabled === true
+                        ? 'border-accent bg-accent'
+                        : theme === 'dark'
+                          ? 'border-[#4a4138] bg-[#332c25]'
+                          : 'border-line-strong bg-surface-muted'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                        draftTtsSettings.ambientBedEnabled === true ? 'translate-x-6' : 'translate-x-0.5'
                       }`}
                     />
                   </button>

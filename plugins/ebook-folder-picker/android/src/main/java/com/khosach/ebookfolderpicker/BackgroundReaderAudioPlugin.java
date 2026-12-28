@@ -722,6 +722,27 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setAmbientBed(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        String preset = call.getString("preset", "vov_piano");
+        Integer variationObj = call.getInt("variation", 0);
+        Double speakingVolObj = call.getDouble("speakingVolume", 0.07);
+        Double pauseVolObj = call.getDouble("pauseVolume", 0.20);
+        Integer crossfadeMsObj = call.getInt("crossfadeMs", 1400);
+        String playbackPhase = call.getString("playbackPhase", "idle");
+        BackgroundReaderService.updateStaticAmbientConfig(
+            enabled,
+            preset,
+            variationObj != null ? variationObj : 0,
+            speakingVolObj != null ? speakingVolObj.floatValue() : 0.07f,
+            pauseVolObj != null ? pauseVolObj.floatValue() : 0.20f,
+            crossfadeMsObj != null ? crossfadeMsObj : 1400,
+            playbackPhase
+        );
+        call.resolve();
+    }
+
+    @PluginMethod
     public void stopSession(PluginCall call) {
         playbackGeneration.incrementAndGet();
         BackgroundReaderService service = BackgroundReaderService.getInstance();

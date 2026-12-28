@@ -374,6 +374,15 @@ export interface BackgroundReaderAudioPlugin {
   pauseAudio(): Promise<void>;
   resumeAudio(): Promise<{ resumed?: boolean; state?: string }>;
   seekTo(options: { playbackId?: string; timeSec: number }): Promise<void>;
+  setAmbientBed(options: {
+    enabled: boolean;
+    preset?: string;
+    variation?: number;
+    speakingVolume?: number;
+    pauseVolume?: number;
+    crossfadeMs?: number;
+    playbackPhase?: string;
+  }): Promise<void>;
   stopSession(): Promise<void>;
   getLastOfflinePosition(options: {
     folderUri: string;

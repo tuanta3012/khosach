@@ -449,6 +449,7 @@ export default function App() {
       languageOverride: prefs.languageOverride,
       foreignGender: prefs.foreignGender,
       autoLightsOut: prefs.autoLightsOut !== false,
+      ambientBedEnabled: prefs.ambientBedEnabled === true,
     });
     saveAudioBookCompressionMode(prefs.compressionMode);
     ttsPrefsUpdatedAtRef.current = prefs.updatedAt;

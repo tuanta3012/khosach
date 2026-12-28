@@ -84,6 +84,7 @@ export interface SyncedTtsPrefs {
   foreignGender: 'male' | 'female';
   compressionMode: 'light' | 'medium' | 'max';
   autoLightsOut?: boolean;
+  ambientBedEnabled?: boolean;
   updatedAt: number;
 }
 

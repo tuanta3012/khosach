@@ -259,6 +259,7 @@ public class BackgroundReaderService extends Service {
         volatile boolean cancelled = false;
         volatile boolean networkCompleted = false;
         volatile boolean firstAudioReceived = false;
+        volatile boolean preGapActive = false;
         volatile int httpStatus = 0;
         volatile String retryAfterHeader = "";
         volatile String errorResponseBody = "";
@@ -323,6 +324,37 @@ public class BackgroundReaderService extends Service {
             firstAudioOrErrorLatch.countDown();
         }
     }
+
+    private static final class AmbientConfig {
+        final boolean enabled;
+        final String preset;
+        final int variation;
+        final float speakingVolume;
+        final float pauseVolume;
+        final int crossfadeMs;
+        final String requestedPhase;
+
+        AmbientConfig(
+            boolean enabled,
+            String preset,
+            int variation,
+            float speakingVolume,
+            float pauseVolume,
+            int crossfadeMs,
+            String requestedPhase
+        ) {
+            this.enabled = enabled;
+            this.preset = preset != null ? preset : "vov_piano";
+            this.variation = variation;
+            this.speakingVolume = speakingVolume;
+            this.pauseVolume = pauseVolume;
+            this.crossfadeMs = crossfadeMs;
+            this.requestedPhase = requestedPhase != null ? requestedPhase : "idle";
+        }
+    }
+
+    private static volatile AmbientConfig lastAmbientConfig = null;
+    private final AmbientBedEngine ambientBedEngine = new AmbientBedEngine();
 
     private volatile PcmStreamSession activeStreamSession = null;
     private volatile PcmStreamSession queuedStreamSession = null;
@@ -409,6 +441,7 @@ public class BackgroundReaderService extends Service {
                 pauseInternal(true, true);
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            ambientBedEngine.setAudioFocusScale(0.35f);
             if (mediaPlayer != null) {
                 try {
                     mediaPlayer.setVolume(0.35f, 0.35f);
@@ -427,6 +460,7 @@ public class BackgroundReaderService extends Service {
                 }
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            ambientBedEngine.setAudioFocusScale(1.0f);
             if (mediaPlayer != null) {
                 try {
                     mediaPlayer.setVolume(1.0f, 1.0f);
@@ -745,6 +779,88 @@ public class BackgroundReaderService extends Service {
         return lastSnapshot;
     }
 
+    public static void updateStaticAmbientConfig(
+        boolean enabled,
+        String preset,
+        int variation,
+        float speakingVolume,
+        float pauseVolume,
+        int crossfadeMs,
+        String requestedPhase
+    ) {
+        AmbientConfig next = new AmbientConfig(
+            enabled,
+            preset,
+            variation,
+            speakingVolume,
+            pauseVolume,
+            crossfadeMs,
+            requestedPhase
+        );
+        lastAmbientConfig = next;
+        BackgroundReaderService service = instance;
+        if (service != null) {
+            service.applyAmbientConfig(next);
+        }
+    }
+
+    private String resolveEffectiveAmbientPhaseLockedOnMain() {
+        AmbientConfig cfg = lastAmbientConfig;
+        if (cfg == null || !cfg.enabled) {
+            return "idle";
+        }
+        if ("paused".equals(currentState) || "idle".equals(currentState)) {
+            if (offlineGapWaiting) {
+                return "between";
+            }
+            return "paused";
+        }
+        if (offlineGapWaiting) {
+            return "between";
+        }
+        PcmStreamSession stream = activeStreamSession;
+        if (stream != null && !stream.cancelled) {
+            if (!stream.firstAudioReceived) {
+                return "loading";
+            }
+            if (stream.preGapActive) {
+                return "between";
+            }
+        }
+        if ("loading".equals(currentState)) {
+            return "loading";
+        }
+        if ("playing".equals(currentState)) {
+            return "between".equals(cfg.requestedPhase) ? "between" : "playing";
+        }
+        return "idle";
+    }
+
+    private void syncAmbientPhaseOnMain() {
+        AmbientConfig cfg = lastAmbientConfig;
+        if (cfg == null || !cfg.enabled) {
+            ambientBedEngine.setPhase("idle");
+            return;
+        }
+        ambientBedEngine.setPhase(resolveEffectiveAmbientPhaseLockedOnMain());
+    }
+
+    private void applyAmbientConfig(AmbientConfig cfg) {
+        mainHandler.post(() -> {
+            lastAmbientConfig = cfg;
+            String effectivePhase = resolveEffectiveAmbientPhaseLockedOnMain();
+            ambientBedEngine.updateConfig(
+                cfg.enabled,
+                cfg.preset,
+                cfg.variation,
+                cfg.speakingVolume,
+                cfg.pauseVolume,
+                cfg.crossfadeMs,
+                effectivePhase
+            );
+        });
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -753,6 +869,10 @@ public class BackgroundReaderService extends Service {
         createNotificationChannel();
         initMediaSession();
         initWakeLocks();
+        AmbientConfig cfg = lastAmbientConfig;
+        if (cfg != null) {
+            applyAmbientConfig(cfg);
+        }
     }
 
     @Override
@@ -801,6 +921,7 @@ public class BackgroundReaderService extends Service {
         cancelPendingOfflineGap();
         mainHandler.removeCallbacks(progressRunnable);
         mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+        ambientBedEngine.stopImmediately();
         clearStreamSessions();
         releasePlayerAndTempFile();
         clearSingleQueuedFile();
@@ -893,6 +1014,7 @@ public class BackgroundReaderService extends Service {
             durationFinal
         );
         String nextNotified = currentState != null ? currentState : "idle";
+        syncAmbientPhaseOnMain();
         if (!nextNotified.equals(lastNotifiedState)) {
             lastNotifiedState = nextNotified;
             Listener activeListener = listener;
@@ -1507,26 +1629,36 @@ public class BackgroundReaderService extends Service {
                         } catch (Exception ignored) {
                         }
                         if (preGapBytesRemaining > 0L) {
+                            if (!session.preGapActive) {
+                                session.preGapActive = true;
+                                mainHandler.post(this::syncAmbientPhaseOnMain);
+                            }
                             nextSlice = silenceScratch;
                             sliceStart = 0;
                             sliceLen = (int) Math.min((long) silenceScratch.length, preGapBytesRemaining);
-                        } else if (readCursor < session.totalReceivedBytes && blockIndex < session.blocks.size()) {
-                            byte[] currentBlock = session.blocks.get(blockIndex);
-                            int offsetInBlock = (int) (readCursor - blockBaseOffset);
-                            if (offsetInBlock >= currentBlock.length) {
-                                blockBaseOffset += currentBlock.length;
-                                blockIndex += 1;
-                                continue;
-                            }
-                            nextSlice = currentBlock;
-                            sliceStart = offsetInBlock;
-                            sliceLen = Math.min(4096, currentBlock.length - offsetInBlock);
-                        } else if (session.networkCompleted) {
-                            donePlayback = true;
-                        } else if (!session.errorMessage.isEmpty()) {
-                            midStreamError = session.errorMessage;
                         } else {
-                            session.lock.wait(250L);
+                            if (session.preGapActive) {
+                                session.preGapActive = false;
+                                mainHandler.post(this::syncAmbientPhaseOnMain);
+                            }
+                            if (readCursor < session.totalReceivedBytes && blockIndex < session.blocks.size()) {
+                                byte[] currentBlock = session.blocks.get(blockIndex);
+                                int offsetInBlock = (int) (readCursor - blockBaseOffset);
+                                if (offsetInBlock >= currentBlock.length) {
+                                    blockBaseOffset += currentBlock.length;
+                                    blockIndex += 1;
+                                    continue;
+                                }
+                                nextSlice = currentBlock;
+                                sliceStart = offsetInBlock;
+                                sliceLen = Math.min(4096, currentBlock.length - offsetInBlock);
+                            } else if (session.networkCompleted) {
+                                donePlayback = true;
+                            } else if (!session.errorMessage.isEmpty()) {
+                                midStreamError = session.errorMessage;
+                            } else {
+                                session.lock.wait(250L);
+                            }
                         }
                     }
 
@@ -2455,10 +2587,12 @@ public class BackgroundReaderService extends Service {
                 }
                 cancelPendingOfflineGap();
                 offlineGapWaiting = true;
+                syncAmbientPhaseOnMain();
                 currentPlaybackId = nextPlaybackId;
                 prestageNextOfflineChunk(nextIndex, expectedEpoch);
                 pendingOfflineGapRunnable = () -> {
                     offlineGapWaiting = false;
+                    syncAmbientPhaseOnMain();
                     pendingOfflineGapRunnable = null;
                     if (
                         queueEpoch.get() != expectedEpoch ||
@@ -2653,6 +2787,7 @@ public class BackgroundReaderService extends Service {
             cancelPendingOfflineGap();
             mainHandler.removeCallbacks(progressRunnable);
             mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+            ambientBedEngine.resetToIdle();
             clearOfflineQueueState();
             clearSingleQueuedFile();
             clearStagedQueueFile();

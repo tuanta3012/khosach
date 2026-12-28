@@ -268,6 +268,7 @@ export function normalizeSyncedTtsPrefs(raw: unknown): SyncedTtsPrefs | undefine
     foreignGender,
     compressionMode,
     autoLightsOut: raw.autoLightsOut !== false,
+    ambientBedEnabled: raw.ambientBedEnabled === true,
     updatedAt,
   };
 }
