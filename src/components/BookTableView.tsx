@@ -833,7 +833,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       window.removeEventListener('resize', scheduleResizeUpdate);
       resizeObserver?.disconnect();
     };
-  }, [filteredData.length, selectedCategory, updateBookScrollHandle, viewMode]);
+  }, [filteredData.length, isMultiSelectMode, selectedCategory, updateBookScrollHandle, viewMode]);
 
   const handleFilterChange = (val: string) => {
     setGlobalFilter(val);
@@ -1184,6 +1184,53 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         )}
       </div>
 
+      {/* Pinned Batch Delete Action Bar: Luôn ghim cố định phía trên danh sách sách khi ở chế độ chọn nhiều */}
+      {isMultiSelectMode && viewMode !== 'chart' && (
+        <div className="shrink-0 flex items-center justify-between bg-emerald-50 border border-emerald-300 px-3 py-2 rounded-xl text-xs shadow-xs animate-in fade-in duration-150">
+          <div className="flex items-center gap-2 font-bold text-emerald-800 min-w-0">
+            <span className="bg-emerald-600 text-white px-2 py-0.5 rounded-md text-[11px] shrink-0">
+              Đã chọn {selectedBookIds.size} / {filteredData.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedBookIds.size === filteredData.length) {
+                  setSelectedBookIds(new Set());
+                } else {
+                  setSelectedBookIds(new Set(filteredData.map((b) => b.id)));
+                }
+              }}
+              className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer truncate"
+            >
+              {selectedBookIds.size === filteredData.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={selectedBookIds.size === 0}
+              onClick={() => setIsBatchDeleteConfirmOpen(true)}
+              className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg font-bold flex items-center gap-1 transition cursor-pointer shadow-xs active:scale-95"
+              title="Xóa các sách đã chọn"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Xóa ({selectedBookIds.size})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsMultiSelectMode(false);
+                setSelectedBookIds(new Set());
+              }}
+              className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-bold transition cursor-pointer active:scale-95"
+            >
+              Thoát
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <div className="relative min-h-0 flex-1">
         <div
@@ -1220,51 +1267,6 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               </>
             ) : (
               <div className="space-y-2.5 pb-2">
-              {isMultiSelectMode && (
-                <div className="flex items-center justify-between bg-emerald-50 border border-emerald-300 px-3 py-2 rounded-xl mb-2 animate-in fade-in duration-150 text-xs shadow-xs">
-                  <div className="flex items-center gap-2 font-bold text-emerald-800">
-                    <span className="bg-emerald-600 text-white px-2 py-0.5 rounded-md text-[11px]">
-                      Đã chọn {selectedBookIds.size} / {filteredData.length}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (selectedBookIds.size === filteredData.length) {
-                          setSelectedBookIds(new Set());
-                        } else {
-                          setSelectedBookIds(new Set(filteredData.map((b) => b.id)));
-                        }
-                      }}
-                      className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
-                    >
-                      {selectedBookIds.size === filteredData.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={selectedBookIds.size === 0}
-                      onClick={() => setIsBatchDeleteConfirmOpen(true)}
-                      className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg font-bold flex items-center gap-1 transition cursor-pointer shadow-xs"
-                      title="Xóa các sách đã chọn"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Xóa ({selectedBookIds.size})</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsMultiSelectMode(false);
-                        setSelectedBookIds(new Set());
-                      }}
-                      className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-bold transition cursor-pointer"
-                    >
-                      Thoát
-                    </button>
-                  </div>
-                </div>
-              )}
           {/* Books List or Grid Shelf */}
           <div
             className={
