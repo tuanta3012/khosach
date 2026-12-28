@@ -175,6 +175,7 @@ import {
   resolveOnlineSyncAction,
   saveLearnedOnlineMsPerCharMap,
   shouldArmAutoLightsOutTimer,
+  shouldPreservePrefetchedAudioOnPause,
   shouldRetryOnlinePrefetch,
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
@@ -549,6 +550,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const adjacentUnitAbortRef = useRef<AbortController | null>(null);
   const translatedTailByHashRef = useRef<Map<string, string>>(new Map());
   const ttsPlayerStatusRef = useRef<TtsPlayerStatus>('idle');
+  const ttsPlayerMessageRef = useRef<string>('');
   const activePlaybackModeRef = useRef<'online' | 'offline' | null>(null);
   const [activePlaybackMode, setActivePlaybackMode] = useState<'online' | 'offline' | null>(null);
   const isNativeBackgroundAudio = useMemo(
@@ -1027,18 +1029,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const updateTtsPlayerState = (nextStatus: TtsPlayerStatus, message: string) => {
     const previousStatus = ttsPlayerStatusRef.current;
+    const previousMessage = ttsPlayerMessageRef.current;
+    if (previousStatus === nextStatus && previousMessage === message) {
+      return;
+    }
     ttsPlayerStatusRef.current = nextStatus;
+    ttsPlayerMessageRef.current = message;
     setTtsPlayerStatus(nextStatus);
     setTtsPlayerMessage(message);
-    if (previousStatus !== nextStatus || message) {
-      log.tts('player.state', {
-        from: previousStatus,
-        to: nextStatus,
-        message,
-        format,
-        locator: latestLocationRef.current?.locator || undefined,
-      });
-    }
+    log.tts('player.state', {
+      from: previousStatus,
+      to: nextStatus,
+      message,
+      format,
+      locator: latestLocationRef.current?.locator || undefined,
+    });
   };
 
   const ensureOfflineScriptsLoaded = async (manifest: AudioBookManifest): Promise<string[] | null> => {
@@ -6368,6 +6373,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         speechAbortRef.current?.abort();
         speechAbortRef.current = null;
         clearTtsAudio();
+        clearPrefetchedStream();
         if (!wasPlaying) {
           pausedAudioStaleRef.current = true;
           updateTtsPlayerState('paused', 'Đã đồng bộ theo trang mới — bấm Phát để nghe.');
@@ -6389,6 +6395,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       speechAbortRef.current?.abort();
       speechAbortRef.current = null;
       clearTtsAudio();
+      clearPrefetchedStream();
       pausedAudioStaleRef.current = true;
       ttsUnitsRef.current = [];
       ttsPositionRef.current = anchor
@@ -6521,7 +6528,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     allowTtsPrefetchRef.current = false;
     adjacentUnitAbortRef.current?.abort();
     adjacentUnitAbortRef.current = null;
-    clearPrefetchedStream();
+    if (!shouldPreservePrefetchedAudioOnPause(prefetchedAudioRef.current)) {
+      clearPrefetchedStream();
+    } else {
+      if (prefetchRetryTimerRef.current !== null) {
+        window.clearTimeout(prefetchRetryTimerRef.current);
+        prefetchRetryTimerRef.current = null;
+      }
+      lookaheadTranslationAbortRef.current?.abort();
+      lookaheadTranslationAbortRef.current = null;
+      lookaheadDialogueAbortRef.current?.abort();
+      lookaheadDialogueAbortRef.current = null;
+    }
     if (isNativeBackgroundAudio) {
       await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
       const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
@@ -6601,6 +6619,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             nativePlaybackIdRef.current = null;
             speechAbortRef.current?.abort();
             speechAbortRef.current = null;
+            clearPrefetchedStream();
             updateTtsPlayerState('paused', 'Đang nạp lại đoạn hiện tại…');
             await startReadingAloud();
             return;

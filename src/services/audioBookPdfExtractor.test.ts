@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  bandHasVisibleInk,
   collectPdfTextUnitPages,
   DEFAULT_OCR_HALF_BANDS,
   findWhitespaceSplitBandsFromRowMetrics,
+  isLikelyBlankEncodedPdfBand,
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
@@ -484,3 +486,49 @@ test('collectPdfTextUnitPages collects up to 6 scanned pages (~6800 chars) durin
   assert.ok(res);
   assert.deepEqual(res.collectedPages, [1, 2, 3, 4, 5, 6]);
 });
+
+test('bandHasVisibleInk skips outer-margin page-number-only bands while keeping body text', () => {
+  const rows = new Float32Array(750).fill(0);
+  // Real body text in top half (15%..35%)
+  for (let y = 120; y <= 240; y += 1) rows[y] = 0.16;
+  // Narrow page number "126" in bottom footer margin (~94%)
+  for (let y = 700; y <= 715; y += 1) rows[y] = 0.04;
+
+  assert.equal(bandHasVisibleInk(rows, 0, 0.5), true);
+  assert.equal(bandHasVisibleInk(rows, 0.5, 1), false);
+
+  // Actual prose ending near 85% stays visible
+  const bodyBottomRows = new Float32Array(750).fill(0);
+  for (let y = 480; y <= 490; y += 1) bodyBottomRows[y] = 0.12;
+  assert.equal(bandHasVisibleInk(bodyBottomRows, 0.5, 1), true);
+});
+
+test('isLikelyBlankEncodedPdfBand skips 3KB noise/empty bands while preserving real text bands', () => {
+  const rowsWithDust = new Float32Array(750).fill(0);
+  for (let y = 420; y <= 423; y += 1) rowsWithDust[y] = 0.008;
+
+  // 3 KB JPEG on large 1080x700 band with only minor specks -> blank
+  assert.equal(
+    isLikelyBlankEncodedPdfBand({
+      base64: 'A'.repeat(4000), // ~3000 bytes
+      pixelArea: 1080 * 700,
+      rowInkFractions: rowsWithDust,
+      startRatio: 0.5,
+      endRatio: 1,
+    }),
+    true,
+  );
+
+  // Short real chapter ending (~29 KB JPEG) -> preserved
+  assert.equal(
+    isLikelyBlankEncodedPdfBand({
+      base64: 'A'.repeat(39000), // ~29250 bytes
+      pixelArea: 1080 * 700,
+      rowInkFractions: rowsWithDust,
+      startRatio: 0.5,
+      endRatio: 1,
+    }),
+    false,
+  );
+});
+

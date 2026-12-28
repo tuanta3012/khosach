@@ -2649,7 +2649,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
       const attemptStart = Date.now();
       const ocrTimeoutMs =
         params.priority === 'prefetch' || params.priority === 'background'
-          ? 15_000
+          ? 21_000
           : 24_000;
       try {
         return await callServerGeminiGenerate({

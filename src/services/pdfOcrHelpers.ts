@@ -125,6 +125,77 @@ export function findWhitespaceSplitBandsFromRowMetrics(
   ];
 }
 
+export function bandHasVisibleInk(
+  rowInkFractions: ArrayLike<number> | null | undefined,
+  startRatio: number,
+  endRatio: number,
+): boolean {
+  if (!rowInkFractions || rowInkFractions.length === 0) return true;
+  const totalRows = rowInkFractions.length;
+  const clampedStart = Math.max(0, Math.min(totalRows - 1, Math.floor(totalRows * startRatio)));
+  const clampedEnd = Math.max(clampedStart + 1, Math.min(totalRows, Math.ceil(totalRows * endRatio)));
+  const bandRows = clampedEnd - clampedStart;
+  if (bandRows <= 4) return true;
+
+  const bodyStartRow = Math.floor(totalRows * 0.08);
+  const bodyEndRow = Math.ceil(totalRows * 0.91);
+  let bodyInkRows = 0;
+  let marginInkRows = 0;
+  let maxMarginRowInk = 0;
+
+  for (let y = clampedStart; y < clampedEnd; y += 1) {
+    const frac = rowInkFractions[y] ?? 0;
+    if (frac >= 0.004) {
+      if (y >= bodyStartRow && y < bodyEndRow) {
+        bodyInkRows += 1;
+        if (bodyInkRows >= 3) return true;
+      } else {
+        marginInkRows += 1;
+        if (frac > maxMarginRowInk) maxMarginRowInk = frac;
+      }
+    }
+  }
+
+  // Bỏ qua vùng chỉ có số trang / tiêu đề đầu-cuối hẹp ngoài lề khi vùng thân hoàn toàn trống
+  if (marginInkRows >= 6 && maxMarginRowInk >= 0.14) {
+    return true;
+  }
+  return false;
+}
+
+export function isLikelyBlankEncodedPdfBand(params: {
+  base64: string;
+  pixelArea: number;
+  rowInkFractions?: ArrayLike<number> | null;
+  startRatio: number;
+  endRatio: number;
+}): boolean {
+  if (!params.base64) return true;
+  const decodedBytes = Math.ceil(params.base64.length * 0.75);
+  // JPEG chất lượng 0.82 cho vùng >= ~200k pixel nếu chứa chữ thực tế luôn vượt xa ngưỡng 6 KB;
+  // ~3–5 KB chỉ xuất hiện ở giấy trắng, vệt mờ hoặc số trang đơn lẻ.
+  if (params.pixelArea < 200_000 || decodedBytes > 6_000) {
+    return false;
+  }
+  if (!params.rowInkFractions || params.rowInkFractions.length === 0) {
+    return decodedBytes <= 4_500;
+  }
+  const totalRows = params.rowInkFractions.length;
+  const clampedStart = Math.max(0, Math.min(totalRows - 1, Math.floor(totalRows * params.startRatio)));
+  const clampedEnd = Math.max(clampedStart + 1, Math.min(totalRows, Math.ceil(totalRows * params.endRatio)));
+  const bodyStartRow = Math.floor(totalRows * 0.08);
+  const bodyEndRow = Math.ceil(totalRows * 0.91);
+  let bodyInkRows = 0;
+  let strongBodyInkRows = 0;
+  for (let y = clampedStart; y < clampedEnd; y += 1) {
+    if (y < bodyStartRow || y >= bodyEndRow) continue;
+    const frac = params.rowInkFractions[y] ?? 0;
+    if (frac >= 0.004) bodyInkRows += 1;
+    if (frac >= 0.04) strongBodyInkRows += 1;
+  }
+  return bodyInkRows < 10 && strongBodyInkRows < 3;
+}
+
 export function isRecitationBlockedError(error: unknown): boolean {
   if (!error) return false;
   if (typeof error === 'object') {

@@ -36,6 +36,7 @@ import {
   resolveOnlineSyncAction,
   resolvePdfPageScrollPosition,
   shouldArmAutoLightsOutTimer,
+  shouldPreservePrefetchedAudioOnPause,
   shouldRetryOnlinePrefetch,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
@@ -1331,3 +1332,12 @@ test('shouldRetryOnlinePrefetch retries transient errors twice with 3s/8s backof
     { retry: false, delayMs: 0 },
   );
 });
+
+test('shouldPreservePrefetchedAudioOnPause keeps ready pre-queued chunks across in-place pause/resume', () => {
+  assert.equal(shouldPreservePrefetchedAudioOnPause(null), false);
+  assert.equal(shouldPreservePrefetchedAudioOnPause(undefined), false);
+  assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: false, failed: false }), false);
+  assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: true, failed: true }), false);
+  assert.equal(shouldPreservePrefetchedAudioOnPause({ resolved: true, failed: false }), true);
+});
+

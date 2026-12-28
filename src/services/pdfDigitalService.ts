@@ -25,8 +25,10 @@ import {
   yieldToEventLoopFast,
 } from './pdfDigitalParserCore';
 import {
+  bandHasVisibleInk,
   findWhitespaceSplitBandsFromRowMetrics,
   isDefaultOcrHalfBands,
+  isLikelyBlankEncodedPdfBand,
   type PdfOcrRenderedImage,
 } from './pdfOcrHelpers';
 import type {
@@ -389,31 +391,44 @@ export interface PdfVisionImageBand {
   endRatio: number;
 }
 
-function measureCanvasRowInkMetrics(
-  ctx: CanvasRenderingContext2D,
+function measureDrawableRowInkMetrics(
+  source: CanvasImageSource,
   width: number,
   height: number,
 ): Float32Array | null {
-  if (width < 20 || height < 24 || typeof ctx.getImageData !== 'function') {
+  if (width < 20 || height < 24 || typeof document === 'undefined') {
     return null;
   }
   const marginX = Math.max(0, Math.floor(width * 0.1));
   const scanWidth = Math.max(1, Math.min(width - marginX, Math.ceil(width * 0.8)));
-  const xStep = Math.max(1, Math.floor(scanWidth / 220));
+  const probeWidth = Math.min(140, scanWidth);
+  const probeHeight = Math.min(750, height);
+
+  const probeCanvas = document.createElement('canvas');
+  probeCanvas.width = probeWidth;
+  probeCanvas.height = probeHeight;
 
   try {
-    const imgData = ctx.getImageData(marginX, 0, scanWidth, height);
+    const pctx = probeCanvas.getContext('2d');
+    if (!pctx || typeof pctx.getImageData !== 'function') {
+      return null;
+    }
+    pctx.fillStyle = '#ffffff';
+    pctx.fillRect(0, 0, probeWidth, probeHeight);
+    pctx.drawImage(source, marginX, 0, scanWidth, height, 0, 0, probeWidth, probeHeight);
+
+    const imgData = pctx.getImageData(0, 0, probeWidth, probeHeight);
     const pixels = imgData.data;
 
     // Ước lượng độ sáng nền trang từ mẫu thưa vùng giữa để thích ứng cả giấy ngả vàng/xám nhẹ
     const bgSamples: number[] = [];
-    const bgYStart = Math.floor(height * 0.2);
-    const bgYEnd = Math.ceil(height * 0.8);
+    const bgYStart = Math.floor(probeHeight * 0.2);
+    const bgYEnd = Math.ceil(probeHeight * 0.8);
     const bgYStep = Math.max(1, Math.floor((bgYEnd - bgYStart) / 24));
-    const bgXStep = Math.max(1, Math.floor(scanWidth / 16));
+    const bgXStep = Math.max(1, Math.floor(probeWidth / 16));
     for (let y = bgYStart; y < bgYEnd; y += bgYStep) {
-      const rowOffset = y * scanWidth * 4;
-      for (let x = 0; x < scanWidth; x += bgXStep) {
+      const rowOffset = y * probeWidth * 4;
+      for (let x = 0; x < probeWidth; x += bgXStep) {
         const idx = rowOffset + x * 4;
         const lum = (pixels[idx] * 77 + pixels[idx + 1] * 150 + pixels[idx + 2] * 29) >> 8;
         bgSamples.push(lum);
@@ -422,48 +437,28 @@ function measureCanvasRowInkMetrics(
     bgSamples.sort((a, b) => a - b);
     const pageBgLum =
       bgSamples.length > 0 ? bgSamples[Math.floor(bgSamples.length * 0.85)] : 250;
-    const inkLumThreshold = Math.max(150, Math.min(232, pageBgLum - 28));
+    const inkLumThreshold = Math.max(150, Math.min(238, pageBgLum - 18));
 
-    const rowInkFractions = new Float32Array(height);
-    for (let y = 0; y < height; y += 1) {
-      const rowOffset = y * scanWidth * 4;
-      let sampleCount = 0;
+    const rowInkFractions = new Float32Array(probeHeight);
+    for (let y = 0; y < probeHeight; y += 1) {
+      const rowOffset = y * probeWidth * 4;
       let darkCount = 0;
-      for (let x = 0; x < scanWidth; x += xStep) {
+      for (let x = 0; x < probeWidth; x += 1) {
         const idx = rowOffset + x * 4;
         const lum = (pixels[idx] * 77 + pixels[idx + 1] * 150 + pixels[idx + 2] * 29) >> 8;
-        sampleCount += 1;
         if (lum < inkLumThreshold) {
           darkCount += 1;
         }
       }
-      rowInkFractions[y] = sampleCount > 0 ? darkCount / sampleCount : 0;
+      rowInkFractions[y] = probeWidth > 0 ? darkCount / probeWidth : 0;
     }
     return rowInkFractions;
   } catch {
     return null;
+  } finally {
+    probeCanvas.width = 0;
+    probeCanvas.height = 0;
   }
-}
-
-function bandHasVisibleInk(
-  rowInkFractions: Float32Array | null,
-  startY: number,
-  endY: number,
-): boolean {
-  if (!rowInkFractions) return true;
-  const clampedStart = Math.max(0, Math.min(rowInkFractions.length - 1, startY));
-  const clampedEnd = Math.max(clampedStart + 1, Math.min(rowInkFractions.length, endY));
-  const bandRows = clampedEnd - clampedStart;
-  if (bandRows <= 4) return true;
-
-  let inkRows = 0;
-  for (let y = clampedStart; y < clampedEnd; y += 1) {
-    if (rowInkFractions[y] >= 0.004) {
-      inkRows += 1;
-      if (inkRows >= 3) return true;
-    }
-  }
-  return false;
 }
 
 export async function renderPdfPageBandsForVision(
@@ -496,7 +491,7 @@ export async function renderPdfPageBandsForVision(
       intent: 'print',
     }).promise;
 
-    const rowInkFractions = measureCanvasRowInkMetrics(ctx, canvas.width, canvas.height);
+    const rowInkFractions = measureDrawableRowInkMetrics(canvas, canvas.width, canvas.height);
     const resolvedBands =
       rowInkFractions && isDefaultOcrHalfBands(bands)
         ? findWhitespaceSplitBandsFromRowMetrics(rowInkFractions, canvas.height)
@@ -510,7 +505,7 @@ export async function renderPdfPageBandsForVision(
       const ey = Math.min(canvas.height, Math.ceil(canvas.height * clampedEnd));
       const sh = Math.max(1, ey - sy);
 
-      if (!bandHasVisibleInk(rowInkFractions, sy, ey)) {
+      if (!bandHasVisibleInk(rowInkFractions, clampedStart, clampedEnd)) {
         results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
         continue;
       }
@@ -526,8 +521,21 @@ export async function renderPdfPageBandsForVision(
         bctx.drawImage(canvas, 0, sy, canvas.width, sh, 0, 0, bandCanvas.width, sh);
         const dataUrl = bandCanvas.toDataURL('image/jpeg', 0.82);
         const commaIdx = dataUrl.indexOf(',');
+        const bandBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        if (
+          isLikelyBlankEncodedPdfBand({
+            base64: bandBase64,
+            pixelArea: bandCanvas.width * sh,
+            rowInkFractions,
+            startRatio: clampedStart,
+            endRatio: clampedEnd,
+          })
+        ) {
+          results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
+          continue;
+        }
         results.push({
-          base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl,
+          base64: bandBase64,
           mimeType: 'image/jpeg',
         });
       } finally {
@@ -570,25 +578,10 @@ export async function cropRenderedImageToBands(
     const height = img.naturalHeight || img.height;
     if (width <= 0 || height <= 0) return null;
 
-    let rowInkFractions: Float32Array | null = null;
     const needsScan = isDefaultOcrHalfBands(bands) || bands.length >= 2;
-    if (needsScan) {
-      const scanCanvas = document.createElement('canvas');
-      scanCanvas.width = width;
-      scanCanvas.height = height;
-      try {
-        const sctx = scanCanvas.getContext('2d');
-        if (sctx) {
-          sctx.fillStyle = '#ffffff';
-          sctx.fillRect(0, 0, width, height);
-          sctx.drawImage(img, 0, 0, width, height);
-          rowInkFractions = measureCanvasRowInkMetrics(sctx, width, height);
-        }
-      } finally {
-        scanCanvas.width = 0;
-        scanCanvas.height = 0;
-      }
-    }
+    const rowInkFractions = needsScan
+      ? measureDrawableRowInkMetrics(img, width, height)
+      : null;
 
     const resolvedBands =
       rowInkFractions && isDefaultOcrHalfBands(bands)
@@ -603,7 +596,7 @@ export async function cropRenderedImageToBands(
       const ey = Math.min(height, Math.ceil(height * clampedEnd));
       const sh = Math.max(1, ey - sy);
 
-      if (!bandHasVisibleInk(rowInkFractions, sy, ey)) {
+      if (!bandHasVisibleInk(rowInkFractions, clampedStart, clampedEnd)) {
         results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
         continue;
       }
@@ -619,8 +612,21 @@ export async function cropRenderedImageToBands(
         bctx.drawImage(img, 0, sy, width, sh, 0, 0, width, sh);
         const dataUrlBand = bandCanvas.toDataURL('image/jpeg', 0.82);
         const commaIdx = dataUrlBand.indexOf(',');
+        const bandBase64 = commaIdx >= 0 ? dataUrlBand.slice(commaIdx + 1) : dataUrlBand;
+        if (
+          isLikelyBlankEncodedPdfBand({
+            base64: bandBase64,
+            pixelArea: width * sh,
+            rowInkFractions,
+            startRatio: clampedStart,
+            endRatio: clampedEnd,
+          })
+        ) {
+          results.push({ base64: '', mimeType: 'image/jpeg', isBlank: true });
+          continue;
+        }
         results.push({
-          base64: commaIdx >= 0 ? dataUrlBand.slice(commaIdx + 1) : dataUrlBand,
+          base64: bandBase64,
           mimeType: 'image/jpeg',
         });
       } finally {

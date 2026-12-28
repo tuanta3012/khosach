@@ -1483,6 +1483,7 @@ export default function App() {
 
   const reconcileActiveEbookPairs = useCallback(async (
     paperBooks: BookRecord[],
+    options?: { suppressConflictToast?: boolean; suppressSummaryToast?: boolean },
   ): Promise<BookRecord[]> => {
     if (ebookRefreshPromiseRef.current) {
       await ebookRefreshPromiseRef.current.catch(() => undefined);
@@ -1540,13 +1541,16 @@ export default function App() {
       : paperBooks;
     if (changedPapers.length > 0) setBooks(savedPapers);
 
-    if (reconciliation.pairedCount > 0 || reconciliation.reusedAiMetadataCount > 0) {
+    if (
+      !options?.suppressSummaryToast &&
+      (reconciliation.pairedCount > 0 || reconciliation.reusedAiMetadataCount > 0)
+    ) {
       showToast(
         `Đã tự ghép ${reconciliation.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciliation.reusedAiMetadataCount} cặp.`,
         'success',
       );
     }
-    if (reconciliation.conflictCount > 0) {
+    if (!options?.suppressConflictToast && reconciliation.conflictCount > 0) {
       showToast(
         `Có ${reconciliation.conflictCount} cặp metadata AI khác nhau cần rà soát thủ công; chưa ghi đè.`,
         'warning',
@@ -3396,7 +3400,10 @@ export default function App() {
             saveAllLocalBooks(syncRes.mergedBooks);
             setBooks(syncRes.mergedBooks);
             // Đối chiếu ghép cặp trong bộ nhớ nếu kho sách giấy thực sự có thay đổi từ Drive (không quét lại thư mục SAF)
-            finalBooks = await reconcileActiveEbookPairs(syncRes.mergedBooks).catch(() => syncRes.mergedBooks);
+            finalBooks = await reconcileActiveEbookPairs(syncRes.mergedBooks, {
+              suppressConflictToast: isQuietCheck || !syncRes.hasRemoteChanges,
+              suppressSummaryToast: isQuietCheck && !syncRes.hasRemoteChanges,
+            }).catch(() => syncRes.mergedBooks);
           }
 
           setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
@@ -3405,10 +3412,10 @@ export default function App() {
 
           if (hasDataSyncActivity || configUpdatedLocal) {
             log.info(`[Sync] Đồng bộ có thay đổi (${finalBooks.length} cuốn, localChanged=${localListChanged}, remoteChanged=${syncRes.hasRemoteChanges}).`);
-            if (!options?.manual) {
-              showToast(`🔄 Đã đồng bộ cập nhật mới (${finalBooks.length} sách) với Google Drive.`, 'success');
-            } else {
+            if (options?.manual) {
               showToast(`🚀 Đã đồng bộ thành công ${finalBooks.length} sách với Google Drive!`, 'success');
+            } else if (!options?.silentWhenUnchanged || syncRes.hasRemoteChanges || configUpdatedLocal) {
+              showToast(`🔄 Đã đồng bộ cập nhật mới (${finalBooks.length} sách) với Google Drive.`, 'success');
             }
           } else {
             log.info('[Sync] Hai kho đã khớp 100%, bỏ qua yên tĩnh không ghi đè lại máy.');
@@ -3471,10 +3478,13 @@ export default function App() {
                 if (retryRes.hasLocalChanges || !arePaperBookListsEquivalent(currentBooks, retryRes.mergedBooks)) {
                   saveAllLocalBooks(retryRes.mergedBooks);
                   setBooks(retryRes.mergedBooks);
-                  finalRetryBooks = await reconcileActiveEbookPairs(retryRes.mergedBooks).catch(() => retryRes.mergedBooks);
+                  finalRetryBooks = await reconcileActiveEbookPairs(retryRes.mergedBooks, {
+                    suppressConflictToast: isQuietCheck || !retryRes.hasRemoteChanges,
+                    suppressSummaryToast: isQuietCheck && !retryRes.hasRemoteChanges,
+                  }).catch(() => retryRes.mergedBooks);
                 }
                 setLastDriveSyncTimestamp(Date.now(), sheetInfo.id);
-                if (retryRes.hasChanges || options?.manual) {
+                if (options?.manual || (retryRes.hasChanges && (!options?.silentWhenUnchanged || retryRes.hasRemoteChanges))) {
                   showToast(`🚀 Đã khôi phục và đồng bộ thành công ${finalRetryBooks.length} sách với Google Drive!`, 'success');
                 }
                 driveSyncOutcomeRef.current = 'success';

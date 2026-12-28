@@ -1185,3 +1185,10 @@ export function buildOnlinePrefetchAudioKey(params: {
   const modeTag = params.isTranslated ? ':tr' : ':orig';
   return `${params.unitId}:${params.startOffset}:${params.sourceTextHash}${modeTag}:${params.voiceSignature}`;
 }
+
+export function shouldPreservePrefetchedAudioOnPause(
+  entry: { resolved?: boolean; failed?: boolean } | null | undefined,
+): boolean {
+  return Boolean(entry && entry.resolved && !entry.failed);
+}
+
