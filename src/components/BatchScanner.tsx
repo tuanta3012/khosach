@@ -519,19 +519,33 @@ export const BatchScanner: React.FC<BatchScannerProps> = ({
     setEnrichingId(draftId);
     try {
       const data = await enrichBook(draft.title, draft.author, draft.publisher, categories);
-      const enriched = data.enriched;
+      const enriched = data?.enriched;
 
-      if (enriched) {
-        handleUpdateDraft(draftId, {
-          title: enriched.title || draft.title,
-          author: enriched.author || draft.author,
-          publisher: enriched.publisher || draft.publisher,
-          category: enriched.category || draft.category,
-          enriched: true,
-        });
+      if (!data?.success || !enriched) {
+        showToast(
+          data?.error
+            ? `AI chưa làm giàu được: ${data.error}`
+            : 'Chưa thể làm giàu thông tin bằng AI lúc này.',
+          'warning'
+        );
+        return;
       }
+
+      handleUpdateDraft(draftId, {
+        title: enriched.title || draft.title,
+        author: enriched.author || draft.author,
+        publisher: enriched.publisher || draft.publisher,
+        category: enriched.category || draft.category,
+        enriched: true,
+      });
     } catch (err: any) {
       log.error('Lỗi tra cứu enrich:', err);
+      showToast(
+        err?.message
+          ? `Lỗi làm giàu AI: ${err.message}`
+          : 'Chưa thể làm giàu thông tin bằng AI lúc này.',
+        'warning'
+      );
     } finally {
       setEnrichingId(null);
     }

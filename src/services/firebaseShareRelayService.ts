@@ -1,11 +1,9 @@
 import { log } from '../utils/logger';
+import * as firebaseDbModule from './firebaseDb';
 
 async function loadFirestoreRelayDependencies() {
-  const [firestore, database] = await Promise.all([
-    import('firebase/firestore'),
-    import('./firebaseDb'),
-  ]);
-  return { ...firestore, ...database };
+  const firestore = await import('firebase/firestore');
+  return { ...firestore, ...firebaseDbModule };
 }
 
 export interface AssignedShareRecord {

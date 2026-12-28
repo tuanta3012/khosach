@@ -72,6 +72,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   useKeepScreenAwake(isOpen && (isProcessing || isSyncingDrive));
   const [isLoggingInGoogle, setIsLoggingInGoogle] = useState(false);
   const [showSheetSelector, setShowSheetSelector] = useState(false);
@@ -266,11 +267,14 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
       showToast('Không có dữ liệu sách để xuất file Excel!', 'warning');
       return;
     }
+    setIsExporting(true);
     try {
       const { exportBooksToExcel } = await import('../utils/backupService');
       exportBooksToExcel(books);
     } catch (err) {
       showToast(`Lỗi xuất file Excel: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -1013,11 +1017,20 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   <button
                     type="button"
                     onClick={handleExportExcel}
-                    disabled={isProcessing}
+                    disabled={isProcessing || isExporting}
                     className="h-10 px-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 shadow-3xs cursor-pointer disabled:opacity-50"
                   >
-                    <Download className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                    <span className="truncate">Xuất Excel</span>
+                    {isExporting ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600 shrink-0" />
+                        <span className="truncate">Đang xuất...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        <span className="truncate">Xuất Excel</span>
+                      </>
+                    )}
                   </button>
                 </div>
 

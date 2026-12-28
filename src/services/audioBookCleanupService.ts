@@ -1,4 +1,10 @@
 import type { EbookRecord } from '../types';
+import {
+  deleteAudioBookPackageData,
+  deleteCachedAudioBookManifest,
+  scanAudioBookPackageMatches,
+} from './audioBookService';
+import { deleteReaderTtsCacheForBooks } from './readerTtsService';
 import { sanitizeAudioBookFolderName } from './audioBookStorage';
 import { log } from '../utils/logger';
 
@@ -112,35 +118,15 @@ export async function processDueAudioBookCleanups(
     (book) => book.isCompleted === true && !(params.activeBookId && book.id === params.activeBookId),
   );
 
-  // Only load heavy AudioBook / TTS modules when there are completed books to inspect or clean.
-  const audioBookServiceModule =
-    eligibleBooks.length > 0 && (!params.deletePackage || !params.deleteCachedManifest || !params.resolvePackage)
-      ? await import('./audioBookService')
-      : null;
-
-  const deletePackage =
-    params.deletePackage ??
-    (async (folderUri: string | undefined, bookDir: string) => {
-      const mod = audioBookServiceModule ?? (await import('./audioBookService'));
-      await mod.deleteAudioBookPackageData(folderUri, bookDir);
-    });
-  const deleteCachedManifest =
-    params.deleteCachedManifest ??
-    ((folderUri: string | undefined, bookDir: string) => {
-      audioBookServiceModule?.deleteCachedAudioBookManifest(folderUri, bookDir);
-    });
-  const deleteTtsCache =
-    params.deleteTtsCache ??
-    (async (ids: string[]) => {
-      const { deleteReaderTtsCacheForBooks } = await import('./readerTtsService');
-      await deleteReaderTtsCacheForBooks(ids);
-    });
+  const deletePackage = params.deletePackage ?? deleteAudioBookPackageData;
+  const deleteCachedManifest = params.deleteCachedManifest ?? deleteCachedAudioBookManifest;
+  const deleteTtsCache = params.deleteTtsCache ?? deleteReaderTtsCacheForBooks;
 
   // Batch-scan local AudioBook packages once when using default storage so we catch
   // complete, partial-from-mid-book, and incomplete/interrupted packages without N+1 SAF scans.
   const scannedMatches =
-    !params.resolvePackage && eligibleBooks.length > 0 && audioBookServiceModule
-      ? await audioBookServiceModule.scanAudioBookPackageMatches(
+    !params.resolvePackage && eligibleBooks.length > 0
+      ? await scanAudioBookPackageMatches(
           params.folderUri,
           eligibleBooks.map((book) => ({
             bookId: book.id,

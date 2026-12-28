@@ -116,7 +116,7 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
   return (
     <div
       onClick={() => onSelect(activeItem)}
-      className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_68px]"
+      className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2"
     >
       <div className="min-w-0 flex-1">
         {/* Top Row: Index + Title + Status Icons + Compact Action */}
@@ -248,7 +248,7 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
   return (
     <div
       onClick={() => onSelect(item)}
-      className="group bg-white border border-slate-200/90 hover:border-emerald-300 rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative [content-visibility:auto] [contain-intrinsic-size:auto_220px]"
+      className="group bg-white border border-slate-200/90 hover:border-emerald-300 rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative"
     >
       <div className="relative">
         <BookCover

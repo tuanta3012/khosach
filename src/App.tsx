@@ -42,7 +42,17 @@ import { recordLibraryTabInteraction } from './utils/bookSort';
 import { Navbar, NavTabType } from './components/Navbar';
 import { BookTableView } from './components/BookTableView';
 import { SplashScreen } from './components/SplashScreen';
+import { AddEditBookModal } from './components/AddEditBookModal';
+import { DataSyncModal } from './components/DataSyncModal';
+import { SettingsModal } from './components/SettingsModal';
+import { FamilyShareModal } from './components/FamilyShareModal';
+import { AppUpdateModal } from './components/AppUpdateModal';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
+
+const loadReaderViewModule = () =>
+  import('./components/ReaderView').then((module) => ({ default: module.ReaderView }));
+
 const BatchScanner = lazyWithRetry(
   () => import('./components/BatchScanner').then((module) => ({ default: module.BatchScanner })),
   'BatchScanner'
@@ -51,30 +61,7 @@ const EpubTranslatorView = lazyWithRetry(
   () => import('./components/EpubTranslatorView').then((module) => ({ default: module.EpubTranslatorView })),
   'EpubTranslatorView'
 );
-const AddEditBookModal = lazyWithRetry(
-  () => import('./components/AddEditBookModal').then((module) => ({ default: module.AddEditBookModal })),
-  'AddEditBookModal'
-);
-const ReaderView = lazyWithRetry(
-  () => import('./components/ReaderView').then((module) => ({ default: module.ReaderView })),
-  'ReaderView'
-);
-const DataSyncModal = lazyWithRetry(
-  () => import('./components/DataSyncModal').then((module) => ({ default: module.DataSyncModal })),
-  'DataSyncModal'
-);
-const SettingsModal = lazyWithRetry(
-  () => import('./components/SettingsModal').then((module) => ({ default: module.SettingsModal })),
-  'SettingsModal'
-);
-const FamilyShareModal = lazyWithRetry(
-  () => import('./components/FamilyShareModal').then((module) => ({ default: module.FamilyShareModal })),
-  'FamilyShareModal'
-);
-const AppUpdateModal = lazyWithRetry(
-  () => import('./components/AppUpdateModal').then((module) => ({ default: module.AppUpdateModal })),
-  'AppUpdateModal'
-);
+const ReaderView = lazyWithRetry(loadReaderViewModule, 'ReaderView');
 import { useToast } from './context/ToastContext';
 import { setupBackButtonListener, registerBackButtonHandler } from './services/backButtonService';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
@@ -128,7 +115,6 @@ import {
   getMissingAiFields,
   isAiNormalizationCompleteForPair,
 } from './utils/normalizationProgress';
-import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
 import {
   loadPendingTitleAuthorProposalsForCollection,
   PENDING_REVIEWS_CHANGED_EVENT,
@@ -142,6 +128,7 @@ import {
   consumeAssignedFileForMember, 
   publishAssignedFilesForMembers,
 } from './services/firebaseShareRelayService';
+import { deleteTtsTranslationsForBooks } from './services/ttsTranslationCache';
 import { log } from './utils/logger';
 import { normalizeInterruptedJobsOnStartup } from './services/epubCheckpointDb';
 import {
@@ -201,9 +188,17 @@ import {
 } from './services/zlibraryTasteProfile';
 import {
   READER_TTS_STYLE_PRESETS,
+  deleteReaderTtsCacheForBooks,
   loadReaderTtsSettings,
   saveReaderTtsSettings,
 } from './services/readerTtsService';
+import {
+  deleteAudioBookPackageData,
+  reconcileEbookAudioBookStatus,
+} from './services/audioBookService';
+import { sanitizeAudioBookFolderName } from './services/audioBookStorage';
+import { batchFindBookCovers } from './services/bookCoverService';
+import { runUnifiedLibraryNormalization } from './services/libraryNormalizationService';
 import { saveAudioBookCompressionMode } from './services/audioPackager';
 import {
   AUDIOBOOK_CLEANUP_DELAY_MS,
@@ -271,10 +266,6 @@ async function cleanupDeletedBookAudioArtifacts(
 
   const errors: string[] = [];
   try {
-    const [{ deleteAudioBookPackageData }, { sanitizeAudioBookFolderName }] = await Promise.all([
-      import('./services/audioBookService'),
-      import('./services/audioBookStorage'),
-    ]);
     const packageDirs = [...new Set(books.map((book) =>
       sanitizeAudioBookFolderName(book.title, book.id),
     ))];
@@ -294,14 +285,12 @@ async function cleanupDeletedBookAudioArtifacts(
   }
 
   try {
-    const { deleteReaderTtsCacheForBooks } = await import('./services/readerTtsService');
     await deleteReaderTtsCacheForBooks(books.map((book) => book.id));
   } catch (error) {
     errors.push(`Cache đọc sách: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   try {
-    const { deleteTtsTranslationsForBooks } = await import('./services/ttsTranslationCache');
     await deleteTtsTranslationsForBooks(books.map((book) => book.id));
   } catch (error) {
     errors.push(`Cache dịch sách nói: ${error instanceof Error ? error.message : String(error)}`);
@@ -886,7 +875,6 @@ export default function App() {
       const reconcileAudioBookFlags = async (booksToCheck: EbookRecord[]): Promise<EbookRecord[]> => {
         let reconciled = booksToCheck;
         try {
-          const { reconcileEbookAudioBookStatus } = await import('./services/audioBookService');
           reconciled = await reconcileEbookAudioBookStatus(
             booksToCheck,
             selection.folderUri || undefined,
@@ -2473,6 +2461,17 @@ export default function App() {
     });
   }, [currentTab]);
 
+  // Nạp ngầm sẵn trình đọc sách khi màn hình chính rảnh để bấm mở ebook là chạy ngay.
+  useEffect(() => {
+    return scheduleWhenIdle(
+      () => isLoading || isScanningEbooks || isSyncingDrive || isBatchTaskActiveRef.current,
+      () => {
+        void loadReaderViewModule().catch(() => undefined);
+      },
+      1200,
+    );
+  }, [isLoading, isScanningEbooks, isSyncingDrive]);
+
   const preloadValidCoverUrls = useCallback((bookList: BookRecord[]) => {
     if (typeof window === 'undefined' || !Array.isArray(bookList)) return;
     let queued = 0;
@@ -2523,7 +2522,6 @@ export default function App() {
 
       try {
         log.info(`[AutoCover] Phát hiện ${missingCoverBooks.length} sách chưa có URL bìa sau đồng bộ. Tự động tìm kiếm ngầm...`);
-        const { batchFindBookCovers } = await import('./services/bookCoverService');
         const res = await batchFindBookCovers(missingCoverBooks, {
           overwriteExisting: false,
           enrichSummary: false,
@@ -4029,7 +4027,6 @@ export default function App() {
           `[AutoNormalize] Bắt đầu hiệu chỉnh tự động hợp nhất ${pending.length} cuốn • trường=[${activeFields.join(', ')}]...`,
         );
 
-        const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
         const result = await runUnifiedLibraryNormalization({
           mode: 'auto',
           target: 'paper',
@@ -4279,7 +4276,6 @@ export default function App() {
           log.info(
             `[EbookAutoNormalize] Bắt đầu hiệu chỉnh tự động ${pending.length}/${ebookBooks.length} ebook • trường=[${activeFields.join(', ')}]...`,
           );
-          const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
           const result = await runUnifiedLibraryNormalization({
             mode: 'auto',
             target: 'ebook',
@@ -5694,7 +5690,6 @@ export default function App() {
       })()}
 
       {/* Modal 1: Thêm/Sửa Sách */}
-      <Suspense fallback={null}>
       {isAddEditModalOpen && <AddEditBookModal
         isOpen={isAddEditModalOpen}
         onClose={() => {
@@ -5733,6 +5728,10 @@ export default function App() {
         onOpenEbook={(filePath) => {
           if (!editingBook) return;
           const selection = loadLocalEbookSelection();
+          if (!selection.folderUri) {
+            showToast('Chưa gắn thư mục ebook trên thiết bị.', 'warning');
+            return;
+          }
           const normalizePortable = (value: string) =>
             value.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\.?\//, '').normalize('NFC').trim().toLocaleLowerCase();
           const stripRoot = (value: string) => {
@@ -5747,6 +5746,7 @@ export default function App() {
             ebookBooks.find((item) => normalizePortable(`${selection.folderName}/${item.filePath}`) === normalizedFilePath) ||
             ebookBooks.find((item) => normalizePortable(item.filePath) === strippedFilePath) ||
             ebookBooks.find((item) => stripRoot(normalizePortable(item.filePath)) === strippedFilePath);
+          void loadReaderViewModule().catch(() => undefined);
           setReaderFile({
             title: ebook?.title || editingBook.title,
             filePath,
@@ -5964,32 +5964,41 @@ export default function App() {
           ? ebookBooks.find((item) => item.id === readerFile.ebookId)
           : undefined;
         return (
-          <ReaderView
-            title={readerFile.title}
-            filePath={readerFile.filePath}
-            relativePath={activeEbook?.filePath}
-            folderUri={readerFile.folderUri}
-            bookId={readerFile.ebookId}
-            initialBookProgress={activeEbook}
-            initialBookmarks={activeEbook?.bookmarks}
-            category={readerFile.category}
-            onClose={() => {
-              void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
-              void flushPendingLibraryJsonProgressSync(readerFile.folderUri);
-              void flushPendingFirestoreProgressSync();
-              void flushPendingFirestoreStateSync();
-              setReaderFile(null);
-            }}
-            onReaderOpened={handleReaderOpened}
-            onAudioBookStatusChanged={handleAudioBookStatusChanged}
-            onEbookCompleted={handleEbookCompleted}
-            onBookmarksChanged={handleBookmarksChanged}
-            onReaderPrefsChanged={handleReaderPrefsChanged}
-            onTtsPrefsChanged={handleTtsPrefsChanged}
-          />
+          <Suspense
+            fallback={
+              <div className="fixed inset-0 z-[70] flex flex-col items-center justify-center bg-slate-950/85 text-white backdrop-blur-xs">
+                <div className="h-9 w-9 rounded-full border-2 border-white/25 border-t-emerald-400 animate-spin" />
+                <p className="mt-3 text-sm font-semibold">Đang mở trình đọc sách...</p>
+                <p className="mt-1 max-w-xs truncate px-4 text-xs text-slate-300">{readerFile.title}</p>
+              </div>
+            }
+          >
+            <ReaderView
+              title={readerFile.title}
+              filePath={readerFile.filePath}
+              relativePath={activeEbook?.filePath}
+              folderUri={readerFile.folderUri}
+              bookId={readerFile.ebookId}
+              initialBookProgress={activeEbook}
+              initialBookmarks={activeEbook?.bookmarks}
+              category={readerFile.category}
+              onClose={() => {
+                void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
+                void flushPendingLibraryJsonProgressSync(readerFile.folderUri);
+                void flushPendingFirestoreProgressSync();
+                void flushPendingFirestoreStateSync();
+                setReaderFile(null);
+              }}
+              onReaderOpened={handleReaderOpened}
+              onAudioBookStatusChanged={handleAudioBookStatusChanged}
+              onEbookCompleted={handleEbookCompleted}
+              onBookmarksChanged={handleBookmarksChanged}
+              onReaderPrefsChanged={handleReaderPrefsChanged}
+              onTtsPrefsChanged={handleTtsPrefsChanged}
+            />
+          </Suspense>
         );
       })()}
-      </Suspense>
     </div>
   );
 }

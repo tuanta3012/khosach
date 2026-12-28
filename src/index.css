@@ -32,16 +32,6 @@
   display: none;
 }
 
-.book-grid-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 240px;
-}
-
-.book-list-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 74px;
-}
-
 .reader-content foliate-view {
   display: block;
   width: 100%;

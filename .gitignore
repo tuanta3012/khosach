@@ -35,4 +35,3 @@ android/app/src/main/assets/capacitor-cordova-android-plugins/
 .cache/
 *.tsbuildinfo
 .eslintcache
-.aistudio

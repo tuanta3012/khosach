@@ -21,6 +21,8 @@ const MAX_DETAIL_CHARS = 1_200_000;
 const MAX_DETAIL_ENTRIES = 8_000;
 const COALESCE_WINDOW_MS = 60_000;
 const FLUSH_DEBOUNCE_MS = 1_500;
+const ERROR_FLUSH_DEBOUNCE_MS = 250;
+const PRUNE_MIN_INTERVAL_MS = 60_000;
 const MAX_LATENCY_SAMPLES_PER_CATEGORY = 500;
 const MAX_DIGEST_ITEMS = 40;
 
@@ -60,6 +62,9 @@ interface LatencySummary {
 
 let protectedEntries: StoredLogEntry[] = [];
 let detailEntries: StoredLogEntry[] = [];
+let protectedChars = 0;
+let detailChars = 0;
+let lastPruneAt = 0;
 let logMeta: LogVersionMeta | null = null;
 let currentSessionId = 'S1';
 let currentAppVersion = 'unknown';
@@ -70,6 +75,7 @@ let metaDirty = false;
 let hydratePromise: Promise<void> | null = null;
 let hydrated = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushTimerIsUrgent = false;
 let pruneTimer: ReturnType<typeof setTimeout> | null = null;
 let activeFlushPromise: Promise<void> | null = null;
 let flushQueued = false;
@@ -206,10 +212,9 @@ function sanitizeLogValue(value: unknown, seen = new WeakSet<object>(), depth = 
   return sanitized;
 }
 
-function formatArg(arg: unknown): string {
-  if (arg === null) return 'null';
-  if (arg === undefined) return 'undefined';
-  const sanitized = sanitizeLogValue(arg);
+function formatSanitizedArg(sanitized: unknown): string {
+  if (sanitized === null) return 'null';
+  if (sanitized === undefined) return 'undefined';
   if (typeof sanitized === 'string') return sanitized;
   if (typeof sanitized === 'object') {
     try {
@@ -344,7 +349,12 @@ function normalizeDigestKey(entry: StoredLogEntry): string {
   return `${entry.level}|${entry.category}|${entry.event}|${cleanLine}`;
 }
 
-function pruneLane(entries: StoredLogEntry[], maxEntries: number, maxChars: number, now: number): StoredLogEntry[] {
+function pruneLane(
+  entries: StoredLogEntry[],
+  maxEntries: number,
+  maxChars: number,
+  now: number,
+): { kept: StoredLogEntry[]; chars: number } {
   const cutoff = now - LOG_RETENTION_MS;
   const kept = entries.filter((entry) =>
     entry &&
@@ -353,24 +363,70 @@ function pruneLane(entries: StoredLogEntry[], maxEntries: number, maxChars: numb
     typeof entry.line === 'string' &&
     (entry.lastTimestamp ?? entry.timestamp) >= cutoff,
   );
-  kept.sort((left, right) => left.timestamp - right.timestamp);
+  let needsSort = false;
+  for (let i = 1; i < kept.length; i += 1) {
+    if (kept[i].timestamp < kept[i - 1].timestamp) {
+      needsSort = true;
+      break;
+    }
+  }
+  if (needsSort) {
+    kept.sort((left, right) => left.timestamp - right.timestamp);
+  }
 
-  while (kept.length > maxEntries) {
-    kept.shift();
+  let excessCount = kept.length > maxEntries ? kept.length - maxEntries : 0;
+  if (excessCount > 0) {
+    kept.splice(0, excessCount);
   }
-  let retainedChars = kept.reduce((sum, entry) => sum + entry.line.length, 0);
-  while (kept.length > 0 && retainedChars > maxChars) {
-    const removed = kept.shift();
-    retainedChars -= removed?.line.length || 0;
+  let retainedChars = 0;
+  for (let i = 0; i < kept.length; i += 1) {
+    retainedChars += kept[i].line.length;
   }
-  return kept;
+  if (retainedChars > maxChars) {
+    let dropCount = 0;
+    while (dropCount < kept.length && retainedChars > maxChars) {
+      retainedChars -= kept[dropCount].line.length;
+      dropCount += 1;
+    }
+    if (dropCount > 0) {
+      kept.splice(0, dropCount);
+    }
+  }
+  return { kept, chars: retainedChars };
+}
+
+function trimLaneBoundsInPlace(
+  lane: StoredLogEntry[],
+  chars: number,
+  maxEntries: number,
+  maxChars: number,
+): { chars: number; trimmed: boolean } {
+  let dropCount = lane.length > maxEntries ? lane.length - maxEntries : 0;
+  let nextChars = chars;
+  for (let i = 0; i < dropCount; i += 1) {
+    nextChars -= lane[i].line.length;
+  }
+  while (dropCount < lane.length && nextChars > maxChars) {
+    nextChars -= lane[dropCount].line.length;
+    dropCount += 1;
+  }
+  if (dropCount > 0) {
+    lane.splice(0, dropCount);
+    return { chars: Math.max(0, nextChars), trimmed: true };
+  }
+  return { chars: Math.max(0, nextChars), trimmed: false };
 }
 
 function pruneAllEntries(now = Date.now()): boolean {
+  lastPruneAt = now;
   const prevProtectedLen = protectedEntries.length;
   const prevDetailLen = detailEntries.length;
-  protectedEntries = pruneLane(protectedEntries, MAX_PROTECTED_ENTRIES, MAX_PROTECTED_CHARS, now);
-  detailEntries = pruneLane(detailEntries, MAX_DETAIL_ENTRIES, MAX_DETAIL_CHARS, now);
+  const nextProtected = pruneLane(protectedEntries, MAX_PROTECTED_ENTRIES, MAX_PROTECTED_CHARS, now);
+  const nextDetail = pruneLane(detailEntries, MAX_DETAIL_ENTRIES, MAX_DETAIL_CHARS, now);
+  protectedEntries = nextProtected.kept;
+  protectedChars = nextProtected.chars;
+  detailEntries = nextDetail.kept;
+  detailChars = nextDetail.chars;
   const changed = protectedEntries.length !== prevProtectedLen || detailEntries.length !== prevDetailLen;
   if (changed) {
     protectedDirty = true;
@@ -379,8 +435,12 @@ function pruneAllEntries(now = Date.now()): boolean {
   return changed;
 }
 
-function schedulePrune(): void {
-  if (pruneTimer) clearTimeout(pruneTimer);
+function schedulePrune(forceReschedule = false): void {
+  if (pruneTimer && !forceReschedule) return;
+  if (pruneTimer) {
+    clearTimeout(pruneTimer);
+    pruneTimer = null;
+  }
   const earliestProtected = protectedEntries[0]?.timestamp;
   const earliestDetail = detailEntries[0]?.timestamp;
   const earliest = Math.min(
@@ -388,7 +448,6 @@ function schedulePrune(): void {
     earliestDetail ?? Number.POSITIVE_INFINITY,
   );
   if (!Number.isFinite(earliest)) {
-    pruneTimer = null;
     return;
   }
   const nextExpiry = earliest + LOG_RETENTION_MS;
@@ -397,7 +456,7 @@ function schedulePrune(): void {
     if (pruneAllEntries()) {
       scheduleFlush();
     }
-    schedulePrune();
+    schedulePrune(true);
   }, Math.max(5_000, nextExpiry - Date.now()));
   (pruneTimer as { unref?: () => void } | null)?.unref?.();
 }
@@ -465,7 +524,7 @@ function ensureHydrated(): Promise<void> {
           currentSessionId = `S${storedMeta.sessionCount}`;
         }
         pruneAllEntries();
-        schedulePrune();
+        schedulePrune(true);
       } else if (storedMeta && storedMeta.version !== activeVersion) {
         if (logMeta && !logMeta.previousVersion) {
           logMeta.previousVersion = storedMeta.version;
@@ -564,12 +623,19 @@ async function flushLogsNowAsync(): Promise<void> {
   await performFlushAsync();
 }
 
-function scheduleFlush(): void {
-  if (flushTimer) return;
+function scheduleFlush(delayMs = FLUSH_DEBOUNCE_MS): void {
+  const isUrgent = delayMs <= ERROR_FLUSH_DEBOUNCE_MS;
+  if (flushTimer) {
+    if (!isUrgent || flushTimerIsUrgent) return;
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  flushTimerIsUrgent = isUrgent;
   flushTimer = setTimeout(() => {
     flushTimer = null;
+    flushTimerIsUrgent = false;
     flushLogsToStorage();
-  }, FLUSH_DEBOUNCE_MS);
+  }, delayMs);
   (flushTimer as { unref?: () => void } | null)?.unref?.();
 }
 
@@ -622,6 +688,8 @@ export function initDiagnosticLogger(appVersion: string): void {
     const previousVersion = storedMeta?.version;
     protectedEntries = [];
     detailEntries = [];
+    protectedChars = 0;
+    detailChars = 0;
     versionResetPending = true;
     hydrated = true;
     hydratePromise = Promise.resolve();
@@ -652,15 +720,20 @@ export function initDiagnosticLogger(appVersion: string): void {
   scheduleFlush();
 }
 
-function appendLog(level: LogLevel, message: string, ...args: unknown[]): void {
+function appendLog(
+  level: LogLevel,
+  message: string,
+  ...args: unknown[]
+): { safeMessage: string; safeArgs: unknown[] } {
+  const safeMessage = sanitizeLogText(message);
+  const safeArgs = args.length > 0 ? sanitizeConsoleArgs(args) : [];
   try {
     const now = Date.now();
-    const safeMessage = sanitizeLogText(message);
-    const formattedArgs = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
+    const formattedArgs = safeArgs.length > 0 ? ' ' + safeArgs.map(formatSanitizedArg).join(' ') : '';
     const lineContent = `${safeMessage}${formattedArgs}`;
     const category = classifyLogCategory(safeMessage);
     const event = extractEventName(safeMessage);
-    const durationMs = extractDurationMs(args);
+    const durationMs = extractDurationMs(safeArgs);
     const anomalyTags = detectAnomalyTags(level, lineContent);
     const signature = `${currentSessionId}|${level}|${category}|${lineContent}`;
 
@@ -692,21 +765,39 @@ function appendLog(level: LogLevel, message: string, ...args: unknown[]): void {
         ...(anomalyTags.length > 0 ? { anomalyTags } : {}),
       };
       lane.push(entry);
-      if (targetProtected) protectedDirty = true;
-      else detailDirty = true;
+      if (targetProtected) {
+        protectedChars += lineContent.length;
+        const trimmed = trimLaneBoundsInPlace(lane, protectedChars, MAX_PROTECTED_ENTRIES, MAX_PROTECTED_CHARS);
+        protectedChars = trimmed.chars;
+        protectedDirty = true;
+      } else {
+        detailChars += lineContent.length;
+        const trimmed = trimLaneBoundsInPlace(lane, detailChars, MAX_DETAIL_ENTRIES, MAX_DETAIL_CHARS);
+        detailChars = trimmed.chars;
+        detailDirty = true;
+      }
     }
 
-    pruneAllEntries(now);
-    schedulePrune();
+    const cutoff = now - LOG_RETENTION_MS;
+    const oldestExpired =
+      (protectedEntries.length > 0 && (protectedEntries[0].lastTimestamp ?? protectedEntries[0].timestamp) < cutoff) ||
+      (detailEntries.length > 0 && (detailEntries[0].lastTimestamp ?? detailEntries[0].timestamp) < cutoff);
+    if (oldestExpired && now - lastPruneAt >= PRUNE_MIN_INTERVAL_MS) {
+      pruneAllEntries(now);
+      schedulePrune(true);
+    } else if (!pruneTimer) {
+      schedulePrune();
+    }
 
     if (level === 'ERROR') {
-      flushLogsToStorage();
+      scheduleFlush(ERROR_FLUSH_DEBOUNCE_MS);
     } else {
       scheduleFlush();
     }
   } catch {
     // Never break app execution from logger failures
   }
+  return { safeMessage, safeArgs };
 }
 
 // Hook original console methods
@@ -738,50 +829,50 @@ export function isVerboseDebugEnabled(): boolean {
 export const log = {
   debug: (message: string, ...args: unknown[]) => {
     if (!isVerboseDebugEnabled()) return;
-    appendLog('DEBUG', message, ...args);
-    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
+    const { safeMessage, safeArgs } = appendLog('DEBUG', message, ...args);
+    originalConsole.info(safeMessage, ...safeArgs);
   },
   info: (message: string, ...args: unknown[]) => {
-    appendLog('INFO', message, ...args);
-    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
+    const { safeMessage, safeArgs } = appendLog('INFO', message, ...args);
+    originalConsole.info(safeMessage, ...safeArgs);
   },
   warn: (message: string, ...args: unknown[]) => {
-    appendLog('WARN', message, ...args);
-    originalConsole.warn(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
+    const { safeMessage, safeArgs } = appendLog('WARN', message, ...args);
+    originalConsole.warn(safeMessage, ...safeArgs);
   },
   error: (message: string, ...args: unknown[]) => {
-    appendLog('ERROR', message, ...args);
-    originalConsole.error(sanitizeLogText(message), ...sanitizeConsoleArgs(args));
+    const { safeMessage, safeArgs } = appendLog('ERROR', message, ...args);
+    originalConsole.error(safeMessage, ...safeArgs);
   },
   tts: (event: string, details: Record<string, unknown> = {}) => {
     const message = `[ReaderTTS] ${event}`;
-    appendLog('INFO', message, details);
-    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs([details]));
+    const { safeMessage, safeArgs } = appendLog('INFO', message, details);
+    originalConsole.info(safeMessage, ...safeArgs);
   },
   ttsDebug: (event: string, details: Record<string, unknown> = {}) => {
     if (!isVerboseDebugEnabled()) return;
     const message = `[ReaderTTS] ${event}`;
-    appendLog('DEBUG', message, details);
-    originalConsole.info(sanitizeLogText(message), ...sanitizeConsoleArgs([details]));
+    const { safeMessage, safeArgs } = appendLog('DEBUG', message, details);
+    originalConsole.info(safeMessage, ...safeArgs);
   },
 };
 
 // Intercept global console so any background service logs are stored
 console.log = (message?: any, ...optionalParams: any[]) => {
-  appendLog('LOG', String(message ?? ''), ...optionalParams);
-  originalConsole.log(...sanitizeConsoleArgs([message, ...optionalParams]));
+  const { safeMessage, safeArgs } = appendLog('LOG', String(message ?? ''), ...optionalParams);
+  originalConsole.log(safeMessage, ...safeArgs);
 };
 console.info = (message?: any, ...optionalParams: any[]) => {
-  appendLog('INFO', String(message ?? ''), ...optionalParams);
-  originalConsole.info(...sanitizeConsoleArgs([message, ...optionalParams]));
+  const { safeMessage, safeArgs } = appendLog('INFO', String(message ?? ''), ...optionalParams);
+  originalConsole.info(safeMessage, ...safeArgs);
 };
 console.warn = (message?: any, ...optionalParams: any[]) => {
-  appendLog('WARN', String(message ?? ''), ...optionalParams);
-  originalConsole.warn(...sanitizeConsoleArgs([message, ...optionalParams]));
+  const { safeMessage, safeArgs } = appendLog('WARN', String(message ?? ''), ...optionalParams);
+  originalConsole.warn(safeMessage, ...safeArgs);
 };
 console.error = (message?: any, ...optionalParams: any[]) => {
-  appendLog('ERROR', String(message ?? ''), ...optionalParams);
-  originalConsole.error(...sanitizeConsoleArgs([message, ...optionalParams]));
+  const { safeMessage, safeArgs } = appendLog('ERROR', String(message ?? ''), ...optionalParams);
+  originalConsole.error(safeMessage, ...safeArgs);
 };
 
 if (typeof window !== 'undefined') {
@@ -1044,6 +1135,9 @@ export async function getStoredLogsTextAsync(appVersion?: string): Promise<strin
 export function clearStoredLogs(): void {
   protectedEntries = [];
   detailEntries = [];
+  protectedChars = 0;
+  detailChars = 0;
+  lastPruneAt = 0;
   logMeta = null;
   currentSessionId = 'S1';
   startupSnapshotRecordedForVersion = null;
@@ -1056,6 +1150,7 @@ export function clearStoredLogs(): void {
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
+    flushTimerIsUrgent = false;
   }
   if (pruneTimer) {
     clearTimeout(pruneTimer);

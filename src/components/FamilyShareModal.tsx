@@ -97,6 +97,7 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
 
     } catch (err: any) {
       log.warn('[FamilyShare] Tải danh sách thành viên thất bại:', err);
+      showToast(`Không tải được danh sách thành viên: ${err?.message || String(err)}`, 'warning');
     } finally {
       setIsLoading(false);
     }

@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Sparkles,
@@ -75,6 +75,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [isEnriching, setIsEnriching] = useState(false);
   const [showEbookPathsDialog, setShowEbookPathsDialog] = useState(false);
+  const enrichRequestIdRef = useRef(0);
 
   const duplicateMatch = useMemo(() => {
     if (!isEditMode || !title.trim() || !books || books.length === 0) return null;
@@ -95,6 +96,11 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   }, [isEditMode, title, author, books, initialBook]);
 
   useEffect(() => {
+    enrichRequestIdRef.current += 1;
+    setIsEnriching(false);
+    setIsSearchingCovers(false);
+    setShowEbookPathsDialog(false);
+
     if (initialBook) {
       setTitle(initialBook.title || '');
       setAuthor(initialBook.author || '');
@@ -115,6 +121,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setIsEditMode(true);
     }
   }, [initialBook, isOpen]);
+
+  useEffect(() => {
+    return () => {
+      enrichRequestIdRef.current += 1;
+    };
+  }, []);
 
   const hasUnsavedChanges = useMemo(() => {
     if (!initialBook) return true;
@@ -179,45 +191,90 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       return;
     }
 
-    setIsEnriching(true);
-    try {
-      const coverPromise = findBookCoverCandidatesFull(
-        cleanTitle,
-        author.trim(),
-        publisher.trim()
-      ).catch(() => []);
+    const reqId = ++enrichRequestIdRef.current;
+    const cleanAuthor = author.trim();
+    const cleanPublisher = publisher.trim();
+    const snapshotCoverUrl = coverUrl;
 
-      const [data, covers] = await Promise.all([
-        enrichBook(cleanTitle, author.trim(), publisher.trim(), categories),
-        coverPromise,
-      ]);
+    setIsEnriching(true);
+    setIsSearchingCovers(true);
+
+    const coverPromise = findBookCoverCandidatesFull(
+      cleanTitle,
+      cleanAuthor,
+      cleanPublisher
+    ).catch(() => []);
+
+    let hasEnrichedData = false;
+    let fallbackCoverUrl = '';
+
+    try {
+      const data = await enrichBook(cleanTitle, cleanAuthor, cleanPublisher, categories);
+      if (reqId !== enrichRequestIdRef.current) return;
 
       const enriched = data?.enriched;
-      if (enriched) {
+      hasEnrichedData = Boolean(
+        data?.success &&
+          enriched &&
+          (enriched.title ||
+            enriched.author ||
+            enriched.category ||
+            enriched.publisher ||
+            enriched.summary ||
+            enriched.cover_url)
+      );
+
+      if (hasEnrichedData && enriched) {
         if (enriched.title) setTitle(enriched.title);
         if (enriched.author) setAuthor(enriched.author);
         if (enriched.category) setCategory(enriched.category);
         if (enriched.publisher) setPublisher(enriched.publisher);
         if (enriched.summary) setSummary(enriched.summary);
+        if (enriched.cover_url) fallbackCoverUrl = enriched.cover_url;
+        setIsAiNormalized(true);
+        showToast('AI đã hiệu chỉnh thông tin & tóm tắt sách!', 'success');
+      } else {
+        showToast(
+          data?.error
+            ? `Chưa thể hiệu chỉnh AI: ${data.error}`
+            : 'Chưa thể hiệu chỉnh tự động lúc này. Vui lòng kiểm tra Gemini API Key hoặc kết nối mạng.',
+          'warning'
+        );
       }
+    } catch (err: any) {
+      if (reqId !== enrichRequestIdRef.current) return;
+      log.warn('Lỗi hiệu chỉnh AI 1 cuốn:', err);
+      showToast(
+        err?.message
+          ? `Chưa thể hiệu chỉnh AI: ${err.message}`
+          : 'Chưa thể hiệu chỉnh tự động lúc này.',
+        'warning'
+      );
+    } finally {
+      if (reqId === enrichRequestIdRef.current) {
+        setIsEnriching(false);
+      }
+    }
+
+    try {
+      const covers = await coverPromise;
+      if (reqId !== enrichRequestIdRef.current) return;
 
       if (covers.length > 0) {
-        setCoverUrl(covers[0].coverUrl);
-      } else if (!coverUrl || coverUrl === 'NONE') {
-        if (enriched?.cover_url) {
-          setCoverUrl(enriched.cover_url);
-        } else {
-          setCoverUrl('NONE');
-        }
+        setCoverUrl((prev) =>
+          prev === snapshotCoverUrl || !prev || prev === 'NONE'
+            ? covers[0].coverUrl
+            : prev
+        );
+      } else if (fallbackCoverUrl) {
+        setCoverUrl((prev) => (!prev || prev === 'NONE' ? fallbackCoverUrl : prev));
+      } else if (hasEnrichedData) {
+        setCoverUrl((prev) => (!prev ? 'NONE' : prev));
       }
-
-      setIsAiNormalized(true);
-      showToast('AI đã hiệu chỉnh thông tin & tóm tắt sách!', 'success');
-    } catch (err: any) {
-      log.warn('Lỗi hiệu chỉnh AI 1 cuốn:', err);
-      showToast('Chưa thể hiệu chỉnh tự động lúc này.', 'warning');
     } finally {
-      setIsEnriching(false);
+      if (reqId === enrichRequestIdRef.current) {
+        setIsSearchingCovers(false);
+      }
     }
   };
 

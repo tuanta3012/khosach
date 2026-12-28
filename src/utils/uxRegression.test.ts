@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const readWorkspaceFile = (relativePath: string) =>
+  fs.readFileSync(path.resolve(process.cwd(), relativePath), 'utf8');
+
+test('no interactive cards use content-visibility:auto', () => {
+  const filesToCheck = [
+    'src/index.css',
+    'src/components/BookTableView.tsx',
+    'src/components/ZLibrarySearchSection.tsx',
+    'src/components/ZLibraryRecommendationsSection.tsx',
+  ];
+
+  for (const file of filesToCheck) {
+    const content = readWorkspaceFile(file);
+    assert.doesNotMatch(
+      content,
+      /content-visibility\s*:\s*auto|\[content-visibility:auto\]/,
+      `${file} should not use content-visibility: auto on interactive cards`,
+    );
+  }
+});
+
+test('App eagerly imports core modals and keeps ReaderView in its own visible Suspense boundary', () => {
+  const app = readWorkspaceFile('src/App.tsx');
+
+  for (const modalName of [
+    'AddEditBookModal',
+    'DataSyncModal',
+    'SettingsModal',
+    'FamilyShareModal',
+    'AppUpdateModal',
+  ]) {
+    assert.match(
+      app,
+      new RegExp(`import\\s*\\{\\s*${modalName}\\s*\\}\\s*from`),
+      `${modalName} should be statically imported for instant tap response`,
+    );
+  }
+
+  assert.doesNotMatch(app, /<Suspense\s+fallback=\{null\}>/);
+  assert.match(app, /if\s*\(\s*!selection\.folderUri\s*\)/);
+  assert.match(app, /Đang mở trình đọc sách\.\.\./);
+});
+
+test('BookTableView eagerly imports Z-Library sections without hidden Suspense boundaries', () => {
+  const view = readWorkspaceFile('src/components/BookTableView.tsx');
+
+  assert.match(view, /import\s*\{\s*ZLibrarySearchSection\s*\}\s*from/);
+  assert.match(view, /import\s*\{\s*ZLibraryRecommendationsSection\s*\}\s*from/);
+  assert.doesNotMatch(view, /<Suspense\s+fallback=\{null\}>/);
+});
+
+test('AI enrichment handlers validate success and never block or fake completion', () => {
+  const modal = readWorkspaceFile('src/components/AddEditBookModal.tsx');
+  assert.match(modal, /enrichRequestIdRef/);
+  assert.match(modal, /data\?\.success/);
+  assert.doesNotMatch(modal, /Promise\.all\(\[\s*enrichBook\(/);
+
+  const scanner = readWorkspaceFile('src/components/BatchScanner.tsx');
+  assert.match(scanner, /if\s*\(\s*!data\?\.success\s*\|\|\s*!enriched\s*\)/);
+  assert.match(scanner, /showToast\(/);
+});
+
+test('lazyWithRetry never forces window.location.reload', () => {
+  const helper = readWorkspaceFile('src/utils/lazyWithRetry.ts');
+  assert.doesNotMatch(helper, /window\.location\.reload/);
+});
+
+test('remaining action handlers expose busy or error feedback and guard listener cleanup', () => {
+  const syncModal = readWorkspaceFile('src/components/DataSyncModal.tsx');
+  assert.match(syncModal, /const\s*\[isExporting,\s*setIsExporting\]\s*=\s*useState\(false\)/);
+  assert.match(syncModal, /Đang xuất\.\.\./);
+
+  const familyModal = readWorkspaceFile('src/components/FamilyShareModal.tsx');
+  assert.match(familyModal, /Không tải được danh sách thành viên:/);
+
+  const updateModal = readWorkspaceFile('src/components/AppUpdateModal.tsx');
+  const removeCalls = updateModal.match(/filesystemListener\.remove\(\)/g) || [];
+  const guardedCalls = updateModal.match(/filesystemListener\.remove\(\)\.catch\(/g) || [];
+  assert.ok(removeCalls.length >= 2);
+  assert.equal(guardedCalls.length, removeCalls.length);
+});

@@ -291,7 +291,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
     return (
       <article
         onClick={() => onSelect(activeItem)}
-        className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_290px]"
+        className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300 cursor-pointer"
       >
         <div className="min-w-0">
           <BookCover
@@ -358,7 +358,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
   return (
     <article
       onClick={() => onSelect(activeItem)}
-      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_92px]"
+      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300 cursor-pointer"
     >
       <BookCover
         coverUrl={activeItem.coverUrl}

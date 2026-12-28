@@ -99,7 +99,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
           clearInterval(progressInterval);
           if (filesystemListener) {
-            filesystemListener.remove();
+            void filesystemListener.remove().catch(() => undefined);
           }
 
           if (downloadRes.path) {
@@ -112,7 +112,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         } catch (downloadErr) {
           clearInterval(progressInterval);
           if (filesystemListener) {
-            filesystemListener.remove();
+            void filesystemListener.remove().catch(() => undefined);
           }
 
           log.warn('Filesystem download failed, fallback to fetch:', downloadErr);

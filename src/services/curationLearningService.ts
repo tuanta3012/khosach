@@ -6,6 +6,7 @@ import { CURRENT_APP_VERSION } from '../version';
 import { createSafeRegex } from '../utils/safeRegex';
 import { isMetadataNotFound } from '../utils/metadataSentinel';
 import { getMissingAiFields, markAiFieldsComplete } from '../utils/normalizationProgress';
+import * as firebaseDbModule from './firebaseDb';
 
 export const LEARNED_RULES_STORAGE_KEY = 'library_learned_rules_v1';
 export const PENDING_RULE_UPDATES_STORAGE_KEY = 'library_pending_rule_updates_v1';
@@ -28,11 +29,8 @@ const SUBTITLE_PATTERN = ':\\s*.+';
 const DANGEROUS_PATTERNS = new Set(['.*', '.+', '^.*$', '^.+$', '\\s*', '^\\s*$', '.', '\\w+', '\\d+']);
 
 async function loadCommunityFirestoreDependencies() {
-  const [firestore, database] = await Promise.all([
-    import('firebase/firestore'),
-    import('./firebaseDb'),
-  ]);
-  return { ...firestore, ...database };
+  const firestore = await import('firebase/firestore');
+  return { ...firestore, ...firebaseDbModule };
 }
 
 let hasCheckedCloudRulesThisSession = false;
@@ -1203,11 +1201,8 @@ export async function saveCustomCommunityRuleAndSync(
 
   let hasFirebaseUser = false;
   try {
-    const [{ getAuth }, { getFirebaseAppInstance }] = await Promise.all([
-      import('firebase/auth'),
-      import('./firebaseDb'),
-    ]);
-    const auth = getAuth(getFirebaseAppInstance());
+    const { getAuth } = await import('firebase/auth');
+    const auth = getAuth(firebaseDbModule.getFirebaseAppInstance());
     hasFirebaseUser = Boolean(auth.currentUser && auth.currentUser.email);
   } catch {
     hasFirebaseUser = false;

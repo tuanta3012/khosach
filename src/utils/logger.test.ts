@@ -194,3 +194,25 @@ test('redacts Z-Library session credentials and API keys from diagnostic logs', 
 
   clearStoredLogs();
 });
+
+test('high-volume burst logging preserves ERROR entries, redacts secrets, and completes quickly', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+  initDiagnosticLogger('1.1.81');
+
+  const start = Date.now();
+  log.error('[Reader] burst.error.sentinel', { apiKey: 'AIzaSySecretBurstKey1234567890abcdef' });
+  for (let i = 0; i < 3000; i += 1) {
+    log.info('[Burst] tick', { i, durationMs: i % 50 });
+  }
+  const elapsedMs = Date.now() - start;
+
+  assert.ok(elapsedMs < 3000, `Expected 3000 logs to finish quickly, took ${elapsedMs}ms`);
+  const logs = getStoredLogsText('1.1.81');
+  assert.match(logs, /burst\.error\.sentinel/);
+  assert.doesNotMatch(logs, /AIzaSySecretBurstKey1234567890abcdef/);
+  assert.match(logs, /\[REDACTED\]/);
+
+  clearStoredLogs();
+});
+

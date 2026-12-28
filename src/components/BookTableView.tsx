@@ -62,18 +62,16 @@ import {
 } from "../utils/metadataSentinel";
 import { IS_BUILD_AAB } from "../config/buildConfig";
 import type { ZLibraryBookItem } from "../services/zlibraryService";
+import {
+  ensureGeminiAccessAvailable,
+  reclassifyBookCategories,
+} from "../services/geminiService";
+import { ZLibrarySearchSection } from "./ZLibrarySearchSection";
+import { ZLibraryRecommendationsSection } from "./ZLibraryRecommendationsSection";
 
 const CategoryBubbleChart = lazyWithRetry(
   () => import("./CategoryBubbleChart").then((module) => ({ default: module.CategoryBubbleChart })),
   "CategoryBubbleChart"
-);
-const ZLibrarySearchSection = lazyWithRetry(
-  () => import("./ZLibrarySearchSection").then((module) => ({ default: module.ZLibrarySearchSection })),
-  "ZLibrarySearchSection"
-);
-const ZLibraryRecommendationsSection = lazyWithRetry(
-  () => import("./ZLibraryRecommendationsSection").then((module) => ({ default: module.ZLibraryRecommendationsSection })),
-  "ZLibraryRecommendationsSection"
 );
 
 let sessionInitialTabInteractions: { paper: number; ebook: number } | null = null;
@@ -872,16 +870,16 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return;
     }
     if (!onBatchUpdateBooks || books.length === 0) return;
-    const { ensureGeminiAccessAvailable, reclassifyBookCategories } = await import("../services/geminiService");
+    stopReclassifyRef.current = false;
+    setIsReclassifyingCategories(true);
+    setReclassifyProgress({ processed: 0, total: books.length });
     if (!(await ensureGeminiAccessAvailable())) {
+      setIsReclassifyingCategories(false);
+      setReclassifyProgress(null);
       showToast('Vui lòng thêm Gemini API Key trong Cài đặt để phân loại bằng AI!', 'warning');
       onOpenSettingsKey?.();
       return;
     }
-
-    stopReclassifyRef.current = false;
-    setIsReclassifyingCategories(true);
-    setReclassifyProgress({ processed: 0, total: books.length });
 
     try {
       const res = await reclassifyBookCategories(books, {
@@ -1248,7 +1246,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         >
           {viewMode !== 'chart' ? (
             selectedCategory === 'RECOMMENDED' ? (
-              <Suspense fallback={null}>
+              <>
                 <ZLibraryRecommendationsSection
                   localEbooks={ebooks}
                   localBooks={books}
@@ -1272,7 +1270,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     onRegisterDownloadedEbook={onRegisterDownloadedEbook}
                   />
                 )}
-              </Suspense>
+              </>
             ) : (
               <div className="space-y-2.5 pb-2">
           {/* Books List or Grid Shelf */}
@@ -1676,18 +1674,16 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             )}
           </div>
           {!IS_BUILD_AAB && (
-            <Suspense fallback={null}>
-              <ZLibrarySearchSection
-                query={globalFilter}
-                viewMode={viewMode}
-                localEbooks={ebooks}
-                localBooks={books}
-                onOpenSettings={onOpenSettings}
-                onOpenEbookReader={onOpenEbookReader}
-                onEnsureEbookFolder={onEnsureEbookFolder}
-                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
-              />
-            </Suspense>
+            <ZLibrarySearchSection
+              query={globalFilter}
+              viewMode={viewMode}
+              localEbooks={ebooks}
+              localBooks={books}
+              onOpenSettings={onOpenSettings}
+              onOpenEbookReader={onOpenEbookReader}
+              onEnsureEbookFolder={onEnsureEbookFolder}
+              onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+            />
           )}
             </div>
             )
