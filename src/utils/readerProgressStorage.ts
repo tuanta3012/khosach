@@ -405,54 +405,77 @@ export function notifyReaderRecentUpdated(): void {
   }
 }
 
-async function loadSingleProgressRecord(fileKey: string): Promise<ReaderProgress | null> {
-  const startedAt = Date.now();
-  log.debug('[ReaderProgress] load event=start');
-  const database = await openDatabase();
+function readProgressRecordFromStore(
+  store: IDBObjectStore,
+  targetKey: string,
+): Promise<{ found: boolean; record: ReaderProgress | null }> {
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(STORE_NAME, 'readonly');
-    const request = transaction.objectStore(STORE_NAME).get(fileKey);
+    const request = store.get(targetKey);
     request.onsuccess = () => {
       const value: unknown = request.result;
       if (value === undefined) {
-        log.debug(`[ReaderProgress] load event=success found=false durationMs=${Date.now() - startedAt}`);
-        resolve(null);
-      } else if (isReaderProgress(value, fileKey)) {
-        log.debug(`[ReaderProgress] load event=success found=true durationMs=${Date.now() - startedAt}`);
-        resolve(value);
+        resolve({ found: false, record: null });
+      } else if (isReaderProgress(value, targetKey)) {
+        resolve({ found: true, record: value });
       } else {
         log.warn('[Reader] Bỏ qua vị trí đọc đã lưu không hợp lệ.');
-        log.warn(`[ReaderProgress] load event=invalid durationMs=${Date.now() - startedAt}`);
-        resolve(null);
+        resolve({ found: false, record: null });
       }
     };
     request.onerror = () => {
-      const error = request.error || new Error('Không thể đọc vị trí đọc đã lưu.');
-      log.error(`[ReaderProgress] load event=request-failure durationMs=${Date.now() - startedAt}`, error);
-      reject(error);
-    };
-    transaction.onabort = () => {
-      const error = transaction.error || new Error('Giao dịch đọc vị trí đã bị hủy.');
-      log.error(`[ReaderProgress] load event=abort durationMs=${Date.now() - startedAt}`, error);
-      reject(error);
+      reject(request.error || new Error('Không thể đọc vị trí đọc đã lưu.'));
     };
   });
 }
 
 export async function loadReaderProgress(fileKey: string, fallbackFileKey?: string): Promise<ReaderProgress | null> {
-  const primary = await loadSingleProgressRecord(fileKey);
-  if (!fallbackFileKey || fallbackFileKey === fileKey) {
-    return primary;
-  }
-  const fallback = await loadSingleProgressRecord(fallbackFileKey);
-  if (!primary && !fallback) return null;
-  if (primary && !fallback) return primary;
-  if (!primary && fallback) return { ...fallback, fileKey };
+  const startedAt = Date.now();
+  const hasFallback = Boolean(fallbackFileKey && fallbackFileKey !== fileKey);
+  const database = await openDatabase();
+  try {
+    const { primary, fallback } = await new Promise<{
+      primary: { found: boolean; record: ReaderProgress | null };
+      fallback: { found: boolean; record: ReaderProgress | null };
+    }>((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, 'readonly');
+      const store = transaction.objectStore(STORE_NAME);
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      transaction.onabort = () => {
+        fail(transaction.error || new Error('Giao dịch đọc vị trí đã bị hủy.'));
+      };
+      const primaryPromise = readProgressRecordFromStore(store, fileKey);
+      const fallbackPromise = hasFallback
+        ? readProgressRecordFromStore(store, fallbackFileKey!)
+        : Promise.resolve({ found: false, record: null });
+      Promise.all([primaryPromise, fallbackPromise]).then(([pRes, fRes]) => {
+        if (settled) return;
+        settled = true;
+        resolve({ primary: pRes, fallback: fRes });
+      }, fail);
+    });
 
-  const pTime = Math.max(primary!.updatedAt || 0, primary!.lastOpenedAt || 0);
-  const fTime = Math.max(fallback!.updatedAt || 0, fallback!.lastOpenedAt || 0);
-  const chosen = pTime >= fTime ? primary! : fallback!;
-  return { ...chosen, fileKey };
+    const found = Boolean(primary.record || fallback.record);
+    log.debug(
+      `[ReaderProgress] load event=success found=${found}${hasFallback ? ` primary=${Boolean(primary.record)} fallback=${Boolean(fallback.record)}` : ''} durationMs=${Date.now() - startedAt}`,
+    );
+
+    if (!primary.record && !fallback.record) return null;
+    if (primary.record && !fallback.record) return primary.record;
+    if (!primary.record && fallback.record) return { ...fallback.record, fileKey };
+
+    const pTime = Math.max(primary.record!.updatedAt || 0, primary.record!.lastOpenedAt || 0);
+    const fTime = Math.max(fallback.record!.updatedAt || 0, fallback.record!.lastOpenedAt || 0);
+    const chosen = pTime >= fTime ? primary.record! : fallback.record!;
+    return { ...chosen, fileKey };
+  } catch (error) {
+    log.error(`[ReaderProgress] load event=failure durationMs=${Date.now() - startedAt}`, error);
+    throw error;
+  }
 }
 
 export async function loadReaderProgressRecentTimes(
@@ -563,7 +586,6 @@ async function persistReaderProgressImmediate(
   immediateJson = false,
 ): Promise<void> {
   const startedAt = Date.now();
-  log.debug('[ReaderProgress] save event=start');
   const database = await openDatabase();
   let resolvedAudio: ReaderAudioResumePosition | null | undefined = progress.audio;
   let resolvedCompleted: boolean | undefined = progress.isCompleted;
@@ -616,7 +638,10 @@ async function persistReaderProgressImmediate(
     };
     transaction.oncomplete = () => {
       lastSavedFingerprintByFileKey.set(progress.fileKey, fingerprint);
-      log.debug(`[ReaderProgress] save event=success durationMs=${Date.now() - startedAt}`);
+      const durationMs = Date.now() - startedAt;
+      if (immediateJson || durationMs >= 150) {
+        log.debug(`[ReaderProgress] save event=success durationMs=${durationMs}`);
+      }
       updateLibraryJsonProgress(progress.fileKey, {
         locator: resolvedLocator,
         progress: resolvedProgress,

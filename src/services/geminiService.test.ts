@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeTitleForInputLanguage,
   normalizeTitleWithPublishedVietnameseEvidence,
+  resolvePdfOcrTimeoutMs,
 } from './geminiService';
 
 test('Vietnamese input stays Vietnamese when the model adds a foreign title', () => {
@@ -139,4 +140,14 @@ test('plain and parenthesized foreign titles are never substituted for Vietnames
     normalizeTitleForInputLanguage('Kürk Mantolu Madonna', 'Đức mẹ mặc áo choàng lông'),
     'Đức mẹ mặc áo choàng lông',
   );
+});
+
+test('resolvePdfOcrTimeoutMs fails over fast on interactive playback when multiple keys exist', () => {
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 8 }), 13_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 8 }), 18_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 3, totalKeys: 8 }), 24_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 1, totalKeys: 1 }), 22_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'playback', attempt: 2, totalKeys: 1 }), 28_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'prefetch', attempt: 1, totalKeys: 8 }), 28_000);
+  assert.equal(resolvePdfOcrTimeoutMs({ priority: 'background', attempt: 1, totalKeys: 8 }), 28_000);
 });

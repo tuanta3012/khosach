@@ -1408,7 +1408,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         recordLibraryTabInteraction('ebook', startedAt);
         const tts = ttsPositionRef.current;
         const audio = buildCurrentAudioResumePosition();
-        log.debug(`[Reader][${attemptId}] phase=progress.save event=start`);
         void saveReaderProgress({
           fileKey,
           format,
@@ -1421,7 +1420,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ? { isCompleted: true, completedAt: ebookCompletedAtRef.current }
             : {}),
         }).then(() => {
-          log.debug(`[Reader][${attemptId}] phase=progress.save event=success durationMs=${Date.now() - startedAt}`);
+          const durationMs = Date.now() - startedAt;
+          if (durationMs >= 150) {
+            log.debug(`[Reader][${attemptId}] phase=progress.save event=slow durationMs=${durationMs}`);
+          }
         }).catch(reportSaveError);
       }, 250);
     };
@@ -3562,7 +3564,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ? Math.min(0.98, measuredFraction)
           : measuredFraction);
     if (offlineChunk) {
-      if (now - lastProgressSaveAtRef.current >= 2500 && latestLocationRef.current && positionRestoreSettledRef.current) {
+      if (now - lastProgressSaveAtRef.current >= 10000 && latestLocationRef.current && positionRestoreSettledRef.current) {
         lastProgressSaveAtRef.current = now;
         const audio = buildCurrentAudioResumePosition(offlineChunk.index);
         if (audio) {
@@ -3675,7 +3677,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         });
       }
 
-      if (now - lastProgressSaveAtRef.current >= 5000) {
+      if (now - lastProgressSaveAtRef.current >= 15000) {
         lastProgressSaveAtRef.current = now;
         void saveReaderProgress({
           fileKey,

@@ -2447,6 +2447,24 @@ const PDF_AUDIOBOOK_OCR_PARAPHRASE_SYSTEM_INSTRUCTION = [
   'If the image has only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
 ].join(' ');
 
+export function resolvePdfOcrTimeoutMs(params: {
+  priority?: GeminiRequestPriority;
+  attempt: number;
+  totalKeys: number;
+}): number {
+  const attempt = Math.max(1, Math.floor(params.attempt || 1));
+  const totalKeys = Math.max(1, Math.floor(params.totalKeys || 1));
+  if (params.priority === 'playback') {
+    if (totalKeys > 1) {
+      if (attempt === 1) return 13_000;
+      if (attempt === 2) return 18_000;
+      return 24_000;
+    }
+    return attempt === 1 ? 22_000 : 28_000;
+  }
+  return 28_000;
+}
+
 export async function ocrScannedPdfPageWithCoordinator(params: {
   imageBase64: string;
   imageMimeType?: 'image/jpeg' | 'image/png';
@@ -2532,7 +2550,11 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     priority: params.priority ?? 'background',
     execute: async (activeKey, activeModel, attempt) => {
       const attemptStart = Date.now();
-      const ocrTimeoutMs = 28_000;
+      const ocrTimeoutMs = resolvePdfOcrTimeoutMs({
+        priority: params.priority ?? 'background',
+        attempt,
+        totalKeys: Math.max(1, getEffectiveGeminiKeys().length),
+      });
       try {
         return await callServerGeminiGenerate({
           key: activeKey,
@@ -2556,6 +2578,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
             band: bandLabel,
             paraphraseMode: Boolean(params.paraphraseMode),
             attempt,
+            timeoutMs: ocrTimeoutMs,
             model: activeModel,
             keyHash: fingerprintKey(activeKey),
             elapsedMs: Math.max(0, Date.now() - attemptStart),

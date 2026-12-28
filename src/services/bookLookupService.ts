@@ -585,16 +585,20 @@ export async function findBookSources(title: string, author = ''): Promise<BookL
   try {
     sources = await searchGoogleBooks(cleanTitle, cleanAuthor);
   } catch (error) {
-    warnings.push(error instanceof Error ? error.message : String(error));
-    log.warn('[Book Lookup] Google Books search failed:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    warnings.push(message);
+    if (!/\bHTTP 429\b/.test(message)) {
+      log.warn(`[Book Lookup] Google Books search failed: ${message}`);
+    }
   }
 
   if (sources.length === 0) {
     try {
       sources = await searchOpenLibrary(cleanTitle, cleanAuthor);
     } catch (error) {
-      warnings.push(error instanceof Error ? error.message : String(error));
-      log.warn('[Book Lookup] Open Library search failed:', error);
+      const message = error instanceof Error ? error.message : String(error);
+      warnings.push(message);
+      log.warn(`[Book Lookup] Open Library search failed: ${message}`);
     }
   }
 

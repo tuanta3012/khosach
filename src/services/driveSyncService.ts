@@ -2423,7 +2423,8 @@ export async function syncUserApiKeyWithSheetConfig(
   userEmail: string,
   userRole: UserRole,
   localKeys: string[],
-  shareKeys?: boolean
+  shareKeys?: boolean,
+  bypassCache = false
 ): Promise<{
   syncedKeys: string[];
   sharedKeys: string[];
@@ -2445,7 +2446,7 @@ export async function syncUserApiKeyWithSheetConfig(
     };
   }
 
-  const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, true);
+  const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, bypassCache);
   if (!state) {
     return {
       syncedKeys: cleanLocal,
@@ -2569,7 +2570,8 @@ export async function syncZLibraryConfigWithSheetConfig(
   accessToken: string,
   spreadsheetId: string,
   userRole?: UserRole,
-  localConfigOverride?: SharedZLibraryConfig
+  localConfigOverride?: SharedZLibraryConfig,
+  bypassCache = false
 ): Promise<{
   syncedConfig: SharedZLibraryConfig;
   hasUpdatedLocal: boolean;
@@ -2582,7 +2584,7 @@ export async function syncZLibraryConfigWithSheetConfig(
   }
 
   try {
-    const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, true);
+    const state = await readMasterSyncStateFromGoogleSheet(accessToken, spreadsheetId, bypassCache);
     if (!state) {
       return { syncedConfig: localShared, hasUpdatedLocal: false, hasUpdatedRemote: false };
     }
