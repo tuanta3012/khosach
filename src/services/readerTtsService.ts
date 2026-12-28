@@ -394,86 +394,6 @@ export const READER_TTS_VOICES: readonly ReaderTtsVoice[] = [
   },
 ] as const;
 
-export const READER_TTS_GENRES: readonly ReaderTtsGenre[] = [
-  {
-    id: 'night',
-    name: 'Kể chuyện đêm khuya',
-    shortLabel: 'Đêm khuya',
-    iconName: 'Moon',
-    description: 'Trầm ấm, dịu êm, chậm rãi, thủ thỉ, sâu lắng, thư thái ngủ ngon',
-    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
-    recommendedMaleVoice: 'Charon',
-    recommendedFemaleVoice: 'Vindemiatrix',
-  },
-  {
-    id: 'novel',
-    name: 'Tiểu thuyết & Tình cảm',
-    shortLabel: 'Tiểu thuyết',
-    iconName: 'BookOpen',
-    description: 'Truyền cảm, ấm áp, nhịp điệu cảm xúc, uyển chuyển theo mạch truyện',
-    style: 'Phong cách đọc tiểu thuyết truyền cảm, ấm áp, nhịp điệu giàu cảm xúc, nhấn nhá uyển chuyển theo diễn biến tâm lý nhân vật.',
-    recommendedMaleVoice: 'Charon',
-    recommendedFemaleVoice: 'Sulafat',
-  },
-  {
-    id: 'detective',
-    name: 'Trinh thám & Kịch tính',
-    shortLabel: 'Trinh thám',
-    iconName: 'Sparkles',
-    description: 'Trầm ổn, hồi hộp, lôi cuốn, nhấn nhá tình tiết gay cấn ly kỳ',
-    style: 'Phong cách đọc truyện trinh thám trầm ổn, hồi hộp, gay cấn, lôi cuốn, nhấn nhá nhịp điệu dồn dập ở các khúc quanh kịch tính.',
-    recommendedMaleVoice: 'Algenib',
-    recommendedFemaleVoice: 'Kore',
-  },
-  {
-    id: 'knowledge',
-    name: 'Kiến thức & Khảo cứu',
-    shortLabel: 'Kiến thức',
-    iconName: 'Sparkles',
-    description: 'Rõ ràng, đĩnh đạc, rành mạch, điềm đạm, dễ tiếp thu kiến thức',
-    style: 'Phong cách đọc sách kiến thức và khảo cứu rõ ràng, đĩnh đạc, phát âm chuẩn xác từng thuật ngữ, nhịp vừa phải, dễ tiếp thu.',
-    recommendedMaleVoice: 'Orus',
-    recommendedFemaleVoice: 'Kore',
-  },
-  {
-    id: 'adventure',
-    name: 'Phiêu lưu & Đời thường',
-    shortLabel: 'Phiêu lưu',
-    iconName: 'Sparkles',
-    description: 'Tươi tắn, linh hoạt, sôi nổi, tự nhiên, sinh động và gần gũi',
-    style: 'Phong cách đọc truyện phiêu lưu và đời thường tươi tắn, linh hoạt, sôi nổi, mang lại cảm giác sinh động và giàu năng lượng.',
-    recommendedMaleVoice: 'Puck',
-    recommendedFemaleVoice: 'Zephyr',
-  },
-  {
-    id: 'natural',
-    name: 'Tự nhiên chuẩn mực',
-    shortLabel: 'Tự nhiên',
-    iconName: 'Sparkles',
-    description: 'Cân bằng, chuẩn thanh điệu tiếng Việt, rõ lời và tròn vành rõ chữ',
-    style: 'Đọc tiếng Việt tự nhiên, diễn đạt truyền cảm, rõ lời và đúng nhịp câu.',
-    recommendedMaleVoice: 'Charon',
-    recommendedFemaleVoice: 'Sulafat',
-  },
-] as const;
-
-export const READER_TTS_PRESETS = [
-  {
-    id: 'night-male',
-    name: 'Nam trầm ấm — Phong cách kể chuyện đêm khuya',
-    voice: 'Charon',
-    gender: 'male' as const,
-    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
-  },
-  {
-    id: 'night-female',
-    name: 'Nữ dịu êm — Phong cách kể chuyện đêm khuya',
-    voice: 'Vindemiatrix',
-    gender: 'female' as const,
-    style: 'Phong cách kể chuyện đêm khuya, nhịp điệu chậm rãi, thủ thỉ, truyền cảm, lắng đọng, thư giãn và ru ngủ.',
-  },
-] as const;
-
 export const READER_TTS_STYLE_PRESETS = [
   {
     id: 'night-vov',
@@ -1496,10 +1416,6 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
     log.error('[Reader TTS] Không thể lưu cấu hình giọng đọc:', error);
     throw new Error('Không thể lưu cấu hình AI đọc sách trên thiết bị.');
   }
-}
-
-export function splitReaderText(text: string): string[] {
-  return chunkReaderText(normalizeForSpeech(text, { stripChapterHeaders: true })).map((chunk) => chunk.text);
 }
 
 const MAX_DIALOGUE_SEGMENT_CACHE_ENTRIES = 24;
@@ -3158,19 +3074,6 @@ export async function streamOnlineReaderTts(
   }
 }
 
-export async function synthesizeReaderAudio(
-  segments: ReaderDialogueSegment[],
-  settings: ReaderTtsSettings,
-  signal?: AbortSignal,
-): Promise<Blob> {
-  const speakableSegments = segments.filter((segment) => hasSpeakableCharacters(segment.text));
-  const text = speakableSegments.map((segment) => segment.text).join('\n');
-  if (!hasSpeakableCharacters(text)) {
-    throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
-  }
-  return (await generateAudioForSegments(speakableSegments, settings, text, signal, true, createRequestId())).blob;
-}
-
 export function resolveReaderTtsDialogue(
   segments: ReaderDialogueSegment[],
   settings: ReaderTtsSettings,
@@ -4279,15 +4182,6 @@ function estimateTokens(text: string, style = '', segmentCount = 1): number {
   const styleTokens = Math.ceil(style.length / 3);
   const segmentOverhead = (normalizedSegments - 1) * 15;
   return textTokens + styleTokens + segmentOverhead + 350;
-}
-
-export function estimateReaderTtsTokens(
-  text: string,
-  settings: ReaderTtsSettings,
-  speechOptions: SpeechNormalizeOptions = { stripChapterHeaders: true },
-): number {
-  const normalizedText = normalizeForSpeech(text, speechOptions);
-  return estimateTokens(normalizedText, buildEffectiveTtsStyle(settings));
 }
 
 export interface ReaderTtsCacheIdentityScope {

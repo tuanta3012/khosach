@@ -120,6 +120,7 @@ import {
   loadOrRebuildAudioBookScripts,
   mapAudioBookChunkFractionToSource,
   mapViewportAnchorToManifestChunk,
+  readAudioBookDirAlias,
   readCachedAudioBookManifest,
   readOfflineAudioChunk,
   resolveAudioBookChunkUnitId,
@@ -1876,7 +1877,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ? {
                   pdfOcrContext: {
                     folderUri,
-                    bookDir: audioBookDir,
+                    bookDir: readAudioBookDirAlias(folderUri, audioBookDir) || earlyCachedManifest?.bookDir || audioBookDir,
                     onStatus: (message: string) => {
                       if (!cancelled && speechAbortRef.current && !speechAbortRef.current.signal.aborted) {
                         updateTtsPlayerState('loading', message);
@@ -3925,7 +3926,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }),
             );
 
-            if (settled) return;
+            if (settled) {
+              for (const handle of listeners.splice(0)) {
+                void handle.remove().catch(() => undefined);
+              }
+              return;
+            }
             if (signal.aborted) {
               handleAbort();
               return;
@@ -4454,7 +4460,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }),
             );
 
-            if (settled || signal.aborted) return;
+            if (settled || signal.aborted) {
+              for (const handle of listeners.splice(0)) {
+                void handle.remove().catch(() => undefined);
+              }
+              return;
+            }
             if (streamResult.queued) {
               const liveState = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
               if (settled || signal.aborted) return;
@@ -4941,6 +4952,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }),
           );
 
+          if (settled) {
+            for (const handle of listeners.splice(0)) {
+              void handle.remove().catch(() => undefined);
+            }
+            return;
+          }
           if (controller.signal.aborted) {
             handleAbort();
             return;
@@ -5919,7 +5936,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           );
           const inspection = await Promise.race<AudioBookInspectionResult | null>([
             lookupPromise,
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2000)),
           ]);
           log.tts('player.audiobook-check', {
             format,
@@ -7827,6 +7844,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('pagehide', handlePageHide);
 
+    let disposed = false;
     let appStateHandle: { remove: () => Promise<void> } | null = null;
     if (Capacitor.isNativePlatform()) {
       void CapApp.addListener('appStateChange', ({ isActive }) => {
@@ -7836,12 +7854,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         scheduleResumeReconcile();
       }).then((handle) => {
+        if (disposed) {
+          void handle.remove().catch(() => undefined);
+          return;
+        }
         appStateHandle = handle;
       }).catch(() => undefined);
     }
 
     if (!isNativeBackgroundAudio) {
       return () => {
+        disposed = true;
         if (followUpTimer !== null) window.clearTimeout(followUpTimer);
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('focus', handleFocus);
@@ -7877,10 +7900,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         cancelTtsSessionRef.current(false, 'paused', 'Đã dừng phát đọc sách.');
       }
     }).then((handle) => {
+      if (disposed) {
+        void handle.remove().catch(() => undefined);
+        return;
+      }
       listenerHandle = handle;
     }).catch(() => undefined);
 
     return () => {
+      disposed = true;
       if (followUpTimer !== null) window.clearTimeout(followUpTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleFocus);
@@ -7899,7 +7927,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     speechStreamRef.current?.abort();
     speechStreamRef.current = null;
     speechAudioRef.current?.pause();
-    if (speechAudioUrlRef.current) URL.revokeObjectURL(speechAudioUrlRef.current);
+    if (speechAudioUrlRef.current) {
+      URL.revokeObjectURL(speechAudioUrlRef.current);
+      speechAudioUrlRef.current = null;
+    }
     clearPrefetchedStream();
     if (isNativeBackgroundAudio) {
       void BackgroundReaderAudio.stopSession().catch(() => undefined);

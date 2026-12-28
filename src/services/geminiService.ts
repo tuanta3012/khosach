@@ -15,8 +15,6 @@ import {
   BookSource,
   BookRecord, 
   GeminiModelId, 
-  GeminiModelInfo, 
-  NormalizedBookItem,
   ReclassifyCategoriesItem,
   ReclassifyCategoriesOptions,
   ReclassifyCategoriesResult,
@@ -24,7 +22,6 @@ import {
   ScanImagesResult, 
   ScanImagesOptions, 
   BookEnrichmentResult, 
-  KeyQuotaMetrics,
   NormalizeFieldKey,
   DEFAULT_NORMALIZE_FIELDS,
 } from '../types';
@@ -44,7 +41,6 @@ import {
 } from './curationLearningService';
 import {
   DIALOGUE_MODEL,
-  GEMINI_35_RPM_LIMIT,
   fingerprintKey,
   getModelWorkerCount,
   geminiApiCoordinator,
@@ -54,24 +50,10 @@ import { checkRealInternetAccess } from './networkService';
 
 const KEYS_STORAGE_KEY = 'gemini_api_keys_v1';
 const SHARED_KEYS_STORAGE_KEY = 'gemini_shared_keys_v1';
-const MODEL_STORAGE_KEY = 'gemini_selected_model_v1';
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 35_000;
 
 geminiApiCoordinator.setNetworkProbe(() => checkRealInternetAccess(4_000, true));
 geminiApiCoordinator.setKeyProvider(getEffectiveGeminiKeys);
-
-export const AVAILABLE_GEMINI_MODELS: GeminiModelInfo[] = [
-  { 
-    id: 'auto', 
-    name: 'Tự động (Gemini 3.5 Flash Lite)',
-    desc: 'Sử dụng Gemini 3.5 Flash Lite, giới hạn mỗi key: 15 RPM / 250.000 TPM',
-  },
-  { 
-    id: 'gemini-3.5-flash-lite', 
-    name: 'Gemini 3.5 Flash Lite',
-    desc: 'Nhận diện văn bản và gáy sách; giới hạn mỗi key: 15 RPM / 250.000 TPM',
-  },
-];
 
 export const GEMINI_BOOK_CATEGORIES = [
   'Văn học Việt Nam',
@@ -110,10 +92,6 @@ export function setChannelCooldown(key: string, model: string, durationMs = GEMI
 
 export function isChannelRpdExhausted(key: string, model: string): boolean {
   return geminiApiCoordinator.isChannelRpdBlocked(key, model);
-}
-
-export function markChannelRpdExhausted(key: string, model: string): void {
-  geminiApiCoordinator.recordQuotaFailure(key, model, { message: 'Requests per day quota exceeded', failureKind: 'RPD' });
 }
 
 /**
@@ -407,20 +385,6 @@ export function clearStoredSharedGeminiApiKeys(): void {
   saveStoredSharedGeminiApiKeys([]);
 }
 
-export function getStoredSelectedModel(): string {
-  try {
-    return localStorage.getItem(MODEL_STORAGE_KEY) || 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
-export function saveStoredSelectedModel(model: string): void {
-  try {
-    localStorage.setItem(MODEL_STORAGE_KEY, model.trim());
-  } catch {}
-}
-
 /**
  * Phân loại mã lỗi trả về từ Google Gemini API
  */
@@ -479,11 +443,6 @@ function classifyGeminiFailure(err: unknown): GeminiFailureKind {
   return 'OTHER';
 }
 
-export function classifyQuotaError(err: unknown): 'RPM' | 'RPD' | 'OTHER' {
-  const failure = classifyGeminiFailure(err);
-  return failure === 'RPM' || failure === 'RPD' ? failure : 'OTHER';
-}
-
 export function isKeyInCooldown(key: string): boolean {
   if (!key) return false;
   return geminiApiCoordinator.isChannelCoolingDown(key, DIALOGUE_MODEL);
@@ -492,22 +451,6 @@ export function isKeyInCooldown(key: string): boolean {
 export function getSafeAiConcurrency(keyCount: number, maxCap = 12): number {
   const effective = Number.isFinite(keyCount) ? Math.max(1, Math.floor(keyCount)) : 1;
   return Math.max(1, Math.min(getModelWorkerCount(DIALOGUE_MODEL, effective), maxCap));
-}
-
-export function getDynamicApiQuotaMetrics(): KeyQuotaMetrics {
-  const keys = getEffectiveGeminiKeys();
-  const keyCount = keys.length;
-  const healthyCount = keys.filter(k => !isKeyInCooldown(k)).length;
-  const effectiveCount = Math.max(1, healthyCount || keyCount);
-  const concurrency = getSafeAiConcurrency(keyCount, 12);
-
-  return {
-    keyCount,
-    healthyKeyCount: healthyCount,
-    microBatchSize: 12,
-    concurrency,
-    maxRpm: effectiveCount * GEMINI_35_RPM_LIMIT,
-  };
 }
 
 function clearKeyErrorState(key: string): void {
@@ -1059,13 +1002,6 @@ export async function testAllGeminiApiKeys(
   const entries = await Promise.all(keys.map(async (key) => [key, await testGeminiApiKey(key)] as const));
   const results = Object.fromEntries(entries);
   return results;
-}
-
-export async function callGeminiClientWithFailover(
-  buildContents: () => any,
-  config?: any
-): Promise<any> {
-  return executeWithFailover(buildContents, config);
 }
 
 function formatCategoryGuidelines(categories: string[]): string {
@@ -1932,36 +1868,6 @@ export async function batchNormalize(
 }
 
 /**
- * HIỆU CHỈNH / CHUẨN HÓA LẠI RIÊNG 1 CUỐN SÁCH (Client-Side)
- */
-export async function normalizeSingleBook(
-  book: BookRecord,
-  categories: string[] = [...GEMINI_BOOK_CATEGORIES]
-): Promise<{ success: boolean; normalized?: NormalizedBookItem; error?: string }> {
-  if (!book || !book.title?.trim()) {
-    return { success: false, error: 'Tên sách không được để trống.' };
-  }
-  const hasAccess = await ensureGeminiAccessAvailable();
-  if (!hasAccess) {
-    return { success: false, error: 'Chưa có Gemini API Key. Vui lòng thêm Key trong Cài đặt.' };
-  }
-
-  const categoryList = categories.length > 0 ? categories : [...GEMINI_BOOK_CATEGORIES];
-  try {
-    const results = await processChunk([book], undefined, categoryList, true);
-    if (results && results.length > 0) {
-      return { success: true, normalized: results[0] as NormalizedBookItem };
-    }
-    return { success: false, error: 'Gemini không trả về kết quả hiệu chỉnh.' };
-  } catch (err) {
-    return {
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-/**
  * XỬ LÝ PHÂN LOẠI THỂ LOẠI CHO 1 LÔ SÁCH (CHỈ CẬP NHẬT CATEGORY)
  */
 async function reclassifyCategoryChunk(
@@ -2161,23 +2067,7 @@ export function getGeminiApiKey(): string {
   return getNextAvailableKey(keys);
 }
 
-export function saveCustomGeminiApiKey(key: string): void {
-  const clean = key.trim();
-  if (clean) {
-    saveStoredGeminiApiKeys([clean]);
-  }
-}
-
-export function getCustomGeminiApiKey(): string {
-  return getGeminiApiKey();
-}
-
-export function clearCustomGeminiApiKey(): void {
-  saveStoredGeminiApiKeys([]);
-}
-
 export const EPUB_TRANSLATION_MODEL = 'gemini-3.5-flash-lite' as const;
-export const EPUB_BACKUP_MODEL = 'gemini-3.5-flash-lite' as const;
 const EPUB_MODEL_CHAIN = [EPUB_TRANSLATION_MODEL] as const;
 
 interface TranslationModelPerfState {
@@ -2228,11 +2118,6 @@ function recordTranslationModelOutcome(
   if (st.consecutiveFailures >= 2) {
     st.degradedUntil = Date.now() + 90_000;
   }
-}
-
-export function isTranslationModelDegraded(model: string): boolean {
-  const st = getTranslationModelPerf(model);
-  return Date.now() < st.degradedUntil;
 }
 
 export function orderTranslationModelsAdaptively(
@@ -2647,10 +2532,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
     priority: params.priority ?? 'background',
     execute: async (activeKey, activeModel, attempt) => {
       const attemptStart = Date.now();
-      const ocrTimeoutMs =
-        params.priority === 'prefetch' || params.priority === 'background'
-          ? 21_000
-          : 24_000;
+      const ocrTimeoutMs = 28_000;
       try {
         return await callServerGeminiGenerate({
           key: activeKey,

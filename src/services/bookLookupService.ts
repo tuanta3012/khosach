@@ -1188,38 +1188,3 @@ export async function fetchOgImageFromBookPage(pageUrl: string): Promise<string>
     return '';
   }
 }
-
-/**
- * Nén ảnh người dùng tải lên từ thiết bị thành thumbnail nhỏ gọn (JPEG <= ~15KB) để lưu an toàn.
- */
-export function compressImageFileToCoverDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh đã chọn.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Tệp ảnh không hợp lệ.'));
-      img.onload = () => {
-        const maxW = 210;
-        const maxH = 300;
-        const scale = Math.min(maxW / img.width, maxH / img.height, 1);
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Không thể khởi tạo trình xử lý ảnh.'));
-          return;
-        }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.78));
-      };
-      img.src = String(reader.result || '');
-    };
-    reader.readAsDataURL(file);
-  });
-}

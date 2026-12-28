@@ -20,7 +20,6 @@ import {
   deleteEpubJob,
   getEpubJobById,
   getNextQueueOrder,
-  loadAllEpubJobs,
   normalizeInterruptedJobsOnStartup,
   saveEpubJob,
   sortJobsByQueueOrder,
@@ -342,11 +341,6 @@ export function subscribeBookQueue(listener: () => void): () => void {
 
 export function getBookQueueSnapshot(): BookQueueSnapshot {
   return state;
-}
-
-export async function refreshBookQueueFromDb(): Promise<void> {
-  const jobs = await loadAllEpubJobs();
-  setState({ jobs });
 }
 
 function updateJobInMemory(jobId: string, updater: (job: EpubTranslationJob) => EpubTranslationJob) {
@@ -942,32 +936,6 @@ export async function removeQueuedJob(jobId: string): Promise<void> {
   setState({
     jobs: state.jobs.filter((j) => j.jobId !== jobId),
   });
-}
-
-export async function moveQueuedJob(jobId: string, direction: 'up' | 'down'): Promise<void> {
-  const index = state.jobs.findIndex((j) => j.jobId === jobId);
-  if (index === -1) return;
-  const swapIdx = direction === 'up' ? index - 1 : index + 1;
-  if (swapIdx < 0 || swapIdx >= state.jobs.length) return;
-
-  const current = state.jobs[index];
-  const other = state.jobs[swapIdx];
-  const orderA = current.queueOrder ?? index + 1;
-  const orderB = other.queueOrder ?? swapIdx + 1;
-
-  const updated = sortJobsByQueueOrder(
-    state.jobs.map((j) => {
-      if (j.jobId === current.jobId) return { ...j, queueOrder: orderB };
-      if (j.jobId === other.jobId) return { ...j, queueOrder: orderA };
-      return j;
-    })
-  );
-  setState({ jobs: updated });
-
-  await Promise.all([
-    updateEpubJobMetadata(current.jobId, { queueOrder: orderB }),
-    updateEpubJobMetadata(other.jobId, { queueOrder: orderA }),
-  ]);
 }
 
 export async function clearCompletedFromQueue(): Promise<void> {

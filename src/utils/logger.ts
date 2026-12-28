@@ -2,21 +2,79 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 
-const LOG_STORAGE_KEY = 'app_debug_logs';
+const LOG_META_STORAGE_KEY = 'khosach_log_meta_v1';
+const LEGACY_LOG_STORAGE_KEY = 'app_debug_logs';
 const LEGACY_LOG_DATE_KEY = 'app_debug_log_date';
-const MAX_LOG_CHARS = 160_000;
-const FLUSH_DEBOUNCE_MS = 1_200;
-const LOG_RETENTION_MS = 3 * 60 * 60 * 1000;
+const DEBUG_VERBOSE_STORAGE_KEY = 'app_debug_verbose';
+
+const LOG_DB_NAME = 'khosach_diagnostic_logs_v1';
+const LOG_DB_VERSION = 1;
+const LOG_STORE_NAME = 'snapshots';
+const SNAPSHOT_META_KEY = 'meta';
+const SNAPSHOT_PROTECTED_KEY = 'protected';
+const SNAPSHOT_DETAIL_KEY = 'detail';
+
+export const LOG_RETENTION_MS = 24 * 60 * 60 * 1000;
+const MAX_PROTECTED_CHARS = 350_000;
+const MAX_PROTECTED_ENTRIES = 2_000;
+const MAX_DETAIL_CHARS = 1_200_000;
+const MAX_DETAIL_ENTRIES = 8_000;
+const COALESCE_WINDOW_MS = 60_000;
+const FLUSH_DEBOUNCE_MS = 1_500;
+const MAX_LATENCY_SAMPLES_PER_CATEGORY = 500;
+const MAX_DIGEST_ITEMS = 40;
+
+export type LogLevel = 'DEBUG' | 'LOG' | 'INFO' | 'WARN' | 'ERROR';
+export type LogLane = 'protected' | 'detail';
+export type LogCategory = 'TTS' | 'OCR' | 'AUDIOBOOK' | 'QUOTA' | 'READER' | 'SYNC' | 'APP';
 
 interface StoredLogEntry {
   timestamp: number;
+  lastTimestamp: number;
+  session: string;
+  level: LogLevel;
+  category: LogCategory;
+  event: string;
+  signature: string;
   line: string;
+  repeatCount: number;
+  durationMs?: number;
+  anomalyTags?: string[];
 }
 
-let logEntries: StoredLogEntry[] = [];
-let bufferInitialized = false;
+interface LogVersionMeta {
+  version: string;
+  previousVersion?: string;
+  initializedAt: number;
+  sessionCount: number;
+  lastSessionAt: number;
+}
+
+interface LatencySummary {
+  count: number;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  maxMs: number;
+}
+
+let protectedEntries: StoredLogEntry[] = [];
+let detailEntries: StoredLogEntry[] = [];
+let logMeta: LogVersionMeta | null = null;
+let currentSessionId = 'S1';
+let currentAppVersion = 'unknown';
+let versionResetPending = false;
+let protectedDirty = false;
+let detailDirty = false;
+let metaDirty = false;
+let hydratePromise: Promise<void> | null = null;
+let hydrated = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let pruneTimer: ReturnType<typeof setTimeout> | null = null;
+let activeFlushPromise: Promise<void> | null = null;
+let flushQueued = false;
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+let startupSnapshotRecordedForVersion: string | null = null;
 
 function getVietnamDateParts(date = new Date()): Record<string, string> {
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -42,91 +100,74 @@ function formatVietnamTimestamp(date = new Date()): string {
   return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second}.${milliseconds} GMT+07:00`;
 }
 
-function pruneLogEntries(now = Date.now()): void {
-  const cutoff = now - LOG_RETENTION_MS;
-  logEntries = logEntries.filter((entry) =>
-    Number.isFinite(entry.timestamp) &&
-    typeof entry.line === 'string' &&
-    entry.timestamp >= cutoff,
-  );
-  logEntries.sort((left, right) => left.timestamp - right.timestamp);
-  let retainedCharacters = logEntries.reduce((total, entry) => total + entry.line.length, 0);
-  while (logEntries.length > 0 && retainedCharacters > MAX_LOG_CHARS) {
-    const removed = logEntries.shift();
-    retainedCharacters -= removed?.line.length || 0;
-  }
+function formatCompactTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const parts = getVietnamDateParts(date);
+  const milliseconds = String(date.getUTCMilliseconds()).padStart(3, '0');
+  return `${parts.day}/${parts.month} ${parts.hour}:${parts.minute}:${parts.second}.${milliseconds}`;
 }
 
-function schedulePrune(): void {
-  if (pruneTimer) clearTimeout(pruneTimer);
-  if (logEntries.length === 0) {
-    pruneTimer = null;
-    return;
-  }
-  const nextExpiry = logEntries[0].timestamp + LOG_RETENTION_MS;
-  pruneTimer = setTimeout(() => {
-    pruneTimer = null;
-    pruneLogEntries();
-    flushLogsToStorage();
-    schedulePrune();
-  }, Math.max(1_000, nextExpiry - Date.now()));
-  (pruneTimer as { unref?: () => void } | null)?.unref?.();
+function sanitizeVersionTag(version?: string): string {
+  const clean = (version || 'unknown').trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
+  return clean || 'unknown';
 }
 
-function ensureBufferLoaded() {
-  if (bufferInitialized) return;
-  bufferInitialized = true;
+function readLocalMeta(): LogVersionMeta | null {
   try {
-    const stored = localStorage.getItem(LOG_STORAGE_KEY);
-    if (stored) {
-      const parsed: unknown = JSON.parse(stored);
-      if (Array.isArray(parsed)) {
-        logEntries = parsed.filter((entry): entry is StoredLogEntry =>
-          typeof entry === 'object' &&
-          entry !== null &&
-          typeof (entry as StoredLogEntry).timestamp === 'number' &&
-          typeof (entry as StoredLogEntry).line === 'string',
-        );
-      } else {
-        logEntries = [];
-      }
-    }
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(LOG_META_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LogVersionMeta>;
+    if (!parsed || typeof parsed.version !== 'string' || !parsed.version) return null;
+    return {
+      version: parsed.version,
+      ...(typeof parsed.previousVersion === 'string' && parsed.previousVersion
+        ? { previousVersion: parsed.previousVersion }
+        : {}),
+      initializedAt: typeof parsed.initializedAt === 'number' ? parsed.initializedAt : Date.now(),
+      sessionCount: typeof parsed.sessionCount === 'number' && parsed.sessionCount > 0 ? Math.floor(parsed.sessionCount) : 1,
+      lastSessionAt: typeof parsed.lastSessionAt === 'number' ? parsed.lastSessionAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalMeta(meta: LogVersionMeta): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LOG_META_STORAGE_KEY, JSON.stringify(meta));
+    localStorage.removeItem(LEGACY_LOG_STORAGE_KEY);
     localStorage.removeItem(LEGACY_LOG_DATE_KEY);
-    pruneLogEntries();
-    schedulePrune();
-  } catch (error) {
-    logEntries = [];
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function openLogDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
     try {
-      localStorage.removeItem(LOG_STORAGE_KEY);
-    } catch (storageError) {
-      originalConsole.warn('[Logger] Could not clear legacy log storage.', storageError);
+      const request = indexedDB.open(LOG_DB_NAME, LOG_DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(LOG_STORE_NAME)) {
+          db.createObjectStore(LOG_STORE_NAME);
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      request.onblocked = () => resolve(null);
+    } catch {
+      dbPromise = null;
+      resolve(null);
     }
-    originalConsole.warn('[Logger] Could not load stored diagnostic logs.', error);
-  }
-}
-
-export function flushLogsToStorage(): void {
-  ensureBufferLoaded();
-  if (flushTimer) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
-  try {
-    pruneLogEntries();
-    localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(logEntries));
-  } catch (error) {
-    // ignore storage quota errors
-    originalConsole.warn('[Logger] Could not persist diagnostic logs.', error);
-  }
-}
-
-function scheduleFlush(): void {
-  if (flushTimer) return;
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
-    flushLogsToStorage();
-  }, FLUSH_DEBOUNCE_MS);
-  (flushTimer as { unref?: () => void } | null)?.unref?.();
+  });
+  return dbPromise;
 }
 
 function sanitizeLogText(value: string): string {
@@ -184,23 +225,487 @@ function sanitizeConsoleArgs(args: unknown[]): unknown[] {
   return args.map((arg) => sanitizeLogValue(arg));
 }
 
-function appendLog(level: string, message: string, ...args: unknown[]) {
-  try {
-    ensureBufferLoaded();
-    const timestamp = Date.now();
-    pruneLogEntries(timestamp);
-    const formattedArgs = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
-    const entry = `[${level}] ${formatVietnamTimestamp(new Date(timestamp))}: ${sanitizeLogText(message)}${formattedArgs}\n`;
-    logEntries.push({ timestamp, line: entry });
-    pruneLogEntries(timestamp);
+function classifyLogCategory(message: string): LogCategory {
+  const lower = message.toLowerCase();
+  if (
+    lower.includes('pdf.ocr') ||
+    lower.includes('pdf.unit') ||
+    lower.includes('pdf.frontmatter') ||
+    lower.includes('[audiobook pdf]') ||
+    lower.includes('ocr ')
+  ) {
+    return 'OCR';
+  }
+  if (
+    lower.includes('quota.') ||
+    lower.includes('api.request') ||
+    lower.includes('dispatch.') ||
+    lower.includes('no-slot')
+  ) {
+    return 'QUOTA';
+  }
+  if (
+    lower.includes('audiobook.') ||
+    lower.includes('[audiobook]') ||
+    lower.includes('audio.cache')
+  ) {
+    return 'AUDIOBOOK';
+  }
+  if (
+    lower.includes('[readertts]') ||
+    lower.includes('tts.') ||
+    lower.includes('stream.') ||
+    lower.includes('playlist.') ||
+    lower.includes('audio.playback') ||
+    lower.includes('voice-preview') ||
+    lower.includes('translation.')
+  ) {
+    return 'TTS';
+  }
+  if (
+    lower.includes('reader.') ||
+    lower.includes('player.') ||
+    lower.includes('[readerview]') ||
+    lower.includes('epub')
+  ) {
+    return 'READER';
+  }
+  if (
+    lower.includes('sync') ||
+    lower.includes('drive') ||
+    lower.includes('firestore') ||
+    lower.includes('backup') ||
+    lower.includes('[library]')
+  ) {
+    return 'SYNC';
+  }
+  return 'APP';
+}
+
+function extractDurationMs(args: unknown[]): number | undefined {
+  for (const arg of args) {
+    if (!arg || typeof arg !== 'object' || Array.isArray(arg)) continue;
+    const obj = arg as Record<string, unknown>;
+    const candidateKeys = ['durationMs', 'elapsedMs', 'latencyMs', 'ttfaMs', 'firstAudioMs', 'waitMs'];
+    for (const key of candidateKeys) {
+      const value = obj[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) {
+        return Math.round(value);
+      }
+    }
+  }
+  return undefined;
+}
+
+function detectAnomalyTags(level: LogLevel, text: string): string[] {
+  const tags: string[] = [];
+  const lower = text.toLowerCase();
+  if (level === 'ERROR' || level === 'WARN' || lower.includes('error') || lower.includes('fail')) {
+    if (/\b429\b|rate[\s_-]*limit|rpm|tpm|resource_exhausted/.test(lower)) tags.push('429');
+    if (/\b503\b|overload|unavailable/.test(lower)) tags.push('503');
+    if (/\b400\b|http400|"status":400/.test(lower)) tags.push('400');
+  }
+  if (/timeout|timed[\s_-]*out|deadline/.test(lower)) tags.push('timeout');
+  if (/recitation|copyright/.test(lower)) tags.push('recitation');
+  if (/no-slot-available|no-key-available|all-keys-/.test(lower)) tags.push('no-slot');
+  if (/fallback|queued-fallback|recitation\.split/.test(lower)) tags.push('fallback');
+  return tags;
+}
+
+function isProtectedEvent(level: LogLevel, message: string, tags: string[]): boolean {
+  if (level === 'ERROR' || level === 'WARN') return true;
+  if (
+    message.includes('[SessionStart]') ||
+    message.includes('[VersionUpgrade]') ||
+    message.includes('[GlobalError]') ||
+    message.includes('[UnhandledRejection]')
+  ) {
+    return true;
+  }
+  return tags.some((tag) => tag === '429' || tag === '503' || tag === '400' || tag === 'no-slot');
+}
+
+function extractEventName(message: string): string {
+  const trimmed = message.trim();
+  if (trimmed.startsWith('[ReaderTTS] ')) {
+    return trimmed.slice('[ReaderTTS] '.length).split(/\s+/)[0] || trimmed;
+  }
+  const bracketMatch = /^(\[[^\]]+\]\s*[^\s:]+)/.exec(trimmed);
+  if (bracketMatch) return bracketMatch[1];
+  return trimmed.slice(0, 80);
+}
+
+function normalizeDigestKey(entry: StoredLogEntry): string {
+  const cleanLine = entry.line
+    .replace(/\b\d{4,}\b/g, '#')
+    .replace(/"requestId":"[^"]*"/g, '"requestId":"*"')
+    .replace(/"playbackId":"[^"]*"/g, '"playbackId":"*"')
+    .slice(0, 180);
+  return `${entry.level}|${entry.category}|${entry.event}|${cleanLine}`;
+}
+
+function pruneLane(entries: StoredLogEntry[], maxEntries: number, maxChars: number, now: number): StoredLogEntry[] {
+  const cutoff = now - LOG_RETENTION_MS;
+  const kept = entries.filter((entry) =>
+    entry &&
+    typeof entry === 'object' &&
+    Number.isFinite(entry.timestamp) &&
+    typeof entry.line === 'string' &&
+    (entry.lastTimestamp ?? entry.timestamp) >= cutoff,
+  );
+  kept.sort((left, right) => left.timestamp - right.timestamp);
+
+  while (kept.length > maxEntries) {
+    kept.shift();
+  }
+  let retainedChars = kept.reduce((sum, entry) => sum + entry.line.length, 0);
+  while (kept.length > 0 && retainedChars > maxChars) {
+    const removed = kept.shift();
+    retainedChars -= removed?.line.length || 0;
+  }
+  return kept;
+}
+
+function pruneAllEntries(now = Date.now()): boolean {
+  const prevProtectedLen = protectedEntries.length;
+  const prevDetailLen = detailEntries.length;
+  protectedEntries = pruneLane(protectedEntries, MAX_PROTECTED_ENTRIES, MAX_PROTECTED_CHARS, now);
+  detailEntries = pruneLane(detailEntries, MAX_DETAIL_ENTRIES, MAX_DETAIL_CHARS, now);
+  const changed = protectedEntries.length !== prevProtectedLen || detailEntries.length !== prevDetailLen;
+  if (changed) {
+    protectedDirty = true;
+    detailDirty = true;
+  }
+  return changed;
+}
+
+function schedulePrune(): void {
+  if (pruneTimer) clearTimeout(pruneTimer);
+  const earliestProtected = protectedEntries[0]?.timestamp;
+  const earliestDetail = detailEntries[0]?.timestamp;
+  const earliest = Math.min(
+    earliestProtected ?? Number.POSITIVE_INFINITY,
+    earliestDetail ?? Number.POSITIVE_INFINITY,
+  );
+  if (!Number.isFinite(earliest)) {
+    pruneTimer = null;
+    return;
+  }
+  const nextExpiry = earliest + LOG_RETENTION_MS;
+  pruneTimer = setTimeout(() => {
+    pruneTimer = null;
+    if (pruneAllEntries()) {
+      scheduleFlush();
+    }
     schedulePrune();
+  }, Math.max(5_000, nextExpiry - Date.now()));
+  (pruneTimer as { unref?: () => void } | null)?.unref?.();
+}
+
+function mergeStoredEntries(existing: StoredLogEntry[], current: StoredLogEntry[]): StoredLogEntry[] {
+  if (existing.length === 0) return current;
+  if (current.length === 0) return existing;
+  const seen = new Set<string>();
+  const merged: StoredLogEntry[] = [];
+  for (const item of [...existing, ...current]) {
+    if (!item || typeof item.timestamp !== 'number' || typeof item.line !== 'string') continue;
+    const key = `${item.timestamp}|${item.session}|${item.level}|${item.line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  merged.sort((left, right) => left.timestamp - right.timestamp);
+  return merged;
+}
+
+function idbGet<T>(store: IDBObjectStore, key: IDBValidKey): Promise<T | undefined> {
+  return new Promise<T | undefined>((resolve) => {
+    try {
+      const request = store.get(key);
+      request.onsuccess = () => resolve(request.result as T | undefined);
+      request.onerror = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+function ensureHydrated(): Promise<void> {
+  if (hydrated) return Promise.resolve();
+  if (hydratePromise) return hydratePromise;
+  hydratePromise = (async () => {
+    if (versionResetPending) {
+      hydrated = true;
+      return;
+    }
+    const db = await openLogDb();
+    if (!db) {
+      hydrated = true;
+      return;
+    }
+    try {
+      const tx = db.transaction(LOG_STORE_NAME, 'readonly');
+      const store = tx.objectStore(LOG_STORE_NAME);
+      const [storedMeta, storedProtected, storedDetail] = await Promise.all([
+        idbGet<LogVersionMeta>(store, SNAPSHOT_META_KEY),
+        idbGet<StoredLogEntry[]>(store, SNAPSHOT_PROTECTED_KEY),
+        idbGet<StoredLogEntry[]>(store, SNAPSHOT_DETAIL_KEY),
+      ]);
+
+      const activeVersion = logMeta?.version || currentAppVersion;
+      if (storedMeta && storedMeta.version === activeVersion) {
+        if (Array.isArray(storedProtected)) {
+          protectedEntries = mergeStoredEntries(storedProtected, protectedEntries);
+        }
+        if (Array.isArray(storedDetail)) {
+          detailEntries = mergeStoredEntries(storedDetail, detailEntries);
+        }
+        if (!logMeta) {
+          logMeta = { ...storedMeta };
+          currentSessionId = `S${storedMeta.sessionCount}`;
+        }
+        pruneAllEntries();
+        schedulePrune();
+      } else if (storedMeta && storedMeta.version !== activeVersion) {
+        if (logMeta && !logMeta.previousVersion) {
+          logMeta.previousVersion = storedMeta.version;
+          writeLocalMeta(logMeta);
+          metaDirty = true;
+        }
+        versionResetPending = true;
+        protectedDirty = true;
+        detailDirty = true;
+      }
+    } catch {
+      // Ignore IDB read issues and keep RAM buffer active
+    } finally {
+      hydrated = true;
+    }
+  })();
+  return hydratePromise;
+}
+
+async function performFlushAsync(): Promise<void> {
+  if (!protectedDirty && !detailDirty && !metaDirty && !versionResetPending) return;
+  const db = await openLogDb();
+  if (!db) return;
+
+  const shouldReset = versionResetPending;
+  const writeMeta = shouldReset || metaDirty;
+  const writeProtected = shouldReset || protectedDirty;
+  const writeDetail = shouldReset || detailDirty;
+  const metaSnapshot = logMeta ? { ...logMeta } : null;
+  const protectedSnapshot = writeProtected ? protectedEntries.slice() : null;
+  const detailSnapshot = writeDetail ? detailEntries.slice() : null;
+
+  versionResetPending = false;
+  metaDirty = false;
+  protectedDirty = false;
+  detailDirty = false;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(LOG_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(LOG_STORE_NAME);
+      if (writeMeta && metaSnapshot) {
+        store.put(metaSnapshot, SNAPSHOT_META_KEY);
+      }
+      if (writeProtected && protectedSnapshot) {
+        store.put(protectedSnapshot, SNAPSHOT_PROTECTED_KEY);
+      }
+      if (writeDetail && detailSnapshot) {
+        store.put(detailSnapshot, SNAPSHOT_DETAIL_KEY);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function flushLogsToStorage(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pruneAllEntries();
+  if (logMeta) {
+    writeLocalMeta(logMeta);
+  }
+  if (activeFlushPromise) {
+    flushQueued = true;
+    return;
+  }
+  activeFlushPromise = performFlushAsync()
+    .catch(() => undefined)
+    .finally(() => {
+      activeFlushPromise = null;
+      if (flushQueued) {
+        flushQueued = false;
+        flushLogsToStorage();
+      }
+    });
+}
+
+async function flushLogsNowAsync(): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pruneAllEntries();
+  if (logMeta) {
+    writeLocalMeta(logMeta);
+  }
+  if (activeFlushPromise) {
+    await activeFlushPromise;
+  }
+  await performFlushAsync();
+}
+
+function scheduleFlush(): void {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushLogsToStorage();
+  }, FLUSH_DEBOUNCE_MS);
+  (flushTimer as { unref?: () => void } | null)?.unref?.();
+}
+
+function gatherDeviceSnapshot(): Record<string, unknown> {
+  let platform = 'web';
+  try {
+    platform = Capacitor.isNativePlatform() ? Capacitor.getPlatform() : 'web';
+  } catch {}
+  const info: Record<string, unknown> = { platform };
+  if (typeof navigator !== 'undefined') {
+    if (navigator.userAgent) info.ua = navigator.userAgent.slice(0, 140);
+    if (typeof navigator.onLine === 'boolean') info.online = navigator.onLine;
+    const navConn = (navigator as { connection?: { effectiveType?: string; downlink?: number } }).connection;
+    if (navConn?.effectiveType) info.net = navConn.effectiveType;
+    const navMem = (navigator as { deviceMemory?: number }).deviceMemory;
+    if (typeof navMem === 'number') info.deviceMemGB = navMem;
+  }
+  if (typeof window !== 'undefined') {
+    info.viewport = `${window.innerWidth}x${window.innerHeight}`;
+  }
+  if (typeof performance !== 'undefined') {
+    const perfMem = (performance as { memory?: { usedJSHeapSize?: number; jsHeapSizeLimit?: number } }).memory;
+    if (perfMem?.usedJSHeapSize) {
+      info.jsHeapMB = Math.round(perfMem.usedJSHeapSize / (1024 * 1024));
+    }
+  }
+  return info;
+}
+
+export function initDiagnosticLogger(appVersion: string): void {
+  const normalizedVersion = (appVersion || 'unknown').trim() || 'unknown';
+  currentAppVersion = normalizedVersion;
+  const now = Date.now();
+  const storedMeta = readLocalMeta();
+
+  if (storedMeta && storedMeta.version === normalizedVersion) {
+    if (!logMeta || logMeta.version !== normalizedVersion) {
+      const nextSessionCount = storedMeta.sessionCount + 1;
+      logMeta = {
+        ...storedMeta,
+        sessionCount: nextSessionCount,
+        lastSessionAt: now,
+      };
+      currentSessionId = `S${nextSessionCount}`;
+      writeLocalMeta(logMeta);
+      metaDirty = true;
+    }
+    void ensureHydrated();
+  } else {
+    const previousVersion = storedMeta?.version;
+    protectedEntries = [];
+    detailEntries = [];
+    versionResetPending = true;
+    hydrated = true;
+    hydratePromise = Promise.resolve();
+    logMeta = {
+      version: normalizedVersion,
+      ...(previousVersion ? { previousVersion } : {}),
+      initializedAt: now,
+      sessionCount: 1,
+      lastSessionAt: now,
+    };
+    currentSessionId = 'S1';
+    protectedDirty = true;
+    detailDirty = true;
+    metaDirty = true;
+    writeLocalMeta(logMeta);
+    if (previousVersion) {
+      appendLog('INFO', `[VersionUpgrade] Đã làm mới log từ v${previousVersion} -> v${normalizedVersion}`, {
+        previousVersion,
+        version: normalizedVersion,
+      });
+    }
+  }
+
+  if (startupSnapshotRecordedForVersion !== `${normalizedVersion}:${currentSessionId}`) {
+    startupSnapshotRecordedForVersion = `${normalizedVersion}:${currentSessionId}`;
+    appendLog('INFO', `[SessionStart] Phiên ${currentSessionId} v${normalizedVersion}`, gatherDeviceSnapshot());
+  }
+  scheduleFlush();
+}
+
+function appendLog(level: LogLevel, message: string, ...args: unknown[]): void {
+  try {
+    const now = Date.now();
+    const safeMessage = sanitizeLogText(message);
+    const formattedArgs = args.length > 0 ? ' ' + args.map(formatArg).join(' ') : '';
+    const lineContent = `${safeMessage}${formattedArgs}`;
+    const category = classifyLogCategory(safeMessage);
+    const event = extractEventName(safeMessage);
+    const durationMs = extractDurationMs(args);
+    const anomalyTags = detectAnomalyTags(level, lineContent);
+    const signature = `${currentSessionId}|${level}|${category}|${lineContent}`;
+
+    const targetProtected = isProtectedEvent(level, safeMessage, anomalyTags);
+    const lane = targetProtected ? protectedEntries : detailEntries;
+    const lastEntry = lane[lane.length - 1];
+
+    if (
+      lastEntry &&
+      lastEntry.signature === signature &&
+      now - lastEntry.lastTimestamp <= COALESCE_WINDOW_MS
+    ) {
+      lastEntry.repeatCount += 1;
+      lastEntry.lastTimestamp = now;
+      if (targetProtected) protectedDirty = true;
+      else detailDirty = true;
+    } else {
+      const entry: StoredLogEntry = {
+        timestamp: now,
+        lastTimestamp: now,
+        session: currentSessionId,
+        level,
+        category,
+        event,
+        signature,
+        line: lineContent,
+        repeatCount: 1,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(anomalyTags.length > 0 ? { anomalyTags } : {}),
+      };
+      lane.push(entry);
+      if (targetProtected) protectedDirty = true;
+      else detailDirty = true;
+    }
+
+    pruneAllEntries(now);
+    schedulePrune();
+
     if (level === 'ERROR') {
       flushLogsToStorage();
     } else {
       scheduleFlush();
     }
   } catch {
-    // ignore
+    // Never break app execution from logger failures
   }
 }
 
@@ -212,19 +717,21 @@ const originalConsole = {
   error: console.error.bind(console),
 };
 
-const DEBUG_VERBOSE_STORAGE_KEY = 'app_debug_verbose';
-
 export function isVerboseDebugEnabled(): boolean {
   try {
     if (
       typeof window !== 'undefined' &&
-      (window as { __KHOSACH_DEBUG_LOGS__?: boolean }).__KHOSACH_DEBUG_LOGS__ === true
+      (window as { __KHOSACH_DEBUG_LOGS__?: boolean }).__KHOSACH_DEBUG_LOGS__ === false
     ) {
-      return true;
+      return false;
     }
-    return typeof localStorage !== 'undefined' && localStorage.getItem(DEBUG_VERBOSE_STORAGE_KEY) === '1';
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(DEBUG_VERBOSE_STORAGE_KEY) === '0') {
+      return false;
+    }
+    // Detailed diagnostic logging is enabled by default within bounded 24h rolling storage.
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -287,11 +794,17 @@ if (typeof window !== 'undefined') {
       event.stopImmediatePropagation?.();
       return;
     }
-    appendLog('ERROR', '[GlobalError] Lỗi JavaScript không xác định.', event.message, {
-      filename: event.filename,
-      line: event.lineno,
-      column: event.colno,
-    }, event.error);
+    appendLog(
+      'ERROR',
+      '[GlobalError] Lỗi JavaScript không xác định.',
+      event.message,
+      {
+        filename: event.filename,
+        line: event.lineno,
+        column: event.colno,
+      },
+      event.error,
+    );
   });
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason;
@@ -309,10 +822,163 @@ if (typeof window !== 'undefined') {
   });
   window.addEventListener('pagehide', flushLogsToStorage);
   window.addEventListener('beforeunload', flushLogsToStorage);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushLogsToStorage();
+      }
+    });
+  }
+}
+
+function computeLatencySummary(samples: number[]): LatencySummary | null {
+  if (samples.length === 0) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, value) => acc + value, 0);
+  const p50Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.5));
+  const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+  return {
+    count: sorted.length,
+    avgMs: Math.round(sum / sorted.length),
+    p50Ms: sorted[p50Idx],
+    p95Ms: sorted[p95Idx],
+    maxMs: sorted[sorted.length - 1],
+  };
+}
+
+function buildCombinedEntries(): StoredLogEntry[] {
+  const combined = [...protectedEntries, ...detailEntries];
+  combined.sort((left, right) => left.timestamp - right.timestamp);
+  return combined;
+}
+
+function formatEntryLine(entry: StoredLogEntry): string {
+  const timeRange =
+    entry.repeatCount > 1 && entry.lastTimestamp > entry.timestamp
+      ? `${formatCompactTime(entry.timestamp)}..${formatCompactTime(entry.lastTimestamp)}`
+      : formatCompactTime(entry.timestamp);
+  const repeatSuffix = entry.repeatCount > 1 ? ` [x${entry.repeatCount}]` : '';
+  return `[${entry.level}] [${entry.session}] [${entry.category}] ${timeRange}: ${entry.line}${repeatSuffix}\n`;
+}
+
+function buildSummarySections(entries: StoredLogEntry[]): string[] {
+  const categories: LogCategory[] = ['TTS', 'OCR', 'AUDIOBOOK', 'QUOTA', 'READER', 'SYNC', 'APP'];
+  const categoryStats = new Map<
+    LogCategory,
+    { total: number; errors: number; warns: number; latencies: number[] }
+  >();
+  categories.forEach((cat) => categoryStats.set(cat, { total: 0, errors: 0, warns: 0, latencies: [] }));
+
+  const anomalies: Record<string, number> = {
+    '429': 0,
+    '503': 0,
+    '400': 0,
+    timeout: 0,
+    recitation: 0,
+    'no-slot': 0,
+    fallback: 0,
+  };
+
+  const digestMap = new Map<
+    string,
+    {
+      level: LogLevel;
+      category: LogCategory;
+      event: string;
+      count: number;
+      firstTs: number;
+      lastTs: number;
+      sample: string;
+    }
+  >();
+
+  let totalRawEvents = 0;
+  for (const entry of entries) {
+    const count = Math.max(1, entry.repeatCount || 1);
+    totalRawEvents += count;
+    const stats = categoryStats.get(entry.category);
+    if (stats) {
+      stats.total += count;
+      if (entry.level === 'ERROR') stats.errors += count;
+      if (entry.level === 'WARN') stats.warns += count;
+      if (typeof entry.durationMs === 'number' && stats.latencies.length < MAX_LATENCY_SAMPLES_PER_CATEGORY) {
+        stats.latencies.push(entry.durationMs);
+      }
+    }
+    if (entry.anomalyTags?.length) {
+      for (const tag of entry.anomalyTags) {
+        if (tag in anomalies) anomalies[tag] += count;
+      }
+    }
+    if (entry.level === 'ERROR' || entry.level === 'WARN') {
+      const digestKey = normalizeDigestKey(entry);
+      const existing = digestMap.get(digestKey);
+      if (existing) {
+        existing.count += count;
+        existing.firstTs = Math.min(existing.firstTs, entry.timestamp);
+        existing.lastTs = Math.max(existing.lastTs, entry.lastTimestamp || entry.timestamp);
+        existing.sample = entry.line.slice(0, 220);
+      } else {
+        digestMap.set(digestKey, {
+          level: entry.level,
+          category: entry.category,
+          event: entry.event,
+          count,
+          firstTs: entry.timestamp,
+          lastTs: entry.lastTimestamp || entry.timestamp,
+          sample: entry.line.slice(0, 220),
+        });
+      }
+    }
+  }
+
+  const lines: string[] = [];
+  lines.push('--- [2] TÓM TẮT CHẨN ĐOÁN (24 GIỜ CỦA PHIÊN BẢN HIỆN TẠI) ---');
+  lines.push(
+    `Tổng sự kiện (sau gộp): ${entries.length} dòng (${totalRawEvents} lần ghi) | Protected: ${protectedEntries.length} | Detail: ${detailEntries.length}`,
+  );
+  lines.push(
+    `Bất thường API/Hệ thống: 429=${anomalies['429']}, 503=${anomalies['503']}, 400=${anomalies['400']}, timeout=${anomalies.timeout}, recitation=${anomalies.recitation}, no-slot=${anomalies['no-slot']}, fallback=${anomalies.fallback}`,
+  );
+  lines.push('Phân nhóm | Tổng | WARN | ERROR | Độ trễ (n / avg / p50 / p95 / max)');
+  for (const cat of categories) {
+    const stat = categoryStats.get(cat)!;
+    if (stat.total === 0) continue;
+    const latency = computeLatencySummary(stat.latencies);
+    const latencyText = latency
+      ? `n=${latency.count}, avg=${latency.avgMs}ms, p50=${latency.p50Ms}ms, p95=${latency.p95Ms}ms, max=${latency.maxMs}ms`
+      : '-';
+    lines.push(
+      `  ${cat.padEnd(9)} | ${String(stat.total).padStart(4)} | ${String(stat.warns).padStart(4)} | ${String(stat.errors).padStart(5)} | ${latencyText}`,
+    );
+  }
+  lines.push('');
+
+  lines.push('--- [3] LỖI & CẢNH BÁO GOM NHÓM ---');
+  const sortedDigest = Array.from(digestMap.values())
+    .sort((left, right) => {
+      if (left.level !== right.level) return left.level === 'ERROR' ? -1 : 1;
+      if (right.count !== left.count) return right.count - left.count;
+      return right.lastTs - left.lastTs;
+    })
+    .slice(0, MAX_DIGEST_ITEMS);
+
+  if (sortedDigest.length === 0) {
+    lines.push('(Không ghi nhận ERROR hoặc WARN nào trong khung 24 giờ.)');
+  } else {
+    for (const item of sortedDigest) {
+      lines.push(
+        `• [${item.level}] [${item.category}] x${item.count} (${formatCompactTime(item.firstTs)}..${formatCompactTime(item.lastTs)}) ${item.sample}`,
+      );
+    }
+  }
+  lines.push('');
+  return lines;
 }
 
 export function getStoredLogsText(appVersion?: string): string {
-  flushLogsToStorage();
+  pruneAllEntries();
+  const effectiveVersion = appVersion || logMeta?.version || currentAppVersion || 'unknown';
   let platform = 'web';
   try {
     platform = Capacitor.isNativePlatform() ? Capacitor.getPlatform() : 'web';
@@ -331,29 +997,62 @@ export function getStoredLogsText(appVersion?: string): string {
   const primaryTts = preferFallbackTts ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
   const fallbackTts = preferFallbackTts ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
 
-  const header = [
+  const entries = buildCombinedEntries();
+  const windowRange =
+    entries.length > 0
+      ? `${formatCompactTime(entries[0].timestamp)} -> ${formatCompactTime(entries[entries.length - 1].lastTimestamp)}`
+      : 'empty';
+  const sessions = Array.from(new Set(entries.map((entry) => entry.session)));
+
+  const headerLines = [
     '=== KHO SÁCH CÁ NHÂN - DIAGNOSTIC LOG ===',
     `ExportedAt: ${formatVietnamTimestamp()}`,
     'Timezone: Asia/Ho_Chi_Minh (GMT+07:00)',
-    `AppVersion: ${appVersion || 'unknown'}`,
+    `AppVersion: ${effectiveVersion}`,
+    ...(logMeta?.previousVersion ? [`PreviousVersion: ${logMeta.previousVersion}`] : []),
     `Platform: ${platform}`,
     `ConfiguredKeys: ${storedKeyCount}`,
     'ActiveChatModel: gemini-3.5-flash-lite',
     `ActiveTtsModel: primary=${primaryTts}, fallback=${fallbackTts}`,
-    'LogRetention: rolling 3 hours',
+    `LogWindow: ${windowRange} (retention 24h, current version only)`,
+    `Sessions: ${sessions.length > 0 ? sessions.join(', ') : currentSessionId} (total=${logMeta?.sessionCount ?? 1})`,
+    `StorageMode: indexeddb_two_lane (protected<=${Math.round(MAX_PROTECTED_CHARS / 1000)}KB, detail<=${Math.round(MAX_DETAIL_CHARS / 1000)}KB)`,
+    `DetailedLogging: ${isVerboseDebugEnabled() ? 'enabled' : 'disabled'}`,
     '=========================================',
     '',
-  ].join('\n');
+  ];
 
-  const body = logEntries.map((entry) => entry.line).join('').trim()
-    ? logEntries.map((entry) => entry.line).join('')
-    : '(Chưa có log nào trong vòng 3 giờ gần nhất.)\n';
-  return `${header}${body}`;
+  const summaryLines = buildSummarySections(entries);
+  const timelineHeader = ['--- [4] NHẬT KÝ CHI TIẾT THEO DÒNG THỜI GIAN ---'];
+  const timelineBody =
+    entries.length > 0
+      ? entries.map(formatEntryLine).join('')
+      : '(Chưa có log nào trong vòng 24 giờ gần nhất cho phiên bản này.)\n';
+
+  return `${headerLines.join('\n')}${summaryLines.join('\n')}\n${timelineHeader.join('\n')}\n${timelineBody}`;
+}
+
+export async function getStoredLogsTextAsync(appVersion?: string): Promise<string> {
+  if (appVersion && appVersion !== currentAppVersion) {
+    initDiagnosticLogger(appVersion);
+  }
+  await ensureHydrated();
+  await flushLogsNowAsync();
+  return getStoredLogsText(appVersion);
 }
 
 export function clearStoredLogs(): void {
-  logEntries = [];
-  bufferInitialized = true;
+  protectedEntries = [];
+  detailEntries = [];
+  logMeta = null;
+  currentSessionId = 'S1';
+  startupSnapshotRecordedForVersion = null;
+  versionResetPending = true;
+  protectedDirty = true;
+  detailDirty = true;
+  metaDirty = true;
+  hydrated = true;
+  hydratePromise = Promise.resolve();
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -363,11 +1062,23 @@ export function clearStoredLogs(): void {
     pruneTimer = null;
   }
   try {
-    localStorage.removeItem(LOG_STORAGE_KEY);
-    localStorage.removeItem(LEGACY_LOG_DATE_KEY);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LOG_META_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_LOG_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_LOG_DATE_KEY);
+    }
   } catch (error) {
     originalConsole.warn('[Logger] Could not clear diagnostic logs.', error);
   }
+  void openLogDb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(LOG_STORE_NAME, 'readwrite');
+      tx.objectStore(LOG_STORE_NAME).clear();
+    } catch {
+      // Ignore cleanup issues
+    }
+  });
 }
 
 export interface ExportLogsResult {
@@ -377,10 +1088,11 @@ export interface ExportLogsResult {
 }
 
 export const downloadLogs = async (appVersion?: string): Promise<ExportLogsResult> => {
-  const logsText = getStoredLogsText(appVersion);
+  const effectiveVersion = appVersion || logMeta?.version || currentAppVersion || 'unknown';
+  const logsText = await getStoredLogsTextAsync(effectiveVersion);
   const parts = getVietnamDateParts();
   const stamp = `${parts.day}-${parts.month}-${parts.year}_${parts.hour}-${parts.minute}-${parts.second}_VN`;
-  const fileName = `khosach_logs_${stamp}.txt`;
+  const fileName = `khosach_logs_v${sanitizeVersionTag(effectiveVersion)}_${stamp}.txt`;
 
   let isNative = false;
   try {

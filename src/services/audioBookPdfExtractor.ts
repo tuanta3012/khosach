@@ -1,6 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { ExtractedEpubChapter } from './epubContentExtractor';
 import type { AudioBookEpubChapterMetadata } from './audioBookEpubProcessor';
 import {
   chunkReaderText,
@@ -63,6 +62,7 @@ export interface PdfOcrCacheRecord {
   version: 1;
   totalPages: number;
   fingerprint?: string;
+  preferBandsFirst?: boolean;
   updatedAt: number;
   pages: Record<string, { text: string; updatedAt: number }>;
 }
@@ -488,6 +488,7 @@ export async function readPdfOcrCache(
       version: 1,
       totalPages,
       ...(fingerprint ? { fingerprint } : parsed.fingerprint ? { fingerprint: parsed.fingerprint } : {}),
+      ...(parsed.preferBandsFirst ? { preferBandsFirst: true } : {}),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       pages: { ...parsed.pages },
     };
@@ -1431,36 +1432,4 @@ export async function extractPdfPagesRollingForAudioBook(
   } finally {
     await destroyDoc().catch(() => undefined);
   }
-}
-
-export async function extractPdfChaptersFromBuffer(
-  pdfBuffer: ArrayBuffer,
-  options: {
-    folderUri?: string;
-    bookDir?: string;
-    bookId?: string;
-    storage?: AudioBookStorageBackend;
-    signal?: AbortSignal;
-    onProgress?: (progress: PdfAudioBookExtractProgress) => void;
-  } = {},
-): Promise<{
-  title?: string;
-  chapters: ExtractedEpubChapter[];
-  detectedLanguageSample: string;
-}> {
-  const result = await extractPdfPagesForAudioBook(pdfBuffer, options);
-  const chapters: ExtractedEpubChapter[] = result.chapterMetadata.map((meta) => ({
-    chapterIndex: meta.chapterIndex,
-    spineIndex: meta.spineIndex,
-    title: meta.title,
-    href: meta.href,
-    locator: meta.locator,
-    text: '',
-    wordCount: 0,
-  }));
-  return {
-    title: result.title,
-    chapters,
-    detectedLanguageSample: result.detectedLanguageSample,
-  };
 }

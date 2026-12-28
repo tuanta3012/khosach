@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   clearStoredLogs,
   getStoredLogsText,
+  getStoredLogsTextAsync,
+  initDiagnosticLogger,
   isVerboseDebugEnabled,
   log,
+  LOG_RETENTION_MS,
 } from './logger';
 
 function installMockLocalStorage() {
@@ -19,34 +22,133 @@ function installMockLocalStorage() {
     removeItem(key: string) {
       store.delete(key);
     },
+    clear() {
+      store.clear();
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    get length() {
+      return store.size;
+    },
   };
   return store;
 }
 
-test('gates debug and ttsDebug logs behind verbose flag in release mode', () => {
+test('records detailed debug and ttsDebug logs by default and respects explicit opt-out', () => {
   const store = installMockLocalStorage();
   clearStoredLogs();
+  initDiagnosticLogger('1.1.80');
 
-  assert.equal(isVerboseDebugEnabled(), false);
-  log.debug('silent-debug-line');
-  log.ttsDebug('silent.tts.debug', { requestId: 'r-1' });
+  assert.equal(isVerboseDebugEnabled(), true);
+  log.debug('detailed-debug-line');
+  log.ttsDebug('detailed.tts.debug', { requestId: 'r-1' });
   log.info('actionable-info-line');
 
-  const releaseLogs = getStoredLogsText('1.1.7');
-  assert.doesNotMatch(releaseLogs, /silent-debug-line/);
-  assert.doesNotMatch(releaseLogs, /silent\.tts\.debug/);
-  assert.match(releaseLogs, /actionable-info-line/);
+  const defaultLogs = getStoredLogsText('1.1.80');
+  assert.match(defaultLogs, /detailed-debug-line/);
+  assert.match(defaultLogs, /detailed\.tts\.debug/);
+  assert.match(defaultLogs, /actionable-info-line/);
 
-  store.set('app_debug_verbose', '1');
-  assert.equal(isVerboseDebugEnabled(), true);
-  log.debug('enabled-debug-line');
-  log.ttsDebug('enabled.tts.debug', { requestId: 'r-2' });
+  store.set('app_debug_verbose', '0');
+  assert.equal(isVerboseDebugEnabled(), false);
+  log.debug('muted-debug-line');
+  log.ttsDebug('muted.tts.debug', { requestId: 'r-2' });
 
-  const verboseLogs = getStoredLogsText('1.1.7');
-  assert.match(verboseLogs, /enabled-debug-line/);
-  assert.match(verboseLogs, /enabled\.tts\.debug/);
+  const mutedLogs = getStoredLogsText('1.1.80');
+  assert.doesNotMatch(mutedLogs, /muted-debug-line/);
+  assert.doesNotMatch(mutedLogs, /muted\.tts\.debug/);
 
   clearStoredLogs();
+});
+
+test('resets logs cleanly when app version upgrades and records PreviousVersion', async () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+
+  initDiagnosticLogger('1.1.79');
+  log.info('old-version-entry');
+  const v79Logs = await getStoredLogsTextAsync('1.1.79');
+  assert.match(v79Logs, /old-version-entry/);
+
+  initDiagnosticLogger('1.1.80');
+  log.info('new-version-entry');
+  const v80Logs = await getStoredLogsTextAsync('1.1.80');
+  assert.doesNotMatch(v80Logs, /old-version-entry/);
+  assert.match(v80Logs, /new-version-entry/);
+  assert.match(v80Logs, /^AppVersion: 1\.1\.80$/m);
+  assert.match(v80Logs, /^PreviousVersion: 1\.1\.79$/m);
+  assert.match(v80Logs, /\[VersionUpgrade\]/);
+
+  clearStoredLogs();
+});
+
+test('protected lane keeps ERROR and WARN entries even when detail lane overflows', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+  initDiagnosticLogger('1.1.80');
+
+  log.error('[ReaderTTS] critical.error.marker', { status: 503 });
+  log.warn('[AudioBook] important.warn.marker', { reason: 'timeout' });
+
+  // Flood the detail lane beyond its ~1.2MB ceiling
+  const largePayload = 'x'.repeat(3000);
+  for (let i = 0; i < 450; i += 1) {
+    log.info(`noise-entry-${i}`, largePayload);
+  }
+
+  const report = getStoredLogsText('1.1.80');
+  assert.match(report, /critical\.error\.marker/);
+  assert.match(report, /important\.warn\.marker/);
+  assert.doesNotMatch(report, /noise-entry-0\s/);
+
+  clearStoredLogs();
+});
+
+test('coalesces consecutive identical log lines and generates summary table with latency percentiles', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+  initDiagnosticLogger('1.1.80');
+
+  for (let i = 0; i < 5; i += 1) {
+    log.tts('quota.waiting-for-slot', { reason: 'all_keys_in_flight' });
+  }
+  log.tts('pdf.ocr.request.success', { pageNumber: 1, durationMs: 2000 });
+  log.tts('pdf.ocr.request.success', { pageNumber: 2, durationMs: 4000 });
+  log.tts('pdf.ocr.request.success', { pageNumber: 3, durationMs: 12000 });
+  log.error('[ReaderTTS] tts.api.http429', { status: 429, message: 'rate limit' });
+
+  const report = getStoredLogsText('1.1.80');
+  assert.match(report, /\[x5\]/);
+  assert.match(report, /TÓM TẮT CHẨN ĐOÁN/);
+  assert.match(report, /429=1/);
+  assert.match(report, /OCR\s+\|.*n=3, avg=6000ms, p50=4000ms, p95=12000ms, max=12000ms/);
+  assert.match(report, /LỖI & CẢNH BÁO GOM NHÓM/);
+
+  clearStoredLogs();
+});
+
+test('expires entries older than 24 hours automatically', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+  const originalNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+
+  try {
+    initDiagnosticLogger('1.1.80');
+    log.info('ancient-log-line');
+
+    fakeNow += LOG_RETENTION_MS + 10_000;
+    log.info('fresh-log-line');
+
+    const report = getStoredLogsText('1.1.80');
+    assert.doesNotMatch(report, /ancient-log-line/);
+    assert.match(report, /fresh-log-line/);
+  } finally {
+    Date.now = originalNow;
+    clearStoredLogs();
+  }
 });
 
 test('splits ActiveChatModel and ActiveTtsModel in diagnostic log header', () => {
@@ -71,7 +173,7 @@ test('splits ActiveChatModel and ActiveTtsModel in diagnostic log header', () =>
   clearStoredLogs();
 });
 
-test('redacts Z-Library session credentials from diagnostic logs', () => {
+test('redacts Z-Library session credentials and API keys from diagnostic logs', () => {
   installMockLocalStorage();
   clearStoredLogs();
 
@@ -79,13 +181,16 @@ test('redacts Z-Library session credentials from diagnostic logs', () => {
     remixUserId: 'private-user-id',
     remixUserKey: 'private-user-key',
     Cookie: 'remix_userid=private-cookie-id; remix_userkey=private-cookie-key',
+    apiKey: 'AIzaSyTestFakeKeyValue1234567890abcdef',
   });
   log.info('[ZLibrary] raw response', 'remix_userkey=private-inline-key');
 
   const logs = getStoredLogsText();
-  assert.doesNotMatch(logs, /private-user-id|private-user-key|private-cookie-id|private-cookie-key|private-inline-key/);
+  assert.doesNotMatch(
+    logs,
+    /private-user-id|private-user-key|private-cookie-id|private-cookie-key|private-inline-key|AIzaSyTestFakeKeyValue/,
+  );
   assert.match(logs, /\[REDACTED\]/);
 
   clearStoredLogs();
 });
-

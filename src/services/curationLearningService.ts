@@ -957,39 +957,11 @@ function commitRulesLocallyAndQueue(
   return { rules: getActiveLearnedRules(), learnedCount: synthesized.length };
 }
 
-/**
- * Ghi nhận đầy đủ 3 tín hiệu (duyệt AI, bỏ qua, tự sửa), nạp nóng cục bộ và đưa vào hàng đợi đồng bộ Cloud.
- */
-export function recordApprovedProposalsAndHotReload(
-  proposals: ProposalInputItem[],
-  sheetContext?: { accessToken?: string; spreadsheetId?: string },
-): ConsensusRule[] {
-  const synthesized = synthesizeRulesFromProposals(proposals);
-  return commitRulesLocallyAndQueue(synthesized, sheetContext).rules;
-}
-
 export function recordApprovedProposalsWithCount(
   proposals: ProposalInputItem[],
   sheetContext?: { accessToken?: string; spreadsheetId?: string },
 ): { rules: ConsensusRule[]; learnedCount: number } {
   const synthesized = synthesizeRulesFromProposals(proposals);
-  return commitRulesLocallyAndQueue(synthesized, sheetContext);
-}
-
-export function recordKeptDuplicatesAndHotReload(
-  keptBooks: BookRecord[],
-  sheetContext?: { accessToken?: string; spreadsheetId?: string },
-): ConsensusRule[] {
-  const synthesized = synthesizeRulesFromDuplicateReview(keptBooks);
-  return commitRulesLocallyAndQueue(synthesized, sheetContext).rules;
-}
-
-export function recordMergedDuplicatesAndHotReload(
-  keptBook: BookRecord,
-  removedBooks: BookRecord[],
-  sheetContext?: { accessToken?: string; spreadsheetId?: string },
-): { rules: ConsensusRule[]; learnedCount: number } {
-  const synthesized = synthesizeRulesFromDuplicateMerge(keptBook, removedBooks);
   return commitRulesLocallyAndQueue(synthesized, sheetContext);
 }
 

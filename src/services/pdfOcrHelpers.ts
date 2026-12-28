@@ -570,6 +570,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
   }
 
   let fullImage = params.renderedFull;
+  let fullPageFailedReason: 'recitation' | 'timeout' | null = null;
   if (!params.preferBandsFirst) {
     if (!fullImage) {
       const renderStart = Date.now();
@@ -595,7 +596,17 @@ export async function runPdfOcrWithRecitationFallback(params: {
       });
       return { text: (fullResult.text || '').trim() };
     } catch (error) {
-      if (params.abortSignal?.aborted || !isRecitationBlockedError(error)) {
+      if (params.abortSignal?.aborted) {
+        throw error;
+      }
+      const isTimeout = /timeout|deadline|timed\s*out/i.test(
+        error instanceof Error ? error.message : String(error),
+      );
+      if (isRecitationBlockedError(error)) {
+        fullPageFailedReason = 'recitation';
+      } else if (isTimeout) {
+        fullPageFailedReason = 'timeout';
+      } else {
         throw error;
       }
       params.onFullPageRecitationBlocked?.();
@@ -606,7 +617,9 @@ export async function runPdfOcrWithRecitationFallback(params: {
   const fallbackStart = Date.now();
   params.onSplitTriggered?.();
   params.onStatus?.(
-    `Trang ${params.pageNumber}/${params.totalPages} bị hạn chế trích dẫn, đang chia đôi trang để nhận diện…`,
+    fullPageFailedReason === 'timeout'
+      ? `Trang ${params.pageNumber}/${params.totalPages} phản hồi chậm, đang chia đôi trang để nhận diện nhanh hơn…`
+      : `Trang ${params.pageNumber}/${params.totalPages} bị hạn chế trích dẫn, đang chia đôi trang để nhận diện…`,
   );
   const bandRenderStart = Date.now();
   const halfImages = await params.renderBandsFn(DEFAULT_OCR_HALF_BANDS, fullImage);

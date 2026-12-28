@@ -1,4 +1,6 @@
-import './utils/logger';
+import { initDiagnosticLogger } from './utils/logger';
+import { CURRENT_APP_VERSION } from './version';
+initDiagnosticLogger(CURRENT_APP_VERSION);
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';

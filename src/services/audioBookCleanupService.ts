@@ -1,11 +1,5 @@
 import type { EbookRecord } from '../types';
 import { sanitizeAudioBookFolderName } from './audioBookStorage';
-import {
-  deleteAudioBookPackageData,
-  deleteCachedAudioBookManifest,
-  scanAudioBookPackageMatches,
-} from './audioBookService';
-import { deleteReaderTtsCacheForBooks } from './readerTtsService';
 import { log } from '../utils/logger';
 
 export const AUDIOBOOK_CLEANUP_DELAY_DAYS = 7;
@@ -114,23 +108,39 @@ export async function processDueAudioBookCleanups(
   } & ProcessDueAudioBookCleanupsDeps,
 ): Promise<ProcessDueAudioBookCleanupsResult> {
   const now = params.now ?? Date.now();
-  const deletePackage = params.deletePackage ?? deleteAudioBookPackageData;
-  const deleteCachedManifest = params.deleteCachedManifest ?? deleteCachedAudioBookManifest;
-  const deleteTtsCache =
-    params.deleteTtsCache ??
-    (async (ids: string[]) => {
-      await deleteReaderTtsCacheForBooks(ids);
-    });
-
   const eligibleBooks = params.books.filter(
     (book) => book.isCompleted === true && !(params.activeBookId && book.id === params.activeBookId),
   );
 
+  // Only load heavy AudioBook / TTS modules when there are completed books to inspect or clean.
+  const audioBookServiceModule =
+    eligibleBooks.length > 0 && (!params.deletePackage || !params.deleteCachedManifest || !params.resolvePackage)
+      ? await import('./audioBookService')
+      : null;
+
+  const deletePackage =
+    params.deletePackage ??
+    (async (folderUri: string | undefined, bookDir: string) => {
+      const mod = audioBookServiceModule ?? (await import('./audioBookService'));
+      await mod.deleteAudioBookPackageData(folderUri, bookDir);
+    });
+  const deleteCachedManifest =
+    params.deleteCachedManifest ??
+    ((folderUri: string | undefined, bookDir: string) => {
+      audioBookServiceModule?.deleteCachedAudioBookManifest(folderUri, bookDir);
+    });
+  const deleteTtsCache =
+    params.deleteTtsCache ??
+    (async (ids: string[]) => {
+      const { deleteReaderTtsCacheForBooks } = await import('./readerTtsService');
+      await deleteReaderTtsCacheForBooks(ids);
+    });
+
   // Batch-scan local AudioBook packages once when using default storage so we catch
   // complete, partial-from-mid-book, and incomplete/interrupted packages without N+1 SAF scans.
   const scannedMatches =
-    !params.resolvePackage && eligibleBooks.length > 0
-      ? await scanAudioBookPackageMatches(
+    !params.resolvePackage && eligibleBooks.length > 0 && audioBookServiceModule
+      ? await audioBookServiceModule.scanAudioBookPackageMatches(
           params.folderUri,
           eligibleBooks.map((book) => ({
             bookId: book.id,

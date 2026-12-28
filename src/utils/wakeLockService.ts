@@ -152,7 +152,3 @@ export async function releaseBackgroundKeepAlive(): Promise<void> {
     }
   }
 }
-
-export function getActiveKeepAliveCount(): number {
-  return keepAliveRefCount;
-}

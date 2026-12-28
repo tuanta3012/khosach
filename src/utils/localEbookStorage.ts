@@ -95,18 +95,6 @@ export function disconnectLocalEbookLibrary(): void {
   } catch {}
 }
 
-export function loadLocalEbookLastScanAt(): number {
-  try {
-    const saved = localStorage.getItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY);
-    if (!saved) return 0;
-    const timestamp = Number(saved);
-    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
-  } catch (error) {
-    log.warn('[Ebook] Không thể đọc thời điểm đối chiếu gần nhất:', error);
-    return 0;
-  }
-}
-
 export function saveLocalEbookLastScanAt(timestamp = Date.now()): void {
   try {
     localStorage.setItem(LOCAL_EBOOK_LAST_SCAN_AT_KEY, String(timestamp));

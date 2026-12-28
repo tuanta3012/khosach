@@ -128,7 +128,6 @@ import {
   getMissingAiFields,
   isAiNormalizationCompleteForPair,
 } from './utils/normalizationProgress';
-import { batchFindBookCovers } from './services/bookCoverService';
 import { scheduleWhenIdle } from './utils/scheduleWhenIdle';
 import {
   loadPendingTitleAuthorProposalsForCollection,
@@ -139,7 +138,6 @@ import { checkAndHandleFirstLaunch } from './utils/cleanSlateService';
 import {
   syncStartupCloudRulesOnce,
 } from './services/curationLearningService';
-import { runUnifiedLibraryNormalization } from './services/libraryNormalizationService';
 import { 
   consumeAssignedFileForMember, 
   publishAssignedFilesForMembers,
@@ -2525,6 +2523,7 @@ export default function App() {
 
       try {
         log.info(`[AutoCover] Phát hiện ${missingCoverBooks.length} sách chưa có URL bìa sau đồng bộ. Tự động tìm kiếm ngầm...`);
+        const { batchFindBookCovers } = await import('./services/bookCoverService');
         const res = await batchFindBookCovers(missingCoverBooks, {
           overwriteExisting: false,
           enrichSummary: false,
@@ -4030,6 +4029,7 @@ export default function App() {
           `[AutoNormalize] Bắt đầu hiệu chỉnh tự động hợp nhất ${pending.length} cuốn • trường=[${activeFields.join(', ')}]...`,
         );
 
+        const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
         const result = await runUnifiedLibraryNormalization({
           mode: 'auto',
           target: 'paper',
@@ -4279,6 +4279,7 @@ export default function App() {
           log.info(
             `[EbookAutoNormalize] Bắt đầu hiệu chỉnh tự động ${pending.length}/${ebookBooks.length} ebook • trường=[${activeFields.join(', ')}]...`,
           );
+          const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
           const result = await runUnifiedLibraryNormalization({
             mode: 'auto',
             target: 'ebook',

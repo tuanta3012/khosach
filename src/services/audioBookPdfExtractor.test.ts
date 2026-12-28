@@ -388,6 +388,30 @@ test('runPdfOcrWithRecitationFallback notifies onFullPageRecitationBlocked and s
   assert.equal(bandFirstRes.text, 'Nửa đầu.\n\nNửa sau.');
 });
 
+test('runPdfOcrWithRecitationFallback recovers with half bands when full page OCR times out', async () => {
+  let timeoutNotified = 0;
+  const res = await runPdfOcrWithRecitationFallback({
+    pageNumber: 155,
+    totalPages: 500,
+    renderFullFn: async () => ({ base64: 'HEAVY_FULL_PAGE', mimeType: 'image/jpeg' }),
+    renderBandsFn: async (bands) =>
+      bands.map((_, idx) => ({ base64: `HB_${idx}`, mimeType: 'image/jpeg' })),
+    ocrPageFn: async (p) => {
+      if (p.imageBase64 === 'HEAVY_FULL_PAGE') {
+        throw new Error('timeout');
+      }
+      return { text: p.imageBase64 === 'HB_0' ? 'Đoạn trên trang 155.' : 'Đoạn dưới trang 155.' };
+    },
+    onFullPageRecitationBlocked: () => {
+      timeoutNotified += 1;
+    },
+  });
+
+  assert.equal(timeoutNotified, 1);
+  assert.equal(res.usedFallback, 'bands');
+  assert.equal(res.text, 'Đoạn trên trang 155.\n\nĐoạn dưới trang 155.');
+});
+
 test('buildPdfOcrCacheKey and isPdfOcrCacheRecordCompatible validate folder, bookDir, totalPages, and fingerprint', () => {
   assert.equal(buildPdfOcrCacheKey('content://tree/1', 'books/a'), 'content://tree/1::books/a');
   assert.equal(buildPdfOcrCacheKey(undefined, 'books/a'), '__web__::books/a');

@@ -111,7 +111,7 @@ const SIZE_CLASSES: Record<NonNullable<BookCoverProps['size']>, string> = {
   grid: 'w-full aspect-[3/4] rounded-xl',
 };
 
-export const BookCover: React.FC<BookCoverProps> = ({
+export const BookCover: React.FC<BookCoverProps> = React.memo(({
   coverUrl,
   title,
   author,
@@ -274,4 +274,6 @@ export const BookCover: React.FC<BookCoverProps> = ({
       )}
     </div>
   );
-};
+});
+
+BookCover.displayName = 'BookCover';

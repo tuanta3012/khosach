@@ -1865,65 +1865,6 @@ export function isRecoverableEpubWritebackError(errorMessage?: string): boolean 
   return true;
 }
 
-export async function writeEpubMetadataToSource(
-  folderUri: string,
-  book: EbookRecord,
-  options?: { updateCover?: boolean },
-): Promise<{ modifiedAt: number; written: boolean }> {
-  if (Capacitor.getPlatform() !== 'android' || !folderUri) {
-    throw new Error('Ghi metadata ngược vào EPUB chỉ hỗ trợ trên APK Android sau khi cấp quyền folder.');
-  }
-  if (!isEpubMetadataComplete(book)) {
-    throw new Error('Chưa đủ 6 trường metadata để ghi vào EPUB.');
-  }
-  try {
-    const result = await EbookFolderPicker.writeEpubMetadata({
-      uri: folderUri,
-      relativePath: book.filePath,
-      title: book.title,
-      author: book.author,
-      publisher: isMetadataNotFound(book.publisher) ? '' : book.publisher || '',
-      category: isMetadataNotFound(book.category) ? '' : book.category || '',
-      summary: isMetadataNotFound(book.summary) ? '' : book.summary || '',
-      coverUrl: isMetadataNotFound(book.cover_url) ? '' : book.cover_url || '',
-      updateCover: options?.updateCover !== false,
-    });
-    return result;
-  } catch (error) {
-    const classified = classifyEpubWritebackError(error);
-    const wrapped = new Error(classified.userMessage) as Error & {
-      kind?: EpubWritebackErrorKind;
-      cause?: unknown;
-    };
-    wrapped.kind = classified.kind;
-    wrapped.cause = error;
-    throw wrapped;
-  }
-}
-
-export function pairEbookWithPaper(
-  ebook: EbookRecord,
-  paperBook: BookRecord,
-  metadataSource?: 'ebook' | 'paper',
-): EbookRecord {
-  const source = metadataSource === 'ebook'
-    ? ebook
-    : metadataSource === 'paper'
-      ? paperBook
-      : paperBook.is_ai_normalized
-        ? paperBook
-        : ebook.is_ai_normalized ? ebook : paperBook;
-  return {
-    ...ebook,
-    ...copySharedMetadata(source),
-    pairedBookId: paperBook.id,
-    ...(source.is_ai_normalized
-      ? { metadataWritebackStatus: 'pending', metadataWritebackError: undefined }
-      : {}),
-    updated_at: Date.now(),
-  };
-}
-
 export function copySharedMetadata(source: BookRecord): Partial<BookRecord> {
   return {
     title: source.title,

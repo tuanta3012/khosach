@@ -1,4 +1,4 @@
-import { extractEpubFromBuffer, type ExtractedEpubChapter } from './epubContentExtractor';
+import { extractEpubFromBuffer } from './epubContentExtractor';
 import {
   chunkEpubChapters,
   type ChapterReaderTextChunk,
@@ -112,23 +112,56 @@ function getErrorDiagnostics(error: unknown): { status?: number; message?: strin
   };
 }
 
+export const AUDIOBOOK_DIR_ALIAS_PREFIX = 'khosach_audiobook_dir_alias_v1';
+
 function getManifestCacheKey(folderUri: string | undefined, bookDir: string): string {
   return `${AUDIOBOOK_MANIFEST_CACHE_PREFIX}:${folderUri || 'local'}:${bookDir}`;
+}
+
+export function getAudioBookDirAliasKey(folderUri: string | undefined, expectedBookDir: string): string {
+  return `${AUDIOBOOK_DIR_ALIAS_PREFIX}:${folderUri || 'local'}:${expectedBookDir}`;
+}
+
+export function readAudioBookDirAlias(folderUri: string | undefined, expectedBookDir: string): string | null {
+  if (typeof localStorage === 'undefined' || !expectedBookDir) return null;
+  try {
+    const raw = localStorage.getItem(getAudioBookDirAliasKey(folderUri, expectedBookDir));
+    return raw && typeof raw === 'string' ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeAudioBookDirAlias(
+  folderUri: string | undefined,
+  expectedBookDir: string,
+  resolvedBookDir: string,
+): void {
+  if (typeof localStorage === 'undefined' || !expectedBookDir || !resolvedBookDir || expectedBookDir === resolvedBookDir) {
+    return;
+  }
+  try {
+    localStorage.setItem(getAudioBookDirAliasKey(folderUri, expectedBookDir), resolvedBookDir);
+  } catch {
+    // Ignore storage quota issues
+  }
 }
 
 export function readCachedAudioBookManifest(
   folderUri: string | undefined,
   bookDir: string,
 ): AudioBookManifest | null {
-  if (typeof localStorage === 'undefined') return null;
+  if (typeof localStorage === 'undefined' || !bookDir) return null;
   try {
-    const raw = localStorage.getItem(getManifestCacheKey(folderUri, bookDir));
+    const aliased = readAudioBookDirAlias(folderUri, bookDir);
+    const effectiveBookDir = aliased || bookDir;
+    const raw = localStorage.getItem(getManifestCacheKey(folderUri, effectiveBookDir));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AudioBookManifest>;
     if (!parsed || !Array.isArray(parsed.chunks) || parsed.chunks.length === 0) return null;
     return recalculateManifestSummary({
       ...parsed,
-      bookDir: parsed.bookDir || bookDir,
+      bookDir: parsed.bookDir || effectiveBookDir,
       chunks: parsed.chunks,
       totalChunks: parsed.chunks.length,
       completedChunks: parsed.chunks.filter((chunk) => chunk.status === 'done' && Boolean(chunk.filePath)).length,
@@ -141,13 +174,22 @@ export function readCachedAudioBookManifest(
 export function writeCachedAudioBookManifest(
   folderUri: string | undefined,
   manifest: AudioBookManifest,
+  aliasBookDir?: string,
 ): void {
   if (typeof localStorage === 'undefined') return;
   try {
+    const serialized = JSON.stringify(recalculateManifestSummary(manifest));
     localStorage.setItem(
       getManifestCacheKey(folderUri, manifest.bookDir),
-      JSON.stringify(recalculateManifestSummary(manifest)),
+      serialized,
     );
+    if (aliasBookDir && aliasBookDir !== manifest.bookDir) {
+      writeAudioBookDirAlias(folderUri, aliasBookDir, manifest.bookDir);
+      localStorage.setItem(
+        getManifestCacheKey(folderUri, aliasBookDir),
+        serialized,
+      );
+    }
   } catch {
     // Cache is optional; SAF manifest remains the source of truth.
   }
@@ -159,7 +201,12 @@ export function deleteCachedAudioBookManifest(
 ): void {
   if (typeof localStorage === 'undefined') return;
   try {
+    const aliased = readAudioBookDirAlias(folderUri, bookDir);
     localStorage.removeItem(getManifestCacheKey(folderUri, bookDir));
+    if (aliased) {
+      localStorage.removeItem(getManifestCacheKey(folderUri, aliased));
+      localStorage.removeItem(getAudioBookDirAliasKey(folderUri, bookDir));
+    }
   } catch {
     // Cache cleanup is optional.
   }
@@ -880,30 +927,6 @@ export function formatEtaVietnamese(remainingMs: number | null): string {
   return minutes > 0 ? `Còn ~${hours} giờ ${minutes} phút` : `Còn ~${hours} giờ`;
 }
 
-export function buildBlueprintFromExtractedChapters(params: {
-  bookId: string;
-  bookTitle: string;
-  sourceFilePath: string;
-  bookDir?: string;
-  voiceConfig: AudioBookVoiceConfig;
-  chapters: ExtractedEpubChapter[];
-  compressionMode?: AudioBookCompressionMode;
-}): AudioBookBlueprint {
-  const chapterChunks = chunkEpubChapters(
-    params.chapters.map((chapter) => ({
-      chapterIndex: chapter.chapterIndex,
-      spineIndex: chapter.spineIndex,
-      title: chapter.title,
-      text: chapter.text,
-    })),
-  );
-  const chapterMetadata = params.chapters.map(({ text, wordCount: _wordCount, ...chapter }) => ({
-    ...chapter,
-    textLength: text.length,
-  }));
-  return buildBlueprintFromChapterChunks(params, chapterMetadata, chapterChunks);
-}
-
 function buildBlueprintFromChapterChunks(
   params: {
     bookId: string;
@@ -1494,19 +1517,6 @@ export function mapViewportAnchorToManifestChunk(
   return { chunk: manifest.chunks[manifest.chunks.length - 1], intraChunkFraction: 0, matchedBy: 'spine-snap' };
 }
 
-export function mapSpineOffsetToManifestChunk(
-  manifest: AudioBookManifest,
-  spineIndex: number,
-  charOffset: number,
-): { chunk: AudioBookChunkEntry; intraChunkFraction: number } | null {
-  const mapped = mapViewportAnchorToManifestChunk(manifest, { spineIndex, charOffset });
-  if (!mapped) return null;
-  return {
-    chunk: mapped.chunk,
-    intraChunkFraction: mapped.intraChunkFraction,
-  };
-}
-
 export async function inspectAudioBookPackage(
   folderUri: string | undefined,
   bookDir: string,
@@ -1680,9 +1690,15 @@ export async function resolveAudioBookPackage(
   allowFullScan = true,
 ): Promise<AudioBookInspectionResult> {
   const expectedDir = target.expectedBookDir || '';
-  if (expectedDir) {
-    const direct = await inspectAudioBookPackage(folderUri, expectedDir, storage, verifyPhysicalFiles);
+  const aliasedDir = expectedDir ? readAudioBookDirAlias(folderUri, expectedDir) : null;
+  const targetDir = aliasedDir || expectedDir;
+  if (targetDir) {
+    const direct = await inspectAudioBookPackage(folderUri, targetDir, storage, verifyPhysicalFiles);
     if (direct.manifest) {
+      if (expectedDir && expectedDir !== direct.bookDir) {
+        writeAudioBookDirAlias(folderUri, expectedDir, direct.bookDir);
+        writeCachedAudioBookManifest(folderUri, direct.manifest, expectedDir);
+      }
       return direct;
     }
   }
@@ -1714,7 +1730,10 @@ export async function resolveAudioBookPackage(
     if (inspected.manifest) {
       if (inspected.manifest.bookDir !== matched.bookDir) {
         inspected.manifest = { ...inspected.manifest, bookDir: matched.bookDir };
-        writeCachedAudioBookManifest(folderUri, inspected.manifest);
+      }
+      writeCachedAudioBookManifest(folderUri, inspected.manifest, expectedDir);
+      if (expectedDir && expectedDir !== matched.bookDir) {
+        writeAudioBookDirAlias(folderUri, expectedDir, matched.bookDir);
       }
       log.info('[AudioBook] Đã tự nhận diện gói AudioBook chia sẻ qua đường dẫn di động:', {
         expectedBookDir: expectedDir,

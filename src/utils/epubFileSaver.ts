@@ -37,13 +37,6 @@ export function buildVietnameseBookFileName(
   return `${base}_VN.${ext}`;
 }
 
-export function buildVietnameseEpubFileName(
-  bookTitleWithOptionalSuffix: string,
-  originalFileName: string
-): string {
-  return buildVietnameseBookFileName(bookTitleWithOptionalSuffix, originalFileName, 'epub');
-}
-
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

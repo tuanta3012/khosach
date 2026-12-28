@@ -268,14 +268,6 @@ export function extractBookMetadata(rawTitle: string): {
 }
 
 /**
- * Tương thích ngược: Trích xuất thông tin tập (Tập 1, Tập 2, Vol, Phần, Quyển...)
- */
-export function extractVolumeInfo(rawTitle: string): { volume: string | null; cleanTitle: string } {
-  const meta = extractBookMetadata(rawTitle);
-  return { volume: meta.volume, cleanTitle: meta.cleanTitle };
-}
-
-/**
  * Lược bỏ chức danh, dịch giả, vai trò, nhà xuất bản dính trong tên tác giả
  */
 export function cleanAuthorName(author?: string): string {
@@ -940,130 +932,6 @@ export interface DuplicateGroup {
 }
 
 /**
- * Tự động tìm và gộp tất cả các sách bị trùng lặp trong toàn bộ kho sách
- */
-export function deduplicateBookList(
-  books: BookRecord[],
-  excludedBookIds: ReadonlySet<string> | string[] = [],
-): { cleanBooks: BookRecord[]; mergedCount: number } {
-  const result: BookRecord[] = [];
-  let mergedCount = 0;
-  const excludedIds = excludedBookIds instanceof Set
-    ? excludedBookIds
-    : new Set(excludedBookIds);
-
-  for (const book of books) {
-    if (isDuplicateProtectedBook(book, excludedIds)) {
-      result.push({ ...book });
-      continue;
-    }
-    if (!book.title) continue;
-
-    const matchIndex = result.findIndex((existing) => {
-      const { isDuplicate } = checkDuplicateBook(
-        { title: book.title, author: book.author, publisher: book.publisher },
-        [existing],
-        0.75
-      );
-      return isDuplicate;
-    });
-
-    if (matchIndex === -1) {
-      result.push({ ...book });
-    } else {
-      mergedCount++;
-      const existing = result[matchIndex];
-      // Giữ lại bản ghi đầy đủ hơn
-      const prefersNew = calculateBookRichness(book) > calculateBookRichness(existing);
-      const existingCreated = typeof existing.created_at === 'number' && existing.created_at > 0 ? existing.created_at : 0;
-      const incomingCreated = typeof book.created_at === 'number' && book.created_at > 0 ? book.created_at : 0;
-      const preservedCreatedAt =
-        existingCreated && incomingCreated
-          ? Math.min(existingCreated, incomingCreated)
-          : existingCreated || incomingCreated;
-
-      const mergedBook: BookRecord = {
-        ...existing,
-        title: prefersNew ? book.title : existing.title,
-        author: (book.author && book.author !== 'Khuyết danh' && book.author !== 'Chưa rõ') ? book.author : existing.author,
-        publisher: mergeMetadataText(book.publisher, existing.publisher),
-        category: mergeMetadataCategory(book.category, existing.category),
-        is_ai_normalized: existing.is_ai_normalized || book.is_ai_normalized,
-        cover_url: prefersNew
-          ? mergeMetadataText(book.cover_url, existing.cover_url)
-          : mergeMetadataText(existing.cover_url, book.cover_url),
-        ...(preservedCreatedAt > 0 ? { created_at: preservedCreatedAt } : {}),
-        updated_at: Date.now(),
-      };
-      mergedBook.ai_normalized_fields = getMatchingAiFields(mergedBook, [existing, book]);
-      result[matchIndex] = mergedBook;
-    }
-  }
-
-  return { cleanBooks: result, mergedCount };
-}
-
-/**
- * Phân nhóm tất cả các sách trùng lặp để hiển thị cho người dùng lựa chọn cuốn muốn giữ lại (đồng bộ)
- */
-export function groupDuplicateBooks(
-  books: BookRecord[],
-  excludedBookIds: ReadonlySet<string> | string[] = [],
-): DuplicateGroup[] {
-  const groups: DuplicateGroup[] = [];
-  const visited = new Set<string>();
-  const total = books.length;
-  const excludedIds = excludedBookIds instanceof Set
-    ? excludedBookIds
-    : new Set(excludedBookIds);
-
-  for (let i = 0; i < total; i++) {
-    const book = books[i];
-    if (isDuplicateProtectedBook(book, excludedIds)) continue;
-    if (visited.has(book.id)) continue;
-
-    const dupBooks: BookRecord[] = [book];
-    let groupReason = '';
-
-    for (let j = i + 1; j < total; j++) {
-      const other = books[j];
-      if (isDuplicateProtectedBook(other, excludedIds)) continue;
-      if (visited.has(other.id)) continue;
-
-      const res = isTrueDuplicate(
-        { title: book.title, author: book.author, publisher: book.publisher },
-        { title: other.title, author: other.author, publisher: other.publisher }
-      );
-
-      if (res.isDuplicate) {
-        dupBooks.push(other);
-        visited.add(other.id);
-        if (!groupReason) groupReason = res.reason;
-      }
-    }
-
-    if (dupBooks.length > 1) {
-      visited.add(book.id);
-      // Prefer a caller-defined keep rule, then AI normalization, then richness.
-      dupBooks.sort((a, b) => {
-        if (Boolean(a.is_ai_normalized) !== Boolean(b.is_ai_normalized)) {
-          return a.is_ai_normalized ? -1 : 1;
-        }
-        return calculateBookRichness(b) - calculateBookRichness(a);
-      });
-
-      groups.push({
-        id: `group_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 5)}`,
-        books: dupBooks,
-        reason: groupReason,
-      });
-    }
-  }
-
-  return groups;
-}
-
-/**
  * Tạo danh sách các khóa chữ ký (signatures) duy nhất cho 1 cặp sách đã xác nhận không trùng lặp
  */
 export function getBookPairSignatures(
@@ -1080,19 +948,6 @@ export function getBookPairSignatures(
   const sortedNorms = [normA, normB].sort();
   sigs.push(`sig:${sortedNorms[0]}:::${sortedNorms[1]}`);
   return sigs;
-}
-
-/**
- * Kiểm tra xem cặp sách này đã từng được người dùng xác nhận là KHÔNG TRÙNG LẶP hay chưa
- */
-export function isPairIgnored(
-  bookA: { id?: string; title: string; author?: string },
-  bookB: { id?: string; title: string; author?: string },
-  ignoredSet?: Set<string>
-): boolean {
-  if (!ignoredSet || ignoredSet.size === 0) return false;
-  const sigs = getBookPairSignatures(bookA, bookB);
-  return sigs.some((s) => ignoredSet.has(s));
 }
 
 interface PreparedAuthorData {

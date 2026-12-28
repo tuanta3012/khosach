@@ -3,7 +3,7 @@ import {
   EbookFolderPicker,
   type AudioBookPackageScan,
 } from '@khosach/ebook-folder-picker';
-import { base64ToUint8Array, uint8ArrayToBase64 } from './audioPackager';
+import { base64ToUint8Array } from './audioPackager';
 
 const IDB_NAME = 'khosach-audiobook-packages';
 const IDB_VERSION = 1;
@@ -474,11 +474,6 @@ export class HybridAudioBookStorage implements AudioBookStorageBackend {
       tx.onerror = () => reject(tx.error || new Error('Không thể xóa gói AudioBook cục bộ.'));
     });
   }
-}
-
-export async function blobToRawBase64(blob: Blob): Promise<string> {
-  const buffer = await blob.arrayBuffer();
-  return uint8ArrayToBase64(new Uint8Array(buffer));
 }
 
 export const defaultAudioBookStorage = new HybridAudioBookStorage();

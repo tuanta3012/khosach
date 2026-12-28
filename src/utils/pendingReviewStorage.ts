@@ -206,13 +206,6 @@ export function updatePendingProposalCovers(
   return changed ? savePendingTitleAuthorProposals(updated) : current;
 }
 
-export function removePendingTitleAuthorProposalsByIds(bookIds: string[]): TitleAuthorProposal[] {
-  if (!bookIds || bookIds.length === 0) return loadPendingTitleAuthorProposals();
-  const removeSet = new Set(bookIds);
-  const remaining = loadPendingTitleAuthorProposals().filter((p) => !removeSet.has(p.bookId));
-  return savePendingTitleAuthorProposals(remaining);
-}
-
 export function removePendingTitleAuthorProposalsForCollection(
   bookIds: string[],
   collection: PendingReviewCollection,

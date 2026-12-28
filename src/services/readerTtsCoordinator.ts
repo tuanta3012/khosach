@@ -80,11 +80,6 @@ const LEGACY_QUOTA_STORAGE_KEYS = [
 ];
 const RPM_WINDOW_MS = 60_000;
 const MODEL_TRANSIENT_OVERLOAD_COOLDOWN_MS = 120_000;
-export const GEMINI_SUPPORTED_MODELS = [
-  DIALOGUE_MODEL,
-  PRIMARY_TTS_MODEL,
-  FALLBACK_TTS_MODEL,
-] as const;
 
 export type TtsQuotaKind =
   | 'RPD'
@@ -437,11 +432,6 @@ export function classifyUnknownTtsError(error: unknown): TtsQuotaKind {
     message: apiError.message,
     failureKind: apiError.failureKind,
   }).quotaKind || 'OTHER';
-}
-
-export function shouldTryAnotherTtsKey(error: unknown): boolean {
-  const kind = classifyUnknownTtsError(error);
-  return kind !== 'NON_RETRYABLE';
 }
 
 function getDefaultStorage(): TtsCoordinatorStorage | null {
@@ -1731,7 +1721,8 @@ export class TtsApiCoordinator {
                 (sum, count) => sum + count,
                 0,
               );
-              if (totalOcrTransientFailures >= Math.min(3, uniqueKeys.length)) {
+              const maxOcrKeyAttempts = Math.min(5, uniqueKeys.length);
+              if (totalOcrTransientFailures >= maxOcrKeyAttempts) {
                 for (const candidateKey of uniqueKeys) {
                   roundFailed.add(candidateKey);
                 }

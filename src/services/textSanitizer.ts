@@ -1676,36 +1676,3 @@ export function extractCleanTextFromEpubElement(
   visit(root, false);
   return rawText;
 }
-
-export const TextSanitizer = {
-  cleanPdfPages,
-  cleanPdfPagesWithMap,
-  cleanEpubHtml,
-  cleanEpubChapterDom,
-  findEpubFootnoteCutoffElements,
-  extractCleanTextFromEpubElement,
-  normalizeHeadingCase,
-  normalizeForSpeech,
-  normalizeForSpeechWithMap,
-  hasSpeakableCharacters,
-  sanitizeForRadioNarration,
-  shouldIgnoreEpubElement,
-  isEpubBlockTag,
-  isTocLine,
-  isPdfTocPage,
-  isPdfMetadataOrCopyrightPage,
-  isFrontMatterSectionHeadingLine,
-  isReaderLetterOrColophonLine,
-  isPdfFrontMatterStartLine,
-  isMainChapterStartLine,
-  isPdfMainChapterStartLine,
-  findInlineMainChapterStartOffset,
-  selectPdfBodyPages,
-  isChapterHeadingLine,
-  TOC_HEADING_REGEX,
-  TOC_LINE_REGEX,
-  METADATA_LINE_REGEX,
-  TRAILING_NOTE_HEADING_REGEX,
-  END_OF_CHAPTER_MARKER_REGEX,
-  MAIN_CHAPTER_START_REGEX,
-};

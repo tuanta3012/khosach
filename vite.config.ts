@@ -118,11 +118,27 @@ export default defineConfig(() => {
       chunkSizeWarningLimit: 800,
       rollupOptions: {
         output: {
-          manualChunks: {
-            'vendor-react': ['react', 'react-dom'],
-            'vendor-icons': ['lucide-react'],
-            'vendor-xlsx': ['xlsx'],
-            'vendor-epub': ['epubjs', 'jszip'],
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+              return 'vendor-react';
+            }
+            if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) {
+              return 'vendor-icons';
+            }
+            if (/[\\/]node_modules[\\/]xlsx[\\/]/.test(id)) {
+              return 'vendor-xlsx';
+            }
+            if (/[\\/]node_modules[\\/](epubjs|jszip)[\\/]/.test(id)) {
+              return 'vendor-epub';
+            }
+            if (/[\\/]node_modules[\\/](firebase|@firebase)[\\/]/.test(id)) {
+              return 'vendor-firebase';
+            }
+            if (/[\\/]node_modules[\\/]@google[\\/]genai[\\/]/.test(id)) {
+              return 'vendor-genai';
+            }
+            return undefined;
           },
         },
       },

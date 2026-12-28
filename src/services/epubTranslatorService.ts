@@ -97,31 +97,6 @@ export function getEpubGenreConfig(genreId: EpubGenreId): EpubGenreConfig {
   return EPUB_GENRES.find((g) => g.id === genreId) || EPUB_GENRES[EPUB_GENRES.length - 1];
 }
 
-export function mapEpubGenreToLibraryCategory(
-  genreId: EpubGenreId,
-  libraryCategories: string[]
-): string {
-  const cfg = getEpubGenreConfig(genreId);
-  if (libraryCategories.includes(cfg.libraryCategoryHint)) {
-    return cfg.libraryCategoryHint;
-  }
-  const fallbackMap: Record<EpubGenreId, string[]> = {
-    'van-hoc': ['Văn học hiện đại', 'Văn học kinh điển', 'Văn học Việt Nam', 'Chung'],
-    'cong-nghe': ['Khoa học', 'Kỹ năng sống', 'Chung'],
-    'y-khoa': ['Y học - Sức khỏe', 'Khoa học', 'Chung'],
-    'kinh-te': ['Quản trị - Kinh doanh', 'Kinh tế', 'Chung'],
-    'khoa-hoc': ['Khoa học', 'Chung'],
-    'lich-su-triet': ['Lịch sử', 'Triết học', 'Chung'],
-    'tam-ly-ky-nang': ['Tâm lý', 'Kỹ năng sống', 'Chung'],
-    'giao-trinh': ['Giáo dục - Gia đình', 'Khoa học', 'Chung'],
-    'tong-hop': ['Chung'],
-  };
-  for (const candidate of fallbackMap[genreId] || ['Chung']) {
-    if (libraryCategories.includes(candidate)) return candidate;
-  }
-  return libraryCategories[0] || 'Chung';
-}
-
 export function buildEpubSystemInstruction(
   genreId: EpubGenreId,
   customNotes?: string

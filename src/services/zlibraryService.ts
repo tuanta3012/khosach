@@ -853,18 +853,6 @@ export function updateZLibraryAccountQuota(
   return saved;
 }
 
-export function updateZLibraryQuota(quota: ZLibraryQuota): ZLibraryConfig {
-  const latest = loadZLibraryConfig();
-  const saved = saveZLibraryConfig(
-    applyQuotaToZLibraryAccount(latest, latest.remixUserId, quota),
-    { notify: false },
-  );
-  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(ZLIBRARY_QUOTA_CHANGED_EVENT));
-  }
-  return saved;
-}
-
 export function buildSyncedZLibraryQuotaState(
   config: ZLibraryConfig = loadZLibraryConfig(),
   todayKey = getLocalDateKey(),
@@ -1048,21 +1036,6 @@ export function getZLibraryDownloadCandidates(
   const available = ordered.filter((acc) => !isZLibraryAccountExhaustedToday(acc, todayKey));
   const exhausted = ordered.filter((acc) => isZLibraryAccountExhaustedToday(acc, todayKey));
   return available.length > 0 ? [...available, ...exhausted] : ordered;
-}
-
-export function clearZLibrarySession(current?: ZLibraryConfig): ZLibraryConfig {
-  const base = current ?? loadZLibraryConfig();
-  return saveZLibraryConfig({
-    ...base,
-    remixUserId: '',
-    remixUserKey: '',
-    email: '',
-    quotaUsed: null,
-    quotaLimit: null,
-    quotaRemaining: null,
-    quotaCheckedAt: undefined,
-    accounts: [],
-  });
 }
 
 export function hasZLibrarySession(config: Pick<ZLibraryConfig, 'remixUserId' | 'remixUserKey'>): boolean {
@@ -4355,50 +4328,6 @@ export async function fetchMixedZLibraryRecommendations(
 export function clearZLibraryRecommendationsCache(): void {
   recommendationsCache.clear();
   mixedRecommendationsCache.clear();
-}
-
-export async function fetchZLibraryRecommendations(
-  config: ZLibraryConfig,
-  criteria: ZLibraryRecommendationCriteria,
-  options: {
-    page?: number;
-    limit?: number;
-    forceRefresh?: boolean;
-    languageMode?: 'vietnamese' | 'all';
-    keyword?: string;
-  } = {},
-): Promise<ZLibrarySearchResult> {
-  const origin = normalizeAndValidateHttpsUrl(config.mirrorUrl);
-  if (!hasZLibrarySession(config)) {
-    throw new Error('Chưa cấu hình tài khoản hoặc cookie Z-Library trong Cài đặt.');
-  }
-
-  const page = Math.max(1, options.page || 1);
-  const limit = Math.min(40, Math.max(10, options.limit || 24));
-  const languageMode = options.languageMode || 'vietnamese';
-  const rawKeyword = (options.keyword || '').normalize('NFC').trim();
-  const cacheKey = `${origin}|${criteria}|${page}|${limit}|${languageMode}|${rawKeyword.toLowerCase()}`;
-  if (!options.forceRefresh) {
-    const cached = recommendationsCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < RECOMMENDATIONS_CACHE_TTL_MS) return cached.result;
-  }
-
-  const topic = RECOMMENDATION_TOPICS.find((candidate) => candidate.criteria === criteria)!;
-  const language = languageMode === 'vietnamese' ? 'vietnamese' : undefined;
-  const query = rawKeyword || topic.queries[language ? 'vi' : 'other'][0];
-  const result = await executeZLibrarySearchPass(config, origin, query, page, limit, {
-    language,
-    order: topic.order,
-    yearFrom: topic.yearFrom,
-  });
-  const finalResult: ZLibrarySearchResult = {
-    ...result,
-    items: languageMode === 'vietnamese'
-      ? result.items.filter((item) => !getZLibraryRecommendationDropReason(item, 'vi', criteria))
-      : result.items.filter((item) => !getZLibraryRecommendationDropReason(item, 'other', criteria)),
-  };
-  recommendationsCache.set(cacheKey, { timestamp: Date.now(), result: finalResult });
-  return finalResult;
 }
 
 export function parseZLibraryBookFormatsResponse(rawData: unknown): ZLibraryFormatOption[] {

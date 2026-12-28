@@ -1496,7 +1496,7 @@ test('caps pdf_ocr single-model transient retries to 1 attempt per key', async (
   assert.deepEqual(attemptedKeys, ['ocr-k1', 'ocr-k2']);
 });
 
-test('caps pdf_ocr total transient retries to 3 keys across a large pool', async () => {
+test('caps pdf_ocr total transient retries to 5 keys across a large pool', async () => {
   let now = Date.parse('2026-12-26T06:00:00Z');
   const coordinator = new TtsApiCoordinator({
     storage: new MemoryStorage(),
@@ -1518,8 +1518,8 @@ test('caps pdf_ocr total transient retries to 3 keys across a large pool', async
       },
     }),
   );
-  assert.equal(attemptedKeys.length, 3);
-  assert.equal(new Set(attemptedKeys).size, 3);
+  assert.equal(attemptedKeys.length, 5);
+  assert.equal(new Set(attemptedKeys).size, 5);
 });
 
 test('fails fast on RPM cooldown for cover_grounding instead of looping infinitely', async () => {

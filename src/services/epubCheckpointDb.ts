@@ -151,32 +151,6 @@ export async function normalizeInterruptedJobsOnStartup(): Promise<EpubTranslati
   }
 }
 
-export async function loadLatestEpubJob(): Promise<EpubTranslationJob | null> {
-  try {
-    const db = await openDb();
-    const res = await new Promise<EpubTranslationJob | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const list = (req.result as EpubTranslationJob[]) || [];
-        if (list.length === 0) {
-          resolve(null);
-          return;
-        }
-        list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        resolve(list[0]);
-      };
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    return res;
-  } catch (err) {
-    log.warn('[EpubCheckpointDB] Lỗi nạp job gần nhất:', err);
-    return null;
-  }
-}
-
 /**
  * Ghi nhận an toàn kết quả của 1 chunk vào IndexedDB trong 1 transaction readwrite duy nhất
  * để tránh xung đột khi nhiều API Key Worker hoàn thành song song cùng lúc.

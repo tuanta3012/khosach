@@ -1,5 +1,5 @@
 import { log } from '../utils/logger';
-import React, { useState, useMemo, useRef, useDeferredValue, useCallback, useEffect } from "react";
+import React, { Suspense, useState, useMemo, useRef, useDeferredValue, useCallback, useEffect } from "react";
 import {
   Search,
   X,
@@ -47,7 +47,7 @@ import {
   READER_RECENT_UPDATED_EVENT,
 } from "../utils/readerProgressStorage";
 import { useToast } from "../context/ToastContext";
-import { CategoryBubbleChart } from "./CategoryBubbleChart";
+import { lazyWithRetry } from "../utils/lazyWithRetry";
 import {
   SortSelectDropdown,
   BOOK_SORT_STORAGE_KEY,
@@ -60,14 +60,21 @@ import {
   getCategoryDisplayValue,
   getMetadataDisplayValue,
 } from "../utils/metadataSentinel";
-import {
-  reclassifyBookCategories,
-  ensureGeminiAccessAvailable,
-} from "../services/geminiService";
 import { IS_BUILD_AAB } from "../config/buildConfig";
-import { ZLibrarySearchSection } from "./ZLibrarySearchSection";
-import { ZLibraryRecommendationsSection } from "./ZLibraryRecommendationsSection";
 import type { ZLibraryBookItem } from "../services/zlibraryService";
+
+const CategoryBubbleChart = lazyWithRetry(
+  () => import("./CategoryBubbleChart").then((module) => ({ default: module.CategoryBubbleChart })),
+  "CategoryBubbleChart"
+);
+const ZLibrarySearchSection = lazyWithRetry(
+  () => import("./ZLibrarySearchSection").then((module) => ({ default: module.ZLibrarySearchSection })),
+  "ZLibrarySearchSection"
+);
+const ZLibraryRecommendationsSection = lazyWithRetry(
+  () => import("./ZLibraryRecommendationsSection").then((module) => ({ default: module.ZLibraryRecommendationsSection })),
+  "ZLibraryRecommendationsSection"
+);
 
 let sessionInitialTabInteractions: { paper: number; ebook: number } | null = null;
 let sessionLockedPrimaryTabs: readonly [PrimaryLibraryTab, PrimaryLibraryTab] | null = null;
@@ -865,6 +872,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return;
     }
     if (!onBatchUpdateBooks || books.length === 0) return;
+    const { ensureGeminiAccessAvailable, reclassifyBookCategories } = await import("../services/geminiService");
     if (!(await ensureGeminiAccessAvailable())) {
       showToast('Vui lòng thêm Gemini API Key trong Cài đặt để phân loại bằng AI!', 'warning');
       onOpenSettingsKey?.();
@@ -1240,7 +1248,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         >
           {viewMode !== 'chart' ? (
             selectedCategory === 'RECOMMENDED' ? (
-              <>
+              <Suspense fallback={null}>
                 <ZLibraryRecommendationsSection
                   localEbooks={ebooks}
                   localBooks={books}
@@ -1264,7 +1272,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     onRegisterDownloadedEbook={onRegisterDownloadedEbook}
                   />
                 )}
-              </>
+              </Suspense>
             ) : (
               <div className="space-y-2.5 pb-2">
           {/* Books List or Grid Shelf */}
@@ -1297,7 +1305,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         setSelectedBookIds(new Set([book.id]));
                       }}
                       onClick={() => handleBookClick(book.id, book)}
-                      className={`group bg-white border rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative ${
+                      className={`book-grid-card group bg-white border rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative ${
                         isMultiSelectMode && selectedBookIds.has(book.id)
                           ? 'border-emerald-500 ring-2 ring-emerald-400 bg-emerald-50/40'
                           : 'border-slate-200/90 hover:border-emerald-300'
@@ -1367,7 +1375,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       setSelectedBookIds(new Set([book.id]));
                     }}
                     onClick={() => handleBookClick(book.id, book)}
-                    className={`bg-white border rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 ${
+                    className={`book-list-row bg-white border rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 ${
                       isMultiSelectMode && selectedBookIds.has(book.id)
                         ? 'border-emerald-500 ring-2 ring-emerald-400 bg-emerald-50/40'
                         : 'border-slate-200/90 hover:border-emerald-300'
@@ -1668,29 +1676,33 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             )}
           </div>
           {!IS_BUILD_AAB && (
-            <ZLibrarySearchSection
-              query={globalFilter}
-              viewMode={viewMode}
-              localEbooks={ebooks}
-              localBooks={books}
-              onOpenSettings={onOpenSettings}
-              onOpenEbookReader={onOpenEbookReader}
-              onEnsureEbookFolder={onEnsureEbookFolder}
-              onRegisterDownloadedEbook={onRegisterDownloadedEbook}
-            />
+            <Suspense fallback={null}>
+              <ZLibrarySearchSection
+                query={globalFilter}
+                viewMode={viewMode}
+                localEbooks={ebooks}
+                localBooks={books}
+                onOpenSettings={onOpenSettings}
+                onOpenEbookReader={onOpenEbookReader}
+                onEnsureEbookFolder={onEnsureEbookFolder}
+                onRegisterDownloadedEbook={onRegisterDownloadedEbook}
+              />
+            </Suspense>
           )}
             </div>
             )
           ) : (
-            <CategoryBubbleChart
-              books={combinedBooks}
-              categoryDisplayBooks={categoryChartBooks}
-              onSelectCategory={handleSelectCategoryFromChart}
-              onReclassifyCategories={onBatchUpdateBooks ? handleStartReclassifyCategories : undefined}
-              onStopReclassify={handleStopReclassifyCategories}
-              isReclassifying={isReclassifyingCategories}
-              reclassifyProgress={reclassifyProgress}
-            />
+            <Suspense fallback={<div className="h-64 flex items-center justify-center text-xs text-slate-400">Đang tải biểu đồ...</div>}>
+              <CategoryBubbleChart
+                books={combinedBooks}
+                categoryDisplayBooks={categoryChartBooks}
+                onSelectCategory={handleSelectCategoryFromChart}
+                onReclassifyCategories={onBatchUpdateBooks ? handleStartReclassifyCategories : undefined}
+                onStopReclassify={handleStopReclassifyCategories}
+                isReclassifying={isReclassifyingCategories}
+                reclassifyProgress={reclassifyProgress}
+              />
+            </Suspense>
           )}
         </div>
         <div

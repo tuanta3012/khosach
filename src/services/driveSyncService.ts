@@ -127,15 +127,6 @@ const KNOWN_SPREADSHEETS_STORAGE_KEY = 'library_known_spreadsheets_v2';
 export const APP_PROPERTY_KEY = 'app';
 export const APP_PROPERTY_VALUE = 'khosach_app';
 
-export const DRIVE_APP_TAG = {
-  key: 'khosach_app_id',
-  value: 'com.khosach.app',
-  appKey: 'app_id',
-  appValue: 'com.khosach.app',
-  legacyKey: 'app',
-  legacyValue: 'khosach_app',
-};
-
 /**
  * Đọc danh sách các file Google Sheet do App tạo đã lưu trong bộ nhớ máy
  */
@@ -340,24 +331,6 @@ export async function tagSpreadsheetAsAppCreated(
 }
 
 /**
- * Kiểm tra xác thực một Google Sheet xem có phải là file do App Tủ Sách Gia Đình tạo hay không.
- * Lọc theo điều kiện nhãn com.khosach.app
- */
-export async function isBookLibrarySpreadsheet(
-  _accessToken: string,
-  _spreadsheetId: string,
-  appProps?: any
-): Promise<boolean> {
-  return Boolean(
-    appProps &&
-      (appProps['khosach_app_id'] === 'com.khosach.app' ||
-        appProps['app_id'] === 'com.khosach.app' ||
-        appProps['app'] === 'com.khosach.app' ||
-        appProps[APP_PROPERTY_KEY] === APP_PROPERTY_VALUE)
-  );
-}
-
-/**
  * Lấy các Google Sheet Drive API cho phép ứng dụng nhìn thấy, gồm file được chia sẻ,
  * file có appProperties com.khosach.app và file bảng tính khả dụng.
  */
@@ -441,55 +414,6 @@ export async function fetchUserSpreadsheetsFromDrive(
   } catch {}
 
   return verifiedList;
-}
-
-export async function findOrCreateLibrarySpreadsheet(
-  accessToken: string,
-  userEmail: string,
-  customTitle = 'Kho Sách Cá Nhân'
-): Promise<SpreadsheetInfo> {
-  // BƯỚC 1: Tìm kiếm xem tài khoản đã có file phù hợp hay chưa
-  try {
-    const allSheets = await fetchUserSpreadsheetsFromDrive(accessToken);
-    
-    // Ưu tiên 1: File đã gắn thẻ appProperties
-    let matched = allSheets.find((f: any) => f.appProperties && f.appProperties[APP_PROPERTY_KEY] === APP_PROPERTY_VALUE);
-
-    // Ưu tiên 2: File có tên "Tu sach gia dinh", "Tủ sách gia đình", hoặc customTitle
-    if (!matched) {
-      matched = allSheets.find((f) => 
-        f.name === customTitle ||
-        f.name.toLowerCase().includes('tu sach') ||
-        f.name.toLowerCase().includes('tủ sách') ||
-        f.name.toLowerCase().includes('kho sach') ||
-        f.name.toLowerCase().includes('kho sách')
-      );
-    }
-
-    if (!matched && allSheets.length > 0) {
-      matched = allSheets[0];
-    }
-
-    if (matched) {
-      log.info(`[DriveSync] Đã tìm thấy Google Sheet phù hợp: ${matched.name} (${matched.id})`);
-      await ensureSpreadsheetTabs(accessToken, matched.id, userEmail);
-      applySheetColumnVisibility(accessToken, matched.id).catch(() => {});
-      const info: SpreadsheetInfo = {
-        id: matched.id,
-        name: matched.name,
-        webViewLink: matched.webViewLink || `https://docs.google.com/spreadsheets/d/${matched.id}/edit`,
-        isNew: false,
-      };
-      saveKnownSpreadsheet(info);
-      tagSpreadsheetAsAppCreated(accessToken, matched.id).catch(() => {});
-      return info;
-    }
-  } catch (err) {
-    log.warn('[DriveSync] Quét file trên Drive thất bại, tiến hành tạo mới:', err);
-  }
-
-  // BƯỚC 2: Tự động tạo mới Google Sheet và gắn thẻ appProperties
-  return await createNewLibrarySpreadsheet(accessToken, userEmail, customTitle);
 }
 
 /**
@@ -4257,77 +4181,5 @@ export async function synchronizeDrivePermissionsWithJsonMembers(
     }
   } catch (err) {
     log.warn('[DriveSync] Lỗi kiểm toán đồng bộ quyền Google Drive:', err);
-  }
-}
-
-/**
- * Kiểm tra xem ứng dụng có quyền GHI (drive.file) đối với tệp spreadsheet này hay không.
- * Nếu không ghi được (ví dụ tệp ngoài do người dùng chọn), trả về false.
- */
-export async function verifySpreadsheetWriteAccess(
-  accessToken: string,
-  spreadsheetId: string,
-  userEmail: string
-): Promise<boolean> {
-  try {
-    // 1. Kiểm tra cấu trúc các Sheet trước
-    const metaResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!metaResp.ok) return false;
-
-    const meta = await metaResp.json();
-    const sheetTitles = (meta.sheets || []).map((s: any) => s.properties?.title);
-
-    const hasKhosach = sheetTitles.includes(KHOSACH_SHEET_TITLE);
-    const hasConfig = sheetTitles.includes(CONFIG_SHEET_TITLE);
-
-    // 2. Thử tạo các Tab thiếu
-    if (!hasKhosach || !hasConfig) {
-      const requests: any[] = [];
-      if (!hasKhosach) {
-        requests.push({
-          addSheet: {
-            properties: { title: KHOSACH_SHEET_TITLE, gridProperties: { frozenRowCount: 1 } },
-          },
-        });
-      }
-      if (!hasConfig) {
-        requests.push({
-          addSheet: {
-            properties: { title: CONFIG_SHEET_TITLE, gridProperties: { frozenRowCount: 1 } },
-          },
-        });
-      }
-
-      const batchResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ requests }),
-      });
-
-      if (!batchResp.ok) return false; // Thất bại do 403 Forbidden (chỉ có quyền đọc)
-      await initializeSheetHeaders(accessToken, spreadsheetId, userEmail);
-    } else {
-      // 3. Nếu đã có sẵn cả 2 Tab, thực hiện ghi thử 1 ô dữ liệu trong Tab "Config" để kiểm nghiệm quyền Ghi thực tế
-      const testResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${CONFIG_SHEET_TITLE}!D1?valueInputOption=USER_ENTERED`, {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ values: [['AppChecked']] }),
-      });
-      if (!testResp.ok) {
-        return false; // Thất bại do không có quyền ghi (403 Forbidden)
-      }
-    }
-
-    return true;
-  } catch {
-    return false;
   }
 }

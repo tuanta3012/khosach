@@ -1,6 +1,6 @@
 import { log } from './logger';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import { handleTokenErrorAndReauthorize, getAccessToken } from '../services/googleAuthService';
+import { handleTokenErrorAndReauthorize } from '../services/googleAuthService';
 
 export function sanitizeDocId(id: string): string {
   if (!id) return '';
@@ -103,21 +103,4 @@ export async function smartDriveFetch(
   }
 
   return response;
-}
-
-/**
- * Bọc hàm gọi Google Drive / Google Sheets API với token xác thực tự động
- * và auto-retry 401 interceptor.
- */
-export async function fetchWithGoogleAuth(
-  targetUrl: string,
-  options: RequestInit = {},
-  fallbackToken?: string
-): Promise<Response> {
-  const token = fallbackToken || (await getAccessToken());
-  const headers = new Headers(options.headers);
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-  return smartDriveFetch(targetUrl, { ...options, headers }, true);
 }

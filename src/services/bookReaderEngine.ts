@@ -3748,6 +3748,9 @@ class PdfReaderEngine implements BookReaderEngine {
       );
       if (local) {
         this.ocrCache = local;
+        if (local.preferBandsFirst) {
+          this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
+        }
         const durationMs = Math.max(0, Date.now() - loadStartedAt);
         if (durationMs >= 200) {
           log.tts('pdf.ocr-cache.load', {
@@ -3768,6 +3771,9 @@ class PdfReaderEngine implements BookReaderEngine {
         this.pdfFingerprint,
       );
       this.ocrCache = loaded;
+      if (loaded.preferBandsFirst) {
+        this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
+      }
       if (Object.keys(loaded.pages).length > 0) {
         void writeLocalPdfOcrCache(folderUri, bookDir, loaded);
       }
@@ -4196,9 +4202,13 @@ class PdfReaderEngine implements BookReaderEngine {
       totalPages: document.numPages,
       abortSignal: options?.signal,
       priority: options?.ocrPriority ?? 'playback',
-      preferBandsFirst: this.fullPageRecitationCount >= 2,
+      preferBandsFirst: this.fullPageRecitationCount >= 1 || this.ocrCache?.preferBandsFirst === true,
       onFullPageRecitationBlocked: () => {
         this.fullPageRecitationCount += 1;
+        if (this.ocrCache) {
+          this.ocrCache.preferBandsFirst = true;
+          this.scheduleOcrCachePersist();
+        }
       },
       onStatus: notifyStatus,
     });
