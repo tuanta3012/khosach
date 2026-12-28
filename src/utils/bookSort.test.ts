@@ -2,14 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookRecord, EbookRecord } from '../types';
 import {
+  BOOK_RANDOM_ORDER_STORAGE_KEY,
   compareBooksByRecent,
+  createNextRandomBookOrder,
   getDefaultPrimaryLibraryCategory,
   getLatestLibraryTabTimestamp,
   getOrderedPrimaryLibraryTabs,
   isBookProgressCompleted,
   isEbookCompleted,
   isTrailingAppendixSection,
+  persistRandomBookOrder,
   readLibraryTabInteraction,
+  readPersistedRandomBookOrder,
+  reconcilePersistedRandomOrder,
   recordLibraryTabInteraction,
   shuffleBookIds,
 } from './bookSort';
@@ -169,4 +174,39 @@ test('default active library category always selects the first visible primary t
   assert.equal(getDefaultPrimaryLibraryCategory(['ebook', 'paper'], false), 'ALL');
   assert.equal(getDefaultPrimaryLibraryCategory(['paper', 'ebook'], true), 'ALL');
   assert.equal(getDefaultPrimaryLibraryCategory(['paper', 'ebook'], false), 'ALL');
+});
+
+test('reconcilePersistedRandomOrder freezes existing slots across tab switches and appends new books only', () => {
+  const initial = reconcilePersistedRandomOrder([], ['p1', 'p2', 'e1'], () => 0);
+  assert.equal(initial.changed, true);
+  assert.deepEqual([...initial.order].sort(), ['e1', 'p1', 'p2']);
+
+  // Switching to paper-only subset or before async ebook hydration must NOT alter or prune saved slots
+  const paperSubset = reconcilePersistedRandomOrder(initial.order, ['p1', 'p2'], () => 0);
+  assert.equal(paperSubset.changed, false);
+  assert.deepEqual(paperSubset.order, initial.order);
+
+  // Syncing a new book appends stably to the end without moving existing books
+  const afterNewBook = reconcilePersistedRandomOrder(initial.order, ['p1', 'p2', 'e1', 'p3'], () => 0);
+  assert.equal(afterNewBook.changed, true);
+  assert.deepEqual(afterNewBook.order, [...initial.order, 'p3']);
+});
+
+test('createNextRandomBookOrder prunes deleted ids and forces a new order on explicit reshuffle', () => {
+  const previousWithDeleted = ['book-a', 'deleted-book', 'book-b', 'book-c'];
+  const currentIds = ['book-a', 'book-b', 'book-c'];
+  const firstShuffle = createNextRandomBookOrder(currentIds, previousWithDeleted, () => 0);
+  assert.deepEqual([...firstShuffle].sort(), currentIds);
+
+  const nextShuffle = createNextRandomBookOrder(currentIds, firstShuffle, () => 0);
+  assert.deepEqual([...nextShuffle].sort(), currentIds);
+  assert.notDeepEqual(nextShuffle, firstShuffle);
+});
+
+test('persistRandomBookOrder and readPersistedRandomBookOrder roundtrip cleanly and deduplicate invalid items', () => {
+  persistRandomBookOrder(['id-2', '', 'id-1', 'id-2']);
+  assert.deepEqual(readPersistedRandomBookOrder(), ['id-2', 'id-1']);
+
+  localStorage.setItem(BOOK_RANDOM_ORDER_STORAGE_KEY, '{broken-json');
+  assert.deepEqual(readPersistedRandomBookOrder(), []);
 });

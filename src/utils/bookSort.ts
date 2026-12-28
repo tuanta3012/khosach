@@ -1,5 +1,18 @@
 import type { BookRecord, EbookRecord } from '../types';
 
+export const BOOK_RANDOM_ORDER_STORAGE_KEY = 'khosach_random_book_order_v1';
+
+function normalizeUniqueBookIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id || seen.has(id)) continue;
+    seen.add(id);
+    normalized.push(id);
+  }
+  return normalized;
+}
+
 export function shuffleBookIds(
   ids: readonly string[],
   random: () => number = Math.random,
@@ -19,6 +32,70 @@ export function shuffleBookIds(
     [shuffled[0], shuffled[1]] = [shuffled[1], shuffled[0]];
   }
   return shuffled;
+}
+
+export function readPersistedRandomBookOrder(): string[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(BOOK_RANDOM_ORDER_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return normalizeUniqueBookIds(parsed);
+  } catch {
+    return [];
+  }
+}
+
+export function persistRandomBookOrder(order: readonly string[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(BOOK_RANDOM_ORDER_STORAGE_KEY, JSON.stringify(normalizeUniqueBookIds(order)));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function reconcilePersistedRandomOrder(
+  storedOrder: readonly string[],
+  currentIds: readonly string[],
+  random: () => number = Math.random,
+): { order: string[]; changed: boolean } {
+  const normalizedStored = normalizeUniqueBookIds(storedOrder);
+  const normalizedCurrent = normalizeUniqueBookIds(currentIds);
+
+  if (normalizedStored.length === 0) {
+    if (normalizedCurrent.length === 0) {
+      return { order: [], changed: false };
+    }
+    return {
+      order: shuffleBookIds(normalizedCurrent, random),
+      changed: true,
+    };
+  }
+
+  const storedSet = new Set(normalizedStored);
+  const missingIds = normalizedCurrent.filter((id) => !storedSet.has(id));
+  if (missingIds.length === 0) {
+    return { order: normalizedStored, changed: false };
+  }
+
+  return {
+    order: [...normalizedStored, ...missingIds],
+    changed: true,
+  };
+}
+
+export function createNextRandomBookOrder(
+  currentIds: readonly string[],
+  previousOrder: readonly string[] = [],
+  random: () => number = Math.random,
+): string[] {
+  const normalizedCurrent = normalizeUniqueBookIds(currentIds);
+  if (normalizedCurrent.length === 0) return [];
+  const currentSet = new Set(normalizedCurrent);
+  const comparablePrevious = normalizeUniqueBookIds(previousOrder).filter((id) => currentSet.has(id));
+  return shuffleBookIds(normalizedCurrent, random, comparablePrevious);
 }
 
 function isEbookRecord(book: BookRecord): book is EbookRecord {

@@ -27,13 +27,16 @@ import type { BookDeleteFailure, BookRecord, EbookRecord, UserRole } from "../ty
 import { removeVietnameseTones } from "../utils/fuzzyMatcher";
 import {
   compareBooksByRecent,
+  createNextRandomBookOrder,
   getDefaultPrimaryLibraryCategory,
   getLatestLibraryTabTimestamp,
   getOrderedPrimaryLibraryTabs,
   isEbookCompleted,
+  persistRandomBookOrder,
   readLibraryTabInteraction,
+  readPersistedRandomBookOrder,
+  reconcilePersistedRandomOrder,
   recordLibraryTabInteraction,
-  shuffleBookIds,
   type PrimaryLibraryTab,
 } from "../utils/bookSort";
 import { getAudioBookCleanupDaysRemaining } from "../services/audioBookCleanupService";
@@ -369,6 +372,24 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
     };
   };
 
+  const allLibraryBookIds = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const book of books) {
+      if (book.id && !seen.has(book.id)) {
+        seen.add(book.id);
+        ids.push(book.id);
+      }
+    }
+    for (const ebook of ebooks) {
+      if (ebook.id && !seen.has(ebook.id)) {
+        seen.add(ebook.id);
+        ids.push(ebook.id);
+      }
+    }
+    return ids;
+  }, [books, ebooks]);
+
   // Sắp xếp (khôi phục tiêu chí của phiên mở app cuối cùng)
   const [sortBy, setSortBy] = useState<BookSortOption>(() => {
     try {
@@ -377,29 +398,38 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
       return 'recent';
     }
   });
-  const [randomSortCycle, setRandomSortCycle] = useState(0);
-  const [randomOrderById, setRandomOrderById] = useState<Map<string, number>>(() => new Map());
-  const previousRandomOrderRef = useRef<string[]>([]);
+  const [persistedRandomOrder, setPersistedRandomOrder] = useState<string[]>(() =>
+    readPersistedRandomBookOrder(),
+  );
 
   const handleSortChange = (newSort: BookSortOption) => {
     const normalized = normalizeBookSortOption(newSort);
     setSortBy(normalized);
-    if (normalized === 'random') setRandomSortCycle((cycle) => cycle + 1);
+    if (normalized === 'random') {
+      const nextOrder = createNextRandomBookOrder(allLibraryBookIds, persistedRandomOrder);
+      setPersistedRandomOrder(nextOrder);
+      persistRandomBookOrder(nextOrder);
+    }
     try {
       localStorage.setItem(BOOK_SORT_STORAGE_KEY, normalized);
     } catch {}
   };
 
   useEffect(() => {
-    if (sortBy !== 'random') return;
-    const shuffledIds = shuffleBookIds(
-      viewBooks.map((book) => book.id),
-      Math.random,
-      previousRandomOrderRef.current,
+    if (sortBy !== 'random' || allLibraryBookIds.length === 0) return;
+    const { order, changed } = reconcilePersistedRandomOrder(
+      persistedRandomOrder,
+      allLibraryBookIds,
     );
-    previousRandomOrderRef.current = shuffledIds;
-    setRandomOrderById(new Map(shuffledIds.map((id, index) => [id, index])));
-  }, [randomSortCycle, selectedCategory, sortBy, viewBooks]);
+    if (!changed) return;
+    setPersistedRandomOrder(order);
+    persistRandomBookOrder(order);
+  }, [sortBy, allLibraryBookIds, persistedRandomOrder]);
+
+  const randomOrderById = useMemo(
+    () => new Map(persistedRandomOrder.map((id, index) => [id, index])),
+    [persistedRandomOrder],
+  );
 
   const [ebookLastOpenedAt, setEbookLastOpenedAt] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -629,7 +659,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
 
     const sortFn = (a: BookRecord, b: BookRecord) => {
       if (sortBy === 'random') {
-        return (randomOrderById.get(a.id) ?? 0) - (randomOrderById.get(b.id) ?? 0);
+        const leftRank = randomOrderById.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const rightRank = randomOrderById.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (leftRank !== rightRank) return leftRank - rightRank;
+        return (a.title || '').localeCompare(b.title || '', 'vi', { sensitivity: 'base' });
       }
       if (sortBy === "newest") {
         const timeDiff = getBookTime(b) - getBookTime(a);
