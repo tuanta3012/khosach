@@ -2,7 +2,7 @@ import { log } from '../utils/logger';
 import { useState, useEffect } from 'react';
 import { 
   X, Users, UserPlus, Trash2, Loader2,
-  Mail, RefreshCw, LogOut, ChevronDown
+  Mail, RefreshCw, LogOut, ChevronDown, Eye, Pencil, Crown
 } from 'lucide-react';
 import { 
   FamilyMember, 
@@ -263,7 +263,7 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
         onClick={onClose}
       />
 
-      <div className="relative w-full max-w-lg bg-white rounded-2xl shadow-xl max-h-[92vh] sm:max-h-[96vh] flex flex-col overflow-hidden border border-slate-200">
+      <div className="relative w-full max-w-lg bg-surface rounded-2xl shadow-xl max-h-[92vh] sm:max-h-[96vh] flex flex-col overflow-hidden border border-line">
         
         {/* Decoy input to trap browser autofill */}
         <input 
@@ -277,37 +277,37 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
           style={{ display: 'none', position: 'absolute', opacity: 0, pointerEvents: 'none' }} 
         />
 
-        {/* Header - Dark Theme */}
-        <div className="px-4 py-3 bg-[#0284C7] text-white flex items-center justify-between shrink-0 border-b border-sky-700">
+        {/* Header */}
+        <div className="px-4 py-3 bg-header-bg text-header-ink flex items-center justify-between shrink-0 border-b border-header-border">
           <div className="flex items-center gap-2.5">
-            <Users className="w-5 h-5 text-emerald-300" />
-            <h2 className="text-base font-extrabold text-white tracking-tight">
+            <Users className="w-5 h-5 text-accent-2" />
+            <h2 className="text-base font-extrabold text-header-ink tracking-tight">
               Quản lý thành viên
             </h2>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-full text-sky-100/80 hover:text-white hover:bg-sky-600/60 transition cursor-pointer"
+            className="p-2 min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full text-header-muted hover:text-header-ink hover:bg-surface-muted/60 transition cursor-pointer"
             aria-label="Đóng"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Content Body - Light Theme (Scrollable inside) */}
-        <div className="flex-1 overflow-y-auto p-2.5 space-y-2 bg-slate-50/60">
+        {/* Content Body */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-canvas">
 
-          {/* Block 2: Thêm thành viên mới (Chỉ hiển thị khi có quyền Quản trị hoặc Sửa) */}
+          {/* Block 2: Thêm thành viên mới */}
           {canManageMembers && (
-            <form onSubmit={handleAddMember} autoComplete="off" className="bg-white p-2.5 rounded-xl border border-slate-200/90 shadow-3xs space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                <UserPlus className="w-3.5 h-3.5 text-emerald-600" />
+            <form onSubmit={handleAddMember} autoComplete="off" className="bg-surface p-3 rounded-2xl border border-line space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-ink">
+                <UserPlus className="w-3.5 h-3.5 text-accent-2" />
                 <span>Thêm thành viên</span>
               </div>
 
               <div className="space-y-1.5">
                 <div className="relative">
-                  <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <Mail className="w-3.5 h-3.5 text-ink-subtle absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     name="x_f2"
@@ -323,7 +323,7 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                     placeholder="Nhập email..."
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
-                    className="w-full pl-8 pr-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#9e5628] focus:bg-white transition font-mono"
+                    className="w-full min-h-[40px] pl-8.5 pr-3 py-2 bg-surface-muted/60 border border-line rounded-xl text-xs text-ink placeholder-ink-subtle focus:outline-none focus:border-accent focus:bg-surface transition font-mono"
                     required
                   />
                 </div>
@@ -334,26 +334,26 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setRoleInput('Viewer')}
-                  className={`h-8 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border cursor-pointer ${
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border cursor-pointer ${
                     roleInput === 'Viewer'
-                      ? 'bg-[#10B981] text-white border-[#10B981] shadow-xs'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      ? 'bg-accent-2 text-white border-accent-2 shadow-xs'
+                      : 'bg-surface border-line text-ink-muted hover:bg-surface-muted'
                   }`}
                 >
-                  <span>👁️</span>
+                  <Eye className="w-3.5 h-3.5" />
                   <span>Chỉ xem</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setRoleInput('Editor')}
-                  className={`h-8 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border cursor-pointer ${
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border cursor-pointer ${
                     roleInput === 'Editor'
                       ? 'bg-[#EA580C] text-white border-[#EA580C] shadow-xs'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      : 'bg-surface border-line text-ink-muted hover:bg-surface-muted'
                   }`}
                 >
-                  <span>✏️</span>
+                  <Pencil className="w-3.5 h-3.5" />
                   <span>Được sửa</span>
                 </button>
               </div>
@@ -362,13 +362,13 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full h-8.5 bg-[#EA580C] hover:bg-[#c2410c] disabled:opacity-50 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 shadow-xs cursor-pointer"
+                className="w-full min-h-[40px] bg-accent hover:bg-accent-hover disabled:opacity-50 text-accent-ink font-bold text-xs rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 shadow-xs cursor-pointer"
               >
                 {isSubmitting ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <>
-                    <UserPlus className="w-3.5 h-3.5 text-amber-200" />
+                    <UserPlus className="w-3.5 h-3.5" />
                     <span>Thêm</span>
                   </>
                 )}
@@ -376,18 +376,18 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
             </form>
           )}
 
-          {/* Block 3: Danh sách thành viên (Hiển thị đầy đủ mọi thành viên) */}
+          {/* Block 3: Danh sách thành viên */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-800 px-1">
+            <div className="flex items-center justify-between text-xs font-bold text-ink px-1">
               <div className="flex items-center gap-1.5">
-                <Users className="w-4 h-4 text-emerald-600" />
+                <Users className="w-4 h-4 text-accent-2" />
                 <span>Thành viên ({members.length})</span>
               </div>
               <button
                 type="button"
                 onClick={() => loadMembers(true)}
                 disabled={isLoading}
-                className="text-slate-500 hover:text-slate-800 p-1 rounded-lg hover:bg-slate-100 transition flex items-center gap-1 text-[11px] cursor-pointer"
+                className="text-ink-muted hover:text-ink px-2 py-1 rounded-lg hover:bg-surface-muted transition flex items-center gap-1 text-[11px] cursor-pointer"
                 title="Làm mới danh sách thành viên"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -396,12 +396,12 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
             </div>
 
             {isLoading ? (
-              <div className="py-6 flex flex-col items-center justify-center text-slate-500 text-xs gap-2 bg-white rounded-2xl border border-slate-200">
-                <Loader2 className="w-5 h-5 animate-spin text-[#9e5628]" />
+              <div className="py-6 flex flex-col items-center justify-center text-ink-muted text-xs gap-2 bg-surface rounded-2xl border border-line">
+                <Loader2 className="w-5 h-5 animate-spin text-accent" />
                 <span>Đang tải thành viên...</span>
               </div>
             ) : members.length === 0 ? (
-              <div className="py-6 text-center text-slate-500 text-xs bg-white rounded-2xl border border-slate-200">
+              <div className="py-6 text-center text-ink-muted text-xs bg-surface rounded-2xl border border-line">
                 Chưa có danh sách thành viên trong cấu hình.
               </div>
             ) : (
@@ -417,21 +417,21 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                   return (
                     <div
                       key={idx}
-                      className="p-3 bg-white border border-slate-200/90 rounded-2xl flex items-center justify-between gap-3 shadow-3xs"
+                      className="p-3 bg-surface border border-line rounded-2xl flex items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <div className="relative shrink-0">
-                          <div className="w-8.5 h-8.5 rounded-full bg-amber-100 text-amber-900 font-black text-xs flex items-center justify-center border border-amber-200 shadow-2xs">
+                          <div className="w-8.5 h-8.5 rounded-full bg-accent-soft text-accent font-black text-xs flex items-center justify-center border border-accent/25">
                             {getInitials(m.email, displayName)}
                           </div>
                           {isSelf && (
-                            <span className="absolute -bottom-1 -right-1 bg-sky-600 text-white text-[8px] font-black px-1 py-0.2 rounded-full border border-white shadow-xs leading-none">
+                            <span className="absolute -bottom-1 -right-1 bg-accent text-accent-ink text-[8px] font-black px-1 py-0.2 rounded-full border border-surface shadow-xs leading-none">
                               Bạn
                             </span>
                           )}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <span className="text-xs sm:text-sm font-bold text-slate-900 truncate" title={m.email}>
+                          <span className="text-xs sm:text-sm font-bold text-ink truncate block" title={m.email}>
                             {displayName}
                           </span>
                         </div>
@@ -439,8 +439,9 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
 
                       <div className="shrink-0 flex items-center gap-2">
                         {isOwner ? (
-                          <div className="flex items-center gap-1 px-2.5 py-1 bg-amber-100 border border-amber-200 rounded-xl text-amber-800 text-xs font-bold shadow-2xs">
-                            <span>👑 Admin</span>
+                          <div className="flex items-center gap-1 px-2.5 py-1 bg-amber-100 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-500/30 rounded-xl text-amber-800 dark:text-amber-300 text-xs font-bold">
+                            <Crown className="w-3.5 h-3.5" />
+                            <span>Admin</span>
                           </div>
                         ) : canManageMembers && !isSelf ? (
                           <div className="flex items-center gap-1.5">
@@ -449,17 +450,22 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                               disabled={updatingRoleEmail === m.email || isRemovingEmail === m.email}
                               onClick={() => handleToggleRole(m.email, m.role === 'Editor' ? 'Viewer' : 'Editor')}
                               title={`Bấm để chuyển quyền sang "${m.role === 'Editor' ? 'Chỉ xem' : 'Được sửa'}"`}
-                              className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold border transition active:scale-95 cursor-pointer shadow-3xs disabled:opacity-50 ${
+                              className={`flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-xl text-xs font-bold border transition active:scale-95 cursor-pointer disabled:opacity-50 ${
                                 m.role === 'Editor'
-                                  ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
-                                  : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
+                                  : 'bg-accent-2-soft text-accent-2 border-accent-2/30'
                               }`}
                             >
                               {updatingRoleEmail === m.email ? (
-                                <Loader2 className="w-3 h-3 animate-spin text-slate-600" />
+                                <Loader2 className="w-3 h-3 animate-spin" />
                               ) : (
                                 <>
-                                  <span>{m.role === 'Editor' ? '✏️ Sửa' : '👁️ Xem'}</span>
+                                  {m.role === 'Editor' ? (
+                                    <Pencil className="w-3 h-3" />
+                                  ) : (
+                                    <Eye className="w-3 h-3" />
+                                  )}
+                                  <span>{m.role === 'Editor' ? 'Sửa' : 'Xem'}</span>
                                   <ChevronDown className="w-3 h-3 opacity-60" />
                                 </>
                               )}
@@ -470,7 +476,7 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                                 type="button"
                                 disabled={!!isRemovingEmail || !!updatingRoleEmail}
                                 onClick={() => handleRemoveMember(m.email)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition active:scale-95 cursor-pointer disabled:opacity-50"
+                                className="p-2 min-h-[34px] min-w-[34px] flex items-center justify-center text-ink-subtle hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition active:scale-95 cursor-pointer disabled:opacity-50"
                                 title="Xóa thành viên"
                               >
                                 {isRemovingEmail === m.email ? (
@@ -482,12 +488,17 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
                             )}
                           </div>
                         ) : (
-                          <div className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold border shadow-3xs ${
+                          <div className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold border ${
                             m.role === 'Editor'
-                              ? 'bg-amber-50 text-amber-900 border-amber-200'
-                              : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                              ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
+                              : 'bg-accent-2-soft text-accent-2 border-accent-2/30'
                           }`}>
-                            <span>{m.role === 'Editor' ? '✏️ Được sửa' : '👁️ Chỉ xem'}</span>
+                            {m.role === 'Editor' ? (
+                              <Pencil className="w-3 h-3" />
+                            ) : (
+                              <Eye className="w-3 h-3" />
+                            )}
+                            <span>{m.role === 'Editor' ? 'Được sửa' : 'Chỉ xem'}</span>
                           </div>
                         )}
                       </div>
@@ -499,24 +510,24 @@ export const FamilyShareModal: React.FC<FamilyShareModalProps> = ({
           </div>
         </div>
 
-        {/* Modal Footer (Unified bottom bar: Rời không gian & Đóng) */}
-        <div className="px-4 py-3 bg-white border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        {/* Modal Footer */}
+        <div className="px-4 py-3 bg-surface border-t border-line flex items-center justify-between gap-2 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <button
             type="button"
             onClick={() => {
               showToast('Đang chuyển về kho sách cá nhân riêng...', 'info');
               onClose();
             }}
-            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition flex items-center gap-1.5 border border-slate-200 cursor-pointer"
+            className="min-h-[38px] px-3 py-2 bg-surface-muted hover:opacity-90 text-ink-muted font-bold text-xs rounded-xl transition flex items-center gap-1.5 border border-line cursor-pointer"
           >
-            <LogOut className="w-3.5 h-3.5 text-slate-500" />
-            <span>↳ Rời không gian</span>
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Rời không gian</span>
           </button>
 
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 bg-slate-700 hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition shadow-xs cursor-pointer"
+            className="min-h-[38px] px-5 py-2 bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs rounded-xl transition shadow-xs cursor-pointer"
           >
             Đóng
           </button>

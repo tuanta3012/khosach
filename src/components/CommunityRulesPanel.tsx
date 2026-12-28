@@ -239,41 +239,41 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
   };
 
   return (
-    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-3xs overflow-hidden">
+    <div className="bg-surface rounded-xl border border-line overflow-hidden">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="w-full px-3.5 py-3 flex items-center justify-between gap-2 text-left active:bg-slate-50 cursor-pointer"
+        className="w-full px-3 py-3 flex items-center justify-between gap-2 text-left active:bg-surface-muted cursor-pointer"
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <BookOpen className="w-4 h-4 shrink-0 text-emerald-600" />
+          <BookOpen className="w-4 h-4 shrink-0 text-accent-2" />
           <div className="min-w-0">
-            <div className="text-xs font-black text-slate-900 leading-tight truncate">
+            <div className="text-xs font-black text-ink leading-tight truncate">
               Quy tắc cộng đồng
             </div>
-            <div className="text-[11px] font-medium text-slate-500">
+            <div className="text-[11px] font-medium text-ink-muted">
               {activeCount}/{rules.length} đang bật · Tự áp dụng cho hiệu chỉnh AI
             </div>
           </div>
         </div>
         {expanded ? (
-          <ChevronUp className="w-4 h-4 shrink-0 text-slate-400" />
+          <ChevronUp className="w-4 h-4 shrink-0 text-ink-subtle" />
         ) : (
-          <ChevronDown className="w-4 h-4 shrink-0 text-slate-400" />
+          <ChevronDown className="w-4 h-4 shrink-0 text-ink-subtle" />
         )}
       </button>
 
       {expanded && (
-        <div className="border-t border-slate-100 px-3.5 py-3 space-y-3 bg-slate-50/40">
+        <div className="border-t border-line px-3 py-3 space-y-3 bg-surface-muted/40">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-slate-500 leading-snug flex-1 min-w-[180px]">
+            <span className="text-[11px] text-ink-muted leading-snug flex-1 min-w-[180px]">
               Hiệu chỉnh AI và dọn trùng lặp tự thực hiện theo các quy tắc đang bật.
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => (composerOpen ? handleCloseComposer() : handleOpenComposer())}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent-2 hover:bg-accent-2-hover text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{composerOpen ? 'Đóng' : 'Thêm quy tắc'}</span>
@@ -282,7 +282,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                 type="button"
                 onClick={() => void handleRefresh()}
                 disabled={isRefreshing}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 active:bg-slate-100 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-line bg-surface text-xs font-bold text-ink-muted active:bg-surface-muted disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 {isRefreshing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -295,17 +295,17 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
           </div>
 
           {composerOpen && (
-            <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-3">
+            <div className="rounded-xl border border-line bg-surface p-3 space-y-3">
               {!draftRule ? (
                 <>
                   <div className="space-y-1">
                     <label
                       htmlFor="custom-community-rule-prompt"
-                      className="block text-xs font-black text-slate-900"
+                      className="block text-xs font-black text-ink"
                     >
                       Mô tả quy tắc bằng tiếng Việt
                     </label>
-                    <p className="text-[11px] text-slate-500 leading-snug">
+                    <p className="text-[11px] text-ink-muted leading-snug">
                       Viết yêu cầu hiệu chỉnh bạn muốn, AI sẽ định nghĩa cấu trúc kèm ví dụ để bạn kiểm tra trước khi lưu lên cộng đồng chung.
                     </p>
                   </div>
@@ -319,11 +319,11 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                       if (analyzeError) setAnalyzeError('');
                     }}
                     placeholder="Ví dụ: Không dịch tên tác giả nước ngoài sang âm Hán Việt, hoặc xóa nhãn [Bản đẹp] ở cuối tên sách..."
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white transition"
+                    className="w-full rounded-xl border border-line bg-surface-muted/50 px-3 py-2 text-xs text-ink placeholder:text-ink-subtle focus:outline-none focus:border-accent-2 focus:bg-surface transition"
                   />
 
                   <div className="space-y-1.5">
-                    <div className="text-[10.5px] font-bold text-slate-500">Gợi ý nhanh:</div>
+                    <div className="text-[10.5px] font-bold text-ink-subtle">Gợi ý nhanh:</div>
                     <div className="flex flex-wrap gap-1.5">
                       {QUICK_RULE_TEMPLATES.map((tpl) => (
                         <button
@@ -333,7 +333,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                             setPromptInput(tpl);
                             setAnalyzeError('');
                           }}
-                          className="text-left text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 active:bg-slate-200 px-2.5 py-1.5 rounded-lg transition cursor-pointer"
+                          className="text-left text-[11px] font-medium text-ink-muted bg-surface-muted hover:opacity-90 px-2.5 py-1.5 rounded-lg transition cursor-pointer"
                         >
                           {tpl}
                         </button>
@@ -342,7 +342,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                   </div>
 
                   {analyzeError && (
-                    <div className="rounded-lg bg-rose-50 border border-rose-200 px-2.5 py-2 text-[11px] font-medium text-rose-700">
+                    <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-500/30 px-2.5 py-2 text-[11px] font-medium text-rose-700 dark:text-rose-300">
                       {analyzeError}
                     </div>
                   )}
@@ -352,7 +352,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                       type="button"
                       onClick={handleCloseComposer}
                       disabled={isAnalyzing}
-                      className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 active:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      className="min-h-[44px] px-3.5 rounded-xl border border-line text-xs font-bold text-ink-muted active:bg-surface-muted whitespace-nowrap cursor-pointer"
                     >
                       Hủy
                     </button>
@@ -360,7 +360,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                       type="button"
                       onClick={() => void handleAnalyzePrompt()}
                       disabled={isAnalyzing || !promptInput.trim()}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#10B981] hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
+                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl bg-accent-2 hover:bg-accent-2-hover disabled:opacity-50 text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
                     >
                       {isAnalyzing ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
@@ -374,10 +374,10 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
               ) : (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black text-slate-900">
+                    <span className="text-xs font-black text-ink">
                       Xem trước &amp; duyệt quy tắc
                     </span>
-                    <span className="text-[11px] font-semibold text-emerald-700">
+                    <span className="text-[11px] font-semibold text-accent-2">
                       {resolvedPreviewDraft?.executionMode === 'hybrid'
                         ? 'Tự động nhanh + AI'
                         : 'Chỉ dẫn AI'}
@@ -388,7 +388,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                     <div>
                       <label
                         htmlFor="draft-rule-title"
-                        className="block text-[11px] font-bold text-slate-600 mb-1"
+                        className="block text-[11px] font-bold text-ink-muted mb-1"
                       >
                         Tên quy tắc
                       </label>
@@ -399,7 +399,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         onChange={(e) =>
                           setDraftRule((prev) => (prev ? { ...prev, title: e.target.value } : prev))
                         }
-                        className="w-full min-h-[40px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-500"
+                        className="w-full min-h-[40px] rounded-xl border border-line bg-surface-muted/40 px-3 py-1.5 text-xs font-semibold text-ink focus:outline-none focus:border-accent-2"
                       />
                     </div>
 
@@ -407,7 +407,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                       <div>
                         <label
                           htmlFor="draft-rule-target"
-                          className="block text-[11px] font-bold text-slate-600 mb-1"
+                          className="block text-[11px] font-bold text-ink-muted mb-1"
                         >
                           Áp dụng cho
                         </label>
@@ -424,7 +424,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                                 : prev,
                             )
                           }
-                          className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-500"
+                          className="w-full min-h-[40px] rounded-xl border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink focus:outline-none focus:border-accent-2"
                         >
                           {TARGET_FIELD_OPTIONS.map((opt) => (
                             <option key={opt.value} value={opt.value}>
@@ -438,7 +438,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         <div>
                           <label
                             htmlFor="draft-rule-value"
-                            className="block text-[11px] font-bold text-slate-600 mb-1"
+                            className="block text-[11px] font-bold text-ink-muted mb-1"
                           >
                             {draftRule.action === 'SET_CATEGORY'
                               ? 'Thể loại đích'
@@ -453,7 +453,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                                   prev ? { ...prev, value: e.target.value } : prev,
                                 )
                               }
-                              className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-500"
+                              className="w-full min-h-[40px] rounded-xl border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink focus:outline-none focus:border-accent-2"
                             >
                               {!draftRule.value && <option value="">-- Chọn thể loại --</option>}
                               {validCategories.map((cat) => (
@@ -472,7 +472,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                                   prev ? { ...prev, value: e.target.value } : prev,
                                 )
                               }
-                              className="w-full min-h-[40px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-emerald-500"
+                              className="w-full min-h-[40px] rounded-xl border border-line bg-surface-muted/40 px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent-2"
                             />
                           )}
                         </div>
@@ -482,7 +482,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                     <div>
                       <label
                         htmlFor="draft-rule-desc"
-                        className="block text-[11px] font-bold text-slate-600 mb-1"
+                        className="block text-[11px] font-bold text-ink-muted mb-1"
                       >
                         Chỉ dẫn nạp cho AI
                       </label>
@@ -495,14 +495,14 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                             prev ? { ...prev, description: e.target.value } : prev,
                           )
                         }
-                        className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-emerald-500"
+                        className="w-full rounded-xl border border-line bg-surface-muted/40 px-3 py-2 text-xs text-ink focus:outline-none focus:border-accent-2"
                       />
                     </div>
 
                     <div>
                       <label
                         htmlFor="draft-rule-example"
-                        className="block text-[11px] font-bold text-slate-600 mb-1"
+                        className="block text-[11px] font-bold text-ink-muted mb-1"
                       >
                         Ví dụ minh họa (Trước → Sau)
                       </label>
@@ -516,13 +516,13 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                           )
                         }
                         placeholder="Ví dụ: Dế Mèn [Bản đẹp] → Dế Mèn"
-                        className="w-full min-h-[40px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-emerald-500"
+                        className="w-full min-h-[40px] rounded-xl border border-line bg-surface-muted/40 px-3 py-1.5 text-xs text-ink-muted focus:outline-none focus:border-accent-2"
                       />
                     </div>
                   </div>
 
                   {analyzeError && (
-                    <div className="rounded-lg bg-rose-50 border border-rose-200 px-2.5 py-2 text-[11px] font-medium text-rose-700">
+                    <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-500/30 px-2.5 py-2 text-[11px] font-medium text-rose-700 dark:text-rose-300">
                       {analyzeError}
                     </div>
                   )}
@@ -535,7 +535,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         setAnalyzeError('');
                       }}
                       disabled={isSavingRule}
-                      className="min-h-[44px] inline-flex items-center gap-1 px-3 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 active:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      className="min-h-[44px] inline-flex items-center gap-1 px-3 rounded-xl border border-line text-xs font-bold text-ink-muted active:bg-surface-muted whitespace-nowrap cursor-pointer"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
                       <span>Sửa mô tả</span>
@@ -545,7 +545,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         type="button"
                         onClick={handleCloseComposer}
                         disabled={isSavingRule}
-                        className="min-h-[44px] px-3 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 active:bg-slate-50 whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] px-3 rounded-xl border border-line text-xs font-bold text-ink-muted active:bg-surface-muted whitespace-nowrap cursor-pointer"
                       >
                         Hủy
                       </button>
@@ -553,7 +553,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         type="button"
                         onClick={() => void handleSaveCustomRule()}
                         disabled={isSavingRule}
-                        className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-[#10B981] hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-accent-2 hover:bg-accent-2-hover disabled:opacity-50 text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
                       >
                         {isSavingRule ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
@@ -575,10 +575,10 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
               if (items.length === 0) return null;
               return (
                 <div key={group.key} className="space-y-1">
-                  <div className="text-[10.5px] font-black uppercase tracking-wider text-slate-400 px-0.5">
+                  <div className="text-[10.5px] font-black uppercase tracking-wider text-ink-subtle px-0.5">
                     {group.label} ({items.length})
                   </div>
-                  <div className="rounded-xl border border-slate-200/80 bg-white divide-y divide-slate-100">
+                  <div className="rounded-xl border border-line bg-surface divide-y divide-line">
                     {items.map((rule) => {
                       const cloudDisabled = rule.enabled === false;
                       const localDisabled = disabledSet.has(rule.id);
@@ -597,16 +597,16 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div
                               className={`text-xs font-bold leading-snug ${
-                                isEffective ? 'text-slate-900' : 'text-slate-400 line-through'
+                                isEffective ? 'text-ink' : 'text-ink-subtle line-through'
                               }`}
                             >
                               {rule.title}
                             </div>
-                            <div className="text-[11px] font-medium text-slate-500">
+                            <div className="text-[11px] font-medium text-ink-muted">
                               {metaParts.join(' · ')}
                             </div>
                             {rule.example && (
-                              <div className="text-[11px] text-slate-500 truncate">
+                              <div className="text-[11px] text-ink-subtle truncate">
                                 {rule.example}
                               </div>
                             )}
@@ -622,8 +622,8 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                               }
                               className={`shrink-0 min-h-[36px] min-w-[52px] px-3 rounded-xl text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                                 isEffective
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-slate-100 text-slate-500 border border-slate-200'
+                                  ? 'bg-accent-2-soft text-accent-2 border border-accent-2/35'
+                                  : 'bg-surface-muted text-ink-muted border border-line'
                               }`}
                             >
                               {isEffective ? 'Bật' : 'Tắt'}

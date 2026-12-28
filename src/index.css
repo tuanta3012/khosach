@@ -1,10 +1,34 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-editorial: 'Lora', Georgia, Cambria, 'Times New Roman', serif;
 }
 
-
+@theme inline {
+  --color-canvas: var(--app-bg);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-surface-raised: var(--surface-raised);
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-subtle: var(--ink-subtle);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-2: var(--accent-2);
+  --color-accent-2-hover: var(--accent-2-hover);
+  --color-accent-2-soft: var(--accent-2-soft);
+  --color-header-bg: var(--header-bg);
+  --color-header-border: var(--header-border);
+  --color-header-ink: var(--header-ink);
+  --color-header-muted: var(--header-muted);
+  --color-dock-bg: var(--dock-bg);
+}
 
 /* Safe Area Insets for Mobile / Capacitor */
 :root {
@@ -12,10 +36,97 @@
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
   --sar: env(safe-area-inset-right, 0px);
+
+  /* Default: Warm Modern Bookstore (Light Paper) */
+  --app-bg: #f6f2ea;
+  --surface: #fffdfa;
+  --surface-muted: #efe9de;
+  --surface-raised: #f9f6f0;
+  --border-subtle: #e4dccf;
+  --border-strong: #d1c6b4;
+  --ink: #241c16;
+  --ink-muted: #6e6257;
+  --ink-subtle: #928578;
+  --accent: #8b4a2b;
+  --accent-hover: #723b21;
+  --accent-soft: #f4e6dc;
+  --accent-ink: #ffffff;
+  --accent-2: #2f6f5e;
+  --accent-2-hover: #255a4c;
+  --accent-2-soft: #e3efe9;
+  --header-bg: #f6f2ea;
+  --header-border: #e4dccf;
+  --header-ink: #241c16;
+  --header-muted: #6e6257;
+  --dock-bg: rgba(255, 253, 250, 0.94);
+  color-scheme: light;
+}
+
+/* Warm Modern Bookstore (AMOLED Dark Charcoal) */
+html.dark,
+html[data-ui="warm"].dark {
+  --app-bg: #110f0d;
+  --surface: #1b1815;
+  --surface-muted: #24201c;
+  --surface-raised: #29241f;
+  --border-subtle: #2e2924;
+  --border-strong: #403831;
+  --ink: #f0eae1;
+  --ink-muted: #b0a496;
+  --ink-subtle: #85796c;
+  --accent: #d4956a;
+  --accent-hover: #e0a77e;
+  --accent-soft: #2e2119;
+  --accent-ink: #1a120c;
+  --accent-2: #6fb19d;
+  --accent-2-hover: #82c1ae;
+  --accent-2-soft: #1a2824;
+  --header-bg: #14110f;
+  --header-border: #2a241f;
+  --header-ink: #f0eae1;
+  --header-muted: #a79b8e;
+  --dock-bg: rgba(23, 20, 17, 0.94);
+  color-scheme: dark;
+}
+
+/* Classic Blue UI (Preserved for side-by-side comparison) */
+html[data-ui="classic"] {
+  --app-bg: #f1f5f9;
+  --surface: #ffffff;
+  --surface-muted: #f1f5f9;
+  --surface-raised: #f8fafc;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --ink-subtle: #64748b;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-soft: #e0f2fe;
+  --accent-ink: #ffffff;
+  --accent-2: #10b981;
+  --accent-2-hover: #059669;
+  --accent-2-soft: #ecfdf5;
+  --header-bg: #0284c7;
+  --header-border: #0369a1;
+  --header-ink: #ffffff;
+  --header-muted: #e0f2fe;
+  --dock-bg: rgba(2, 132, 199, 0.95);
+  color-scheme: light;
+}
+
+body {
+  background-color: var(--app-bg);
+  color: var(--ink);
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
 }
 
 .app-content-container {
@@ -52,7 +163,7 @@
 }
 
 .reader-content foliate-view[data-theme="dark"]::part(filter) {
-  background: #0f172a !important;
+  background: #110f0d !important;
 }
 
 /* Ẩn nút clear/cancel mặc định của trình duyệt WebKit/Chrome/Android trên ô input type="search" để tránh bị trùng lặp 2 dấu x */
@@ -64,4 +175,3 @@ input[type="search"]::-webkit-search-results-decoration {
   appearance: none;
   display: none !important;
 }
-

@@ -206,11 +206,11 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         onClick={!isDownloading ? onClose : undefined}
       />
 
-      <div className="relative w-full max-w-sm rounded-3xl bg-white border border-slate-100 shadow-2xl p-5 text-slate-800 flex flex-col space-y-4">
+      <div className="relative w-full max-w-sm rounded-3xl bg-surface border border-line shadow-2xl p-5 text-ink flex flex-col space-y-4">
         {!isDownloading && (
           <button
             onClick={onClose}
-            className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+            className="absolute top-4 right-4 text-ink-subtle hover:text-ink p-1.5 rounded-lg hover:bg-surface-muted transition cursor-pointer"
             aria-label="Đóng"
           >
             <X className="w-4 h-4" />
@@ -219,18 +219,18 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
         {/* Header gọn gàng, phong cách mobile-first */}
         <div className="flex items-center gap-3 pt-0.5">
-          <div className="w-10 h-10 rounded-2xl bg-sky-50 text-[#0284C7] flex items-center justify-center shrink-0 border border-sky-100 shadow-3xs">
+          <div className="w-10 h-10 rounded-2xl bg-accent-soft text-accent flex items-center justify-center shrink-0 border border-accent/20">
             {isDownloading ? (
-              <Loader2 className="w-5 h-5 animate-spin text-[#0284C7]" />
+              <Loader2 className="w-5 h-5 animate-spin text-accent" />
             ) : (
-              <ArrowUpCircle className="w-5 h-5 text-[#0284C7]" />
+              <ArrowUpCircle className="w-5 h-5 text-accent" />
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <h2 className="text-base font-black tracking-tight text-slate-900 leading-tight">
+            <h2 className="text-base font-black tracking-tight text-ink leading-tight">
               {isDownloading ? `Đang tải v${updateInfo.version}` : `Cập nhật v${updateInfo.version}`}
             </h2>
-            <p className="text-xs text-slate-500 font-medium mt-0.5">
+            <p className="text-xs text-ink-muted font-medium mt-0.5">
               {isDownloading ? statusMessage : `Bản hiện tại: v${currentVersion}`}
             </p>
           </div>
@@ -239,24 +239,24 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         {/* Nội dung tương tác */}
         {isDownloading ? (
           <div className="space-y-3 py-1">
-            <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+            <div className="w-full bg-surface-muted rounded-full h-2.5 overflow-hidden">
               <div 
-                className="bg-[#0284C7] h-full rounded-full transition-all duration-300"
+                className="bg-accent h-full rounded-full transition-all duration-300"
                 style={{ width: `${downloadProgress}%` }}
               />
             </div>
-            <div className="flex justify-between text-xs text-slate-500 font-medium">
+            <div className="flex justify-between text-xs text-ink-muted font-medium">
               <span>{statusMessage}</span>
-              <span className="text-[#0284C7] font-bold">{downloadProgress}%</span>
+              <span className="text-accent font-bold tabular-nums">{downloadProgress}%</span>
             </div>
-            <div className="text-center pt-1 border-t border-slate-100">
+            <div className="text-center pt-1 border-t border-line">
               <button
                 type="button"
                 onClick={() => {
                   const targetLink = updateInfo.apkUrl || updateInfo.downloadUrl;
                   if (targetLink) void openExternalUrl(targetLink);
                 }}
-                className="text-xs text-[#0284C7] hover:underline font-semibold cursor-pointer"
+                className="text-xs text-accent hover:underline font-semibold cursor-pointer"
               >
                 Tải qua trình duyệt
               </button>
@@ -266,16 +266,16 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           <>
             {/* Changelog ngắn gọn, súc tích */}
             <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-              <ul className="space-y-1.5 text-slate-700 text-xs">
+              <ul className="space-y-1.5 text-ink-muted text-xs">
                 {updateInfo.changelog && updateInfo.changelog.length > 0 ? (
                   updateInfo.changelog.map((item, idx) => (
                     <li key={idx} className="flex items-start gap-2">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-accent-2 shrink-0 mt-0.5" />
                       <span className="leading-snug">{item}</span>
                     </li>
                   ))
                 ) : (
-                  <li className="text-slate-500 text-xs py-1">
+                  <li className="text-ink-muted text-xs py-1">
                     {updateInfo.notes || 'Cải thiện hiệu năng và tối ưu trải nghiệm.'}
                   </li>
                 )}
@@ -286,13 +286,13 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             <div className="flex gap-2.5 pt-1">
               <button
                 onClick={onClose}
-                className="flex-1 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition cursor-pointer"
+                className="flex-1 min-h-[42px] py-2 rounded-xl bg-surface-muted hover:opacity-90 text-ink-muted font-bold text-xs transition cursor-pointer"
               >
                 Để sau
               </button>
               <button
                 onClick={handleUpdate}
-                className="flex-1 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0369a1] text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.98] cursor-pointer"
+                className="flex-1 min-h-[42px] py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.98] cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 shrink-0" />
                 <span>Cập nhật</span>

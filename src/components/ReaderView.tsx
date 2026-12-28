@@ -8105,28 +8105,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   return (
     <section
-      className={`fixed inset-0 z-[100] flex flex-col overflow-hidden font-sans text-slate-800 ${
-        theme === 'dark' ? 'bg-slate-950 text-slate-100' :
-          theme === 'sepia' ? 'bg-[#f4ecd8] text-[#433b2c]' : 'bg-slate-100'
+      className={`fixed inset-0 z-[100] flex flex-col overflow-hidden font-sans ${
+        theme === 'dark' ? 'bg-[#110f0d] text-[#f0eae1]' :
+          theme === 'sepia' ? 'bg-[#f4ecd8] text-[#433b2c]' : 'bg-canvas text-ink'
       }`}
       aria-label={`Trình đọc sách: ${safeTitle}`}
     >
       {controlsVisible && (
         <header
-          className="z-10 flex min-h-14 shrink-0 items-center gap-2 bg-[#0284C7] px-3 pb-2 text-white shadow-md"
+          className={`z-10 flex min-h-14 shrink-0 items-center gap-2 border-b px-3 pb-2 shadow-sm ${
+            theme === 'dark'
+              ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
+              : theme === 'sepia'
+                ? 'border-[#d8c8aa] bg-[#ece0c6] text-[#3d3122]'
+                : 'border-header-border bg-header-bg text-header-ink'
+          }`}
           style={{ paddingTop: 'calc(var(--sat) + 0.5rem)' }}
         >
           <button
             type="button"
             onClick={handleCloseReader}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-white/15"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
             aria-label="Quay lại"
           >
             <ArrowLeft className="h-5 w-5" />
           </button>
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-sm font-bold">{safeTitle}</h1>
-            <p className="text-[11px] text-sky-100">{progressLabel}</p>
+            <p className={`text-[11px] ${
+              theme === 'dark'
+                ? 'text-[#b5aa9d]'
+                : theme === 'sepia'
+                  ? 'text-[#6c5b43]'
+                  : 'text-header-muted'
+            }`}>{progressLabel}</p>
           </div>
         </header>
       )}
@@ -8139,7 +8151,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           aria-hidden={status !== 'ready'}
         >
           {controlsVisible && (
-            <div className="relative z-50 isolate flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-2 shadow-sm">
+            <div className={`relative z-50 isolate flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 shadow-sm ${
+              theme === 'dark'
+                ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
+                : theme === 'sepia'
+                  ? 'border-[#d8c8aa] bg-[#f4ecd8] text-[#433422]'
+                  : 'border-line bg-surface text-ink'
+            }`}>
               {contents.length > 0 && (
                 <div className="relative shrink-0">
                   <button
@@ -8148,7 +8166,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     aria-expanded={contentsOpen}
                     title="Mục lục"
                     onClick={() => setContentsOpen((open) => !open)}
-                    className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                    className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border ${
+                      theme === 'dark'
+                        ? 'border-[#3a332c] text-[#f0eae1] hover:bg-[#24201c]'
+                        : theme === 'sepia'
+                          ? 'border-[#d2c2a3] text-[#433422] hover:bg-[#e9ddc3]'
+                          : 'border-line text-ink hover:bg-surface-muted'
+                    }`}
                   >
                     <List className="h-5 w-5" />
                   </button>
@@ -8160,7 +8184,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         aria-hidden="true"
                       />
                       <div
-                        className="absolute left-0 top-full z-50 mt-2 max-h-[60vh] w-72 max-w-[85vw] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl"
+                        className={`absolute left-0 top-full z-50 mt-2 max-h-[60vh] w-72 max-w-[85vw] overflow-y-auto rounded-2xl border p-1.5 shadow-2xl ${
+                          theme === 'dark'
+                            ? 'border-[#3a332c] bg-[#1b1815]'
+                            : theme === 'sepia'
+                              ? 'border-[#d2c2a3] bg-[#fbf6e9]'
+                              : 'border-line bg-surface'
+                        }`}
                         role="menu"
                         aria-label="Mục lục sách"
                         onClick={(event) => event.stopPropagation()}
@@ -8177,8 +8207,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             }}
                             className={`block min-h-11 w-full truncate rounded-xl py-2 pr-3 text-left text-sm ${
                               selectedTocLocator === item.locator
-                                ? 'bg-sky-50 font-semibold text-sky-700'
-                                : 'text-slate-700 hover:bg-slate-50'
+                                ? 'bg-accent-soft font-semibold text-accent'
+                                : theme === 'dark'
+                                  ? 'text-[#e5ddd2] hover:bg-[#24201c]'
+                                  : theme === 'sepia'
+                                    ? 'text-[#433422] hover:bg-[#e9ddc3]'
+                                    : 'text-ink-muted hover:bg-surface-muted'
                             }`}
                             style={{ paddingLeft: `${12 + Math.min(item.depth, 3) * 12}px` }}
                           >
@@ -8203,7 +8237,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border transition ${
                     screenDimmed
                       ? 'border-amber-300 bg-amber-50 text-amber-600'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                      : theme === 'dark'
+                        ? 'border-[#3a332c] text-[#f0eae1] hover:bg-[#24201c]'
+                        : theme === 'sepia'
+                          ? 'border-[#d2c2a3] text-[#433422] hover:bg-[#e9ddc3]'
+                          : 'border-line text-ink hover:bg-surface-muted'
                   }`}
                 >
                   {screenDimmed ? <LightbulbOff className="h-4 w-4" /> : <Lightbulb className="h-4 w-4" />}
@@ -8213,7 +8251,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={openTtsSettings}
                   aria-label="Cấu hình AI đọc sách"
                   title="Cấu hình AI đọc sách"
-                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border ${
+                    theme === 'dark'
+                      ? 'border-[#3a332c] text-[#f0eae1] hover:bg-[#24201c]'
+                      : theme === 'sepia'
+                        ? 'border-[#d2c2a3] text-[#433422] hover:bg-[#e9ddc3]'
+                        : 'border-line text-ink hover:bg-surface-muted'
+                  }`}
                 >
                   <Volume2 className="h-4 w-4" />
                 </button>
@@ -8222,7 +8266,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={() => adjustTextSize(-1)}
                   aria-label={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
                   title={format === 'pdf' ? 'Thu nhỏ trang' : 'Giảm cỡ chữ'}
-                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border ${
+                    theme === 'dark'
+                      ? 'border-[#3a332c] text-[#f0eae1] hover:bg-[#24201c]'
+                      : theme === 'sepia'
+                        ? 'border-[#d2c2a3] text-[#433422] hover:bg-[#e9ddc3]'
+                        : 'border-line text-ink hover:bg-surface-muted'
+                  }`}
                 >
                   <Minus className="h-4 w-4" />
                 </button>
@@ -8231,12 +8281,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   onClick={() => adjustTextSize(1)}
                   aria-label={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
                   title={format === 'pdf' ? 'Phóng to trang' : 'Tăng cỡ chữ'}
-                  className="flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-lg border ${
+                    theme === 'dark'
+                      ? 'border-[#3a332c] text-[#f0eae1] hover:bg-[#24201c]'
+                      : theme === 'sepia'
+                        ? 'border-[#d2c2a3] text-[#433422] hover:bg-[#e9ddc3]'
+                        : 'border-line text-ink hover:bg-surface-muted'
+                  }`}
                 >
                   <Plus className="h-4 w-4" />
                 </button>
               </div>
-              <div className="flex shrink-0 rounded-lg bg-slate-100 p-0.5" role="group" aria-label="Giao diện đọc">
+              <div className={`flex shrink-0 rounded-lg p-0.5 ${
+                theme === 'dark'
+                  ? 'bg-[#24201c]'
+                  : theme === 'sepia'
+                    ? 'bg-[#e6dac0]'
+                    : 'bg-surface-muted'
+              }`} role="group" aria-label="Giao diện đọc">
                 {READER_THEMES.map((option) => {
                   const ThemeIcon = option.value === 'light' ? Sun :
                     option.value === 'sepia' ? BookOpen : Moon;
@@ -8253,8 +8315,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       aria-pressed={theme === option.value}
                       className={`flex h-10 w-10 touch-manipulation items-center justify-center rounded-md ${
                         theme === option.value
-                          ? 'bg-white text-sky-700 shadow-sm'
-                          : 'text-slate-600 hover:bg-white/70'
+                          ? theme === 'dark'
+                            ? 'bg-[#352f29] text-accent shadow-sm'
+                            : 'bg-white text-accent shadow-sm'
+                          : theme === 'dark'
+                            ? 'text-[#b5aa9d] hover:bg-white/10'
+                            : theme === 'sepia'
+                              ? 'text-[#6c5b43] hover:bg-white/50'
+                              : 'text-ink-muted hover:bg-surface/70'
                       }`}
                     >
                       <ThemeIcon className="h-4 w-4" />
@@ -8480,22 +8548,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   } ${fullscreenBarSurfaceClass}`}
                 >
                   {ttsPlayerStatus === 'loading' ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" />
+                    <LoaderCircle className="h-4 w-4 animate-spin text-accent" />
                   ) : ttsPlayerStatus === 'playing' ? (
-                    <Volume2 className="h-4 w-4 text-sky-600" />
+                    <Volume2 className="h-4 w-4 text-accent" />
                   ) : ttsPlayerStatus === 'paused' ? (
                     <Pause className="h-4 w-4" />
                   ) : isAudioBookFormat && isDownloadingAudioBook ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" />
+                    <LoaderCircle className="h-4 w-4 animate-spin text-accent" />
                   ) : isFullscreenOfflineReady ? (
-                    <Headphones className="h-4 w-4 text-emerald-600" />
+                    <Headphones className="h-4 w-4 text-accent-2" />
                   ) : (
                     <Headphones className="h-4 w-4" />
                   )}
                   {(ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading') && (
                     <span
                       aria-hidden="true"
-                      className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-sky-500 ring-2 ring-white/80"
+                      className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-white/80"
                     />
                   )}
                 </button>
@@ -8525,7 +8593,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         void toggleTtsPlayback();
                       }}
                       aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Tiếp tục nghe'}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-xs transition hover:bg-sky-700"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-xs transition hover:bg-accent-hover"
                     >
                       {ttsPlayerStatus === 'loading'
                         ? <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -8582,7 +8650,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   {playbackProgress && playbackProgress.duration > 0 && (
                     <div className="h-1 w-full bg-slate-500/15">
                       <div
-                        className="h-full bg-sky-600 transition-all duration-200"
+                        className="h-full bg-accent transition-all duration-200"
                         style={{
                           width: `${Math.min(100, Math.max(0, (playbackProgress.currentTime / Math.max(1, playbackProgress.duration)) * 100))}%`,
                         }}
@@ -8614,8 +8682,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       ttsPlayerStatus === 'error'
                         ? 'bg-rose-600 hover:bg-rose-700'
                         : isFullscreenOfflineReady
-                          ? 'bg-emerald-600 hover:bg-emerald-700'
-                          : 'bg-sky-600 hover:bg-sky-700'
+                          ? 'bg-accent-2 hover:bg-accent-2-hover'
+                          : 'bg-accent hover:bg-accent-hover'
                     }`}
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
@@ -8634,7 +8702,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       aria-label="Tiến độ tải AudioBook"
                       className={`flex h-9 items-center gap-1 rounded-full px-2 text-[11px] font-bold tabular-nums transition ${fullscreenBarIconHoverClass}`}
                     >
-                      <LoaderCircle className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                      <LoaderCircle className="h-3.5 w-3.5 animate-spin text-accent" />
                       <span>{displayPercent}%</span>
                     </button>
                   )}
@@ -8653,34 +8721,40 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           {controlsVisible && (
             <footer
-              className="z-10 shrink-0 border-t border-slate-200 bg-white px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)]"
+              className={`z-10 shrink-0 border-t px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)] ${
+                theme === 'dark'
+                  ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
+                  : theme === 'sepia'
+                    ? 'border-[#d8c8aa] bg-[#f4ecd8] text-[#433422]'
+                    : 'border-line bg-surface text-ink'
+              }`}
               style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
             >
               {isAudioBookFormat && isDownloadingAudioBook && !audioBookSheetOpen && (
-                <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50/80 px-2.5 py-2">
+                <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-accent/30 bg-accent-soft px-2.5 py-2">
                   <button
                     type="button"
                     onClick={openAudioBookSheet}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-sky-900">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-ink">
                       <span className="truncate">
                         {isPausingAudioBook
                           ? `Đang tạm dừng AudioBook · ${displayCompletedChunks}/${displayTotalChunks}`
                           : `Đang tải AudioBook · ${displayCompletedChunks}/${displayTotalChunks} (${displayPercent}%)${audioBookDownload.currentModel ? ` · ${formatTtsModelShortName(audioBookDownload.currentModel)}` : ''}`}
                       </span>
-                      <span className="shrink-0 font-semibold text-sky-700">
+                      <span className="shrink-0 font-semibold text-accent">
                         {etaLabel || 'Đang ước lượng…'}
                       </span>
                     </div>
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-sky-200">
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-accent/20">
                       <div
-                        className="h-full rounded-full bg-sky-600 transition-all duration-300"
+                        className="h-full rounded-full bg-accent transition-all duration-300"
                         style={{ width: `${displayPercent}%` }}
                       />
                     </div>
                     {activeAudioBookChunk > 0 && (
-                      <p className="mt-1 text-[10px] font-semibold tabular-nums text-sky-800">
+                      <p className="mt-1 text-[10px] font-semibold tabular-nums text-ink-muted">
                         Đoạn {activeAudioBookChunk}/{displayTotalChunks} · ~{audioBookDownload.currentChunkPercent || 0}%
                       </p>
                     )}
@@ -8690,7 +8764,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={pauseAudioBookDownload}
                     disabled={isPausingAudioBook}
                     aria-label={isPausingAudioBook ? 'Đang tạm dừng tải sách nói' : 'Tạm dừng tải sách nói'}
-                    className="flex h-9 shrink-0 items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-bold text-sky-700 hover:bg-sky-50 disabled:opacity-60"
+                    className="flex h-9 shrink-0 items-center gap-1 rounded-lg border border-accent/35 bg-surface px-2.5 text-xs font-bold text-accent hover:opacity-90 disabled:opacity-60"
                   >
                     {isPausingAudioBook
                       ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
@@ -8699,14 +8773,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                 </div>
               )}
-              <div className="mb-2 rounded-xl bg-slate-50 px-2 py-1.5">
+              <div className={`mb-2 rounded-xl px-2 py-1.5 ${
+                theme === 'dark'
+                  ? 'bg-[#24201c]'
+                  : theme === 'sepia'
+                    ? 'bg-[#ece0c6]'
+                    : 'bg-surface-muted'
+              }`}>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => void moveTtsChunk(-1)}
                     aria-label="Đoạn nghe trước"
                     disabled={status !== 'ready'}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg disabled:opacity-40 ${
+                      theme === 'dark'
+                        ? 'text-[#f0eae1] hover:bg-white/10'
+                        : theme === 'sepia'
+                          ? 'text-[#433422] hover:bg-white/40'
+                          : 'text-ink hover:bg-surface'
+                    }`}
                   >
                     <ChevronLeft className="h-5 w-5" />
                   </button>
@@ -8715,7 +8801,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={() => void toggleTtsPlayback()}
                     aria-label={ttsPlayerStatus === 'playing' || ttsPlayerStatus === 'loading' ? 'Tạm dừng nghe' : 'Nghe sách'}
                     disabled={status !== 'ready'}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-600 text-white shadow-sm hover:bg-sky-700 disabled:opacity-40"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-sm hover:bg-accent-hover disabled:opacity-40"
                   >
                     {ttsPlayerStatus === 'loading'
                       ? <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -8725,11 +8811,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <p className="truncate text-xs font-bold text-slate-800">
+                      <p className={`truncate text-xs font-bold ${
+                        theme === 'dark' ? 'text-[#f0eae1]' : theme === 'sepia' ? 'text-[#433422]' : 'text-ink'
+                      }`}>
                         {ttsChunkLabel || (audioBookAvailability === 'complete' ? 'Nghe AudioBook Offline' : 'Đọc sách thành tiếng')}
                       </p>
                       {activeOnlineTtsModel && (
-                        <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                        <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
                           {activeOnlineTtsModel}
                         </span>
                       )}
@@ -8737,7 +8825,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <p
                       role="status"
                       className={`truncate text-[11px] ${
-                        ttsPlayerStatus === 'error' ? 'text-rose-600' : 'text-slate-500'
+                        ttsPlayerStatus === 'error'
+                          ? 'text-rose-600'
+                          : theme === 'dark'
+                            ? 'text-[#b5aa9d]'
+                            : theme === 'sepia'
+                              ? 'text-[#6c5b43]'
+                              : 'text-ink-subtle'
                       }`}
                     >
                       {ttsPlayerMessage || (
@@ -8753,7 +8847,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       )}
                     </p>
                     {ttsNextChunkProgress && (
-                      <p className="truncate text-[10px] font-semibold tabular-nums text-sky-700">
+                      <p className="truncate text-[10px] font-semibold tabular-nums text-accent">
                         Kế tiếp {ttsNextChunkProgress.label} ·{' '}
                         {ttsNextChunkProgress.percent < 100
                           ? `${ttsNextChunkProgress.percent}%`
@@ -8766,7 +8860,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={() => void moveTtsChunk(1)}
                     aria-label="Đoạn nghe sau"
                     disabled={status !== 'ready'}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-white disabled:opacity-40"
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg disabled:opacity-40 ${
+                      theme === 'dark'
+                        ? 'text-[#f0eae1] hover:bg-white/10'
+                        : theme === 'sepia'
+                          ? 'text-[#433422] hover:bg-white/40'
+                          : 'text-ink hover:bg-surface'
+                    }`}
                   >
                     <ChevronRight className="h-5 w-5" />
                   </button>
@@ -8786,12 +8886,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       }
                       className={`flex h-10 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition disabled:opacity-40 ${
                         audioBookAvailability === 'complete' || isRangeComplete
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                          ? 'border-accent-2/40 bg-accent-2-soft text-accent-2'
                           : isDownloadingAudioBook
-                            ? 'border-sky-300 bg-sky-100 text-sky-800'
+                            ? 'border-accent/40 bg-accent-soft text-accent'
                             : audioBookAvailability === 'partial'
-                              ? 'border-amber-300 bg-amber-50 text-amber-800'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                              ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              : theme === 'dark'
+                                ? 'border-[#3a332c] bg-[#24201c] text-[#f0eae1] hover:bg-[#2f2923]'
+                                : theme === 'sepia'
+                                  ? 'border-[#d2c2a3] bg-[#fbf6e9] text-[#433422] hover:bg-[#e9ddc3]'
+                                  : 'border-line bg-surface text-ink hover:bg-surface-muted'
                       }`}
                     >
                       {isDownloadingAudioBook ? (
@@ -8880,9 +8984,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             void commitAudioScrub(pendingVal);
                           }
                         }}
-                        className="h-6 min-w-0 flex-1 touch-none cursor-pointer accent-sky-600"
+                        className="h-6 min-w-0 flex-1 touch-none cursor-pointer accent-[var(--accent)]"
                       />
-                      <span className="w-9 shrink-0 text-[10px] font-semibold tabular-nums text-slate-500">
+                      <span className={`w-9 shrink-0 text-[10px] font-semibold tabular-nums ${
+                        theme === 'dark' ? 'text-[#b5aa9d]' : theme === 'sepia' ? 'text-[#6c5b43]' : 'text-ink-subtle'
+                      }`}>
                         {formatAudioTime(playbackProgress.duration)}
                       </span>
                     </div>
@@ -8894,7 +9000,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   type="button"
                   onClick={() => void runEngineAction((engine) => engine.previous())}
                   aria-label="Trang trước"
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100"
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                    theme === 'dark'
+                      ? 'text-[#f0eae1] hover:bg-white/10'
+                      : theme === 'sepia'
+                        ? 'text-[#433422] hover:bg-black/5'
+                        : 'text-ink hover:bg-surface-muted'
+                  }`}
                 >
                   <ChevronLeft className="h-5 w-5" />
                 </button>
@@ -8952,13 +9064,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       void commitBookScrub(pendingVal);
                     }
                   }}
-                  className="h-8 min-w-0 flex-1 touch-none cursor-pointer accent-[#0284C7]"
+                  className="h-8 min-w-0 flex-1 touch-none cursor-pointer accent-[var(--accent)]"
                 />
                 <button
                   type="button"
                   onClick={() => void runEngineAction((engine) => engine.next())}
                   aria-label="Trang sau"
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100"
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                    theme === 'dark'
+                      ? 'text-[#f0eae1] hover:bg-white/10'
+                      : theme === 'sepia'
+                        ? 'text-[#433422] hover:bg-black/5'
+                        : 'text-ink hover:bg-surface-muted'
+                  }`}
                 >
                   <ChevronRight className="h-5 w-5" />
                 </button>
@@ -8970,21 +9088,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         {status === 'loading' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
-            <LoaderCircle className="h-8 w-8 animate-spin text-sky-600" />
+            <LoaderCircle className="h-8 w-8 animate-spin text-accent" />
             <p className="text-sm font-semibold">{loadingMessage}</p>
-            <p className="max-w-sm text-xs text-slate-500">Tệp được đọc cục bộ trên thiết bị.</p>
+            <p className="max-w-sm text-xs opacity-70">Tệp được đọc cục bộ trên thiết bị.</p>
           </div>
         )}
 
         {status === 'error' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center">
             <BookOpen className="h-10 w-10 text-rose-500" />
-            <p className="max-w-md text-sm text-slate-700">{errorMessage}</p>
+            <p className="max-w-md text-sm opacity-90">{errorMessage}</p>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setRetryIndex((value) => value + 1)}
-                className="flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
+                className="flex items-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-white hover:bg-accent-hover"
               >
                 <RotateCcw className="h-4 w-4" />
                 Thử lại
@@ -8992,7 +9110,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-white"
+                className="rounded-xl border border-line-strong px-4 py-2.5 text-sm font-semibold hover:bg-surface-muted"
               >
                 Quay lại
               </button>
@@ -9040,15 +9158,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           : `Dẫn: ${draftTtsSettings.narratorVoice} · Nhân vật chính: ${draftTtsSettings.character1Voice}`;
         const palette = theme === 'dark'
           ? {
-              panel: 'bg-slate-900 text-slate-100',
-              surface: 'bg-slate-900',
-              raised: 'bg-slate-800',
-              border: 'border-slate-700',
-              muted: 'text-slate-400',
-              text: 'text-slate-100',
-              card: 'bg-slate-800 border-slate-700',
-              selected: 'bg-sky-950/70 border-sky-400 text-sky-100',
-              buttonMuted: 'text-slate-300',
+              panel: 'bg-[#1b1815] text-[#f0eae1]',
+              surface: 'bg-[#1b1815]',
+              raised: 'bg-[#24201c]',
+              border: 'border-[#332c25]',
+              muted: 'text-[#a39686]',
+              text: 'text-[#f0eae1]',
+              card: 'bg-[#24201c] border-[#332c25]',
+              selected: 'bg-accent-soft border-accent text-accent',
+              buttonMuted: 'text-[#c9bfb2]',
             }
           : theme === 'sepia'
             ? {
@@ -9059,24 +9177,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 muted: 'text-[#79694f]',
                 text: 'text-[#433422]',
                 card: 'bg-[#fbf6e9] border-[#d2c2a3]',
-                selected: 'bg-[#e0eddc] border-[#0284C7] text-[#254a41]',
+                selected: 'bg-accent-soft border-accent text-[#433422]',
                 buttonMuted: 'text-[#64543e]',
               }
             : {
-                panel: 'bg-white text-slate-900',
-                surface: 'bg-white',
-                raised: 'bg-slate-100',
-                border: 'border-slate-200',
-                muted: 'text-slate-500',
-                text: 'text-slate-900',
-                card: 'bg-white border-slate-200',
-                selected: 'bg-sky-50 border-[#0284C7] text-[#0369a1]',
-                buttonMuted: 'text-slate-600',
+                panel: 'bg-surface text-ink',
+                surface: 'bg-surface',
+                raised: 'bg-surface-muted',
+                border: 'border-line',
+                muted: 'text-ink-subtle',
+                text: 'text-ink',
+                card: 'bg-surface border-line',
+                selected: 'bg-accent-soft border-accent text-accent',
+                buttonMuted: 'text-ink-muted',
               };
 
         return (
           <div
-            className="fixed inset-0 z-[120] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
+            className="fixed inset-0 z-[120] flex items-end justify-center bg-black/60 p-0 backdrop-blur-xs animate-in fade-in duration-200 sm:items-center sm:p-4"
             onClick={closeTtsSettings}
           >
             <section
@@ -9087,7 +9205,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               className={`flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border shadow-2xl sm:rounded-2xl ${palette.panel} ${palette.border}`}
               style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
             >
-              <header className="flex shrink-0 items-center justify-between gap-3 bg-[#0284C7] px-4 py-2.5 text-white">
+              <header className="flex shrink-0 items-center justify-between gap-3 border-b border-header-border bg-header-bg px-4 py-2.5 text-header-ink">
                 <h2 id="reader-tts-title" className="min-w-0 text-sm font-extrabold">
                   Cấu hình AI đọc sách
                 </h2>
@@ -9095,7 +9213,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   type="button"
                   onClick={closeTtsSettings}
                   aria-label="Đóng cấu hình giọng đọc"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sky-100 hover:bg-sky-600"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-header-muted hover:bg-surface-muted hover:text-header-ink"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -9127,7 +9245,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         }}
                         className={`min-h-10 rounded-lg px-2 text-xs font-bold transition ${
                           draftLanguageOverride === opt.value
-                            ? 'bg-[#0284C7] text-white shadow-sm'
+                            ? 'bg-accent text-white shadow-sm'
                             : palette.buttonMuted
                         }`}
                       >
@@ -9156,12 +9274,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         autoLightsOut: draftTtsSettings.autoLightsOut === false,
                       })
                     }
-                    className={`relative inline-flex h-7 w-12 shrink-0 touch-manipulation items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0284C7] ${
+                    className={`relative inline-flex h-7 w-12 shrink-0 touch-manipulation items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                       draftTtsSettings.autoLightsOut !== false
-                        ? 'border-[#0284C7] bg-[#0284C7]'
+                        ? 'border-accent bg-accent'
                         : theme === 'dark'
-                          ? 'border-slate-600 bg-slate-700'
-                          : 'border-slate-300 bg-slate-200'
+                          ? 'border-[#4a4138] bg-[#332c25]'
+                          : 'border-line-strong bg-surface-muted'
                     }`}
                   >
                     <span
@@ -9219,7 +9337,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             <select
                               value={translationDraftGenre}
                               onChange={(e) => setTranslationDraftGenre(e.target.value as EpubGenreId)}
-                              className={`min-h-[44px] w-full rounded-lg border px-2.5 text-xs font-medium outline-none focus:border-[#0284C7] ${palette.card} ${palette.text}`}
+                              className={`min-h-[44px] w-full rounded-lg border px-2.5 text-xs font-medium outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             >
                               {TTS_TRANSLATION_GENRES.map((genre) => (
                                 <option key={genre.id} value={genre.id}>
@@ -9238,7 +9356,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               value={translationDraftPronouns}
                               onChange={(e) => setTranslationDraftPronouns(e.target.value)}
                               placeholder="VD: Kể chuyện: tôi; giữ nguyên tên nhân vật chính…"
-                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-[#0284C7] ${palette.card} ${palette.text}`}
+                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             />
                           </label>
 
@@ -9251,7 +9369,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               value={translationDraftNotes}
                               onChange={(e) => setTranslationDraftNotes(e.target.value)}
                               placeholder="VD: Dịch mượt mà kiểu truyện cổ điển, câu ngắn dễ nghe…"
-                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-[#0284C7] ${palette.card} ${palette.text}`}
+                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             />
                           </label>
 
@@ -9272,7 +9390,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleSaveTranslationProfile()}
-                              className="inline-flex min-h-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-[#0284C7] px-4 text-xs font-bold text-white transition hover:bg-[#0369A1]"
+                              className="inline-flex min-h-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-accent px-4 text-xs font-bold text-white transition hover:bg-accent-hover"
                             >
                               Lưu hồ sơ
                             </button>
@@ -9313,7 +9431,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             aria-pressed={active}
                             onClick={() => updateDraftTtsSettings({ foreignGender: option.gender })}
                             className={`flex min-h-[60px] flex-col justify-center rounded-xl border px-3 py-2.5 text-left transition ${
-                              active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                              active ? palette.selected : `${palette.card} hover:border-accent/60`
                             }`}
                           >
                             <span className="flex items-center justify-between gap-2">
@@ -9323,7 +9441,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                   {option.voiceId}
                                 </span>
                               </span>
-                              {active && <Check className="h-4 w-4 shrink-0 text-[#0284C7]" />}
+                              {active && <Check className="h-4 w-4 shrink-0 text-accent" />}
                             </span>
                             <span className={`mt-1 block text-[11px] leading-snug ${palette.muted}`}>
                               {option.description}
@@ -9347,7 +9465,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           onClick={() => updateDraftTtsSettings({ mode: option.value })}
                           className={`min-h-9 rounded-lg px-2 text-xs font-bold transition ${
                             draftTtsSettings.mode === option.value
-                              ? 'bg-[#0284C7] text-white shadow-sm'
+                              ? 'bg-accent text-white shadow-sm'
                               : palette.buttonMuted
                           }`}
                         >
@@ -9374,7 +9492,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               setDraftTtsSettings((current) => applyReaderVoicePreset(current, preset.id, true));
                             }}
                             className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
-                              active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                              active ? palette.selected : `${palette.card} hover:border-accent/60`
                             }`}
                           >
                             <span>{shortLabel}</span>
@@ -9406,11 +9524,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                 setActiveVoiceRole(role.key);
                               }}
                               className={`flex min-h-9 flex-col items-center justify-center rounded-lg px-1 py-1 text-center transition ${
-                                active ? 'bg-[#0284C7] text-white shadow-xs' : palette.buttonMuted
+                                active ? 'bg-accent text-white shadow-xs' : palette.buttonMuted
                               }`}
                             >
                               <span className="text-[10px] font-bold">{role.label}</span>
-                              <span className={`max-w-full truncate text-[9px] ${active ? 'text-sky-100' : palette.muted}`}>
+                              <span className={`max-w-full truncate text-[9px] ${active ? 'text-white/80' : palette.muted}`}>
                                 {roleVoice?.name || role.voiceId}
                               </span>
                             </button>
@@ -9446,7 +9564,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               }}
                               className={`min-h-7 rounded-md px-2 text-[11px] font-bold transition ${
                                 activeGenderTab === filter.id
-                                  ? 'bg-[#0284C7] text-white shadow-xs'
+                                  ? 'bg-accent text-white shadow-xs'
                                   : palette.buttonMuted
                               }`}
                             >
@@ -9477,7 +9595,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                     : { [currentRole]: voice.id },
                               )}
                               className={`flex flex-col justify-center rounded-xl border px-2.5 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                                active ? palette.selected : `${palette.card} hover:border-[#0284C7]`
+                                active ? palette.selected : `${palette.card} hover:border-accent/60`
                               }`}
                             >
                               <span className="flex items-center justify-between gap-1">
@@ -9487,7 +9605,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                     {isMale ? 'Nam' : 'Nữ'}
                                   </span>
                                 </span>
-                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#0284C7]" />}
+                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
                               </span>
                               <span className={`mt-0.5 block truncate text-[10px] leading-tight ${palette.muted}`}>
                                 {voice.tone}
@@ -9531,7 +9649,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     className={`flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold ${
                       isPreviewBusy
                         ? 'border-amber-300 bg-amber-50 text-amber-800'
-                        : 'border-sky-200 bg-sky-50 text-[#0284C7]'
+                        : 'border-accent/35 bg-accent-soft text-accent'
                     }`}
                   >
                     {ttsPlayerStatus === 'loading' ? (
@@ -9545,7 +9663,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <button
                     type="button"
                     onClick={saveDraftTtsSettings}
-                    className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white hover:bg-sky-700"
+                    className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-bold text-white hover:bg-accent-hover"
                   >
                     <Check className="h-4 w-4" />
                     <span>Lưu / Xong</span>
@@ -9559,16 +9677,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {audioBookSheetOpen && (() => {
         const sheetPalette = theme === 'dark'
           ? {
-              panel: 'bg-slate-900 text-slate-100',
-              surface: 'bg-slate-900',
-              raised: 'bg-slate-800/75 border-slate-700/80',
-              border: 'border-slate-800',
-              muted: 'text-slate-400',
-              text: 'text-slate-100',
-              segmentBg: 'bg-slate-800',
-              segmentIdle: 'text-slate-300 hover:text-white',
-              segmentActive: 'bg-[#0284C7] text-white shadow-xs',
-              trackBg: 'bg-slate-800',
+              panel: 'bg-[#1b1815] text-[#f0eae1]',
+              surface: 'bg-[#1b1815]',
+              raised: 'bg-[#24201c]/80 border-[#332c25]',
+              border: 'border-[#332c25]',
+              muted: 'text-[#a39686]',
+              text: 'text-[#f0eae1]',
+              segmentBg: 'bg-[#24201c]',
+              segmentIdle: 'text-[#c9bfb2] hover:text-[#f0eae1]',
+              segmentActive: 'bg-accent text-white shadow-xs',
+              trackBg: 'bg-[#2b251f]',
               dangerOutline: 'border-rose-800 text-rose-400 hover:bg-rose-950/40',
             }
           : theme === 'sepia'
@@ -9581,21 +9699,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 text: 'text-[#433422]',
                 segmentBg: 'bg-[#e6dac0]',
                 segmentIdle: 'text-[#5b4b36] hover:text-[#433422]',
-                segmentActive: 'bg-[#0284C7] text-white shadow-xs',
+                segmentActive: 'bg-accent text-white shadow-xs',
                 trackBg: 'bg-[#dfd2b5]',
                 dangerOutline: 'border-rose-300 text-rose-700 hover:bg-rose-50/70',
               }
             : {
-                panel: 'bg-white text-slate-900',
-                surface: 'bg-white',
-                raised: 'bg-slate-50 border-slate-200',
-                border: 'border-slate-200',
-                muted: 'text-slate-500',
-                text: 'text-slate-900',
-                segmentBg: 'bg-slate-100',
-                segmentIdle: 'text-slate-600 hover:text-slate-900',
-                segmentActive: 'bg-[#0284C7] text-white shadow-xs',
-                trackBg: 'bg-slate-200',
+                panel: 'bg-surface text-ink',
+                surface: 'bg-surface',
+                raised: 'bg-surface-muted border-line',
+                border: 'border-line',
+                muted: 'text-ink-subtle',
+                text: 'text-ink',
+                segmentBg: 'bg-surface-muted',
+                segmentIdle: 'text-ink-muted hover:text-ink',
+                segmentActive: 'bg-accent text-white shadow-xs',
+                trackBg: 'bg-line',
                 dangerOutline: 'border-rose-200 text-rose-600 hover:bg-rose-50',
               };
         const activeManifest = audioBookManifest;
@@ -9752,7 +9870,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         closeAudioBookSheet();
                         openTtsSettings();
                       }}
-                      className="flex min-h-11 shrink-0 items-center gap-0.5 pl-2 text-xs font-bold text-[#0284C7]"
+                      className="flex min-h-11 shrink-0 items-center gap-0.5 pl-2 text-xs font-bold text-accent"
                     >
                       <span>Đổi giọng</span>
                       <ChevronRight className="h-4 w-4" />
@@ -9819,7 +9937,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       checked={downloadPrioritizeCurrent}
                       disabled={isDownloadingAudioBook}
                       onChange={(event) => setDownloadPrioritizeCurrent(event.target.checked)}
-                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-[#0284C7] disabled:opacity-60"
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-line-strong accent-[var(--accent)] disabled:opacity-60"
                     />
                     <span className="min-w-0 flex-1">
                       <span className={`block text-xs font-bold leading-snug ${sheetPalette.text}`}>
@@ -9844,10 +9962,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <span
                       className={`max-w-[55%] truncate ${
                         isComplete
-                          ? 'text-emerald-600 dark:text-emerald-400'
+                          ? 'text-accent-2'
                           : isErrorAudioBook
                             ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-[#0284C7]'
+                            : 'text-accent'
                       }`}
                     >
                       {headerStatusLabel}
@@ -9859,8 +9977,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         aria-hidden="true"
                         className={`absolute inset-y-0 left-0 border-r ${
                           theme === 'dark'
-                            ? 'border-slate-500/70 bg-slate-800/90'
-                            : 'border-slate-400/70 bg-slate-300/80'
+                            ? 'border-[#4a4138] bg-[#2f2923]'
+                            : 'border-line-strong bg-line'
                         }`}
                         style={{ width: `${showRangeBar ? barStartPercent : previewStartPercent}%` }}
                       />
@@ -9870,10 +9988,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         showRangeBar ? 'rounded-r-full' : 'rounded-full'
                       } ${
                         isComplete
-                          ? 'bg-emerald-500'
+                          ? 'bg-accent-2'
                           : isErrorAudioBook
                             ? 'bg-rose-500'
-                            : 'bg-[#0284C7]'
+                            : 'bg-accent'
                       }`}
                       style={{
                         left: `${barStartPercent}%`,
@@ -9893,11 +10011,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     </span>
                     {displayedModelName && (
                       <span
-                        className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                          theme === 'dark'
-                            ? 'bg-sky-950/70 text-sky-300'
-                            : 'bg-sky-50 text-sky-700'
-                        }`}
+                        className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent"
                       >
                         {displayedModelName}
                       </span>
@@ -9996,7 +10110,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             void startReadingAloud({ forceUseManifestFromCurrentPosition: true });
                           }
                         }}
-                        className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 text-xs sm:text-sm font-bold text-white hover:bg-emerald-700 active:scale-[0.98] transition-transform"
+                        className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent-2 px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-2-hover active:scale-[0.98] transition-transform"
                       >
                         <Play className="h-4 w-4 fill-current shrink-0" />
                         <span>Nghe offline</span>
@@ -10005,7 +10119,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void startAudioBookDownload(commonVoiceConfig)}
-                          className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-3 text-xs sm:text-sm font-bold text-white hover:bg-sky-700 active:scale-[0.98] transition-transform"
+                          className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
                         >
                           <Download className="h-4 w-4 shrink-0" />
                           <span className="truncate">Tải lại ({getLanguageDisplayLabel(targetVoiceLanguage)})</span>
@@ -10038,7 +10152,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       <button
                         type="button"
                         onClick={() => void startAudioBookDownload()}
-                        className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#0284C7] px-4 text-sm font-bold text-white hover:bg-sky-700 active:scale-[0.98] transition-transform"
+                        className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
                       >
                         <Download className="h-4 w-4" />
                         <span className="tabular-nums">
@@ -10067,7 +10181,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void startAudioBookDownload()}
-                      className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#0284C7] px-4 text-sm font-bold text-white hover:bg-sky-700 active:scale-[0.98] transition-transform"
+                      className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
                     >
                       <Download className="h-4 w-4" />
                       <span>

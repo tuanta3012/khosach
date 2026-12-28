@@ -20,6 +20,10 @@ import {
   Trash2,
   Pencil,
   FolderOpen,
+  Sun,
+  Moon,
+  Monitor,
+  Palette,
 } from 'lucide-react';
 import {
   LibrarySettings,
@@ -32,6 +36,7 @@ import {
   NORMALIZE_FIELD_OPTIONS,
 } from '../types';
 import { useToast } from '../context/ToastContext';
+import { useAppearance } from '../context/AppearanceContext';
 import { CURRENT_APP_VERSION } from '../version';
 import {
   getStoredGeminiApiKeys,
@@ -188,6 +193,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   spreadsheetInfo,
 }) => {
   const { showToast } = useToast();
+  const { uiStyle, themeMode, isClassic, setUiStyle, setThemeMode } = useAppearance();
   const [isSaving, setIsSaving] = useState(false);
   const [isResettingAiStatus, setIsResettingAiStatus] = useState(false);
   const isResettingAiStatusRef = useRef(false);
@@ -1584,21 +1590,23 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       }}
     >
       <div
-        className={`bg-white shadow-2xl border border-slate-100 overflow-hidden flex flex-col ${
+        className={`bg-surface shadow-2xl border border-line overflow-hidden flex flex-col ${
           isExpandedView
             ? 'w-full h-full sm:h-auto sm:max-h-[92vh] sm:max-w-2xl sm:rounded-3xl rounded-none'
             : 'min-h-0 max-w-md w-full rounded-2xl sm:rounded-3xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[88vh]'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header - Ocean Blue Brand Style */}
-        <div className="px-4 py-3 bg-[#0284C7] text-white flex items-center justify-between shrink-0 border-b border-sky-700">
+        {/* Header */}
+        <div className="px-4 py-3 bg-header-bg text-header-ink flex items-center justify-between shrink-0 border-b border-header-border">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[#10B981] text-white flex items-center justify-center shrink-0 shadow-xs">
+            <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-xs ${
+              isClassic ? 'bg-[#10B981] text-white' : 'bg-accent-soft text-accent'
+            }`}>
               <SettingsIcon className="w-4.5 h-4.5" />
             </div>
             <div>
-              <h3 className="text-sm font-extrabold text-white leading-tight">
+              <h3 className={`text-sm font-extrabold text-header-ink leading-tight ${isClassic ? '' : 'font-editorial'}`}>
                 {isReviewView
                   ? 'Duyệt Đề Xuất Đổi Tên & Tác Giả'
                   : isDuplicateView
@@ -1613,7 +1621,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               else if (reviewProposals) setReviewProposals(null);
               else onClose();
             }}
-            className="p-1.5 text-white/80 hover:text-white hover:bg-white/10 rounded-xl transition cursor-pointer"
+            className="p-2 min-h-[38px] min-w-[38px] flex items-center justify-center text-header-muted hover:text-header-ink hover:bg-surface-muted/60 rounded-xl transition cursor-pointer"
             aria-label="Đóng"
           >
             <X className="w-5 h-5" />
@@ -1623,14 +1631,14 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         {/* Content Body */}
         {reviewProposals ? (
           <div className="flex flex-col flex-1 overflow-hidden">
-            <div className="px-4 py-2 bg-purple-50 border-b border-purple-100 flex items-center justify-between text-xs shrink-0">
-              <span className="text-purple-950 font-bold text-[11px]">
-                Duyệt đổi tên: <strong className="text-[#653f96] font-black">{selectedProposalCount}</strong>/{reviewProposals.length}
+            <div className="px-4 py-2 bg-accent-soft border-b border-line flex items-center justify-between text-xs shrink-0">
+              <span className="text-ink font-bold text-[11px]">
+                Duyệt đổi tên: <strong className="text-accent font-black">{selectedProposalCount}</strong>/{reviewProposals.length}
               </span>
               <button
                 type="button"
                 onClick={toggleSelectAllProposals}
-                className="text-[11px] font-bold text-[#653f96] hover:text-purple-900 transition flex items-center gap-1 active:scale-95"
+                className="text-[11px] font-bold text-accent hover:opacity-80 transition flex items-center gap-1 active:scale-95"
               >
                 <CheckCheck className="w-3.5 h-3.5" />
                 <span>
@@ -1639,14 +1647,14 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               </button>
             </div>
 
-            <div className="p-3.5 space-y-2.5 overflow-y-auto flex-1 bg-slate-50">
+            <div className="p-3.5 space-y-2.5 overflow-y-auto flex-1 bg-canvas">
               {reviewProposals.slice(0, visibleProposalLimit).map((proposal, idx) => (
                 <div
                   key={proposal.bookId}
                   className={`p-3 rounded-2xl border transition-all select-none space-y-2.5 ${
                     proposal.selected
-                      ? 'bg-purple-50/70 border-purple-300 shadow-2xs'
-                      : 'bg-white border-slate-200 opacity-80 hover:opacity-100'
+                      ? 'bg-accent-soft/60 border-accent/40 shadow-2xs'
+                      : 'bg-surface border-line opacity-80 hover:opacity-100'
                   }`}
                 >
                   <div className="flex items-start gap-2.5">
@@ -1655,22 +1663,22 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                       className="pt-0.5 shrink-0 cursor-pointer"
                     >
                       {proposal.selected ? (
-                        <CheckSquare className="w-4.5 h-4.5 text-[#653f96]" />
+                        <CheckSquare className="w-4.5 h-4.5 text-accent" />
                       ) : (
-                        <Square className="w-4.5 h-4.5 text-slate-400" />
+                        <Square className="w-4.5 h-4.5 text-ink-subtle" />
                       )}
                     </div>
 
                     <div className="flex-1 min-w-0 space-y-2 text-xs">
                       {/* Header: Nút Bật/Tắt Sửa */}
-                      <div className="flex items-center justify-end pb-1.5 border-b border-purple-100/60">
+                      <div className="flex items-center justify-end pb-1.5 border-b border-line">
                         <button
                           type="button"
                           onClick={() => toggleProposalEditing(idx)}
                           className={`px-2 py-1 rounded-xl text-[10.5px] font-bold transition flex items-center gap-1 shrink-0 cursor-pointer ${
                             proposal.isEditing
-                              ? 'bg-[#653f96] text-white shadow-xs'
-                              : 'bg-slate-100 hover:bg-purple-100 text-slate-600 hover:text-[#653f96]'
+                              ? 'bg-accent text-accent-ink shadow-xs'
+                              : 'bg-surface-muted hover:bg-accent-soft text-ink-muted hover:text-accent'
                           }`}
                         >
                           <Pencil className="w-3 h-3" />
@@ -1680,7 +1688,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
                       {/* Tên sách */}
                       <div>
-                        <div className="text-[10px] font-bold text-slate-400 uppercase">Tên sách:</div>
+                        <div className="text-[10px] font-bold text-ink-subtle uppercase">Tên sách:</div>
                         {proposal.isEditing ? (
                           <div className="mt-1">
                             <input
@@ -1688,32 +1696,32 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                               value={proposal.proposedTitle}
                               onChange={(e) => handleUpdateProposalTitle(idx, e.target.value)}
                               onClick={(e) => e.stopPropagation()}
-                              className="w-full px-2.5 py-1 text-xs font-bold text-[#653f96] bg-white border border-purple-300 focus:border-[#653f96] rounded-xl focus:outline-none transition"
+                              className="w-full px-2.5 py-1 text-xs font-bold text-accent bg-surface border border-accent/40 focus:border-accent rounded-xl focus:outline-none transition"
                               placeholder="Nhập tên sách hiệu chỉnh..."
                             />
                           </div>
                         ) : proposal.titleChanged &&
                           proposal.proposedTitle.trim() !== proposal.originalTitle.trim() ? (
                           <div className="space-y-1">
-                            <div className="text-slate-500 line-through text-[11px] whitespace-normal break-words">{proposal.originalTitle}</div>
-                            <div className="text-[#653f96] font-bold flex items-start gap-1">
-                              <ArrowRight className="w-3 h-3 text-[#653f96] shrink-0 mt-0.5" />
+                            <div className="text-ink-subtle line-through text-[11px] whitespace-normal break-words">{proposal.originalTitle}</div>
+                            <div className="text-accent font-bold flex items-start gap-1">
+                              <ArrowRight className="w-3 h-3 text-accent shrink-0 mt-0.5" />
                               <span className="whitespace-normal break-words">{proposal.proposedTitle}</span>
                             </div>
                           </div>
                         ) : proposal.titleChanged ? (
-                          <div className="text-[#653f96] font-semibold whitespace-normal break-words">
+                          <div className="text-accent font-semibold whitespace-normal break-words">
                             Giữ nguyên tên gốc: {proposal.originalTitle}
                           </div>
                         ) : (
-                          <div className="text-slate-800 font-semibold whitespace-normal break-words">{proposal.originalTitle}</div>
+                          <div className="text-ink font-semibold whitespace-normal break-words">{proposal.originalTitle}</div>
                         )}
                       </div>
 
                       {/* Tác giả */}
                       {(proposal.authorChanged || proposal.originalAuthor || proposal.isEditing) && (
-                        <div className="pt-1.5 border-t border-purple-100/60">
-                          <div className="text-[10px] font-bold text-slate-400 uppercase">Tác giả:</div>
+                        <div className="pt-1.5 border-t border-line">
+                          <div className="text-[10px] font-bold text-ink-subtle uppercase">Tác giả:</div>
                           {proposal.isEditing ? (
                             <div className="mt-1">
                               <input
@@ -1721,33 +1729,33 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                                 value={proposal.proposedAuthor}
                                 onChange={(e) => handleUpdateProposalAuthor(idx, e.target.value)}
                                 onClick={(e) => e.stopPropagation()}
-                                className="w-full px-2.5 py-1 text-xs font-bold text-[#653f96] bg-white border border-purple-300 focus:border-[#653f96] rounded-xl focus:outline-none transition"
+                                className="w-full px-2.5 py-1 text-xs font-bold text-accent bg-surface border border-accent/40 focus:border-accent rounded-xl focus:outline-none transition"
                                 placeholder="Nhập tên tác giả hiệu chỉnh..."
                               />
                             </div>
                           ) : proposal.authorChanged &&
                             proposal.proposedAuthor.trim() !== proposal.originalAuthor.trim() ? (
                             <div className="space-y-1">
-                              <div className="text-slate-500 line-through text-[11px] whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>
-                              <div className="text-[#653f96] font-bold flex items-start gap-1">
-                                <ArrowRight className="w-3 h-3 text-[#653f96] shrink-0 mt-0.5" />
+                              <div className="text-ink-subtle line-through text-[11px] whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>
+                              <div className="text-accent font-bold flex items-start gap-1">
+                                <ArrowRight className="w-3 h-3 text-accent shrink-0 mt-0.5" />
                                 <span className="whitespace-normal break-words">{proposal.proposedAuthor}</span>
                               </div>
                             </div>
                           ) : proposal.authorChanged ? (
-                            <div className="text-[#653f96] font-semibold whitespace-normal break-words">
+                            <div className="text-accent font-semibold whitespace-normal break-words">
                               Giữ nguyên tác giả gốc: {proposal.originalAuthor || 'Chưa rõ'}
                             </div>
                           ) : (
-                            <div className="text-slate-800 font-semibold whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>
+                            <div className="text-ink font-semibold whitespace-normal break-words">{proposal.originalAuthor || 'Chưa rõ'}</div>
                           )}
                         </div>
                       )}
 
                       {/* Nguồn tra cứu */}
                       {proposal.sources.length > 0 && !proposal.isEditing && (
-                        <div className="pt-1.5 border-t border-purple-100/60">
-                          <div className="text-[10px] font-bold text-slate-400 uppercase">Nguồn tra cứu đối chiếu:</div>
+                        <div className="pt-1.5 border-t border-line">
+                          <div className="text-[10px] font-bold text-ink-subtle uppercase">Nguồn tra cứu đối chiếu:</div>
                           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
                             {proposal.sources.slice(0, 3).map((source) => (
                               <a
@@ -1756,7 +1764,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 onClick={(event) => event.stopPropagation()}
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 underline"
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-accent-2 underline"
                               >
                                 <ExternalLink className="w-3 h-3" />
                                 {source.provider}: {source.title}
@@ -1773,18 +1781,18 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setVisibleProposalLimit((prev) => prev + 50)}
-                  className="w-full py-2.5 rounded-2xl border border-purple-200 bg-white text-xs font-bold text-[#653f96] hover:bg-purple-50 transition cursor-pointer"
+                  className="w-full py-2.5 rounded-2xl border border-accent/30 bg-surface text-xs font-bold text-accent hover:bg-accent-soft transition cursor-pointer"
                 >
                   Hiển thị thêm ({reviewProposals.length - visibleProposalLimit} đề xuất còn lại)
                 </button>
               )}
             </div>
 
-            <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 shrink-0">
+            <div className="px-4 py-2.5 bg-surface border-t border-line flex items-center justify-between gap-2 shrink-0 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
               <button
                 type="button"
                 onClick={handleDismissAllProposals}
-                className="px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-200/60 rounded-xl transition"
+                className="px-3 py-2 text-xs font-bold text-ink-muted hover:bg-surface-muted rounded-xl transition"
               >
                 Bỏ qua
               </button>
@@ -1792,7 +1800,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 type="button"
                 onClick={handleApplyApprovedProposals}
                 disabled={isSaving || selectedProposalCount === 0}
-                className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#653f96] hover:bg-[#52327c] rounded-xl shadow-xs transition disabled:opacity-50"
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-accent-ink bg-accent hover:bg-accent-hover rounded-xl shadow-xs transition disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
                 <span>
@@ -1805,13 +1813,13 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           </div>
         ) : duplicateGroups ? (
           <div className="min-h-0 flex flex-col flex-1 overflow-hidden">
-            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-rose-100 bg-rose-50 px-4 py-2">
-              <span className="text-xs font-bold text-rose-900">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-rose-200/70 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-950/30 px-4 py-2">
+              <span className="text-xs font-bold text-rose-900 dark:text-rose-200">
                 {duplicateGroups.length} nhóm trùng cần duyệt
               </span>
-              <span className="text-[10px] text-rose-700">Vuốt lên/xuống để xem toàn bộ</span>
+              <span className="text-[10px] text-rose-700 dark:text-rose-300">Vuốt lên/xuống để xem toàn bộ</span>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y p-3 space-y-2.5 bg-slate-50/70">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain touch-pan-y p-3 space-y-2.5 bg-canvas">
               {duplicateCleanupError && (
                 <div
                   role="alert"
@@ -1849,11 +1857,11 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 return (
                   <div
                     key={group.id}
-                    className="bg-white border border-slate-200/80 rounded-2xl p-3 shadow-3xs space-y-2"
+                    className="bg-surface border border-line rounded-2xl p-3 shadow-3xs space-y-2"
                   >
                     {/* Header nhóm: chỉ giữ lại thứ tự nhóm + số cuốn trùng */}
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-black text-rose-900 bg-rose-50 border border-rose-100 px-2.5 py-0.5 rounded-lg">
+                      <span className="text-xs font-black text-rose-900 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-100 dark:border-rose-500/30 px-2.5 py-0.5 rounded-lg">
                         Nhóm #{groupIdx + 1} ({group.books.length} cuốn trùng)
                       </span>
                     </div>
@@ -1877,8 +1885,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                             }}
                             className={`flex items-center gap-2.5 p-2 rounded-xl border transition cursor-pointer select-none ${
                               isSelected
-                                ? 'border-[#88284c] bg-rose-50/60 shadow-3xs'
-                                : 'border-slate-100 hover:border-slate-200 bg-slate-50/70 opacity-60'
+                                ? 'border-[#88284c] dark:border-rose-400/70 bg-rose-50/60 dark:bg-rose-950/35 shadow-3xs'
+                                : 'border-line hover:border-line-strong bg-surface-muted/70 opacity-65'
                             }`}
                           >
                             <div className="shrink-0">
@@ -1886,20 +1894,20 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                                 className={`w-4 h-4 rounded-md border flex items-center justify-center transition ${
                                   isSelected
                                     ? 'border-[#88284c] bg-[#88284c] text-white'
-                                    : 'border-slate-300 bg-white'
+                                    : 'border-line-strong bg-surface'
                                 }`}
                               >
                                 {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
                               </div>
                             </div>
                             <div className="min-w-0 flex-1">
-                              <span className="block font-bold text-slate-800 text-xs sm:text-[13px] whitespace-normal break-words leading-relaxed">
+                              <span className="block font-bold text-ink text-xs sm:text-[13px] whitespace-normal break-words leading-relaxed">
                                 {book.title}
                               </span>
                               {maintenanceTarget === 'ebook' &&
                                 'filePath' in book &&
                                 typeof book.filePath === 'string' && (
-                                <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500 break-all">
+                                <span className="mt-0.5 block text-[10px] leading-relaxed text-ink-muted break-all">
                                   {book.author || 'Chưa rõ'} · {book.filePath}
                                 </span>
                               )}
@@ -1915,7 +1923,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setVisibleDuplicateLimit((prev) => prev + 40)}
-                  className="w-full py-2.5 rounded-2xl border border-rose-200 bg-white text-xs font-bold text-[#88284c] hover:bg-rose-50 transition cursor-pointer"
+                  className="w-full py-2.5 rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-surface text-xs font-bold text-[#88284c] dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
                 >
                   Hiển thị thêm ({duplicateGroups.length - visibleDuplicateLimit} nhóm còn lại)
                 </button>
@@ -1923,9 +1931,9 @@ export const SettingsModal: FC<SettingsModalProps> = ({
             </div>
 
             {/* Footer Buttons */}
-            <div className="px-4 py-3 bg-white border-t border-slate-100 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+            <div className="px-4 py-3 bg-surface border-t border-line shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
               {maintenanceTarget === 'ebook' && (
-                <p className="mb-2 text-[10px] leading-relaxed text-amber-700">
+                <p className="mb-2 text-[10px] leading-relaxed text-amber-700 dark:text-amber-300">
                   Xác nhận sẽ xóa bản ghi JSON và file EPUB của các cuốn bỏ; nếu không xóa được file, bản ghi sẽ được giữ lại.
                 </p>
               )}
@@ -1933,7 +1941,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setDuplicateGroups(null)}
-                  className="flex-1 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition active:scale-95 cursor-pointer text-center"
+                  className="flex-1 py-2.5 text-xs font-bold text-ink-muted hover:bg-surface-muted rounded-xl transition active:scale-95 cursor-pointer text-center"
                 >
                   Hủy bỏ
                 </button>
@@ -1968,489 +1976,579 @@ export const SettingsModal: FC<SettingsModalProps> = ({
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 p-3 sm:p-4 space-y-2.5">
+            <div className="min-h-0 flex-1 overflow-y-auto bg-canvas p-3 sm:p-4 space-y-3">
 
-            <GeminiApiKeySection
-              apiKeys={apiKeys}
-              sharedGroupKeysCount={sharedGroupKeysCount}
-              isExpanded={isKeySectionExpanded}
-              onToggleExpanded={() => setIsKeySectionExpanded(!isKeySectionExpanded)}
-              shareKeys={shareKeys}
-              onToggleShareKeys={() => handleToggleShareKeys(!shareKeys)}
-              newKeyInput={newKeyInput}
-              onNewKeyInputChange={(value) => {
-                setNewKeyInput(value);
-                setKeyTestSummary('');
-              }}
-              draftKeyCount={draftKeyCount}
-              keyTestSummary={keyTestSummary}
-              isTestingKeyGroup={isTestingKeyGroup}
-              onAddKey={handleAddKey}
-              onClearKeyGroup={handleClearKeyGroup}
-            />
-
-            {!IS_BUILD_AAB && (
-              <ZLibrarySettingsSection
-                isOpen={isOpen}
-                isDriveConnected={Boolean(spreadsheetInfo?.id)}
-                canSyncToDrive={Boolean(
-                  spreadsheetInfo?.id &&
-                  currentUser &&
-                  (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR'),
-                )}
-                onSyncConfig={async (nextConfig) => {
-                  if (
-                    !currentUser ||
-                    (currentUser.userRole !== 'ADMIN' && currentUser.userRole !== 'EDITOR') ||
-                    !spreadsheetInfo?.id
-                  ) {
-                    return false;
-                  }
-                  const token = await getAccessToken();
-                  if (!token || !spreadsheetInfo?.id) return false;
-                  const ok = await saveZLibraryConfigToSheetConfig(
-                    token,
-                    spreadsheetInfo.id,
-                    nextConfig,
-                    currentUser.userRole,
-                  );
-                  if (ok) {
-                    showToast('Đã đồng bộ cấu hình Z-Library lên Drive!', 'success');
-                  }
-                  return ok;
-                }}
-              />
-            )}
-
-            <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
-              {([
-                { id: 'paper' as const, label: 'Kho sách', count: paperBooks.length },
-                { id: 'ebook' as const, label: 'Ebook', count: ebookBooks.length },
-              ]).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  disabled={isDeduplicating || isNormalizing || Boolean(duplicateGroups)}
-                  onClick={() => {
-                    setReviewProposals(null);
-                    setMaintenanceTarget(tab.id);
-                  }}
-                  aria-pressed={maintenanceTarget === tab.id}
-                  className={`min-h-10 rounded-lg px-3 text-xs font-bold transition disabled:opacity-50 ${
-                    maintenanceTarget === tab.id
-                      ? 'bg-white text-[#0284C7] shadow-sm'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {tab.label} ({tab.count})
-                </button>
-              ))}
-            </div>
-
-            <section
-              aria-label={`Thiết lập ${maintenanceTarget === 'ebook' ? 'kho ebook' : 'kho sách giấy'}`}
-              className={`space-y-3 rounded-2xl border-2 p-3 ${
-                maintenanceTarget === 'ebook'
-                  ? 'border-emerald-200 bg-emerald-50/20'
-                  : 'border-sky-200 bg-sky-50/20'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 px-1">
-                <div className="min-w-0">
-                  <span className="block text-[10px] font-bold uppercase tracking-wide text-slate-500">
-                    Thiết lập riêng cho
-                  </span>
-                  <span className="block truncate text-sm font-black text-slate-800">
-                    {maintenanceTarget === 'ebook' ? 'Kho ebook' : 'Kho sách giấy'}
-                  </span>
-                </div>
-                <span className="shrink-0 rounded-lg bg-white/80 px-2.5 py-1 text-[11px] font-bold text-slate-600">
-                  {books.length.toLocaleString('vi-VN')} cuốn
-                </span>
-              </div>
-
-            {/* 2. DỌN SÁCH TRÙNG LẶP */}
-            <div className="bg-emerald-50/40 rounded-2xl border border-emerald-100/60 p-3.5 shadow-3xs flex items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0 flex-1">
-                <span className="text-xs font-black text-slate-800 block leading-tight">
-                  Dọn sách trùng lặp
-                </span>
-                <span className="text-xs font-bold text-slate-500 block leading-tight">
-                  {isDeduplicating && dedupProgress
-                    ? `${dedupProgress.current}/${dedupProgress.total} cuốn`
-                    : `${dedupScannedCount}/${totalBooks} cuốn`}
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleManualDeduplicate}
-                disabled={isDeduplicating || books.length === 0}
-                className="px-3.5 py-2 bg-[#EA580C] hover:bg-[#c2410c] text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0 disabled:opacity-50 active:scale-95 cursor-pointer shadow-xs"
+              {/* NHÓM 1: GIAO DIỆN & CHẾ ĐỘ HIỂN THỊ (lưu vĩnh viễn để so sánh A/B) */}
+              <section
+                aria-label="Giao diện hiển thị"
+                className="bg-surface rounded-2xl border border-line p-3.5 space-y-2.5"
               >
-                {isDeduplicating ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>{dedupProgress ? `${dedupProgress.percent}%` : 'Đang quét...'}</span>
-                  </>
-                ) : (
-                  <>
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Dọn ngay</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* 3. ĐỐI CHIẾU EBOOK */}
-            {maintenanceTarget === 'ebook' && (
-            <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-2 shadow-3xs">
-              <span className="text-xs font-black text-slate-800 block leading-tight">
-                Kho sách ebook
-              </span>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  readOnly
-                  value={ebookSelection.folderName}
-                  placeholder="Chưa chọn thư mục"
-                  aria-label="Thư mục ebook đã chọn"
-                  className="min-w-0 flex-1 px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-600"
-                />
-                <button
-                  type="button"
-                  onClick={hasAttachedEbookFolder ? handleDisconnectEbookLibrary : handlePickEbookFolder}
-                  disabled={
-                    isSelectingEbookFolder ||
-                    (hasAttachedEbookFolder && (
-                      isScanningEbooks ||
-                      isLibraryScanning ||
-                      isAutoNormalizing ||
-                      isNormalizing
-                    ))
-                  }
-                  className={`px-2.5 py-2 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40 ${
-                    hasAttachedEbookFolder
-                      ? 'bg-rose-50 hover:bg-rose-100 text-rose-700'
-                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                  }`}
-                  title={hasAttachedEbookFolder
-                    ? 'Gỡ kho ebook khỏi ứng dụng; giữ nguyên file và JSON trong thư mục'
-                    : 'Chọn thư mục ebook'}
-                >
-                  {isSelectingEbookFolder || isScanningEbooks ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : hasAttachedEbookFolder ? (
-                    <X className="w-3.5 h-3.5" />
-                  ) : (
-                    <FolderOpen className="w-3.5 h-3.5" />
-                  )}
-                  {isSelectingEbookFolder
-                    ? 'Đang đọc...'
-                    : isScanningEbooks && hasAttachedEbookFolder
-                      ? 'Đang quét...'
-                      : hasAttachedEbookFolder
-                        ? 'Gỡ kho'
-                        : 'Chọn'}
-                </button>
-                <input
-                  ref={(input) => {
-                    ebookFolderInputRef.current = input;
-                    input?.setAttribute('webkitdirectory', '');
-                    input?.setAttribute('directory', '');
-                  }}
-                  type="file"
-                  multiple
-                  accept=".epub"
-                  className="hidden"
-                  aria-label="Chọn thư mục ebook"
-                  onChange={(event) => {
-                    const files = Array.from(event.currentTarget.files || []);
-                    if (files.length > 0) handleSelectEbookFolder(files);
-                    event.currentTarget.value = '';
-                  }}
-                />
-              </div>
-              <span className="text-[10px] text-slate-500">
-                {isSelectingEbookFolder && ebookMetadataProgress
-                  ? `Đang đọc metadata EPUB ${ebookMetadataProgress.processed.toLocaleString('vi-VN')}/${ebookMetadataProgress.total.toLocaleString('vi-VN')}`
-                  : (isSelectingEbookFolder || isScanningEbooks || isLibraryScanning) && ebookFolderScanProgress
-                    ? `Đang quét ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} EPUB`
-                    : isScanningEbooks || isLibraryScanning
-                      ? ebookScanProgress.stage === 'reading-metadata'
-                        ? `Đang đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
-                        : ebookScanProgress.stage === 'matching'
-                          ? `Đang ghép ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB với sách giấy…`
-                            : ''
-                      : ''}
-              </span>
-            </div>
-            )}
-
-            {/* 4. HIỆU CHỈNH KHO SÁCH */}
-            <div className="bg-white rounded-2xl border border-slate-100 p-3.5 space-y-3 shadow-3xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="space-y-0.5 min-w-0 flex-1">
-                  <span className="text-xs font-black text-slate-800 block leading-tight">
-                    Hiệu chỉnh kho sách
+                <div className="flex items-center gap-2">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+                    <Palette className="h-4 w-4" />
                   </span>
+                  <div className="min-w-0 flex-1">
+                    <h4 className="text-xs font-black text-ink leading-tight">Giao diện</h4>
+                    <p className="text-[10.5px] text-ink-muted leading-tight">
+                      Tự động ghi nhớ cho lần mở app sau
+                    </p>
+                  </div>
                 </div>
 
-                <div
-                  title="Chỉ tính sách đủ các trường đang chọn (giá trị không tìm thấy là NONE) và đã xử lý xong đề xuất tên/tác giả."
-                  className="px-3 py-1 bg-purple-50 text-[#653f96] text-xs font-extrabold rounded-xl shrink-0 text-center leading-tight tabular-nums"
-                >
-                  {normalizedCount}/{totalBooks}
-                </div>
-              </div>
-
-              {/* Hàng: AI tự động với nút gạt Switch */}
-              <div className="p-2.5 px-3 bg-white border border-purple-100/90 rounded-xl flex items-center justify-between gap-3 shadow-3xs">
-                <div className="min-w-0">
-                  <span className="text-xs font-bold text-slate-800 block leading-tight">
-                    AI tự động
-                  </span>
-                  <span className="text-[10px] text-slate-500 block leading-tight mt-0.5">
-                    {autoNormalize
-                      ? 'Áp dụng thẳng 6 trường + bìa Việt, bỏ qua Chờ duyệt'
-                      : 'Ưu tiên Quy tắc cộng đồng miễn phí trước khi gọi AI'}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleToggleAutoNormalize(!autoNormalize)}
-                  className={`w-11 h-6 flex items-center rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
-                    autoNormalize ? 'bg-[#8233ff]' : 'bg-slate-300'
-                  }`}
-                >
-                  <div
-                    className={`bg-white w-5 h-5 rounded-full shadow-md transform transition-transform ${
-                      autoNormalize ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-              </div>
-
-              {/* Chọn các trường thông tin được hiệu chỉnh */}
-              <div className="p-2.5 bg-slate-50 border border-purple-100/70 rounded-xl space-y-1.5 shadow-3xs">
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                  <span>Trường hiệu chỉnh ({selectedNormalizeFields.length}/6):</span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const allKeys = NORMALIZE_FIELD_OPTIONS.map((f) => f.key);
-                      const updated = selectedNormalizeFields.length === allKeys.length
-                        ? (['category', 'summary'] as NormalizeFieldKey[])
-                        : allKeys;
-                      setSelectedNormalizeFields(updated);
-                      await onSaveSettings(maintenanceTarget === 'ebook'
-                        ? { ...settings, normalizeEbookFields: updated }
-                        : { ...settings, normalizeFields: updated });
-                    }}
-                    className="text-[10px] text-[#653f96] hover:underline cursor-pointer font-bold"
-                  >
-                    {selectedNormalizeFields.length === NORMALIZE_FIELD_OPTIONS.length ? 'Rút gọn' : 'Chọn tất cả'}
-                  </button>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {NORMALIZE_FIELD_OPTIONS.map((field) => {
-                    const isChecked = selectedNormalizeFields.includes(field.key);
-                    return (
+                <div className="space-y-1">
+                  <span className="block text-[10.5px] font-bold text-ink-subtle">Kiểu giao diện</span>
+                  <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-surface-muted p-1">
+                    {([
+                      { id: 'warm' as const, label: 'Hiệu sách ấm (Mới)' },
+                      { id: 'classic' as const, label: 'Cổ điển (Cũ)' },
+                    ]).map((option) => (
                       <button
-                        key={field.key}
+                        key={option.id}
                         type="button"
-                        onClick={() => handleToggleNormalizeField(field.key)}
-                        className={`flex items-center gap-1.5 py-2 px-2 rounded-lg border text-[11px] transition active:scale-95 cursor-pointer select-none ${
-                          isChecked
-                            ? 'bg-purple-50 text-[#653f96] border-purple-300 shadow-3xs font-bold'
-                            : 'bg-white text-slate-500 border-slate-200 hover:border-slate-300 font-medium'
+                        aria-pressed={uiStyle === option.id}
+                        onClick={() => setUiStyle(option.id)}
+                        className={`min-h-[40px] rounded-lg px-2 text-xs font-bold transition cursor-pointer ${
+                          uiStyle === option.id
+                            ? 'bg-surface text-accent shadow-xs'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-bold text-ink-subtle">Ánh sáng</span>
+                    {isClassic && (
+                      <span className="text-[10px] font-medium text-ink-subtle">
+                        Chỉ áp dụng cho giao diện mới
+                      </span>
+                    )}
+                  </div>
+                  <div className={`grid grid-cols-3 gap-1 rounded-xl bg-surface-muted p-1 ${isClassic ? 'opacity-50' : ''}`}>
+                    {([
+                      { id: 'system' as const, label: 'Theo máy', icon: Monitor },
+                      { id: 'light' as const, label: 'Sáng', icon: Sun },
+                      { id: 'dark' as const, label: 'Tối', icon: Moon },
+                    ]).map(({ id, label, icon: Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={isClassic}
+                        aria-pressed={!isClassic && themeMode === id}
+                        onClick={() => setThemeMode(id)}
+                        className={`min-h-[40px] rounded-lg px-2 text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed ${
+                          !isClassic && themeMode === id
+                            ? 'bg-surface text-accent shadow-xs'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {/* NHÓM 2: TÀI KHOẢN & KẾT NỐI */}
+              <div className="space-y-2">
+                <div className="px-1 text-[10.5px] font-bold uppercase tracking-wider text-ink-subtle">
+                  Tài khoản &amp; Kết nối
+                </div>
+
+                <GeminiApiKeySection
+                  apiKeys={apiKeys}
+                  sharedGroupKeysCount={sharedGroupKeysCount}
+                  isExpanded={isKeySectionExpanded}
+                  onToggleExpanded={() => setIsKeySectionExpanded(!isKeySectionExpanded)}
+                  shareKeys={shareKeys}
+                  onToggleShareKeys={() => handleToggleShareKeys(!shareKeys)}
+                  newKeyInput={newKeyInput}
+                  onNewKeyInputChange={(value) => {
+                    setNewKeyInput(value);
+                    setKeyTestSummary('');
+                  }}
+                  draftKeyCount={draftKeyCount}
+                  keyTestSummary={keyTestSummary}
+                  isTestingKeyGroup={isTestingKeyGroup}
+                  onAddKey={handleAddKey}
+                  onClearKeyGroup={handleClearKeyGroup}
+                />
+
+                {!IS_BUILD_AAB && (
+                  <ZLibrarySettingsSection
+                    isOpen={isOpen}
+                    isDriveConnected={Boolean(spreadsheetInfo?.id)}
+                    canSyncToDrive={Boolean(
+                      spreadsheetInfo?.id &&
+                      currentUser &&
+                      (currentUser.userRole === 'ADMIN' || currentUser.userRole === 'EDITOR'),
+                    )}
+                    onSyncConfig={async (nextConfig) => {
+                      if (
+                        !currentUser ||
+                        (currentUser.userRole !== 'ADMIN' && currentUser.userRole !== 'EDITOR') ||
+                        !spreadsheetInfo?.id
+                      ) {
+                        return false;
+                      }
+                      const token = await getAccessToken();
+                      if (!token || !spreadsheetInfo?.id) return false;
+                      const ok = await saveZLibraryConfigToSheetConfig(
+                        token,
+                        spreadsheetInfo.id,
+                        nextConfig,
+                        currentUser.userRole,
+                      );
+                      if (ok) {
+                        showToast('Đã đồng bộ cấu hình Z-Library lên Drive!', 'success');
+                      }
+                      return ok;
+                    }}
+                  />
+                )}
+              </div>
+
+              {/* NHÓM 3: QUẢN LÝ KHO SÁCH */}
+              <div className="space-y-2">
+                <div className="px-1 text-[10.5px] font-bold uppercase tracking-wider text-ink-subtle">
+                  Quản lý kho sách
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-surface-muted p-1">
+                  {([
+                    { id: 'paper' as const, label: 'Kho sách', count: paperBooks.length },
+                    { id: 'ebook' as const, label: 'Ebook', count: ebookBooks.length },
+                  ]).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      disabled={isDeduplicating || isNormalizing || Boolean(duplicateGroups)}
+                      onClick={() => {
+                        setReviewProposals(null);
+                        setMaintenanceTarget(tab.id);
+                      }}
+                      aria-pressed={maintenanceTarget === tab.id}
+                      className={`min-h-10 rounded-lg px-3 text-xs font-bold transition disabled:opacity-50 cursor-pointer ${
+                        maintenanceTarget === tab.id
+                          ? 'bg-surface text-accent shadow-sm'
+                          : 'text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {tab.label} ({tab.count})
+                    </button>
+                  ))}
+                </div>
+
+                <section
+                  aria-label={`Thiết lập ${maintenanceTarget === 'ebook' ? 'kho ebook' : 'kho sách giấy'}`}
+                  className="space-y-2.5 rounded-2xl border border-line bg-surface p-3"
+                >
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <div className="min-w-0">
+                      <span className="block text-[10px] font-bold uppercase tracking-wide text-ink-subtle">
+                        Thiết lập riêng cho
+                      </span>
+                      <span className="block truncate text-sm font-black text-ink">
+                        {maintenanceTarget === 'ebook' ? 'Kho ebook' : 'Kho sách giấy'}
+                      </span>
+                    </div>
+                    <span className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-bold tabular-nums ${
+                      maintenanceTarget === 'ebook'
+                        ? 'bg-accent-2-soft text-accent-2'
+                        : 'bg-accent-soft text-accent'
+                    }`}>
+                      {books.length.toLocaleString('vi-VN')} cuốn
+                    </span>
+                  </div>
+
+                  {/* 2. DỌN SÁCH TRÙNG LẶP */}
+                  <div className="bg-surface-muted/60 rounded-xl border border-line p-3 flex items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0 flex-1">
+                      <span className="text-xs font-black text-ink block leading-tight">
+                        Dọn sách trùng lặp
+                      </span>
+                      <span className="text-xs font-semibold text-ink-muted block leading-tight tabular-nums">
+                        {isDeduplicating && dedupProgress
+                          ? `${dedupProgress.current}/${dedupProgress.total} cuốn`
+                          : `${dedupScannedCount}/${totalBooks} cuốn`}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleManualDeduplicate}
+                      disabled={isDeduplicating || books.length === 0}
+                      className="min-h-[38px] px-3.5 py-2 bg-[#EA580C] hover:bg-[#c2410c] text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0 disabled:opacity-50 active:scale-95 cursor-pointer shadow-xs"
+                    >
+                      {isDeduplicating ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>{dedupProgress ? `${dedupProgress.percent}%` : 'Đang quét...'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Dọn ngay</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* 3. ĐỐI CHIẾU EBOOK */}
+                  {maintenanceTarget === 'ebook' && (
+                  <div className="bg-surface-muted/60 rounded-xl border border-line p-3 space-y-2">
+                    <span className="text-xs font-black text-ink block leading-tight">
+                      Kho sách ebook
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        readOnly
+                        value={ebookSelection.folderName}
+                        placeholder="Chưa chọn thư mục"
+                        aria-label="Thư mục ebook đã chọn"
+                        className="min-w-0 flex-1 min-h-[38px] px-2.5 py-2 text-xs bg-surface border border-line rounded-xl text-ink-muted"
+                      />
+                      <button
+                        type="button"
+                        onClick={hasAttachedEbookFolder ? handleDisconnectEbookLibrary : handlePickEbookFolder}
+                        disabled={
+                          isSelectingEbookFolder ||
+                          (hasAttachedEbookFolder && (
+                            isScanningEbooks ||
+                            isLibraryScanning ||
+                            isAutoNormalizing ||
+                            isNormalizing
+                          ))
+                        }
+                        className={`min-h-[38px] px-3 py-2 text-xs font-bold rounded-xl flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer ${
+                          hasAttachedEbookFolder
+                            ? 'bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300'
+                            : 'bg-surface border border-line hover:bg-surface-muted text-ink'
+                        }`}
+                        title={hasAttachedEbookFolder
+                          ? 'Gỡ kho ebook khỏi ứng dụng; giữ nguyên file và JSON trong thư mục'
+                          : 'Chọn thư mục ebook'}
+                      >
+                        {isSelectingEbookFolder || isScanningEbooks ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : hasAttachedEbookFolder ? (
+                          <X className="w-3.5 h-3.5" />
+                        ) : (
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        )}
+                        {isSelectingEbookFolder
+                          ? 'Đang đọc...'
+                          : isScanningEbooks && hasAttachedEbookFolder
+                            ? 'Đang quét...'
+                            : hasAttachedEbookFolder
+                              ? 'Gỡ kho'
+                              : 'Chọn'}
+                      </button>
+                      <input
+                        ref={(input) => {
+                          ebookFolderInputRef.current = input;
+                          input?.setAttribute('webkitdirectory', '');
+                          input?.setAttribute('directory', '');
+                        }}
+                        type="file"
+                        multiple
+                        accept=".epub"
+                        className="hidden"
+                        aria-label="Chọn thư mục ebook"
+                        onChange={(event) => {
+                          const files = Array.from(event.currentTarget.files || []);
+                          if (files.length > 0) handleSelectEbookFolder(files);
+                          event.currentTarget.value = '';
+                        }}
+                      />
+                    </div>
+                    <span className="text-[10px] text-ink-subtle">
+                      {isSelectingEbookFolder && ebookMetadataProgress
+                        ? `Đang đọc metadata EPUB ${ebookMetadataProgress.processed.toLocaleString('vi-VN')}/${ebookMetadataProgress.total.toLocaleString('vi-VN')}`
+                        : (isSelectingEbookFolder || isScanningEbooks || isLibraryScanning) && ebookFolderScanProgress
+                          ? `Đang quét ${ebookFolderScanProgress.scannedItems.toLocaleString('vi-VN')} mục · ${ebookFolderScanProgress.ebookCount.toLocaleString('vi-VN')} EPUB`
+                          : isScanningEbooks || isLibraryScanning
+                            ? ebookScanProgress.stage === 'reading-metadata'
+                              ? `Đang đọc metadata ${ebookScanProgress.completed?.toLocaleString('vi-VN') || 0}/${ebookScanProgress.total?.toLocaleString('vi-VN') || 0} EPUB`
+                              : ebookScanProgress.stage === 'matching'
+                                ? `Đang ghép ${ebookScanProgress.ebookCount?.toLocaleString('vi-VN') || 0} EPUB với sách giấy…`
+                                  : ''
+                            : ''}
+                    </span>
+                  </div>
+                  )}
+
+                  {/* 4. HIỆU CHỈNH KHO SÁCH */}
+                  <div className="bg-surface-muted/60 rounded-xl border border-line p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <span className="text-xs font-black text-ink block leading-tight">
+                          Hiệu chỉnh kho sách
+                        </span>
+                      </div>
+
+                      <div
+                        title="Chỉ tính sách đủ các trường đang chọn (giá trị không tìm thấy là NONE) và đã xử lý xong đề xuất tên/tác giả."
+                        className="px-2.5 py-1 bg-accent-soft text-accent text-xs font-extrabold rounded-lg shrink-0 text-center leading-tight tabular-nums"
+                      >
+                        {normalizedCount}/{totalBooks}
+                      </div>
+                    </div>
+
+                    {/* Hàng: AI tự động với nút gạt Switch */}
+                    <div className="p-2.5 px-3 bg-surface border border-line rounded-xl flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold text-ink block leading-tight">
+                          AI tự động
+                        </span>
+                        <span className="text-[10px] text-ink-muted block leading-tight mt-0.5">
+                          {autoNormalize
+                            ? 'Áp dụng thẳng 6 trường + bìa Việt, bỏ qua Chờ duyệt'
+                            : 'Ưu tiên Quy tắc cộng đồng miễn phí trước khi gọi AI'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleAutoNormalize(!autoNormalize)}
+                        className={`w-11 h-6 flex items-center rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                          autoNormalize ? 'bg-accent' : 'bg-line-strong'
                         }`}
                       >
                         <div
-                          className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] shrink-0 transition ${
-                            isChecked ? 'bg-[#653f96] text-white' : 'border border-slate-300 bg-white'
+                          className={`bg-white w-5 h-5 rounded-full shadow-md transform transition-transform ${
+                            autoNormalize ? 'translate-x-5' : 'translate-x-0'
                           }`}
-                        >
-                          {isChecked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                        </div>
-                        <span className="truncate">{field.label}</span>
+                        />
                       </button>
-                    );
-                  })}
-                </div>
+                    </div>
+
+                    {/* Chọn các trường thông tin được hiệu chỉnh */}
+                    <div className="p-2.5 bg-surface border border-line rounded-xl space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-ink-muted">
+                        <span>Trường hiệu chỉnh ({selectedNormalizeFields.length}/6):</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const allKeys = NORMALIZE_FIELD_OPTIONS.map((f) => f.key);
+                            const updated = selectedNormalizeFields.length === allKeys.length
+                              ? (['category', 'summary'] as NormalizeFieldKey[])
+                              : allKeys;
+                            setSelectedNormalizeFields(updated);
+                            await onSaveSettings(maintenanceTarget === 'ebook'
+                              ? { ...settings, normalizeEbookFields: updated }
+                              : { ...settings, normalizeFields: updated });
+                          }}
+                          className="text-[10px] text-accent hover:underline cursor-pointer font-bold"
+                        >
+                          {selectedNormalizeFields.length === NORMALIZE_FIELD_OPTIONS.length ? 'Rút gọn' : 'Chọn tất cả'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {NORMALIZE_FIELD_OPTIONS.map((field) => {
+                          const isChecked = selectedNormalizeFields.includes(field.key);
+                          return (
+                            <button
+                              key={field.key}
+                              type="button"
+                              onClick={() => handleToggleNormalizeField(field.key)}
+                              className={`flex items-center gap-1.5 py-2 px-2 rounded-lg border text-[11px] transition active:scale-95 cursor-pointer select-none ${
+                                isChecked
+                                  ? 'bg-accent-soft text-accent border-accent/40 font-bold'
+                                  : 'bg-surface-muted/50 text-ink-muted border-line hover:border-line-strong font-medium'
+                              }`}
+                            >
+                              <div
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] shrink-0 transition ${
+                                  isChecked ? 'bg-accent text-accent-ink' : 'border border-line-strong bg-surface'
+                                }`}
+                              >
+                                {isChecked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                              </div>
+                              <span className="truncate">{field.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Progress: AI processed percentage and pending reviews */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold">Hiệu chỉnh thành công: </span>
+                          <span className="font-bold text-accent tabular-nums">
+                            {Math.round((normalizedCount / (totalBooks || 1)) * 100)}%
+                          </span>
+                          {activeReviewCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const currentProposals = pendingReviewAccumulatorRef.current.length > 0
+                                  ? pendingReviewAccumulatorRef.current
+                                  : loadTargetPendingReviews();
+                                if (currentProposals.length > 0) {
+                                  setReviewProposals([...currentProposals]);
+                                }
+                              }}
+                              title={`${activeReviewCount} cuốn sách cần duyệt đổi tên/tác giả (Bấm để xem)`}
+                              className="px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-500/30 text-[11px] font-black text-rose-600 dark:text-rose-300 hover:bg-rose-100 transition cursor-pointer"
+                            >
+                              !{activeReviewCount} Chờ duyệt
+                            </button>
+                          )}
+                        </div>
+                        {(currentBatchText || (isAutoNormalizing && !isNormalizing && pendingBooks.length > 0)) && (
+                          <span className="text-[11px] font-medium text-accent truncate">
+                            {currentBatchText || 'AI tự động đang chạy ngầm...'}
+                          </span>
+                        )}
+                      </div>
+                      {isNormalizing && normalizeRunProgress && (
+                        <div className="text-[10px] text-ink-subtle flex items-center justify-between gap-2 tabular-nums">
+                          <span>Quy tắc CĐ: {normalizeRunProgress.rulesSolvedCount} (0 AI)</span>
+                          <span>AI: {normalizeRunProgress.aiProcessedCount}/{normalizeRunProgress.aiTargetCount}</span>
+                          <span>Bìa: {normalizeRunProgress.coverFoundCount}/{normalizeRunProgress.coverQueuedCount}</span>
+                        </div>
+                      )}
+                      <div className="w-full h-2 bg-surface-muted rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-accent transition-all duration-300 rounded-full"
+                          style={{ width: `${Math.round((normalizedCount / (totalBooks || 1)) * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Bottom: Hàng nút thao tác cân đối */}
+                    <div className="space-y-2 pt-1.5 border-t border-line">
+                      <div className="flex items-center gap-1.5">
+                        {isNormalizing ? (
+                          <button
+                            type="button"
+                            onClick={handleStopNormalize}
+                            disabled={isStopRequested}
+                            className="flex-1 h-10 bg-amber-500 hover:bg-amber-600 disabled:opacity-70 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer disabled:cursor-not-allowed shadow-3xs whitespace-nowrap min-w-0"
+                          >
+                            {isStopRequested
+                              ? <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                              : <Pause className="w-3.5 h-3.5 shrink-0" />}
+                            <span>{isStopRequested ? 'Đang dừng...' : 'Dừng'}</span>
+                          </button>
+                        ) : !autoNormalize ? (
+                          <button
+                            type="button"
+                            onClick={handleStartNormalize}
+                            disabled={(isAutoNormalizing && !onPauseAutoNormalize) || isResettingAiStatus}
+                            className={`flex-1 h-10 px-3 bg-accent hover:bg-accent-hover disabled:opacity-50 text-accent-ink text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-3xs whitespace-nowrap min-w-0 ${
+                              pendingBooks.length === 0 ? 'opacity-65' : ''
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {isAutoNormalizing && !onPauseAutoNormalize
+                                ? 'Đang chạy AI tự động...'
+                                : isResettingAiStatus
+                                ? 'Đang đặt lại...'
+                                : pendingBooks.length === 0
+                                ? 'Đã hiệu chỉnh hết'
+                                : hasNormalizationInProgress
+                                ? `Tiếp tục hiệu chỉnh (${pendingBooks.length})`
+                                : pendingBooks.length > 0 && pendingBooks.length < totalBooks
+                                ? `Hiệu chỉnh thủ công (${pendingBooks.length})`
+                                : 'Hiệu chỉnh thủ công'}
+                            </span>
+                          </button>
+                        ) : null}
+
+                        <button
+                          type="button"
+                          onClick={handleResetAiStatus}
+                          disabled={isNormalizing || isAutoNormalizing || isResettingAiStatus || books.length === 0}
+                          className={`${
+                            !autoNormalize || isNormalizing ? 'px-3 shrink-0' : 'w-full'
+                          } h-10 bg-accent-soft hover:opacity-90 disabled:opacity-40 text-accent border border-accent/25 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap`}
+                          title="Đặt lại trạng thái để hiệu chỉnh lại từ đầu"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isResettingAiStatus ? 'animate-spin' : ''}`} />
+                          <span>{isResettingAiStatus ? 'Đang đặt lại...' : 'Làm lại'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* BẢNG XEM NHANH & THÊM QUY TẮC CỘNG ĐỒNG */}
+                  <CommunityRulesPanel
+                    showToast={showToast}
+                    categories={settings.categoriesList}
+                    spreadsheetId={spreadsheetInfo?.id}
+                  />
+
+                  {/* XÓA DỮ LIỆU SÁCH GIẤY TRÊN MÁY */}
+                  {maintenanceTarget === 'paper' && (
+                  <div className="bg-rose-50/60 dark:bg-rose-950/30 rounded-xl border border-rose-200/70 dark:border-rose-500/30 p-3 flex items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0 flex-1">
+                      <span className="text-xs font-black text-rose-900 dark:text-rose-200 block leading-tight">
+                        Xóa dữ liệu trên máy
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowClearConfirm(true)}
+                      disabled={books.length === 0}
+                      className="min-h-[38px] px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0 disabled:opacity-50 active:scale-95 cursor-pointer shadow-xs"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Xóa tất cả</span>
+                    </button>
+                  </div>
+                  )}
+                </section>
               </div>
 
-              {/* Progress: AI processed percentage and pending reviews */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-700">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="font-semibold">Hiệu chỉnh thành công: </span>
-                    <span className="font-bold text-[#653f96] tabular-nums">
-                      {Math.round((normalizedCount / (totalBooks || 1)) * 100)}%
-                    </span>
-                    {activeReviewCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const currentProposals = pendingReviewAccumulatorRef.current.length > 0
-                            ? pendingReviewAccumulatorRef.current
-                            : loadTargetPendingReviews();
-                          if (currentProposals.length > 0) {
-                            setReviewProposals([...currentProposals]);
-                          }
-                        }}
-                        title={`${activeReviewCount} cuốn sách cần duyệt đổi tên/tác giả (Bấm để xem)`}
-                        className="px-2 py-0.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] font-black text-rose-600 hover:bg-rose-100 transition cursor-pointer"
-                      >
-                        !{activeReviewCount} Chờ duyệt
-                      </button>
-                    )}
-                  </div>
-                  {(currentBatchText || (isAutoNormalizing && !isNormalizing && pendingBooks.length > 0)) && (
-                    <span className="text-[11px] font-medium text-[#653f96] truncate">
-                      {currentBatchText || 'AI tự động đang chạy ngầm...'}
-                    </span>
+              {/* NHÓM 4: HỆ THỐNG */}
+              <div className="flex items-center justify-between gap-2 px-1 py-1">
+                <span className="min-w-0 text-[11px] font-semibold text-ink-subtle">
+                  Phiên bản v{CURRENT_APP_VERSION}
+                </span>
+
+                <div className="flex shrink-0 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await downloadLogs(CURRENT_APP_VERSION);
+                      showToast(res.message, res.success ? 'success' : 'error');
+                    }}
+                    className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11px] font-bold text-ink-muted transition hover:bg-surface-muted cursor-pointer"
+                  >
+                    <span>{Capacitor.isNativePlatform() ? 'Chia sẻ log' : 'Tải log'}</span>
+                  </button>
+                  {onCheckUpdates && (
+                    <button
+                      type="button"
+                      onClick={onCheckUpdates}
+                      className="flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1.5 text-[11px] font-bold text-accent-ink transition hover:bg-accent-hover cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Cập nhật</span>
+                    </button>
                   )}
                 </div>
-                {isNormalizing && normalizeRunProgress && (
-                  <div className="text-[10px] text-slate-500 flex items-center justify-between gap-2 tabular-nums">
-                    <span>Quy tắc CĐ: {normalizeRunProgress.rulesSolvedCount} (0 AI)</span>
-                    <span>AI: {normalizeRunProgress.aiProcessedCount}/{normalizeRunProgress.aiTargetCount}</span>
-                    <span>Bìa: {normalizeRunProgress.coverFoundCount}/{normalizeRunProgress.coverQueuedCount}</span>
-                  </div>
-                )}
-                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#8233ff] transition-all duration-300 rounded-full"
-                    style={{ width: `${Math.round((normalizedCount / (totalBooks || 1)) * 100)}%` }}
-                  />
-                </div>
               </div>
-
-              {/* Bottom: Hàng nút thao tác cân đối */}
-              <div className="space-y-2 pt-1.5 border-t border-slate-100">
-                <div className="flex items-center gap-1.5">
-                  {isNormalizing ? (
-                    <button
-                      type="button"
-                      onClick={handleStopNormalize}
-                      disabled={isStopRequested}
-                      className="flex-1 h-10 bg-amber-500 hover:bg-amber-600 disabled:opacity-70 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer disabled:cursor-not-allowed shadow-3xs whitespace-nowrap min-w-0"
-                    >
-                      {isStopRequested
-                        ? <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
-                        : <Pause className="w-3.5 h-3.5 shrink-0" />}
-                      <span>{isStopRequested ? 'Đang dừng...' : 'Dừng'}</span>
-                    </button>
-                  ) : !autoNormalize ? (
-                    <button
-                      type="button"
-                      onClick={handleStartNormalize}
-                      disabled={(isAutoNormalizing && !onPauseAutoNormalize) || isResettingAiStatus}
-                      className={`flex-1 h-10 px-3 bg-[#8233ff] hover:bg-[#6f24e6] disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-3xs whitespace-nowrap min-w-0 ${
-                        pendingBooks.length === 0 ? 'opacity-65' : ''
-                      }`}
-                    >
-                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {isAutoNormalizing && !onPauseAutoNormalize
-                          ? 'Đang chạy AI tự động...'
-                          : isResettingAiStatus
-                          ? 'Đang đặt lại...'
-                          : pendingBooks.length === 0
-                          ? 'Đã hiệu chỉnh hết'
-                          : hasNormalizationInProgress
-                          ? `Tiếp tục hiệu chỉnh (${pendingBooks.length})`
-                          : pendingBooks.length > 0 && pendingBooks.length < totalBooks
-                          ? `Hiệu chỉnh thủ công (${pendingBooks.length})`
-                          : 'Hiệu chỉnh thủ công'}
-                      </span>
-                    </button>
-                  ) : null}
-
-                  <button
-                    type="button"
-                    onClick={handleResetAiStatus}
-                    disabled={isNormalizing || isAutoNormalizing || isResettingAiStatus || books.length === 0}
-                    className={`${
-                      !autoNormalize || isNormalizing ? 'px-3 shrink-0' : 'w-full'
-                    } h-10 bg-purple-50 hover:bg-purple-100 disabled:opacity-40 text-[#653f96] border border-purple-200/60 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap`}
-                    title="Đặt lại trạng thái để hiệu chỉnh lại từ đầu"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isResettingAiStatus ? 'animate-spin' : ''}`} />
-                    <span>{isResettingAiStatus ? 'Đang đặt lại...' : 'Làm lại'}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* BẢNG XEM NHANH & THÊM QUY TẮC CỘNG ĐỒNG */}
-            <CommunityRulesPanel
-              showToast={showToast}
-              categories={settings.categoriesList}
-              spreadsheetId={spreadsheetInfo?.id}
-            />
-
-            {/* XÓA DỮ LIỆU SÁCH GIẤY TRÊN MÁY */}
-            {maintenanceTarget === 'paper' && (
-            <div className="bg-rose-50/50 rounded-2xl border border-rose-100/80 p-3.5 shadow-3xs flex items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0 flex-1">
-                <span className="text-xs font-black text-rose-900 block leading-tight">
-                  Xóa dữ liệu trên máy
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowClearConfirm(true)}
-                disabled={books.length === 0}
-                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0 disabled:opacity-50 active:scale-95 cursor-pointer shadow-xs"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Xóa tất cả</span>
-              </button>
-            </div>
-            )}
-            </section>
-
-            {/* Phiên bản và công cụ hỗ trợ dùng chung */}
-            <div className="flex items-center justify-between gap-2 px-1 py-1">
-              <span className="min-w-0 text-[11px] font-semibold text-slate-500">
-                Phiên bản v{CURRENT_APP_VERSION}
-              </span>
-
-              <div className="flex shrink-0 gap-1.5">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await downloadLogs(CURRENT_APP_VERSION);
-                    showToast(res.message, res.success ? 'success' : 'error');
-                  }}
-                  className="rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition hover:bg-slate-100"
-                >
-                  <span>{Capacitor.isNativePlatform() ? 'Chia sẻ log' : 'Tải log'}</span>
-                </button>
-                {onCheckUpdates && (
-                  <button
-                    type="button"
-                    onClick={onCheckUpdates}
-                    className="flex items-center gap-1 rounded-lg bg-[#0284C7] px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-[#0369a1]"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>Cập nhật</span>
-                  </button>
-                )}
-              </div>
-            </div>
 
             </div>
 
             {/* Footer Actions */}
-            <div className="shrink-0 border-t border-slate-100 bg-white px-4 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+            <div className="shrink-0 border-t border-line bg-surface px-4 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
               <button
                 type="button"
                 onClick={onClose}
-                className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl bg-[#0284C7] px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-[#0369a1] active:scale-[0.99]"
+                className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-4 py-2.5 text-xs font-bold text-accent-ink shadow-xs transition hover:bg-accent-hover active:scale-[0.99] cursor-pointer"
               >
                 <Check className="w-4 h-4" />
                 <span>Xong</span>
@@ -2460,26 +2558,26 @@ export const SettingsModal: FC<SettingsModalProps> = ({
         )}
       </div>
 
-      {/* POPUP NATIVE XÁC NHẬN XÓA TẤT CẢ SÁCH (ĐƠN GIẢN, GỌN GÀNG) */}
+      {/* POPUP NATIVE XÁC NHẬN XÓA TẤT CẢ SÁCH */}
       {showClearConfirm && (
         <div
           className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
           onClick={() => setShowClearConfirm(false)}
         >
           <div
-            className="w-full max-w-xs bg-white rounded-3xl shadow-2xl border border-slate-100 p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
+            className="w-full max-w-xs bg-surface rounded-3xl shadow-2xl border border-line p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center mx-auto shadow-3xs">
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-100 dark:border-rose-500/30 flex items-center justify-center mx-auto shadow-3xs">
               <Trash2 className="w-6 h-6" />
             </div>
 
             <div className="space-y-1">
-              <h3 className="text-sm font-black text-slate-900">
+              <h3 className="text-sm font-black text-ink">
                 Xóa tất cả sách trên máy?
               </h3>
-              <p className="text-xs text-slate-500 leading-normal">
-                Toàn bộ <strong className="text-rose-600 font-bold">{books.length} cuốn</strong> sẽ được xóa khỏi thiết bị. Dữ liệu trên Google Sheet vẫn an toàn.
+              <p className="text-xs text-ink-muted leading-normal">
+                Toàn bộ <strong className="text-rose-600 dark:text-rose-400 font-bold">{books.length} cuốn</strong> sẽ được xóa khỏi thiết bị. Dữ liệu trên Google Sheet vẫn an toàn.
               </p>
             </div>
 
@@ -2487,7 +2585,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowClearConfirm(false)}
-                className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
+                className="flex-1 min-h-[40px] py-2.5 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
               >
                 Hủy bỏ
               </button>
@@ -2499,7 +2597,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
                     await onClearLocalBooksOnly();
                   }
                 }}
-                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs"
+                className="flex-1 min-h-[40px] py-2.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs"
               >
                 Xác nhận xóa
               </button>

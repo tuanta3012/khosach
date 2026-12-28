@@ -329,28 +329,28 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
   return (
     <section
       aria-label="Cấu hình Z-Library"
-      className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
+      className="overflow-hidden rounded-2xl border border-line bg-surface"
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2.5">
         <button
           type="button"
           onClick={() => setIsExpanded((prev) => !prev)}
           aria-expanded={isExpanded}
-          className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left"
+          className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
         >
-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-[#0284C7]">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent">
             <Globe className="h-4 w-4" />
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-sm font-bold text-slate-800">Z-Library (EAPI)</span>
+              <span className="truncate text-sm font-bold text-ink">Z-Library (EAPI)</span>
               {isExpanded ? (
-                <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" />
+                <ChevronUp className="h-4 w-4 shrink-0 text-ink-subtle" />
               ) : (
-                <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                <ChevronDown className="h-4 w-4 shrink-0 text-ink-subtle" />
               )}
             </div>
-            <p className="truncate text-xs text-slate-500">
+            <p className="truncate text-xs text-ink-muted">
               {config.enabled
                 ? isSignedIn
                   ? `${config.email || `ID ${config.remixUserId}`}${accounts.length > 1 ? ` · ${accounts.length} TK` : ''}`
@@ -366,8 +366,8 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           aria-checked={config.enabled}
           aria-label="Bật hoặc tắt tìm kiếm Z-Library"
           onClick={handleToggleEnabled}
-          className={`flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors ${
-            config.enabled ? 'bg-[#10B981]' : 'bg-slate-300'
+          className={`flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
+            config.enabled ? 'bg-accent-2' : 'bg-line-strong'
           }`}
         >
           <span
@@ -379,15 +379,15 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       </div>
 
       {isExpanded && (
-        <div className="space-y-3 border-t border-slate-100 bg-slate-50/60 p-3">
+        <div className="space-y-3 border-t border-line bg-surface-muted/40 p-3">
           {!isNative && (
-            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span>Chỉ hoạt động đầy đủ trên Android APK.</span>
             </div>
           )}
 
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-ink-muted">
             {isDriveConnected
               ? canSyncToDrive
                 ? 'Tự đồng bộ qua Drive Config · Không lưu mật khẩu.'
@@ -395,8 +395,8 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
               : 'Không lưu mật khẩu · Tự đồng bộ khi gắn Drive.'}
           </p>
 
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
-            <p className="min-w-0 flex-1 text-xs font-semibold text-slate-800">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-2.5">
+            <p className="min-w-0 flex-1 text-xs font-semibold text-ink">
               Ưu tiên sách tiếng Việt
             </p>
             <button
@@ -406,7 +406,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
               aria-label="Ưu tiên tìm kiếm sách tiếng Việt"
               onClick={() => persistConfig({ ...config, preferVietnamese: config.preferVietnamese === false }, true)}
               className={`flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer ${
-                config.preferVietnamese !== false ? 'bg-[#0284C7]' : 'bg-slate-300'
+                config.preferVietnamese !== false ? 'bg-accent' : 'bg-line-strong'
               }`}
             >
               <span
@@ -418,7 +418,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="zlib-mirror-url" className="block text-xs font-semibold text-slate-700">
+            <label htmlFor="zlib-mirror-url" className="block text-xs font-semibold text-ink-muted">
               Mirror URL
             </label>
             <div className="flex gap-2">
@@ -431,20 +431,20 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                   if (mirrorInput.trim()) handleSaveMirror(mirrorInput);
                 }}
                 placeholder="https://z-lib.sk"
-                className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:ring-2 focus:ring-sky-100"
+                className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-xs text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
               />
               <button
                 type="button"
                 onClick={handleTestConnection}
                 disabled={isTesting}
-                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-[#0284C7] hover:text-[#0284C7] disabled:opacity-60"
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-line bg-surface px-3 text-xs font-semibold text-ink-muted transition hover:border-accent hover:text-accent disabled:opacity-60 cursor-pointer"
               >
                 {isTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                 <span>Kiểm tra</span>
               </button>
             </div>
             {suggestedDomains.length > 1 && (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[11px] text-slate-500">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[11px] text-ink-muted">
                 <span>Gợi ý:</span>
                 {suggestedDomains.slice(0, 4).map((domain) => (
                   <button
@@ -454,7 +454,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       setStatusMessage(null);
                       handleSaveMirror(domain);
                     }}
-                    className="font-medium text-[#0284C7] underline decoration-sky-200 underline-offset-2"
+                    className="font-medium text-accent underline underline-offset-2 cursor-pointer"
                   >
                     {domain.replace(/^https:\/\//i, '')}
                   </button>
@@ -464,7 +464,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           </div>
 
           {isSignedIn && (
-            <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white p-2">
+            <div className="space-y-1.5 rounded-xl border border-line bg-surface p-2">
               {accounts.map((account) => {
                 const isActive = account.remixUserId === config.remixUserId;
                 const quotaInfo = formatCompactAccountQuota(account);
@@ -474,23 +474,23 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                     key={account.remixUserId}
                     className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 transition ${
                       isActive
-                        ? 'border-emerald-200 bg-emerald-50/70'
-                        : 'border-slate-100 bg-slate-50/70'
+                        ? 'border-accent-2/40 bg-accent-2-soft/70'
+                        : 'border-line bg-surface-muted/60'
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => handleSelectAccount(account.remixUserId)}
-                      className="flex min-h-[34px] min-w-0 flex-1 items-center gap-2 text-left"
+                      className="flex min-h-[34px] min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
                     >
                       <UserCheck
                         className={`h-3.5 w-3.5 shrink-0 ${
-                          isActive ? 'text-emerald-700' : 'text-slate-400'
+                          isActive ? 'text-accent-2' : 'text-ink-subtle'
                         }`}
                       />
                       <span
                         className={`truncate text-xs font-semibold ${
-                          isActive ? 'text-emerald-900' : 'text-slate-700'
+                          isActive ? 'text-ink' : 'text-ink-muted'
                         }`}
                       >
                         {account.email || `ID ${account.remixUserId}`}
@@ -498,7 +498,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       {quotaInfo && (
                         <span
                           className={`ml-auto shrink-0 whitespace-nowrap text-[11px] font-medium tabular-nums ${
-                            quotaInfo.exhausted ? 'text-amber-700' : 'text-emerald-700'
+                            quotaInfo.exhausted ? 'text-amber-700 dark:text-amber-300' : 'text-accent-2'
                           }`}
                         >
                           {quotaInfo.label}
@@ -510,7 +510,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       onClick={() => handleRefreshAccountQuota(account)}
                       disabled={isRefreshing}
                       aria-label="Cập nhật hạn mức tải"
-                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-60"
+                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-ink-muted disabled:opacity-60 cursor-pointer"
                     >
                       {isRefreshing ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -522,7 +522,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       type="button"
                       onClick={() => handleRemoveAccount(account)}
                       aria-label={accounts.length > 1 ? 'Xóa tài khoản này' : 'Đăng xuất Z-Library'}
-                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-rose-200 bg-white text-rose-600"
+                      className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-500/30 bg-surface text-rose-600 dark:text-rose-400 cursor-pointer"
                     >
                       {accounts.length > 1 ? (
                         <X className="h-3.5 w-3.5" />
@@ -535,13 +535,13 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
               })}
 
               <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="truncate text-[11px] text-slate-500">
+                <span className="truncate text-[11px] text-ink-muted">
                   {accounts.length > 1 ? 'Tự đổi TK khi hết lượt.' : ''}
                 </span>
                 <button
                   type="button"
                   onClick={() => setShowAuthForm((prev) => !prev)}
-                  className="inline-flex min-h-[32px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold text-[#0284C7] hover:bg-sky-50"
+                  className="inline-flex min-h-[32px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold text-accent hover:bg-accent-soft cursor-pointer"
                 >
                   {showAuthForm ? (
                     <>
@@ -560,13 +560,13 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           )}
 
           {(!isSignedIn || showAuthForm) && (
-            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-2.5">
-              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
+            <div className="space-y-2.5 rounded-xl border border-line bg-surface p-2.5">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-surface-muted p-1">
                 <button
                   type="button"
                   onClick={() => setAuthTab('login')}
-                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
-                    authTab === 'login' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
+                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition cursor-pointer ${
+                    authTab === 'login' ? 'bg-surface text-accent shadow-sm' : 'text-ink-muted'
                   }`}
                 >
                   Đăng nhập
@@ -574,8 +574,8 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setAuthTab('cookie')}
-                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition ${
-                    authTab === 'cookie' ? 'bg-white text-[#0284C7] shadow-sm' : 'text-slate-500'
+                  className={`min-h-[36px] whitespace-nowrap rounded-md px-2 text-xs font-semibold transition cursor-pointer ${
+                    authTab === 'cookie' ? 'bg-surface text-accent shadow-sm' : 'text-ink-muted'
                   }`}
                 >
                   Cookie
@@ -590,7 +590,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
                     placeholder="Email"
-                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    className="min-h-[44px] w-full rounded-xl border border-line bg-surface-muted/60 px-3 text-xs text-ink outline-none focus:border-accent focus:bg-surface"
                   />
                   <input
                     type="password"
@@ -598,13 +598,13 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
                     placeholder="Mật khẩu"
-                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    className="min-h-[44px] w-full rounded-xl border border-line bg-surface-muted/60 px-3 text-xs text-ink outline-none focus:border-accent focus:bg-surface"
                   />
                   <button
                     type="button"
                     onClick={handleLogin}
                     disabled={isLoggingIn}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-accent px-3 text-xs font-bold text-accent-ink transition hover:bg-accent-hover disabled:opacity-60 cursor-pointer"
                   >
                     {isLoggingIn ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
                     <span>{isSignedIn ? 'Thêm tài khoản' : 'Đăng nhập'}</span>
@@ -617,7 +617,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                     value={cookieInput}
                     onChange={(e) => setCookieInput(e.target.value)}
                     placeholder="remix_userid=...; remix_userkey=..."
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                    className="w-full rounded-xl border border-line bg-surface-muted/60 px-3 py-2 text-xs text-ink outline-none focus:border-accent focus:bg-surface"
                   />
                   <div className="grid grid-cols-2 gap-2">
                     <input
@@ -626,7 +626,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       value={userIdInput}
                       onChange={(e) => setUserIdInput(e.target.value)}
                       placeholder="remix_userid"
-                      className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                      className="min-h-[42px] rounded-xl border border-line bg-surface-muted/60 px-3 text-xs text-ink outline-none focus:border-accent focus:bg-surface"
                     />
                     <input
                       type="text"
@@ -634,14 +634,14 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
                       value={userKeyInput}
                       onChange={(e) => setUserKeyInput(e.target.value)}
                       placeholder="remix_userkey"
-                      className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 outline-none focus:border-[#0284C7] focus:bg-white"
+                      className="min-h-[42px] rounded-xl border border-line bg-surface-muted/60 px-3 text-xs text-ink outline-none focus:border-accent focus:bg-surface"
                     />
                   </div>
                   <button
                     type="button"
                     onClick={handleSaveCookies}
                     disabled={isSavingCookie}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-xs font-bold text-white transition hover:bg-sky-700 disabled:opacity-60"
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-accent px-3 text-xs font-bold text-accent-ink transition hover:bg-accent-hover disabled:opacity-60 cursor-pointer"
                   >
                     {isSavingCookie ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
                     <span>{isSavingCookie ? 'Đang kiểm tra...' : 'Lưu cookie'}</span>
@@ -656,10 +656,10 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
               role="status"
               className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
                 statusMessage.type === 'success'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  ? 'border-accent-2/35 bg-accent-2-soft text-accent-2'
                   : statusMessage.type === 'warning'
-                    ? 'border-amber-200 bg-amber-50 text-amber-800'
-                    : 'border-rose-200 bg-rose-50 text-rose-700'
+                    ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                    : 'border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
               }`}
             >
               {statusMessage.type === 'success' ? (

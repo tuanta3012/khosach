@@ -45,14 +45,14 @@ export class ErrorBoundary extends Component<Props, State> {
         rawMessage.includes('Loading chunk') ||
         rawMessage.includes('ChunkLoadError');
       return (
-        <div className="min-h-screen bg-slate-900 text-slate-100 flex items-center justify-center p-4">
-          <div className="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full p-6 text-center space-y-4 shadow-2xl">
-            <div className="w-12 h-12 bg-rose-500/20 text-rose-400 rounded-full flex items-center justify-center mx-auto">
+        <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4">
+          <div className="bg-surface border border-line rounded-3xl max-w-md w-full p-6 text-center space-y-4 shadow-xl">
+            <div className="w-12 h-12 bg-rose-500/15 text-rose-600 dark:text-rose-400 rounded-full flex items-center justify-center mx-auto">
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-white">Đã xảy ra lỗi không mong muốn</h2>
-              <p className="text-xs text-slate-400 mt-1">
+              <h2 className="text-lg font-bold text-ink">Đã xảy ra lỗi không mong muốn</h2>
+              <p className="text-xs text-ink-muted mt-1 leading-relaxed">
                 {isChunkLoadErr
                   ? 'Ứng dụng vừa được cập nhật hoặc mạng tạm gián đoạn khi tải màn hình mới. Vui lòng bấm Tải lại trang.'
                   : rawMessage || 'Ứng dụng đã gặp sự cố tạm thời.'}
@@ -61,7 +61,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <div className="flex items-center justify-center gap-3 pt-2">
               <button
                 onClick={this.handleReset}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="min-h-[44px] px-4 py-2 bg-accent hover:bg-accent-hover text-accent-ink rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Tải lại trang</span>
@@ -71,7 +71,7 @@ export class ErrorBoundary extends Component<Props, State> {
                   this.setState({ hasError: false, error: null });
                   window.location.href = '/';
                 }}
-                className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="min-h-[44px] px-4 py-2 bg-surface-muted hover:bg-line text-ink rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Home className="w-4 h-4" />
                 <span>Về trang chủ</span>

@@ -143,7 +143,7 @@ export const BookCover: React.FC<BookCoverProps> = React.memo(({
   return (
     <div
       onClick={onClick}
-      className={`relative overflow-hidden shrink-0 select-none bg-slate-100 shadow-xs ring-1 ring-slate-900/10 ${SIZE_CLASSES[size]} ${
+      className={`relative overflow-hidden shrink-0 select-none bg-surface-muted shadow-xs ring-1 ring-black/10 dark:ring-white/10 ${SIZE_CLASSES[size]} ${
         onClick ? 'cursor-pointer active:scale-95 transition-transform' : ''
       } ${className}`}
     >
@@ -151,18 +151,18 @@ export const BookCover: React.FC<BookCoverProps> = React.memo(({
         <span
           title="Có bản sách giấy"
           aria-label="Có bản sách giấy"
-          className="absolute left-1 bottom-1 z-20 rounded-md bg-amber-600 p-1 text-white shadow-sm flex items-center justify-center"
+          className="absolute left-1 bottom-1 z-20 rounded-md bg-[#7c4a24]/90 p-1 text-amber-50 shadow-xs backdrop-blur-[2px] flex items-center justify-center"
         >
-          <BookOpen className="h-3 w-3" />
+          <BookOpen className="h-2.5 w-2.5" />
         </span>
       )}
       {hasEbook && (
         <span
           title="Có bản ebook trên thiết bị này"
           aria-label="Có bản ebook trên thiết bị này"
-          className="absolute right-1 bottom-1 z-20 rounded-md bg-violet-600 p-1 text-white shadow-sm flex items-center justify-center"
+          className="absolute right-1 bottom-1 z-20 rounded-md bg-[#2f6f5e]/90 p-1 text-emerald-50 shadow-xs backdrop-blur-[2px] flex items-center justify-center"
         >
-          <FileText className="h-3 w-3" />
+          <FileText className="h-2.5 w-2.5" />
         </span>
       )}
       {(filePendingSync ||
@@ -173,18 +173,18 @@ export const BookCover: React.FC<BookCoverProps> = React.memo(({
             <span
               title="Đang chờ FolderSync tải tệp sách từ NAS"
               aria-label="Đang chờ FolderSync tải tệp sách từ NAS"
-              className="rounded-md bg-slate-800/90 p-1 text-amber-300 shadow-sm flex items-center justify-center"
+              className="rounded-md bg-stone-900/80 p-1 text-amber-200 shadow-xs backdrop-blur-[2px] flex items-center justify-center"
             >
-              <CloudDownload className="h-3 w-3" />
+              <CloudDownload className="h-2.5 w-2.5" />
             </span>
           )}
           {metadataConflict && (
             <span
               title="Có xung đột metadata AI giữa các thiết bị"
               aria-label="Có xung đột metadata AI giữa các thiết bị"
-              className="rounded-md bg-orange-600 p-1 text-white shadow-sm flex items-center justify-center"
+              className="rounded-md bg-amber-700/90 p-1 text-amber-50 shadow-xs backdrop-blur-[2px] flex items-center justify-center"
             >
-              <AlertTriangle className="h-3 w-3" />
+              <AlertTriangle className="h-2.5 w-2.5" />
             </span>
           )}
           {hasAudioBook && (
@@ -199,11 +199,11 @@ export const BookCover: React.FC<BookCoverProps> = React.memo(({
                   ? 'AudioBook đã tạo trên máy khác, đang chờ FolderSync tải từ NAS'
                   : 'Có audiobook hoàn chỉnh'
               }
-              className={`rounded-md p-1 text-white shadow-sm flex items-center justify-center ${
-                audioBookSyncing ? 'bg-amber-600' : 'bg-emerald-600'
+              className={`rounded-md p-1 text-white shadow-xs backdrop-blur-[2px] flex items-center justify-center ${
+                audioBookSyncing ? 'bg-amber-700/90' : 'bg-[#2f6f5e]/90'
               }`}
             >
-              <Headphones className="h-3 w-3" />
+              <Headphones className="h-2.5 w-2.5" />
             </span>
           )}
         </div>
@@ -212,7 +212,7 @@ export const BookCover: React.FC<BookCoverProps> = React.memo(({
         <span
           title="Đã hoàn thành"
           aria-label="Đã hoàn thành"
-          className="absolute left-1 top-1 z-20 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-600/95 text-white shadow-sm"
+          className="absolute left-1 top-1 z-20 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#2f6f5e]/95 text-white shadow-xs"
         >
           <Check className="h-3 w-3 stroke-[3]" />
         </span>

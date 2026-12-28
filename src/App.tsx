@@ -5488,7 +5488,7 @@ export default function App() {
   const isBookTableTab = currentTab === 'table';
 
   return (
-    <div className={`${isBookTableTab ? 'h-[100dvh] min-h-0' : 'min-h-screen'} bg-[#f1f5f9] text-slate-900 flex flex-col font-sans pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] xl:pb-0`}>
+    <div className={`${isBookTableTab ? 'h-[100dvh] min-h-0' : 'min-h-screen'} bg-canvas text-ink flex flex-col font-sans pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] xl:pb-0 transition-colors duration-200`}>
       {/* Navbar Header & Bottom Dock */}
       <Navbar
         currentTab={currentTab}

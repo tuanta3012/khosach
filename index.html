@@ -15,10 +15,28 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="/stk_app_icon.png" />
-    <!-- Google Fonts: Plus Jakarta Sans -->
+    <!-- Google Fonts: Plus Jakarta Sans & Lora -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300..800;1,300..800&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;1,400&family=Plus+Jakarta+Sans:ital,wght@0,300..800;1,300..800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var ui = localStorage.getItem('khosach_ui_style_v1') === 'classic' ? 'classic' : 'warm';
+          var mode = localStorage.getItem('khosach_theme_mode_v1');
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') mode = 'system';
+          var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = ui === 'warm' && (mode === 'dark' || (mode === 'system' && sysDark));
+          var root = document.documentElement;
+          root.dataset.ui = ui;
+          root.classList.toggle('dark', isDark);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', ui === 'classic' ? '#0284C7' : isDark ? '#110F0D' : '#F6F2EA');
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -75,17 +75,17 @@ export const SortSelectDropdown: React.FC<SortSelectDropdownProps> = ({
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        className="h-7 w-7 bg-white hover:bg-slate-50 border border-slate-300 hover:border-slate-400 focus:border-[#0284C7] focus:ring-2 focus:ring-[#0284C7]/20 rounded-full text-slate-700 transition-all flex items-center justify-center shadow-2xs cursor-pointer select-none active:scale-95 shrink-0"
+        className="h-9.5 w-9.5 bg-surface hover:bg-surface-muted border border-line hover:border-line-strong focus:border-accent focus:ring-2 focus:ring-accent/20 rounded-xl text-ink transition-all flex items-center justify-center shadow-2xs cursor-pointer select-none active:scale-95 shrink-0"
         aria-haspopup="listbox"
         aria-expanded={isOpen}
         title={`Sắp xếp: ${selectedItem.label}`}
         aria-label={`Sắp xếp: ${selectedItem.label}`}
       >
-        <CurrentIcon className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
+        <CurrentIcon className="w-4 h-4 text-accent shrink-0" />
       </button>
 
       {isOpen && (
-        <div className="absolute left-0 top-full mt-1.5 w-36 bg-white border border-slate-200 rounded-xl shadow-xl z-50 p-1 space-y-0.5 animate-in fade-in zoom-in-95 duration-100">
+        <div className="absolute left-0 top-full mt-1.5 w-40 bg-surface border border-line rounded-xl shadow-xl z-50 p-1 space-y-0.5 animate-in fade-in zoom-in-95 duration-100">
           {SORT_OPTIONS.map((opt) => {
             const isSelected = opt.id === value;
             const IconComponent = opt.icon;
@@ -95,22 +95,22 @@ export const SortSelectDropdown: React.FC<SortSelectDropdownProps> = ({
                 key={opt.id}
                 type="button"
                 onClick={() => handleSelect(opt.id)}
-                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all text-left flex items-center justify-between cursor-pointer active:scale-95 ${
+                className={`w-full min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all text-left flex items-center justify-between cursor-pointer active:scale-95 ${
                   isSelected
-                    ? 'bg-sky-50 text-[#0284C7] font-black'
-                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'bg-accent-soft text-accent font-bold'
+                    : 'text-ink hover:bg-surface-muted'
                 }`}
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <IconComponent
                     className={`w-3.5 h-3.5 shrink-0 ${
-                      isSelected ? 'text-[#0284C7]' : 'text-slate-400'
+                      isSelected ? 'text-accent' : 'text-ink-subtle'
                     }`}
                   />
                   <span className="truncate">{opt.label}</span>
                 </div>
                 {isSelected && (
-                  <Check className="w-3.5 h-3.5 text-[#0284C7] stroke-[3] shrink-0 ml-1.5" />
+                  <Check className="w-3.5 h-3.5 text-accent stroke-[3] shrink-0 ml-1.5" />
                 )}
               </button>
             );

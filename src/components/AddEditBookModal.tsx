@@ -354,12 +354,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[92vh]"
+        className="bg-surface rounded-3xl max-w-lg w-full shadow-2xl border border-line overflow-hidden flex flex-col max-h-[92vh] text-ink"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 sm:px-5 py-3 bg-[#0284C7] text-white flex items-center justify-between gap-2 shrink-0">
-          <h3 className="text-sm sm:text-base font-extrabold text-white leading-tight truncate min-w-0">
+        <div className="px-4 sm:px-5 py-3 bg-header-bg text-header-ink border-b border-header-border flex items-center justify-between gap-2 shrink-0">
+          <h3 className="text-sm sm:text-base font-extrabold text-header-ink leading-tight truncate min-w-0">
             {!initialBook
               ? 'Thêm sách mới'
               : isEditMode
@@ -374,10 +374,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 onClick={() => setIsEditMode((prev) => !prev)}
                 title={isEditMode ? 'Xem trang giới thiệu' : 'Chỉnh sửa thông tin'}
                 aria-label={isEditMode ? 'Xem trang giới thiệu' : 'Chỉnh sửa thông tin'}
-                className={`w-8 h-8 rounded-xl inline-flex items-center justify-center transition active:scale-95 cursor-pointer ${
+                className={`w-9 h-9 rounded-xl inline-flex items-center justify-center transition active:scale-95 cursor-pointer ${
                   isEditMode
-                    ? 'bg-white text-[#0284C7] shadow-xs'
-                    : 'bg-white/15 hover:bg-white/25 text-white'
+                    ? 'bg-accent text-white shadow-xs'
+                    : 'bg-surface-muted hover:bg-line/70 text-header-ink'
                 }`}
               >
                 <Pencil className="w-4 h-4" />
@@ -390,10 +390,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               disabled={isEnriching || !title.trim()}
               title="AI hiệu chỉnh toàn bộ thông tin & tóm tắt sách"
               aria-label="AI hiệu chỉnh sách"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 active:scale-95 text-[#059669] border border-emerald-300/90 text-[11px] font-extrabold shadow-2xs transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              className="inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent-2-soft hover:opacity-90 active:scale-95 text-accent-2 border border-accent-2/30 text-[11px] font-extrabold shadow-2xs transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               {isEnriching ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#059669]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-2" />
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
@@ -403,7 +403,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="w-8 h-8 rounded-full inline-flex items-center justify-center text-sky-100 hover:text-white hover:bg-sky-600/70 transition cursor-pointer"
+              className="w-9 h-9 rounded-full inline-flex items-center justify-center text-header-muted hover:text-header-ink hover:bg-surface-muted transition cursor-pointer"
               aria-label="Đóng"
             >
               <X className="w-4.5 h-4.5" />
@@ -417,7 +417,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             {/* Edit Mode: Form boxes revealed only when editing or creating */}
             <div className="flex items-start gap-3.5">
               <div className="relative group shrink-0">
-                <div className="w-24 h-36 sm:w-28 sm:h-40 rounded-xl overflow-hidden shadow-md ring-1 ring-slate-900/10 bg-white">
+                <div className="w-24 h-36 sm:w-28 sm:h-40 rounded-xl overflow-hidden shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-surface-muted">
                   <BookCover
                     coverUrl={coverUrl}
                     title={title || 'Sách'}
@@ -450,7 +450,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="Tên sách *"
-                  className="w-full px-3 py-2 text-xs sm:text-sm font-bold bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
+                  className="w-full px-3 py-2 text-xs sm:text-sm font-bold text-ink placeholder:text-ink-subtle bg-surface-muted focus:bg-surface border border-line rounded-xl focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition"
                 />
 
                 <input
@@ -458,7 +458,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                   value={author}
                   onChange={(e) => setAuthor(e.target.value)}
                   placeholder="Tác giả"
-                  className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
+                  className="w-full px-3 py-2 text-xs font-semibold text-ink placeholder:text-ink-subtle bg-surface-muted focus:bg-surface border border-line rounded-xl focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition"
                 />
 
                 <input
@@ -467,7 +467,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                   onChange={(e) => setCategory(e.target.value)}
                   placeholder="Thể loại"
                   list="category-suggestions"
-                  className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
+                  className="w-full px-3 py-2 text-xs font-semibold text-ink placeholder:text-ink-subtle bg-surface-muted focus:bg-surface border border-line rounded-xl focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition"
                 />
                 <datalist id="category-suggestions">
                   {categories.map((cat) => (
@@ -480,7 +480,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                   value={getMetadataDisplayValue(publisher)}
                   onChange={(e) => setPublisher(e.target.value)}
                   placeholder="Nhà xuất bản"
-                  className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
+                  className="w-full px-3 py-2 text-xs font-semibold text-ink placeholder:text-ink-subtle bg-surface-muted focus:bg-surface border border-line rounded-xl focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition"
                 />
               </div>
             </div>
@@ -490,12 +490,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               value={getMetadataDisplayValue(coverUrl)}
               onChange={(e) => setCoverUrl(e.target.value)}
               placeholder="URL ảnh bìa sách (https://...)"
-              className="w-full px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition"
+              className="w-full px-3 py-2 text-xs font-medium text-ink placeholder:text-ink-subtle bg-surface-muted focus:bg-surface border border-line rounded-xl focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition"
             />
 
             {duplicateMatch && duplicateMatch.matchedBook && (
-              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center gap-2 text-xs text-amber-900 animate-in fade-in">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <div className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 rounded-xl flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200 animate-in fade-in">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span className="truncate">
                   Đã có trong kho: <strong>"{duplicateMatch.matchedBook.title}"</strong> ({duplicateMatch.score}%)
                 </span>
@@ -508,12 +508,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 value={getMetadataDisplayValue(summary)}
                 onChange={(e) => setSummary(e.target.value)}
                 placeholder="Nhập nội dung giới thiệu cuốn sách cho bạn đọc (tối đa 100 từ hoặc bấm nút AI ở trên)..."
-                className="w-full px-3.5 py-2.5 text-xs sm:text-sm font-normal bg-slate-50 border border-slate-200 rounded-2xl focus:bg-white focus:ring-2 focus:ring-[#0284C7]/20 focus:border-[#0284C7] focus:outline-none transition resize-y leading-relaxed"
+                className="w-full px-3.5 py-2.5 text-xs sm:text-sm font-normal text-ink placeholder:text-ink-subtle bg-surface-muted border border-line rounded-2xl focus:bg-surface focus:ring-2 focus:ring-accent/25 focus:border-accent focus:outline-none transition resize-y leading-relaxed"
               />
               {summaryWordCount > 0 && (
                 <div
                   className={`text-[11px] text-right font-medium ${
-                    summaryWordCount > 100 ? 'text-rose-600 font-bold' : 'text-slate-400'
+                    summaryWordCount > 100 ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-ink-subtle'
                   }`}
                 >
                   {summaryWordCount}/100 từ{summaryWordCount > 100 ? ' (vượt quá 100 từ)' : ''}
@@ -521,19 +521,19 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
               )}
             </div>
 
-            <div className="pt-2.5 flex items-center justify-end gap-2.5 border-t border-slate-100 shrink-0">
+            <div className="pt-2.5 flex items-center justify-end gap-2.5 border-t border-line shrink-0">
               <button
                 type="button"
                 onClick={handleCancelEdit}
                 disabled={isSaving}
-                className="px-4 py-2 text-xs sm:text-sm font-bold text-slate-600 hover:text-slate-800 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                className="min-h-[40px] px-4 py-2 text-xs sm:text-sm font-bold text-ink-muted hover:text-ink hover:bg-surface-muted rounded-xl transition cursor-pointer"
               >
                 Hủy
               </button>
               <button
                 type="submit"
                 disabled={isSaving}
-                className="px-5 py-2 text-xs sm:text-sm font-bold text-white bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                className="min-h-[40px] px-5 py-2 text-xs sm:text-sm font-bold text-white bg-accent hover:bg-accent-hover active:scale-95 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 {isSaving ? (
                   <>
@@ -555,7 +555,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             <div className="px-4 sm:px-6 py-5 sm:py-6 overflow-y-auto flex-1 space-y-5">
               {/* Hero Book Showcase: Cover Left + Info Right */}
               <div className="flex flex-row items-start gap-4 sm:gap-6">
-                <div className="w-[44%] max-w-[176px] sm:w-44 aspect-[3/4] shrink-0 rounded-xl overflow-hidden shadow-[0_16px_34px_-10px_rgba(15,23,42,0.34)] ring-1 ring-slate-900/10 bg-white">
+                <div className="w-[44%] max-w-[176px] sm:w-44 aspect-[3/4] shrink-0 rounded-xl overflow-hidden shadow-[0_16px_34px_-10px_rgba(36,28,22,0.34)] dark:shadow-[0_16px_34px_-10px_rgba(0,0,0,0.65)] ring-1 ring-black/10 dark:ring-white/10 bg-surface-muted">
                   <BookCover
                     coverUrl={coverUrl}
                     title={title || 'Sách'}
@@ -569,35 +569,35 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 </div>
 
                 <div className="min-w-0 flex-1 text-left pt-0.5 space-y-2.5">
-                  <h2 className="text-lg sm:text-2xl font-extrabold text-slate-900 leading-snug tracking-tight break-words">
+                  <h2 className="font-editorial text-lg sm:text-2xl font-semibold text-ink leading-snug tracking-tight break-words">
                     {title}
                   </h2>
 
                   {cleanAuthorDisplay && (
-                    <p className="text-sm sm:text-base font-semibold text-slate-700 leading-snug break-words">
+                    <p className="text-sm sm:text-base font-semibold text-ink-muted leading-snug break-words">
                       {cleanAuthorDisplay}
                     </p>
                   )}
 
-                  <div className="pt-0.5 space-y-1 text-xs sm:text-[13px] font-medium text-slate-500 leading-relaxed">
+                  <div className="pt-0.5 space-y-1 text-xs sm:text-[13px] font-medium text-ink-subtle leading-relaxed">
                     <div className="break-words">{cleanCategoryDisplay}</div>
                     {cleanPublisherDisplay && (
-                      <div className="break-words text-slate-400">{cleanPublisherDisplay}</div>
+                      <div className="break-words text-ink-subtle/90">{cleanPublisherDisplay}</div>
                     )}
                   </div>
                 </div>
               </div>
 
-              <div className="border-t border-slate-100" />
+              <div className="border-t border-line" />
 
               {/* Unboxed Editorial Book Summary */}
               <div>
                 {summary.trim() ? (
-                  <p className="text-[14.5px] sm:text-[15px] leading-[1.75] text-slate-700 whitespace-pre-line text-left">
+                  <p className="font-editorial text-[15px] sm:text-[15.5px] leading-[1.8] text-ink/90 whitespace-pre-line text-left">
                     {summary.trim()}
                   </p>
                 ) : (
-                  <p className="py-2 text-sm text-slate-400 italic text-left">
+                  <p className="py-2 text-sm text-ink-subtle italic text-left">
                     Cuốn sách này chưa có lời giới thiệu nội dung.
                   </p>
                 )}
@@ -606,12 +606,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
             {/* Clean Footer */}
             {hasUnsavedChanges ? (
-              <div className="px-5 py-3 bg-slate-50/70 border-t border-slate-100 flex items-center justify-end gap-2.5 shrink-0">
+              <div className="px-5 py-3 bg-surface-muted/70 border-t border-line flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   onClick={onClose}
                   disabled={isSaving}
-                  className="px-4 py-2 text-xs sm:text-sm font-bold text-slate-600 hover:text-slate-800 hover:bg-slate-200/60 rounded-xl transition cursor-pointer"
+                  className="min-h-[40px] px-4 py-2 text-xs sm:text-sm font-bold text-ink-muted hover:text-ink hover:bg-surface-muted rounded-xl transition cursor-pointer"
                 >
                   Đóng
                 </button>
@@ -619,7 +619,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                   type="button"
                   onClick={handlePersistBook}
                   disabled={isSaving}
-                  className="px-5 py-2 text-xs sm:text-sm font-bold text-white bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] px-5 py-2 text-xs sm:text-sm font-bold text-white bg-accent hover:bg-accent-hover active:scale-95 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   {isSaving ? (
                     <>
@@ -635,7 +635,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between shrink-0">
+              <div className="px-5 py-3 border-t border-line flex items-center justify-between shrink-0">
                 {initialBook && (hasEbook || ebookFilePaths.length > 0) ? (() => {
                   const detectedFormats = new Set<'epub' | 'pdf'>();
                   ebookFilePaths.forEach((fp, idx) => {
@@ -663,9 +663,9 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                           setShowEbookPathsDialog(true);
                         }
                       }}
-                      className="px-4 py-2 text-xs sm:text-sm font-bold text-emerald-700 hover:bg-emerald-50 rounded-xl transition cursor-pointer flex items-center gap-1.5"
+                      className="min-h-[42px] px-4 py-2 text-xs sm:text-sm font-bold text-white bg-accent-2 hover:bg-accent-2-hover active:scale-[0.98] rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
                     >
-                      <FileText className="w-4 h-4 text-violet-700" />
+                      <FileText className="w-4 h-4" />
                       {ebookButtonLabel}
                     </button>
                   );
@@ -673,7 +673,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="px-5 py-2 text-xs sm:text-sm font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                  className="min-h-[42px] px-5 py-2 text-xs sm:text-sm font-bold text-ink-muted hover:text-ink hover:bg-surface-muted rounded-xl transition cursor-pointer"
                 >
                   Đóng
                 </button>
@@ -695,19 +695,19 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby="ebook-paths-title"
-            className="w-full max-w-md max-h-[75vh] overflow-hidden rounded-2xl bg-white shadow-2xl"
+            className="w-full max-w-md max-h-[75vh] overflow-hidden rounded-2xl bg-surface border border-line text-ink shadow-2xl"
             onClick={(event) => event.stopPropagation()}
           >
-            <header className="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3">
+            <header className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
               <div>
-                <h3 id="ebook-paths-title" className="text-sm font-bold text-slate-900">Đường dẫn ebook</h3>
-                <p className="mt-0.5 text-xs text-slate-500">{title}</p>
+                <h3 id="ebook-paths-title" className="text-sm font-bold text-ink">Đường dẫn ebook</h3>
+                <p className="mt-0.5 text-xs text-ink-muted">{title}</p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowEbookPathsDialog(false)}
                 aria-label="Đóng đường dẫn ebook"
-                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+                className="rounded-lg p-2 text-ink-muted hover:bg-surface-muted"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -723,16 +723,16 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       setShowEbookPathsDialog(false);
                       onOpenEbook?.(filePath);
                     }}
-                    className="flex w-full items-center gap-3 rounded-lg bg-slate-50 p-2.5 text-left text-xs text-slate-700 hover:bg-emerald-50"
+                    className="flex w-full items-center gap-3 rounded-lg bg-surface-muted p-2.5 text-left text-xs text-ink hover:bg-accent-2-soft"
                   >
                     <span className="min-w-0 flex-1 break-all font-mono">{filePath}</span>
-                    <span className="shrink-0 font-sans font-bold text-emerald-700">
+                    <span className="shrink-0 font-sans font-bold text-accent-2">
                       {getEbookActionLabel(rowFormat)}
                     </span>
                   </button>
                 );
               }) : (
-                <p className="text-sm text-slate-600">
+                <p className="text-sm text-ink-muted">
                   Chưa có đường dẫn ebook đã lưu. Hãy đối chiếu lại thư mục trong Cài đặt.
                 </p>
               )}

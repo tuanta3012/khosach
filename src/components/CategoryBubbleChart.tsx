@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { BookRecord } from '../types';
 import { BookOpen, Layers, ArrowUpRight, Sparkles, Loader2, Square } from 'lucide-react';
 import { getCategoryDisplayValue } from '../utils/metadataSentinel';
+import { useAppearance } from '../context/AppearanceContext';
 
 interface CategoryBubbleChartProps {
   books: BookRecord[];
@@ -22,16 +23,28 @@ interface HorizontalBookTagItem {
   textColor: string;
 }
 
-// Bảng màu các cuốn sách chủ đạo từ App Icon + các sắc thái trang nhã
-const BRAND_SHELF_BOOK_PALETTES: { bg: string; accent: string; text: string }[] = [
-  { bg: '#0284C7', accent: '#bae6fd', text: '#ffffff' }, // Ocean Blue
-  { bg: '#10B981', accent: '#a7f3d0', text: '#ffffff' }, // Emerald Green
-  { bg: '#EA580C', accent: '#ffedd5', text: '#ffffff' }, // Warm Orange
-  { bg: '#653f96', accent: '#e9d5ff', text: '#ffffff' }, // Royal Violet
-  { bg: '#295588', accent: '#bfdbfe', text: '#ffffff' }, // Denim Navy
-  { bg: '#0f766e', accent: '#99f6e4', text: '#ffffff' }, // Teal Emerald
-  { bg: '#7c2d12', accent: '#fed7aa', text: '#ffffff' }, // Terracotta
-  { bg: '#4c1d95', accent: '#ddd6fe', text: '#ffffff' }, // Deep Purple
+// Bảng màu gáy sách theo giao diện cũ
+const CLASSIC_SHELF_BOOK_PALETTES: { bg: string; accent: string; text: string }[] = [
+  { bg: '#0284C7', accent: '#bae6fd', text: '#ffffff' },
+  { bg: '#10B981', accent: '#a7f3d0', text: '#ffffff' },
+  { bg: '#EA580C', accent: '#ffedd5', text: '#ffffff' },
+  { bg: '#653f96', accent: '#e9d5ff', text: '#ffffff' },
+  { bg: '#295588', accent: '#bfdbfe', text: '#ffffff' },
+  { bg: '#0f766e', accent: '#99f6e4', text: '#ffffff' },
+  { bg: '#7c2d12', accent: '#fed7aa', text: '#ffffff' },
+  { bg: '#4c1d95', accent: '#ddd6fe', text: '#ffffff' },
+];
+
+// Bảng màu gáy sách hiệu sách ấm dịu mắt
+const WARM_SHELF_BOOK_PALETTES: { bg: string; accent: string; text: string }[] = [
+  { bg: '#6B4226', accent: '#F3DFC8', text: '#FFF9F2' },
+  { bg: '#2F5D50', accent: '#D5EAE3', text: '#F4FBF8' },
+  { bg: '#4A5D75', accent: '#DCE5F0', text: '#F5F8FC' },
+  { bg: '#8C4A32', accent: '#F5DDD2', text: '#FFF8F4' },
+  { bg: '#5C5449', accent: '#E8E2D8', text: '#FAF8F5' },
+  { bg: '#6E5A38', accent: '#F1E6CE', text: '#FDF9F0' },
+  { bg: '#634353', accent: '#EBDCE4', text: '#FAF5F7' },
+  { bg: '#3E6259', accent: '#D8ECE6', text: '#F5FBF9' },
 ];
 
 export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.memo(({
@@ -43,6 +56,9 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
   isReclassifying = false,
   reclassifyProgress = null,
 }) => {
+  const { isClassic } = useAppearance();
+  const paletteSet = isClassic ? CLASSIC_SHELF_BOOK_PALETTES : WARM_SHELF_BOOK_PALETTES;
+
   const { categoryTags, totalBooks, totalCategories, topCategory } = useMemo(() => {
     const counts: Record<string, number> = {};
     const total = books.length;
@@ -55,7 +71,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
     const items: HorizontalBookTagItem[] = Object.entries(counts)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'vi'))
       .map(([category, count], idx) => {
-        const palette = BRAND_SHELF_BOOK_PALETTES[idx % BRAND_SHELF_BOOK_PALETTES.length];
+        const palette = paletteSet[idx % paletteSet.length];
         return {
           id: `book_tag_${idx}_${encodeURIComponent(category)}`,
           category,
@@ -72,7 +88,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
       totalCategories: items.length,
       topCategory: items[0],
     };
-  }, [books, categoryDisplayBooks]);
+  }, [books, categoryDisplayBooks, paletteSet]);
 
   const progressPercent = reclassifyProgress && reclassifyProgress.total > 0
     ? Math.min(100, Math.round((reclassifyProgress.processed / reclassifyProgress.total) * 100))
@@ -80,50 +96,95 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
 
   return (
     <div className="space-y-3 animate-in fade-in duration-300">
-      {/* 3 Nút Thống Kê Thu Nhỏ Gọn Phía Trên */}
+      {/* 3 Ô Thống Kê Gọn Nhẹ */}
       <div className="grid grid-cols-3 gap-2">
-        <div className="bg-[#0284C7] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between transition active:scale-95">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <BookOpen className="w-3.5 h-3.5 shrink-0 opacity-90" />
-            <span className="text-xs font-bold tracking-tight whitespace-nowrap">
-              {totalBooks} cuốn
-            </span>
-          </div>
-        </div>
-
-        <div className="bg-[#10B981] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between transition active:scale-95">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Layers className="w-3.5 h-3.5 shrink-0 opacity-90" />
-            <span className="text-xs font-bold tracking-tight whitespace-nowrap">
-              {totalCategories} thể loại
-            </span>
-          </div>
+        <div
+          className={
+            isClassic
+              ? 'bg-[#0284C7] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between'
+              : 'bg-surface border border-line text-ink rounded-xl py-2.5 px-3 flex flex-col gap-0.5'
+          }
+        >
+          {isClassic ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <BookOpen className="w-3.5 h-3.5 shrink-0 opacity-90" />
+              <span className="text-xs font-bold tracking-tight whitespace-nowrap tabular-nums">
+                {totalBooks} cuốn
+              </span>
+            </div>
+          ) : (
+            <>
+              <span className="text-[11px] text-ink-muted">Tổng sách</span>
+              <span className="text-base font-bold tabular-nums text-ink">{totalBooks}</span>
+            </>
+          )}
         </div>
 
         <div
+          className={
+            isClassic
+              ? 'bg-[#10B981] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between'
+              : 'bg-surface border border-line text-ink rounded-xl py-2.5 px-3 flex flex-col gap-0.5'
+          }
+        >
+          {isClassic ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Layers className="w-3.5 h-3.5 shrink-0 opacity-90" />
+              <span className="text-xs font-bold tracking-tight whitespace-nowrap tabular-nums">
+                {totalCategories} thể loại
+              </span>
+            </div>
+          ) : (
+            <>
+              <span className="text-[11px] text-ink-muted">Thể loại</span>
+              <span className="text-base font-bold tabular-nums text-ink">{totalCategories}</span>
+            </>
+          )}
+        </div>
+
+        <button
+          type="button"
           onClick={() => topCategory && onSelectCategory(topCategory.category)}
           title={topCategory ? `Lọc thể loại ${topCategory.category}` : ''}
-          className="bg-[#EA580C] hover:bg-[#c2410c] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between transition active:scale-95 cursor-pointer"
+          className={
+            isClassic
+              ? 'bg-[#EA580C] hover:bg-[#c2410c] text-white rounded-xl py-2 px-2.5 shadow-xs flex items-center justify-between transition active:scale-95 cursor-pointer text-left'
+              : 'bg-accent-soft border border-line text-ink rounded-xl py-2.5 px-3 flex flex-col gap-0.5 transition active:scale-95 cursor-pointer text-left min-w-0'
+          }
         >
-          <div className="flex items-center gap-1 min-w-0">
-            <ArrowUpRight className="w-4 h-4 shrink-0 font-extrabold" />
-            <span className="text-xs font-bold tracking-tight truncate">
-              {topCategory ? `${topCategory.category} (${topCategory.count})` : '0 cuốn'}
-            </span>
-          </div>
-        </div>
+          {isClassic ? (
+            <div className="flex items-center gap-1 min-w-0">
+              <ArrowUpRight className="w-4 h-4 shrink-0 font-extrabold" />
+              <span className="text-xs font-bold tracking-tight truncate">
+                {topCategory ? `${topCategory.category} (${topCategory.count})` : '0 cuốn'}
+              </span>
+            </div>
+          ) : (
+            <>
+              <span className="text-[11px] text-accent font-medium flex items-center gap-0.5">
+                Nhiều nhất
+                <ArrowUpRight className="w-3 h-3" />
+              </span>
+              <span className="text-xs sm:text-sm font-bold text-ink truncate w-full tabular-nums">
+                {topCategory ? `${topCategory.category} (${topCategory.count})` : '—'}
+              </span>
+            </>
+          )}
+        </button>
       </div>
 
-      {/* Container Thẻ Thể Loại Hình Quyển Sách Nằm Ngang (Không Kệ) + Nút AI Góc Phải Trên */}
-      <div className="bg-amber-50/40 rounded-2xl p-3 sm:p-4 border border-amber-200/80 shadow-xs relative space-y-3">
-        {/* Header của khung thể loại với nút AI ở góc phải trên */}
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-amber-200/60">
+      {/* Container Thẻ Thể Loại */}
+      <div className={isClassic
+        ? 'bg-amber-50/40 rounded-2xl p-3 sm:p-4 border border-amber-200/80 shadow-xs relative space-y-3'
+        : 'bg-surface rounded-2xl p-3.5 sm:p-4 border border-line relative space-y-3'
+      }>
+        <div className={`flex items-center justify-between gap-2 pb-2 border-b ${isClassic ? 'border-amber-200/60' : 'border-line'}`}>
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-xs font-extrabold text-amber-950/85 tracking-tight">
+            <span className={`text-xs font-bold tracking-tight ${isClassic ? 'text-amber-950/85' : 'text-ink'}`}>
               Thể loại sách
             </span>
-            <span className="text-[10px] font-medium text-amber-800/70 hidden sm:inline">
-              (Chạm vào sách để lọc)
+            <span className={`text-[11px] hidden sm:inline ${isClassic ? 'text-amber-800/70' : 'text-ink-muted'}`}>
+              Chạm để lọc nhanh
             </span>
           </div>
 
@@ -133,9 +194,9 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
                 type="button"
                 onClick={onStopReclassify}
                 title="Dừng phân loại thể loại"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-100 hover:bg-amber-200 active:scale-95 text-amber-900 border border-amber-300 text-[11px] font-extrabold shadow-2xs transition cursor-pointer shrink-0"
+                className="inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-100 dark:bg-amber-950/60 hover:bg-amber-200 text-amber-900 dark:text-amber-200 border border-amber-300/70 text-[11px] font-bold transition cursor-pointer shrink-0"
               >
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>Dừng</span>
                 <Square className="w-2.5 h-2.5 fill-current" />
               </button>
@@ -146,7 +207,7 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
                 disabled={books.length === 0}
                 title="Dùng AI hiệu chỉnh lại phần thể loại của toàn bộ kho sách"
                 aria-label="Hiệu chỉnh thể loại toàn bộ kho sách bằng AI"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 active:scale-95 text-[#059669] border border-emerald-300/90 text-[11px] font-extrabold shadow-2xs transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                className="inline-flex min-h-[36px] items-center gap-1 px-3 py-1 rounded-xl bg-accent-2-soft hover:opacity-90 active:scale-95 text-accent-2 border border-line text-[11px] font-bold transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>AI</span>
@@ -155,21 +216,20 @@ export const CategoryBubbleChart: React.FC<CategoryBubbleChartProps> = React.mem
           )}
         </div>
 
-        {/* Thanh tiến độ khi đang phân loại lại thể loại toàn bộ kho sách */}
         {isReclassifying && reclassifyProgress && (
-          <div className="bg-white/90 border border-emerald-200 rounded-xl px-3 py-2 space-y-1.5 animate-in fade-in duration-200">
-            <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800">
+          <div className="bg-surface-muted border border-line rounded-xl px-3 py-2 space-y-1.5 animate-in fade-in duration-200">
+            <div className="flex items-center justify-between text-[11px] font-semibold text-accent-2">
               <span className="flex items-center gap-1.5">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-                <span>Đang phân loại lại thể loại bằng AI...</span>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Đang phân loại thể loại...</span>
               </span>
-              <span className="font-mono text-emerald-700">
+              <span className="font-mono tabular-nums">
                 {reclassifyProgress.processed}/{reclassifyProgress.total} ({progressPercent}%)
               </span>
             </div>
-            <div className="w-full h-1.5 bg-emerald-100 rounded-full overflow-hidden">
+            <div className="w-full h-1.5 bg-line rounded-full overflow-hidden">
               <div
-                className="h-full bg-[#10B981] transition-all duration-300 rounded-full"
+                className="h-full bg-accent-2 transition-all duration-300 rounded-full"
                 style={{ width: `${progressPercent}%` }}
               />
             </div>

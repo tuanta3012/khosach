@@ -222,23 +222,23 @@ export const EpubTranslatorView: React.FC = () => {
       />
 
       {/* Thanh tiêu đề & biểu tượng cài đặt chung bên lề phải */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs px-3.5 py-3 sm:px-4 flex items-center justify-between gap-2.5">
+      <div className="bg-surface rounded-2xl border border-line px-3.5 py-3 sm:px-4 flex items-center justify-between gap-2.5">
         <div className="flex items-center gap-3 min-w-0 flex-1">
-          <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-200/80 text-[#0284C7] flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-xl bg-accent-soft border border-line text-accent flex items-center justify-center shrink-0">
             <Languages className="w-5 h-5" />
           </div>
           <div className="min-w-0 flex-1">
-            <h2 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+            <h2 className="text-sm sm:text-base font-extrabold text-ink truncate">
               Dịch Sách EPUB / PDF
             </h2>
-            <p className="text-xs font-medium tabular-nums text-slate-500 leading-snug break-words">
+            <p className="text-xs font-medium tabular-nums text-ink-muted leading-snug break-words">
               <span
                 className={
                   keyDiag.totalKeys === 0
-                    ? 'text-rose-600 font-semibold'
+                    ? 'text-rose-600 dark:text-rose-400 font-semibold'
                     : keyDiag.readyKeys > 0
-                    ? 'text-slate-600'
-                    : 'text-amber-600 font-semibold'
+                    ? 'text-ink-muted'
+                    : 'text-amber-600 dark:text-amber-400 font-semibold'
                 }
               >
                 {keyDiag.totalKeys === 0
@@ -248,7 +248,7 @@ export const EpubTranslatorView: React.FC = () => {
               <span aria-hidden="true"> · </span>
               <span>{currentGenreLabel}</span>
               <span aria-hidden="true"> · </span>
-              <span className="text-[#0284C7] font-semibold">{currentOutputLabel}</span>
+              <span className="text-accent font-semibold">{currentOutputLabel}</span>
             </p>
           </div>
         </div>
@@ -258,7 +258,7 @@ export const EpubTranslatorView: React.FC = () => {
           onClick={openGlobalSettings}
           title="Cài đặt chung"
           aria-label="Cài đặt chung"
-          className="min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[#0284C7] inline-flex items-center justify-center shrink-0 transition active:scale-95 cursor-pointer"
+          className="min-w-[44px] min-h-[44px] rounded-xl border border-line bg-surface-muted hover:opacity-90 text-accent inline-flex items-center justify-center shrink-0 transition active:scale-95 cursor-pointer"
         >
           <SlidersHorizontal className="w-5 h-5" />
         </button>
@@ -266,7 +266,7 @@ export const EpubTranslatorView: React.FC = () => {
 
       {/* Tiến trình tách trang PDF */}
       {queue.isParsingFiles && (
-        <div className="bg-sky-50 border border-sky-200 rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-bold text-[#0284C7]">
+        <div className="bg-accent-soft border border-accent/25 rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-bold text-accent">
           <span className="min-w-0 flex-1 break-words tabular-nums">
             {queue.parseStatusText || 'Đang xử lý tệp...'}
           </span>
@@ -282,7 +282,7 @@ export const EpubTranslatorView: React.FC = () => {
 
       {/* Trạng thái rỗng / Đang nạp */}
       {queue.isLoading ? (
-        <div className="bg-white rounded-2xl border border-slate-200/80 p-8 text-center text-sm text-slate-500">
+        <div className="bg-surface rounded-2xl border border-line p-8 text-center text-sm text-ink-muted">
           Đang tải...
         </div>
       ) : queue.jobs.length === 0 ? (
@@ -291,7 +291,7 @@ export const EpubTranslatorView: React.FC = () => {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={queue.isParsingFiles}
-            className="w-full sm:w-auto min-h-[48px] px-5 py-3 rounded-2xl bg-[#0284C7] hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-xs transition active:scale-[0.98] cursor-pointer"
+            className="w-full sm:w-auto min-h-[48px] px-5 py-3 rounded-2xl bg-accent hover:bg-accent-hover disabled:opacity-60 text-accent-ink text-sm font-bold inline-flex items-center justify-center gap-2 shadow-xs transition active:scale-[0.98] cursor-pointer"
           >
             <Upload className="w-4 h-4 shrink-0" />
             <span>
@@ -303,9 +303,9 @@ export const EpubTranslatorView: React.FC = () => {
         </div>
       ) : (
         <>
-          {/* Thanh điều khiển hàng chờ - tự xuống dòng gọn trên màn hình hẹp */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-3 sm:px-4 sm:py-2.5 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-xs sm:text-sm font-bold text-slate-700 tabular-nums">
+          {/* Thanh điều khiển hàng chờ */}
+          <div className="bg-surface rounded-2xl border border-line p-3 sm:px-4 sm:py-2.5 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-xs sm:text-sm font-bold text-ink tabular-nums">
               {completedCount}/{queue.jobs.length} hoàn tất
               {queue.packagingJobId
                 ? ' · Đang xuất file'
@@ -319,7 +319,7 @@ export const EpubTranslatorView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void startOrResumeBookQueue()}
-                  className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2 rounded-xl bg-[#10B981] hover:bg-emerald-600 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap"
+                  className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2 rounded-xl bg-accent-2 hover:bg-accent-2-hover text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5 fill-current shrink-0" />
                   <span>
@@ -335,7 +335,7 @@ export const EpubTranslatorView: React.FC = () => {
                   type="button"
                   disabled={queue.isStopping}
                   onClick={pauseBookQueue}
-                  className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap"
+                  className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap cursor-pointer"
                 >
                   <Pause className="w-3.5 h-3.5 fill-current shrink-0" />
                   <span>{queue.isStopping ? 'Đang dừng...' : 'Tạm dừng'}</span>
@@ -346,7 +346,7 @@ export const EpubTranslatorView: React.FC = () => {
                 type="button"
                 disabled={queue.isParsingFiles}
                 onClick={() => fileInputRef.current?.click()}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-sky-700 disabled:opacity-50 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-50 text-accent-ink text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-95 whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-4 h-4 shrink-0" />
                 <span>Thêm sách</span>
@@ -356,7 +356,7 @@ export const EpubTranslatorView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void clearCompletedFromQueue()}
-                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition active:scale-95 whitespace-nowrap"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-line bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold inline-flex items-center justify-center gap-1.5 transition active:scale-95 whitespace-nowrap cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5 shrink-0" />
                   <span>Xóa xong</span>
@@ -365,8 +365,8 @@ export const EpubTranslatorView: React.FC = () => {
             </div>
           </div>
 
-          {/* Danh sách file - chia 2 tầng rõ ràng trên điện thoại để tên sách & nút không chèn ép nhau */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs divide-y divide-slate-100 overflow-hidden">
+          {/* Danh sách file */}
+          <div className="bg-surface rounded-2xl border border-line divide-y divide-line overflow-hidden">
             {queue.jobs.map((job, idx) => {
               const isActive = queue.isRunning && queue.activeJobId === job.jobId;
               const stats = getJobStats(job);
@@ -415,22 +415,22 @@ export const EpubTranslatorView: React.FC = () => {
                   key={job.jobId}
                   className={`p-3.5 sm:px-4 sm:py-3 space-y-2.5 transition-colors ${
                     isTranslatingActive || isPackaging
-                      ? 'bg-sky-50/50'
+                      ? 'bg-accent-soft/50'
                       : done
-                      ? 'bg-emerald-50/25'
-                      : 'bg-white'
+                      ? 'bg-accent-2-soft/35'
+                      : 'bg-surface'
                   }`}
                 >
                   <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                    {/* Thông tin sách (100% chiều rộng trên điện thoại, không bị ép bởi nút) */}
+                    {/* Thông tin sách */}
                     <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-bold text-slate-900 leading-snug line-clamp-2 break-words">
-                        <span className="text-slate-400 font-semibold mr-1.5 tabular-nums">
+                      <h3 className="text-sm font-bold text-ink leading-snug line-clamp-2 break-words">
+                        <span className="text-ink-subtle font-semibold mr-1.5 tabular-nums">
                           {idx + 1}.
                         </span>
                         {displayTitle}
                       </h3>
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-1 text-xs text-slate-500 tabular-nums">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-1 text-xs text-ink-muted tabular-nums">
                         <span>
                           {stats.isPdf && job.parsedPdfData
                             ? `PDF · ${job.parsedPdfData.totalPages} tr`
@@ -441,33 +441,33 @@ export const EpubTranslatorView: React.FC = () => {
                         {isPackaging ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-[#0284C7]">
+                            <span className="font-semibold text-accent">
                               Xuất {pkgProg?.percent ?? 0}%
                             </span>
                           </>
                         ) : done ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-emerald-700">
+                            <span className="font-semibold text-accent-2">
                               Xong · {elapsedLabel}
                             </span>
                           </>
                         ) : isTranslatingActive ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-[#0284C7]">
+                            <span className="font-semibold text-accent">
                               {percent}% · {elapsedLabel}
                             </span>
                           </>
                         ) : job.status === 'error' ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-rose-600">Lỗi</span>
+                            <span className="font-semibold text-rose-600 dark:text-rose-400">Lỗi</span>
                           </>
                         ) : stats.completedChunks > 0 || job.status === 'paused' ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-amber-700">
+                            <span className="font-semibold text-amber-700 dark:text-amber-300">
                               {percent}% · {elapsedLabel}
                             </span>
                           </>
@@ -475,14 +475,14 @@ export const EpubTranslatorView: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Cụm nút thao tác gọn, không tràn viền */}
+                    {/* Cụm nút thao tác */}
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {isTranslatingActive && (
                         <button
                           type="button"
                           disabled={queue.isStopping}
                           onClick={pauseBookQueue}
-                          className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition"
+                          className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition cursor-pointer"
                         >
                           <Pause className="w-3.5 h-3.5 fill-current" />
                           <span>Dừng</span>
@@ -495,7 +495,7 @@ export const EpubTranslatorView: React.FC = () => {
                           onClick={() =>
                             void startOrResumeBookQueue(job.jobId, { singleJobOnly: true })
                           }
-                          className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-[#10B981] hover:bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition"
+                          className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-accent-2 hover:bg-accent-2-hover text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition cursor-pointer"
                         >
                           <Play className="w-3.5 h-3.5 fill-current" />
                           <span>{stats.completedChunks > 0 ? 'Tiếp tục' : 'Dịch'}</span>
@@ -508,7 +508,7 @@ export const EpubTranslatorView: React.FC = () => {
                             type="button"
                             disabled={isPackaging}
                             onClick={() => void exportBookJobToDevice(job.jobId)}
-                            className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-[#0284C7] hover:bg-sky-700 disabled:opacity-75 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition tabular-nums"
+                            className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-75 text-accent-ink text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition tabular-nums cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5 shrink-0" />
                             <span>
@@ -532,9 +532,9 @@ export const EpubTranslatorView: React.FC = () => {
                                 }
                                 title="Mở sách"
                                 aria-label="Mở sách"
-                                className="min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center active:scale-95 transition"
+                                className="min-w-[44px] min-h-[44px] rounded-xl border border-line bg-surface hover:bg-surface-muted text-accent flex items-center justify-center active:scale-95 transition cursor-pointer"
                               >
-                                <ExternalLink className="w-4 h-4 text-[#0284C7]" />
+                                <ExternalLink className="w-4 h-4" />
                               </button>
                               <button
                                 type="button"
@@ -546,9 +546,9 @@ export const EpubTranslatorView: React.FC = () => {
                                 }
                                 title="Chia sẻ"
                                 aria-label="Chia sẻ"
-                                className="min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center active:scale-95 transition"
+                                className="min-w-[44px] min-h-[44px] rounded-xl border border-line bg-surface hover:bg-surface-muted text-accent flex items-center justify-center active:scale-95 transition cursor-pointer"
                               >
-                                <Share2 className="w-4 h-4 text-[#0284C7]" />
+                                <Share2 className="w-4 h-4" />
                               </button>
                             </>
                           )}
@@ -564,7 +564,7 @@ export const EpubTranslatorView: React.FC = () => {
                                 onClick={() => void resetQueuedJob(job.jobId)}
                                 title="Dịch lại"
                                 aria-label="Dịch lại"
-                                className="min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 sm:border-transparent bg-white sm:bg-transparent text-slate-500 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition"
+                                className="min-w-[44px] min-h-[44px] rounded-xl border border-line sm:border-transparent bg-surface sm:bg-transparent text-ink-muted hover:text-ink hover:bg-surface-muted flex items-center justify-center transition cursor-pointer"
                               >
                                 <RotateCcw className="w-4 h-4" />
                               </button>
@@ -574,7 +574,7 @@ export const EpubTranslatorView: React.FC = () => {
                             onClick={() => void removeQueuedJob(job.jobId)}
                             title="Xóa"
                             aria-label="Xóa"
-                            className="min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 sm:border-transparent bg-white sm:bg-transparent text-slate-500 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition"
+                            className="min-w-[44px] min-h-[44px] rounded-xl border border-line sm:border-transparent bg-surface sm:bg-transparent text-ink-muted hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center justify-center transition cursor-pointer"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -583,20 +583,20 @@ export const EpubTranslatorView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Thanh tiến độ dịch / tiến trình xuất chi tiết */}
+                  {/* Thanh tiến độ */}
                   {showProgressBar && (
                     <div className="space-y-1">
-                      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div className="w-full h-1.5 bg-surface-muted rounded-full overflow-hidden">
                         <div
                           className={`h-full transition-all duration-300 rounded-full ${
                             isPackaging
-                              ? 'bg-[#0284C7]'
+                              ? 'bg-accent'
                               : done
-                              ? 'bg-[#10B981]'
+                              ? 'bg-accent-2'
                               : job.status === 'error'
                               ? 'bg-rose-500'
                               : isTranslatingActive
-                              ? 'bg-[#0284C7]'
+                              ? 'bg-accent'
                               : 'bg-amber-500'
                           }`}
                           style={{
@@ -606,14 +606,14 @@ export const EpubTranslatorView: React.FC = () => {
                       </div>
 
                       {isPackaging && pkgProg && (
-                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#0284C7] tabular-nums">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-accent tabular-nums">
                           <span className="break-words min-w-0 flex-1">{pkgProg.stage}</span>
                           <span className="font-bold shrink-0">{pkgProg.percent}%</span>
                         </div>
                       )}
 
                       {!isPackaging && isTranslatingActive && activeProg?.statusMessage && (
-                        <p className="text-[11px] font-medium text-[#0284C7] break-words tabular-nums">
+                        <p className="text-[11px] font-medium text-accent break-words tabular-nums">
                           {activeProg.statusMessage}
                         </p>
                       )}
@@ -621,7 +621,7 @@ export const EpubTranslatorView: React.FC = () => {
                   )}
 
                   {job.lastError && !isTranslatingActive && !done && (
-                    <p className="text-xs text-rose-600 font-medium break-words leading-relaxed">
+                    <p className="text-xs text-rose-600 dark:text-rose-400 font-medium break-words leading-relaxed">
                       {job.lastError}
                     </p>
                   )}
@@ -632,25 +632,25 @@ export const EpubTranslatorView: React.FC = () => {
         </>
       )}
 
-      {/* Modal cài đặt chung gọn nhẹ áp dụng toàn bộ danh sách chờ */}
+      {/* Modal cài đặt chung */}
       {isSettingsOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
           onClick={() => setIsSettingsOpen(false)}
         >
           <div
-            className="w-full max-w-[336px] sm:max-w-sm bg-white rounded-2xl shadow-xl border border-slate-200 max-h-[85dvh] overflow-y-auto p-4 space-y-3"
+            className="w-full max-w-[336px] sm:max-w-sm bg-surface rounded-2xl shadow-xl border border-line max-h-[85dvh] overflow-y-auto p-4 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+              <h3 className="text-sm sm:text-base font-extrabold text-ink">
                 Cài đặt chung
               </h3>
               <button
                 type="button"
                 onClick={() => setIsSettingsOpen(false)}
                 aria-label="Đóng"
-                className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl text-ink-muted hover:bg-surface-muted flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -658,13 +658,13 @@ export const EpubTranslatorView: React.FC = () => {
 
             <div className="space-y-2.5">
               <div className="space-y-1">
-                <label className="block text-xs font-bold text-slate-700">
+                <label className="block text-xs font-bold text-ink-muted">
                   Thể loại văn phong dịch
                 </label>
                 <select
                   value={draftGenre}
                   onChange={(e) => setDraftGenre(e.target.value as EpubGenreId)}
-                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-semibold text-slate-800"
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-line bg-surface-muted/60 text-xs sm:text-sm font-semibold text-ink"
                 >
                   {EPUB_GENRES.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -675,19 +675,19 @@ export const EpubTranslatorView: React.FC = () => {
               </div>
 
               <div className="space-y-1">
-                <label className="block text-xs font-bold text-slate-700">
+                <label className="block text-xs font-bold text-ink-muted">
                   Định dạng đầu ra
                 </label>
-                <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
+                <div className="grid grid-cols-3 gap-1 p-1 bg-surface-muted rounded-xl">
                   {OUTPUT_FORMAT_OPTIONS.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
                       onClick={() => setDraftOutputFormat(opt.id)}
-                      className={`min-h-[40px] px-2 rounded-lg text-xs font-bold transition ${
+                      className={`min-h-[40px] px-2 rounded-lg text-xs font-bold transition cursor-pointer ${
                         draftOutputFormat === opt.id
-                          ? 'bg-white text-[#0284C7] shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
+                          ? 'bg-surface text-accent shadow-xs'
+                          : 'text-ink-muted hover:text-ink'
                       }`}
                     >
                       {opt.label}
@@ -698,19 +698,19 @@ export const EpubTranslatorView: React.FC = () => {
 
               {draftOutputFormat !== 'epub' && (
                 <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-700">
+                  <label className="block text-xs font-bold text-ink-muted">
                     Kiểu xuất PDF
                   </label>
-                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-surface-muted rounded-xl">
                     {PDF_RENDER_MODE_OPTIONS.map((opt) => (
                       <button
                         key={opt.id}
                         type="button"
                         onClick={() => setDraftPdfRenderMode(opt.id)}
-                        className={`min-h-[40px] px-2 rounded-lg text-xs font-bold transition ${
+                        className={`min-h-[40px] px-2 rounded-lg text-xs font-bold transition cursor-pointer ${
                           draftPdfRenderMode === opt.id
-                            ? 'bg-white text-[#0284C7] shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
+                            ? 'bg-surface text-accent shadow-xs'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
                         {opt.label}
@@ -725,14 +725,14 @@ export const EpubTranslatorView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setIsSettingsOpen(false)}
-                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold transition"
+                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-line bg-surface hover:bg-surface-muted text-ink-muted text-xs sm:text-sm font-bold transition cursor-pointer"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleSaveGlobalSettings()}
-                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-[#0284C7] hover:bg-sky-700 text-white text-xs sm:text-sm font-bold shadow-xs transition active:scale-95"
+                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink text-xs sm:text-sm font-bold shadow-xs transition active:scale-95 cursor-pointer"
               >
                 Áp dụng
               </button>

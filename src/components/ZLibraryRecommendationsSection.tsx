@@ -100,8 +100,8 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
   const hasPaper = Boolean(activeItem.matchedPaperBookId) || activeItem.matchedLocalKind === 'paper';
   const isPdf = activeItem.format.toLowerCase() === 'pdf';
   const formatBadgeClass = isPdf
-    ? 'bg-rose-50 text-rose-700 border-rose-200'
-    : 'bg-sky-50 text-[#0284C7] border-[#bfdbfe]';
+    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/70'
+    : 'bg-accent-soft text-accent border-accent/30';
   const metaLabel = activeItem.publisher
     || [activeItem.fileSizeLabel, activeItem.year].filter(Boolean).join(' · ');
 
@@ -116,23 +116,23 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
   return (
     <div
       onClick={() => onSelect(activeItem)}
-      className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2"
+      className="bg-surface border border-line hover:border-accent-2/60 rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2"
     >
       <div className="min-w-0 flex-1">
         {/* Top Row: Index + Title + Status Icons + Compact Action */}
         <div className="flex items-start justify-between gap-1.5">
-          <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
-            <span className="text-slate-400 font-mono font-bold mr-1">{index}.</span>
+          <h2 className="text-xs sm:text-[13px] font-bold text-ink leading-snug min-w-0 flex-1">
+            <span className="text-ink-subtle font-mono font-bold mr-1">{index}.</span>
             {activeItem.title}
             {isItemDownloaded && (
               <FileText
-                className="inline-block h-3.5 w-3.5 ml-1 text-violet-700 align-[-2px]"
+                className="inline-block h-3.5 w-3.5 ml-1 text-accent-2 align-[-2px]"
                 aria-label="Có phiên bản ebook"
               />
             )}
             {hasPaper && (
               <BookOpen
-                className="inline-block h-3.5 w-3.5 ml-1 text-amber-700 align-[-2px]"
+                className="inline-block h-3.5 w-3.5 ml-1 text-amber-700 dark:text-amber-400 align-[-2px]"
                 aria-label="Có bản sách giấy"
               />
             )}
@@ -144,7 +144,7 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
           >
             {isItemDownloading ? (
               <div className="p-1">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-2" />
               </div>
             ) : !isItemDownloaded ? (
               <button
@@ -153,7 +153,7 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
                   e.stopPropagation();
                   onDownload(activeItem);
                 }}
-                className="p-1 rounded-md text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 transition cursor-pointer"
+                className="p-1.5 rounded-lg text-ink-subtle hover:text-accent-2 hover:bg-accent-2-soft transition cursor-pointer"
                 title={`Tải ${activeItem.format.toUpperCase()} về kho Ebook`}
                 aria-label={`Tải ${activeItem.format.toUpperCase()} về kho Ebook`}
               >
@@ -164,17 +164,17 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
         </div>
 
         {/* Bottom Row: Author/Publisher or File Info + Format Selector */}
-        <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-slate-100/80 text-[10px] text-slate-600">
+        <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-line/70 text-[10px] text-ink-muted">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0 flex-1">
             {activeItem.author && (
               <span className="flex items-center gap-1 font-medium">
-                <User className="w-3 h-3 text-slate-400 shrink-0" />
+                <User className="w-3 h-3 text-ink-subtle shrink-0" />
                 <span className="truncate max-w-[130px] sm:max-w-[220px]">{activeItem.author}</span>
               </span>
             )}
             {metaLabel && (
-              <span className="flex items-center gap-1 text-slate-500">
-                {activeItem.publisher && <Building className="w-3 h-3 text-slate-400 shrink-0" />}
+              <span className="flex items-center gap-1 text-ink-subtle">
+                {activeItem.publisher && <Building className="w-3 h-3 text-ink-subtle shrink-0" />}
                 <span className="truncate max-w-[110px] sm:max-w-[180px]">{metaLabel}</span>
               </span>
             )}
@@ -202,9 +202,9 @@ const RecommendationListCard = memo<RecommendationCardProps>(({
                     className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase cursor-pointer transition ${
                       isSelected
                         ? opt.format === 'pdf'
-                          ? 'bg-rose-50 text-rose-700 border-rose-300'
-                          : 'bg-sky-50 text-[#0284C7] border-sky-300'
-                        : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'
+                          ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700'
+                          : 'bg-accent-soft text-accent border-accent/50'
+                        : 'bg-surface-muted text-ink-subtle border-line hover:border-line-strong'
                     }`}
                   >
                     {label}
@@ -248,7 +248,7 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
   return (
     <div
       onClick={() => onSelect(item)}
-      className="group bg-white border border-slate-200/90 hover:border-emerald-300 rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative"
+      className="group bg-surface border border-line hover:border-accent-2/60 rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative"
     >
       <div className="relative">
         <BookCover
@@ -260,32 +260,32 @@ const RecommendationGridCard = memo<RecommendationCardProps>(({
           size="grid"
         />
         <span
-          className={`absolute left-1 top-1 z-20 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shadow-2xs ${
+          className={`absolute left-1 top-1 z-20 rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shadow-2xs backdrop-blur-[2px] text-white ${
             hasMultiFormats
-              ? 'bg-emerald-50/95 text-emerald-700 border-emerald-200/90'
+              ? 'bg-[#2f6f5e]/90'
               : isPdfOnly
-                ? 'bg-rose-50/95 text-rose-700 border-rose-200/90'
-                : 'bg-sky-50/95 text-[#0284C7] border-sky-200/90'
+                ? 'bg-rose-800/90'
+                : 'bg-stone-900/80'
           }`}
         >
           {badgeText}
         </span>
         {isItemDownloading && (
-          <div className="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-white/95 border border-slate-200 shadow-xs flex items-center justify-center">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+          <div className="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-surface/95 border border-line shadow-xs flex items-center justify-center">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-2" />
           </div>
         )}
       </div>
       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
         <h2
-          className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2 break-words"
+          className="text-[11px] sm:text-xs font-bold text-ink leading-tight line-clamp-2 break-words"
           title={item.title}
         >
           {item.title}
         </h2>
         {item.author && (
           <p
-            className="text-[10px] text-slate-500 font-medium truncate"
+            className="text-[10px] text-ink-subtle font-medium truncate"
             title={item.author}
           >
             {item.author}
@@ -775,11 +775,11 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {isConfigured && isFiltering && visibleItems.length > 0 && (
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex items-center gap-1.5 min-w-0">
-            <Compass className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-            <span className="text-xs font-bold text-slate-700 truncate">
+            <Compass className="w-3.5 h-3.5 shrink-0 text-accent-2" />
+            <span className="text-xs font-bold text-ink truncate">
               Trong đề xuất
             </span>
-            <span className="text-[11px] font-medium tabular-nums text-slate-500">
+            <span className="text-[11px] font-medium tabular-nums text-ink-subtle">
               · {visibleItems.length} sách
             </span>
           </div>
@@ -789,7 +789,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {/* Fallback Language Notice */}
       {isConfigured && !isFiltering && recommendationMeta?.fallbackUsed && (
         <div className="pt-0.5">
-          <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
+          <div className="px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-200">
             Ít sách tiếng Việt phù hợp trên mirror hiện tại, đã bổ sung thêm đầu sách quốc tế.
           </div>
         </div>
@@ -797,23 +797,23 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       {/* Unconfigured Z-Library Banner */}
       {!isConfigured && (
-        <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-3 my-4">
-          <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
+        <div className="p-6 rounded-2xl bg-accent-2-soft border border-accent-2/30 text-center space-y-3 my-4">
+          <div className="w-12 h-12 rounded-full bg-surface text-accent-2 flex items-center justify-center mx-auto shadow-2xs">
             <Compass className="w-6 h-6" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-sm font-bold text-slate-900">
+            <h3 className="text-sm font-bold text-ink">
               Khám phá sách chọn lọc từ Z-Library
             </h3>
-            <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-              Bạn có thể duyệt và tải trực tiếp hàng ngàn tựa sách tiếng Việt và quốc tế chọn lọc theo đúng gu đọc sau khi liên kết tài khoản Z-Library.
+            <p className="text-xs text-ink-muted max-w-md mx-auto leading-relaxed">
+              Duyệt và tải trực tiếp đầu sách tiếng Việt và quốc tế sau khi liên kết tài khoản Z-Library.
             </p>
           </div>
           {onOpenSettings && (
             <button
               type="button"
               onClick={onOpenSettings}
-              className="inline-flex items-center gap-2 px-4 py-2 bg-[#10B981] hover:bg-[#059669] text-white rounded-xl text-xs font-bold cursor-pointer"
+              className="inline-flex min-h-[42px] items-center gap-2 px-4 py-2 bg-accent-2 hover:bg-accent-2-hover text-white rounded-xl text-xs font-bold cursor-pointer"
             >
               <Settings className="w-4 h-4" />
               Mở Cài đặt Z-Library
@@ -824,14 +824,14 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
       {/* Error Notice */}
       {isConfigured && error && (
-        <div className="flex items-start gap-3 p-4 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs">
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+        <div className="flex items-start gap-3 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-xs">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
           <div className="flex-1 space-y-1">
             <p className="font-semibold">{error}</p>
             <button
               type="button"
               onClick={() => void loadRecommendations(true, 1, 'refresh')}
-              className="text-emerald-700 hover:underline font-bold cursor-pointer"
+              className="text-accent-2 hover:underline font-bold cursor-pointer"
             >
               Thử tải lại
             </button>
@@ -846,23 +846,23 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
             {Array.from({ length: 10 }).map((_, idx) => (
               <div
                 key={idx}
-                className="bg-white border border-slate-200/90 rounded-xl px-2.5 py-2 space-y-1.5 animate-pulse"
+                className="bg-surface border border-line rounded-xl px-2.5 py-2 space-y-1.5 animate-pulse"
               >
-                <div className="h-3.5 bg-slate-200 rounded-sm w-3/4" />
-                <div className="h-2.5 bg-slate-100 rounded-sm w-1/2" />
+                <div className="h-3.5 bg-surface-muted rounded-sm w-3/4" />
+                <div className="h-2.5 bg-surface-muted/70 rounded-sm w-1/2" />
               </div>
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3 md:gap-3.5">
             {Array.from({ length: 12 }).map((_, idx) => (
               <div
                 key={idx}
-                className="bg-white border border-slate-200/90 rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
+                className="bg-surface border border-line rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
               >
-                <div className="aspect-[3/4] w-full bg-slate-200 rounded-xl" />
-                <div className="h-3 bg-slate-200 rounded-sm w-4/5" />
-                <div className="h-2.5 bg-slate-100 rounded-sm w-3/5" />
+                <div className="aspect-[3/4] w-full bg-surface-muted rounded-xl" />
+                <div className="h-3 bg-surface-muted rounded-sm w-4/5" />
+                <div className="h-2.5 bg-surface-muted/70 rounded-sm w-3/5" />
               </div>
             ))}
           </div>
@@ -872,7 +872,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {/* Empty State */}
       {isConfigured && !isLoading && !isFiltering && visibleItems.length === 0 && !error && (
         <div className="py-12 text-center space-y-2.5">
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-ink-subtle">
             Chưa tìm thấy sách đề xuất mới ngoài kho Ebook của bạn.
           </p>
         </div>
@@ -894,7 +894,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3 md:gap-3.5">
             {visibleItems.map((item) => (
               <RecommendationGridCard
                 key={item.externalSourceId}
@@ -912,7 +912,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       {isConfigured && !isLoading && !isFiltering && visibleItems.length > 0 && (
         <div className="pt-4 pb-2 flex flex-col items-center gap-2.5">
           {loadMoreHint && (
-            <p className="text-[11px] text-slate-500 text-center px-4">{loadMoreHint}</p>
+            <p className="text-[11px] text-ink-subtle text-center px-4">{loadMoreHint}</p>
           )}
           <div className="flex flex-wrap items-center justify-center gap-2">
             {hasMore ? (
@@ -920,7 +920,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
                 type="button"
                 disabled={isLoadingMore}
                 onClick={() => void loadRecommendations(false, page + 1, 'manual')}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 active:bg-slate-800 disabled:bg-slate-400 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
               >
                 {isLoadingMore ? (
                   <>
@@ -935,7 +935,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
                 )}
               </button>
             ) : (
-              <p className="text-[11px] text-slate-400 px-2">
+              <p className="text-[11px] text-ink-subtle px-2">
                 Đã hiển thị hết sách phù hợp ở lượt này.
               </p>
             )}
@@ -945,7 +945,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
                 type="button"
                 onClick={handleScrollToTop}
                 aria-label="Lên đầu trang"
-                className="min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-200 bg-white active:bg-slate-50 text-slate-600 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                className="min-h-[44px] px-3 py-2.5 rounded-xl border border-line bg-surface active:bg-surface-muted text-ink-muted text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
               >
                 <ArrowUp className="w-3.5 h-3.5" />
                 Đầu trang

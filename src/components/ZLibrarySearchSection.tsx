@@ -99,7 +99,7 @@ const SearchActionButton = memo<SearchCardActionProps>(({
         <button
           type="button"
           disabled
-          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-200 bg-sky-50 px-3 text-[11px] sm:text-xs font-bold tabular-nums text-[#0284C7] ${fullWidth ? 'min-w-0 flex-1' : ''}`}
+          className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-accent/30 bg-accent-soft px-3 text-[11px] sm:text-xs font-bold tabular-nums text-accent ${fullWidth ? 'min-w-0 flex-1' : ''}`}
         >
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
           <span>
@@ -117,7 +117,7 @@ const SearchActionButton = memo<SearchCardActionProps>(({
             onCancelDownload(item);
           }}
           aria-label={`Hủy tải ${item.title}`}
-          className="inline-flex min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:min-w-[42px] shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 text-rose-700 active:scale-95 cursor-pointer"
+          className="inline-flex min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:min-w-[42px] shrink-0 items-center justify-center rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 active:scale-95 cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -134,7 +134,7 @@ const SearchActionButton = memo<SearchCardActionProps>(({
           onOpenMatched(matchedId);
         }}
         disabled={!canOpenInReader}
-        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-[11px] sm:text-xs font-bold text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-75 cursor-pointer ${widthClass}`}
+        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-accent-2/30 bg-accent-2-soft px-3 text-[11px] sm:text-xs font-bold text-accent-2 transition hover:opacity-90 disabled:opacity-75 cursor-pointer ${widthClass}`}
       >
         {canOpenInReader ? (
           <BookOpen className="h-3.5 w-3.5 shrink-0" />
@@ -154,7 +154,7 @@ const SearchActionButton = memo<SearchCardActionProps>(({
           e.stopPropagation();
           onDownload(item);
         }}
-        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200 bg-rose-50 px-3 text-[11px] sm:text-xs font-bold text-rose-700 transition hover:bg-rose-100 active:scale-95 cursor-pointer ${widthClass}`}
+        className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/50 px-3 text-[11px] sm:text-xs font-bold text-rose-700 dark:text-rose-300 transition hover:opacity-90 active:scale-95 cursor-pointer ${widthClass}`}
       >
         <RotateCcw className="h-3.5 w-3.5 shrink-0" />
         <span>Tải lại {formatLabel}</span>
@@ -169,7 +169,7 @@ const SearchActionButton = memo<SearchCardActionProps>(({
         e.stopPropagation();
         onDownload(item);
       }}
-      className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0284C7] px-3 text-[11px] sm:text-xs font-bold text-white transition hover:bg-sky-700 active:scale-95 cursor-pointer shadow-2xs ${widthClass}`}
+      className={`inline-flex min-h-[40px] sm:min-h-[42px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-accent px-3 text-[11px] sm:text-xs font-bold text-white transition hover:bg-accent-hover active:scale-95 cursor-pointer shadow-2xs ${widthClass}`}
     >
       <Download className="h-3.5 w-3.5 shrink-0" />
       <span>Tải {formatLabel}</span>
@@ -273,13 +273,13 @@ const SearchResultCard = memo<SearchResultCardProps>(({
             }}
             className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold uppercase transition cursor-pointer ${
               isSelected
-                ? 'border-[#0284C7] bg-sky-50 text-[#0284C7]'
-                : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300'
+                ? 'border-accent bg-accent-soft text-accent'
+                : 'border-line bg-surface-muted text-ink-muted hover:border-line-strong'
             }`}
           >
             <span>{label}</span>
             {optState?.status === 'done' && (
-              <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+              <CheckCircle2 className="h-3 w-3 text-accent-2" />
             )}
           </button>
         );
@@ -291,7 +291,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
     return (
       <article
         onClick={() => onSelect(activeItem)}
-        className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2 shadow-2xs transition hover:border-sky-300 cursor-pointer"
+        className="group flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-line bg-surface p-2 shadow-2xs transition hover:border-accent/50 cursor-pointer"
       >
         <div className="min-w-0">
           <BookCover
@@ -302,37 +302,37 @@ const SearchResultCard = memo<SearchResultCardProps>(({
             size="grid"
           />
           <div className="min-w-0 space-y-1 pt-2">
-            <h4 className="line-clamp-2 break-words text-xs font-extrabold leading-tight text-slate-900">
+            <h4 className="line-clamp-2 break-words text-xs font-bold leading-tight text-ink">
               {activeItem.title}
             </h4>
-            <p className="truncate text-[11px] font-medium text-slate-600">
+            <p className="truncate text-[11px] font-medium text-ink-muted">
               {activeItem.author}
             </p>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-medium tabular-nums text-slate-500">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-medium tabular-nums text-ink-subtle">
               <span>{activeItem.year || 'Chưa rõ năm'}</span>
               <span>·</span>
-              <span className={isLargePdf ? 'font-semibold text-amber-700' : undefined}>
+              <span className={isLargePdf ? 'font-semibold text-amber-700 dark:text-amber-400' : undefined}>
                 {activeItem.fileSizeLabel || '—'}
               </span>
               {languageLabel && (
-                <span className={isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'}>
+                <span className={isVi ? 'font-semibold text-accent' : 'text-ink-subtle'}>
                   · {languageLabel}
                 </span>
               )}
             </div>
             {formatSwitcher}
             {hasPaperMatch && (
-              <p className="truncate text-[10.5px] font-semibold text-amber-700">
+              <p className="truncate text-[10.5px] font-semibold text-amber-700 dark:text-amber-400">
                 Đã có sách giấy trong kho
               </p>
             )}
             {isLargePdf && !isDone && (
-              <p className="truncate text-[10.5px] font-medium text-amber-700">
+              <p className="truncate text-[10.5px] font-medium text-amber-700 dark:text-amber-400">
                 PDF lớn · nên tải Wi-Fi
               </p>
             )}
             {isError && dlState?.error && (
-              <p className="line-clamp-2 text-[10.5px] font-medium text-rose-600">
+              <p className="line-clamp-2 text-[10.5px] font-medium text-rose-600 dark:text-rose-400">
                 {dlState.error}
               </p>
             )}
@@ -358,7 +358,7 @@ const SearchResultCard = memo<SearchResultCardProps>(({
   return (
     <article
       onClick={() => onSelect(activeItem)}
-      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 shadow-2xs transition hover:border-sky-300 cursor-pointer"
+      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-surface px-2.5 py-2 shadow-2xs transition hover:border-accent/50 cursor-pointer"
     >
       <BookCover
         coverUrl={activeItem.coverUrl}
@@ -369,28 +369,28 @@ const SearchResultCard = memo<SearchResultCardProps>(({
       />
 
       <div className="min-w-0 flex-1 space-y-1">
-        <h4 className="line-clamp-2 break-words text-xs sm:text-[13px] font-extrabold leading-snug text-slate-900">
-          <span className="mr-1 font-mono font-bold text-slate-400">{index + 1}.</span>
+        <h4 className="line-clamp-2 break-words text-xs sm:text-[13px] font-bold leading-snug text-ink">
+          <span className="mr-1 font-mono font-bold text-ink-subtle">{index + 1}.</span>
           {activeItem.title}
         </h4>
 
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-slate-100/80 pt-1 text-[11px] text-slate-600">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-line/70 pt-1 text-[11px] text-ink-muted">
           <span className="flex min-w-0 items-center gap-1 font-medium">
-            <User className="h-3 w-3 shrink-0 text-slate-400" />
+            <User className="h-3 w-3 shrink-0 text-ink-subtle" />
             <span className="max-w-[160px] truncate sm:max-w-[260px]">{activeItem.author}</span>
           </span>
-          <span className="flex shrink-0 items-center gap-1 tabular-nums text-slate-500">
-            <Calendar className="h-3 w-3 shrink-0 text-slate-400" />
+          <span className="flex shrink-0 items-center gap-1 tabular-nums text-ink-subtle">
+            <Calendar className="h-3 w-3 shrink-0 text-ink-subtle" />
             <span>{activeItem.year || 'Chưa rõ năm'}</span>
           </span>
-          <span className={`flex shrink-0 items-center gap-1 tabular-nums ${isLargePdf ? 'font-semibold text-amber-700' : 'text-slate-500'}`}>
-            <HardDrive className="h-3 w-3 shrink-0 text-slate-400" />
+          <span className={`flex shrink-0 items-center gap-1 tabular-nums ${isLargePdf ? 'font-semibold text-amber-700 dark:text-amber-400' : 'text-ink-subtle'}`}>
+            <HardDrive className="h-3 w-3 shrink-0 text-ink-subtle" />
             <span>{activeItem.fileSizeLabel || '—'}</span>
           </span>
           {languageLabel && (
             <span
               className={`shrink-0 text-[10.5px] ${
-                isVi ? 'font-semibold text-[#0284C7]' : 'text-slate-400'
+                isVi ? 'font-semibold text-accent' : 'text-ink-subtle'
               }`}
             >
               {languageLabel}
@@ -790,21 +790,21 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
   return (
     <section
       aria-label="Kết quả tìm kiếm Z-Library"
-      className="mt-3 w-full min-w-0 space-y-2.5 border-t border-slate-200 pt-3 pb-4 first:mt-0 first:border-t-0 first:pt-0.5"
+      className="mt-3 w-full min-w-0 space-y-2.5 border-t border-line pt-3 pb-4 first:mt-0 first:border-t-0 first:pt-0.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-          <Globe className="h-3.5 w-3.5 shrink-0 text-[#0284C7]" />
-          <span className="text-xs font-bold text-slate-700">Z-Library</span>
+          <Globe className="h-3.5 w-3.5 shrink-0 text-accent" />
+          <span className="text-xs font-bold text-ink">Z-Library</span>
           {config.preferVietnamese !== false && (
-            <span className="text-[10.5px] font-semibold text-[#0284C7]">· Ưu tiên Tiếng Việt</span>
+            <span className="text-[10.5px] font-semibold text-accent">· Ưu tiên Tiếng Việt</span>
           )}
           {isSearching && visibleResults.length === 0 ? (
-            <span className="text-[11px] font-medium text-slate-500">
+            <span className="text-[11px] font-medium text-ink-subtle">
               · Đang tìm “{trimmedQuery}”…
             </span>
           ) : hasSearched && !isSearching && !searchError ? (
-            <span className="text-[11px] font-medium tabular-nums text-slate-500">
+            <span className="text-[11px] font-medium tabular-nums text-ink-subtle">
               · {visibleResults.length} sách chưa có ebook
               {hiddenEbookCount > 0 ? ` (đã ẩn ${hiddenEbookCount} đã có)` : ''}
               {totalCount > dedupedResults.length ? ` / ${totalCount}` : ''}
@@ -816,7 +816,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
           type="button"
           onClick={handleSearch}
           disabled={isSearching}
-          className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-200 bg-sky-50 px-3 text-xs font-bold text-[#0284C7] transition hover:bg-sky-100 active:scale-95 disabled:opacity-60 cursor-pointer"
+          className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-accent/30 bg-accent-soft px-3 text-xs font-bold text-accent transition hover:opacity-90 active:scale-95 disabled:opacity-60 cursor-pointer"
         >
           {isSearching ? (
             <>
@@ -875,15 +875,15 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
 
       {isSearching && visibleResults.length === 0 && (
         isGrid ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 sm:gap-3">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3">
             {Array.from({ length: 6 }).map((_, idx) => (
               <div
                 key={idx}
-                className="bg-white border border-slate-200/90 rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
+                className="bg-surface border border-line rounded-2xl p-1.5 sm:p-2 space-y-1.5 animate-pulse"
               >
-                <div className="aspect-[3/4] w-full bg-slate-200 rounded-xl" />
-                <div className="h-3 bg-slate-200 rounded-sm w-4/5" />
-                <div className="h-2.5 bg-slate-100 rounded-sm w-3/5" />
+                <div className="aspect-[3/4] w-full bg-surface-muted rounded-xl" />
+                <div className="h-3 bg-surface-muted rounded-sm w-4/5" />
+                <div className="h-2.5 bg-surface-muted/70 rounded-sm w-3/5" />
               </div>
             ))}
           </div>
@@ -892,10 +892,10 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
             {Array.from({ length: 5 }).map((_, idx) => (
               <div
                 key={idx}
-                className="bg-white border border-slate-200/90 rounded-xl px-3 py-2.5 space-y-1.5 animate-pulse"
+                className="bg-surface border border-line rounded-xl px-3 py-2.5 space-y-1.5 animate-pulse"
               >
-                <div className="h-3.5 bg-slate-200 rounded-sm w-3/4" />
-                <div className="h-2.5 bg-slate-100 rounded-sm w-1/2" />
+                <div className="h-3.5 bg-surface-muted rounded-sm w-3/4" />
+                <div className="h-2.5 bg-surface-muted/70 rounded-sm w-1/2" />
               </div>
             ))}
           </div>
@@ -903,7 +903,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
       )}
 
       {hasSearched && !isSearching && !searchError && visibleResults.length === 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white px-4 py-5 text-center text-xs text-slate-500">
+        <div className="rounded-xl border border-line bg-surface px-4 py-5 text-center text-xs text-ink-subtle">
           {hiddenEbookCount > 0
             ? `Tất cả ${hiddenEbookCount} kết quả phù hợp cho "${trimmedQuery}" đều đã có trong kho ebook của bạn.`
             : `Không tìm thấy EPUB/PDF phù hợp trên Z-Library cho "${trimmedQuery}".`}
@@ -914,7 +914,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
         <div
           className={
             isGrid
-              ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 sm:gap-3'
+              ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2 sm:gap-3'
               : 'space-y-1.5'
           }
         >
@@ -942,7 +942,7 @@ export const ZLibrarySearchSection: FC<ZLibrarySearchSectionProps> = ({
             type="button"
             disabled={isLoadingMore}
             onClick={handleLoadMore}
-            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-xs font-bold text-slate-700 hover:border-sky-300 hover:text-[#0284C7] disabled:opacity-60 cursor-pointer"
+            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-line bg-surface px-4 text-xs font-bold text-ink hover:border-accent/60 hover:text-accent disabled:opacity-60 cursor-pointer"
           >
             {isLoadingMore ? (
               <>

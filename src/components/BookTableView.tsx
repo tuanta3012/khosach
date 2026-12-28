@@ -1034,28 +1034,28 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               value={globalFilter}
               onChange={(e) => handleFilterChange(e.target.value)}
               placeholder="Tìm tên sách, tác giả..."
-              className="w-full min-h-[40px] pl-9 pr-9 py-2 text-sm bg-slate-50 focus:bg-white border border-slate-200 focus:border-[#0284C7] rounded-xl focus:ring-2 focus:ring-[#0284C7]/20 focus:outline-none transition font-medium [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:hidden"
+              className="w-full min-h-[42px] pl-9 pr-10 py-2 text-sm bg-surface text-ink placeholder:text-ink-subtle border border-line focus:border-accent rounded-xl focus:ring-2 focus:ring-accent/20 focus:outline-none transition font-medium [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:hidden"
             />
             {globalFilter && (
               <button
                 type="button"
                 onClick={() => handleFilterChange('')}
                 aria-label="Xóa từ khóa tìm kiếm"
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center text-slate-500 hover:text-slate-800 bg-slate-200/80 hover:bg-slate-300 rounded-full transition active:scale-95 shadow-2xs cursor-pointer"
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center text-ink-muted hover:text-ink bg-surface-muted hover:bg-line rounded-full transition active:scale-95 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             )}
           </form>
 
-          {/* View Switcher: Kệ bìa (đầu tiên) / Danh sách / Thể loại (sau cùng) */}
-          <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 shrink-0">
+          {/* View Switcher */}
+          <div className="flex items-center bg-surface-muted p-1 rounded-xl border border-line shrink-0">
             <button
               onClick={() => setViewMode('grid')}
-              className={`p-1.5 rounded-lg text-xs transition cursor-pointer ${
+              className={`min-w-[36px] min-h-[34px] flex items-center justify-center p-1.5 rounded-lg text-xs transition cursor-pointer ${
                 viewMode === 'grid'
-                  ? 'bg-[#10B981] text-white shadow-xs font-bold'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-accent text-accent-ink shadow-xs font-bold'
+                  : 'text-ink-muted hover:text-ink'
               }`}
               title="Kệ Bìa Sách"
               aria-label="Xem dạng kệ bìa sách"
@@ -1064,10 +1064,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             </button>
             <button
               onClick={() => setViewMode('list')}
-              className={`p-1.5 rounded-lg text-xs transition cursor-pointer ${
+              className={`min-w-[36px] min-h-[34px] flex items-center justify-center p-1.5 rounded-lg text-xs transition cursor-pointer ${
                 viewMode === 'list'
-                  ? 'bg-[#10B981] text-white shadow-xs font-bold'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-accent text-accent-ink shadow-xs font-bold'
+                  : 'text-ink-muted hover:text-ink'
               }`}
               title="Danh Sách"
               aria-label="Xem dạng danh sách"
@@ -1076,10 +1076,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
             </button>
             <button
               onClick={() => setViewMode('chart')}
-              className={`p-1.5 rounded-lg text-xs transition cursor-pointer ${
+              className={`min-w-[36px] min-h-[34px] flex items-center justify-center p-1.5 rounded-lg text-xs transition cursor-pointer ${
                 viewMode === 'chart'
-                  ? 'bg-[#10B981] text-white shadow-xs font-bold'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-accent text-accent-ink shadow-xs font-bold'
+                  : 'text-ink-muted hover:text-ink'
               }`}
               title="Thống Kê Thể Loại"
               aria-label="Xem thống kê thể loại"
@@ -1091,11 +1091,11 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
 
         {/* Live Search Header or Category Horizontal Scroll */}
         {isSearching ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-sky-50 px-3 py-1.5 rounded-xl border border-sky-200/80">
-            <span className="font-bold text-[#0284C7] flex min-w-0 items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#0284C7]" />
-              <span className="truncate">
-                Tìm thấy <strong className="text-[#0369a1] font-black">{filteredData.length}</strong> cuốn
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-accent-soft px-3 py-1.5 rounded-xl border border-line">
+            <span className="font-semibold text-accent flex min-w-0 items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate tabular-nums">
+                Tìm thấy <strong className="font-bold">{filteredData.length}</strong> cuốn
               </span>
             </span>
             <div className="flex shrink-0 items-center gap-2">
@@ -1103,7 +1103,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => handleFilterChange('')}
-                className="shrink-0 whitespace-nowrap text-[11px] font-bold text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                className="shrink-0 whitespace-nowrap text-[11px] font-bold text-ink-muted hover:text-ink underline cursor-pointer"
               >
                 Thoát
               </button>
@@ -1112,10 +1112,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
         ) : (
           viewMode !== 'chart' && (
             <div className="flex items-center gap-1.5 text-xs">
-              {/* Nút Sắp Xếp: Cố định bên trái, nằm ngoài thanh cuộn ngang để menu dropdown xổ xuống tự do */}
               <SortSelectDropdown value={sortBy} onChange={handleSortChange} className="shrink-0" />
 
-              {/* Thanh cuộn ngang các thẻ phân loại */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none flex-1 min-w-0">
                 {orderedPrimaryTabs.map((tab) => {
                   if (tab === 'paper') {
@@ -1124,10 +1122,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       <button
                         key="tab-paper"
                         onClick={() => handleCategorySelect('ALL')}
-                        className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                        className={`inline-flex min-h-[36px] items-center px-3 py-1 rounded-xl text-xs shrink-0 transition cursor-pointer tabular-nums ${
                           isSel
-                            ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
+                            ? 'bg-accent text-accent-ink font-semibold shadow-xs'
+                            : 'bg-surface border border-line text-ink-muted hover:text-ink hover:bg-surface-muted font-medium'
                         }`}
                       >
                         Kho sách ({books.length})
@@ -1140,10 +1138,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       key="tab-ebook"
                       onClick={() => handleCategorySelect('Ebook')}
-                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                      className={`inline-flex min-h-[36px] items-center px-3 py-1 rounded-xl text-xs shrink-0 transition cursor-pointer tabular-nums ${
                         isSelEbook
-                          ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
+                          ? 'bg-accent text-accent-ink font-semibold shadow-xs'
+                          : 'bg-surface border border-line text-ink-muted hover:text-ink hover:bg-surface-muted font-medium'
                       }`}
                     >
                       Ebook ({ebookCount})
@@ -1156,10 +1154,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       key="tab-recommended"
                       onClick={() => handleCategorySelect('RECOMMENDED')}
-                      className={`inline-flex items-center px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                      className={`inline-flex min-h-[36px] items-center px-3 py-1 rounded-xl text-xs shrink-0 transition cursor-pointer ${
                         isSelRec
-                          ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
+                          ? 'bg-accent text-accent-ink font-semibold shadow-xs'
+                          : 'bg-surface border border-line text-ink-muted hover:text-ink hover:bg-surface-muted font-medium'
                       }`}
                     >
                       <span>Đề xuất</span>
@@ -1174,10 +1172,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       key={cat}
                       onClick={() => handleCategorySelect(cat)}
-                      className={`px-3 py-1 rounded-full text-xs shrink-0 transition cursor-pointer ${
+                      className={`inline-flex min-h-[36px] items-center px-3 py-1 rounded-xl text-xs shrink-0 transition cursor-pointer tabular-nums ${
                         isSel
-                          ? 'bg-[#10B981] text-white font-bold shadow-xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 font-normal'
+                          ? 'bg-accent text-accent-ink font-semibold shadow-xs'
+                          : 'bg-surface border border-line text-ink-muted hover:text-ink hover:bg-surface-muted font-medium'
                       }`}
                     >
                       {cat} ({count})
@@ -1229,7 +1227,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                 setIsMultiSelectMode(false);
                 setSelectedBookIds(new Set());
               }}
-              className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-bold transition cursor-pointer active:scale-95"
+              className="px-2.5 py-1 bg-surface-muted hover:opacity-90 text-ink rounded-lg font-bold transition cursor-pointer active:scale-95"
             >
               Thoát
             </button>
@@ -1277,8 +1275,8 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
           <div
             className={
               viewMode === 'grid' && filteredData.length > 0
-                ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-3.5'
-                : 'space-y-1'
+                ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3 md:gap-3.5'
+                : 'space-y-1.5'
             }
           >
             {filteredData.length > 0 ? (
@@ -1303,10 +1301,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         setSelectedBookIds(new Set([book.id]));
                       }}
                       onClick={() => handleBookClick(book.id, book)}
-                      className={`book-grid-card group bg-white border rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative ${
+                      className={`book-grid-card group bg-surface border rounded-2xl p-1.5 sm:p-2 shadow-2xs transition flex flex-col min-w-0 overflow-hidden cursor-pointer active:scale-[0.98] relative ${
                         isMultiSelectMode && selectedBookIds.has(book.id)
-                          ? 'border-emerald-500 ring-2 ring-emerald-400 bg-emerald-50/40'
-                          : 'border-slate-200/90 hover:border-emerald-300'
+                          ? 'border-accent ring-2 ring-accent/40 bg-accent-soft/50'
+                          : 'border-line hover:border-accent/50'
                       }`}
                     >
                       {isMultiSelectMode && (
@@ -1347,11 +1345,11 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                         )}
                       </div>
                       <div className="pt-1.5 space-y-0.5 min-w-0 flex-1 flex flex-col justify-between">
-                        <h2 className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight line-clamp-2 break-words">
+                        <h2 className="text-[11px] sm:text-xs font-bold text-ink leading-tight line-clamp-2 break-words">
                           {book.title}
                         </h2>
                         {book.author && (
-                          <p className="text-[10px] text-slate-500 font-medium truncate">
+                          <p className="text-[10px] text-ink-muted font-medium truncate">
                             {book.author}
                           </p>
                         )}
@@ -1373,10 +1371,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       setSelectedBookIds(new Set([book.id]));
                     }}
                     onClick={() => handleBookClick(book.id, book)}
-                    className={`book-list-row bg-white border rounded-xl px-2.5 py-1.5 shadow-2xs transition cursor-pointer flex items-center gap-2 ${
+                    className={`book-list-row bg-surface border rounded-xl px-3 py-2 shadow-2xs transition cursor-pointer flex items-center gap-2 ${
                       isMultiSelectMode && selectedBookIds.has(book.id)
-                        ? 'border-emerald-500 ring-2 ring-emerald-400 bg-emerald-50/40'
-                        : 'border-slate-200/90 hover:border-emerald-300'
+                        ? 'border-accent ring-2 ring-accent/40 bg-accent-soft/50'
+                        : 'border-line hover:border-accent/50'
                     }`}
                   >
                     {isMultiSelectMode && (
@@ -1385,15 +1383,15 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           type="checkbox"
                           checked={selectedBookIds.has(book.id)}
                           onChange={() => {}}
-                          className="w-4 h-4 text-emerald-600 rounded cursor-pointer accent-emerald-600 pointer-events-none"
+                          className="w-4 h-4 rounded cursor-pointer accent-amber-700 pointer-events-none"
                         />
                       </div>
                     )}
                     <div className="min-w-0 flex-1">
                     {/* Top Row: Index + Title + Delete Action */}
                     <div className="flex items-start justify-between gap-1.5">
-                      <h2 className="text-xs sm:text-[13px] font-extrabold text-slate-900 leading-snug min-w-0 flex-1">
-                        <span className="text-slate-400 font-mono font-bold mr-1">{displayIndex}.</span>
+                      <h2 className="text-xs sm:text-[13px] font-bold text-ink leading-snug min-w-0 flex-1">
+                        <span className="text-ink-subtle font-mono font-semibold mr-1 tabular-nums">{displayIndex}.</span>
                         {book.title}
                         {indicators.hasEbook && (
                           <FileText
@@ -1544,18 +1542,18 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     </div>
 
                     {/* Bottom Row: Author/Publisher + Category Badge */}
-                    <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-slate-100/80 text-[10px] text-slate-600">
+                    <div className="flex items-center justify-between gap-2 mt-1 pt-0.5 border-t border-line text-[10.5px] text-ink-muted">
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0 flex-1">
                         {book.author && (
                           <span className="flex items-center gap-1 font-medium">
-                            <User className="w-3 h-3 text-slate-400 shrink-0" />
-                            <span className="truncate max-w-[130px] sm:max-w-[220px]">{book.author}</span>
+                            <User className="w-3 h-3 text-ink-subtle shrink-0" />
+                            <span className="truncate max-w-[140px] sm:max-w-[240px]">{book.author}</span>
                           </span>
                         )}
                         {publisherDisplay && (
-                          <span className="flex items-center gap-1 text-slate-500">
-                            <Building className="w-3 h-3 text-slate-400 shrink-0" />
-                            <span className="truncate max-w-[110px] sm:max-w-[180px]">{publisherDisplay}</span>
+                          <span className="flex items-center gap-1 text-ink-subtle">
+                            <Building className="w-3 h-3 text-ink-subtle shrink-0" />
+                            <span className="truncate max-w-[120px] sm:max-w-[180px]">{publisherDisplay}</span>
                           </span>
                         )}
                       </div>
@@ -1574,13 +1572,13 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               })
             ) : viewBooks.length === 0 ? (
               /* Kho Sách Đang Trống (0 cuốn) - Hiển thị Khối Đồng Bộ & Nhập Sách Nổi Bật */
-              <div className="bg-white rounded-3xl p-6 sm:p-8 text-center border border-slate-200/90 shadow-2xs space-y-4 my-2">
-                <div className="w-16 h-16 rounded-2xl bg-sky-50 border border-sky-200 text-[#0284C7] flex items-center justify-center mx-auto shadow-2xs">
+              <div className="bg-surface rounded-3xl p-6 sm:p-8 text-center border border-line space-y-4 my-2">
+                <div className="w-16 h-16 rounded-2xl bg-accent-soft border border-line text-accent flex items-center justify-center mx-auto">
                   {isEbookView ? <FileText className="w-8 h-8" /> : <Upload className="w-8 h-8" />}
                 </div>
 
                 <div className="space-y-1">
-                  <h3 className="text-base sm:text-lg font-black text-slate-900">
+                  <h3 className="text-base sm:text-lg font-black text-ink">
                     {isEbookView
                       ? (isScanningEbooks
                         ? 'Đang tải danh sách ebook...'
@@ -1589,7 +1587,7 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                           : 'Kho ebook đang trống')
                       : 'Kho sách của bạn đang trống!'}
                   </h3>
-                  <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto leading-relaxed">
+                  <p className="text-xs sm:text-sm text-ink-muted max-w-md mx-auto leading-relaxed">
                     {isEbookView
                       ? (isScanningEbooks
                         ? 'Đang đọc thư mục ebook đã liên kết. Danh sách sách sẽ tự động hiển thị ngay sau khi quét xong.'
@@ -1605,29 +1603,29 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     <button
                       type="button"
                       onClick={() => onOpenAddModal('ebook')}
-                      className="px-4 py-3 bg-[#0284C7] hover:bg-[#0369a1] text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2"
+                      className="min-h-[44px] px-4 py-3 bg-accent hover:bg-accent-hover text-accent-ink rounded-2xl font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <FolderOpen className="h-4 w-4" />
                       {effectiveEbookFolderAttached ? 'Quét lại thư mục ebook' : 'Chọn hoặc quét folder ebook'}
                     </button>
                   ) : (
                     <>
-                  {/* Nút 1: Nhập file / Đồng bộ (Xanh Dương Hiện Đại) */}
+                  {/* Nút 1: Nhập file / Đồng bộ */}
                   <button
                     type="button"
                     onClick={onOpenImportModal}
-                    className="px-4 py-3 bg-[#0284C7] hover:bg-[#0369a1] active:scale-95 text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-sky-400/30"
+                    className="min-h-[44px] px-4 py-3 bg-accent hover:bg-accent-hover active:scale-95 text-accent-ink rounded-2xl font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <ArrowUpDown className="w-4 h-4 shrink-0" />
                     <span>Nhập file / Đồng bộ</span>
                   </button>
 
-                  {/* Nút 2: Thêm sách bằng ảnh (Xanh Ngọc Lục Bảo) */}
+                  {/* Nút 2: Thêm sách bằng ảnh */}
                   {onSwitchToScanner && (
                     <button
                       type="button"
                       onClick={onSwitchToScanner}
-                      className="px-4 py-3 bg-[#10B981] hover:bg-[#059669] active:scale-95 text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-emerald-400/30"
+                      className="min-h-[44px] px-4 py-3 bg-accent-2 hover:bg-accent-2-hover active:scale-95 text-white rounded-2xl font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <div className="relative inline-flex items-center shrink-0">
                         <Camera className="w-4 h-4" />
@@ -1639,11 +1637,11 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                     </button>
                   )}
 
-                  {/* Nút 3: Thêm sách mới (Cam San Hồ / Terracotta) */}
+                  {/* Nút 3: Thêm sách mới */}
                   <button
                     type="button"
                     onClick={() => onOpenAddModal(isEbookView ? 'ebook' : 'paper')}
-                    className="px-4 py-3 bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 text-white rounded-2xl font-bold text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer border border-orange-400/30"
+                    className="min-h-[44px] px-4 py-3 bg-[#EA580C] hover:bg-[#c2410c] active:scale-95 text-white rounded-2xl font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <PlusCircle className="w-4 h-4 shrink-0" />
                     <span>Thêm sách mới</span>
@@ -1654,10 +1652,10 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
               </div>
             ) : (
               /* Trường hợp đang Tìm Kiếm hoặc Lọc Thể Loại nhưng Không Có Kết Quả */
-              <div className="bg-white rounded-2xl p-8 text-center text-slate-400 border border-slate-200 shadow-2xs space-y-2">
-                <Database className="w-10 h-10 mx-auto text-slate-300 opacity-60" />
-                <p className="text-xs font-bold text-slate-700">Không tìm thấy sách phù hợp</p>
-                <p className="text-[11px] text-slate-400">Thử chọn thể loại khác hoặc gõ từ khóa không dấu</p>
+              <div className="bg-surface rounded-2xl p-8 text-center text-ink-subtle border border-line space-y-2">
+                <Database className="w-10 h-10 mx-auto text-ink-subtle opacity-60" />
+                <p className="text-xs font-bold text-ink">Không tìm thấy sách phù hợp</p>
+                <p className="text-[11px] text-ink-muted">Thử chọn thể loại khác hoặc gõ từ khóa không dấu</p>
                 {(globalFilter || selectedCategory !== defaultPrimaryCategory) && (
                   <button
                     type="button"
@@ -1665,9 +1663,9 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
                       setGlobalFilter('');
                       setSelectedCategory(defaultPrimaryCategory);
                     }}
-                    className="mt-2 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
+                    className="mt-2 min-h-[36px] px-3.5 py-1.5 bg-surface-muted hover:opacity-90 text-ink text-xs font-bold rounded-xl transition cursor-pointer"
                   >
-                    Xóa tìm kiếm & Bộ lọc
+                    Xóa tìm kiếm &amp; Bộ lọc
                   </button>
                 )}
               </div>
@@ -1729,25 +1727,25 @@ export const BookTableView: React.FC<BookTableViewProps> = React.memo(({
 
       {isBatchDeleteConfirmOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-xl border border-slate-200 space-y-4">
+          <div className="bg-surface rounded-2xl p-6 max-w-sm w-full shadow-xl border border-line space-y-4">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-extrabold text-slate-900">Xóa các sách đã chọn?</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Thao tác này sẽ xóa vĩnh viễn <strong className="text-slate-800">{selectedBookIds.size}</strong> cuốn sách đã chọn khỏi kho. Không thể hoàn tác.
+                <h3 className="text-sm font-extrabold text-ink">Xóa các sách đã chọn?</h3>
+                <p className="text-xs text-ink-muted mt-0.5">
+                  Thao tác này sẽ xóa vĩnh viễn <strong className="text-ink">{selectedBookIds.size}</strong> cuốn sách đã chọn khỏi kho. Không thể hoàn tác.
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-line">
               <button
                 type="button"
                 disabled={isBatchDeleting}
                 onClick={() => setIsBatchDeleteConfirmOpen(false)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition cursor-pointer"
+                className="min-h-[38px] px-4 py-2 bg-surface-muted hover:opacity-90 text-ink-muted rounded-xl font-bold text-xs transition cursor-pointer"
               >
                 Hủy
               </button>

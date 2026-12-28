@@ -476,31 +476,31 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
         onClick={handleCloseModal}
       />
 
-      <div className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[85vh]">
+      <div className="relative w-full max-w-lg bg-surface rounded-3xl shadow-2xl border border-line overflow-hidden flex flex-col max-h-[85vh]">
         
-        {/* --- HEADER CHUẨN (Tông màu Ocean Blue chủ đạo) --- */}
-        <div className="px-4 py-2.5 bg-[#0284C7] text-white flex items-center justify-between shrink-0 border-b border-sky-700">
+        {/* --- HEADER --- */}
+        <div className="px-4 py-2.5 bg-header-bg text-header-ink flex items-center justify-between shrink-0 border-b border-header-border">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[#10B981] text-white flex items-center justify-center shrink-0 shadow-sm">
+            <div className="w-8 h-8 rounded-xl bg-accent-2 text-white flex items-center justify-center shrink-0 shadow-sm">
               <Cloud className="w-4.5 h-4.5" />
             </div>
             <div>
               <div className="flex items-center gap-1.5">
-                <h2 className="text-xs sm:text-sm font-extrabold text-white leading-tight">
+                <h2 className="text-xs sm:text-sm font-extrabold text-header-ink leading-tight">
                   {showSheetSelector ? 'Chọn File' : 'Đồng bộ Drive'}
                 </h2>
-                <span className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase shrink-0 ${appMode === 'online' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'}`}>
+                <span className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase shrink-0 ${appMode === 'online' ? 'bg-accent-2-soft text-accent-2 border border-accent-2/30' : 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/30'}`}>
                   {appMode === 'online' ? 'Online' : 'Offline'}
                 </span>
               </div>
-              <p className="text-[10px] text-sky-100/80 leading-tight truncate">
+              <p className="text-[10px] text-header-muted leading-tight truncate">
                 {appMode === 'online' ? (userEmail || 'Online') : 'Bộ nhớ máy'}
               </p>
             </div>
           </div>
           <button
             onClick={handleCloseModal}
-            className="p-1.5 rounded-full text-sky-100/80 hover:text-white hover:bg-sky-600/60 active:scale-95 transition cursor-pointer"
+            className="p-2 min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full text-header-muted hover:text-header-ink hover:bg-surface-muted/60 active:scale-95 transition cursor-pointer"
             aria-label="Đóng"
           >
             <X className="w-5 h-5" />
@@ -508,40 +508,40 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
         </div>
 
         {/* Modal Content */}
-        <div className="p-3 space-y-2.5 overflow-y-auto flex-1 bg-slate-50/50">
+        <div className="p-3 space-y-2.5 overflow-y-auto flex-1 bg-canvas">
           
           {scanResult ? (
             /* --- BẢNG NHÁP (STAGING AREA) VIEW --- */
             <div className="space-y-2.5 animate-in fade-in duration-200">
               {/* Thanh lọc loại sách trong bảng nháp */}
-              <div className="bg-white border border-slate-200/80 rounded-2xl p-2.5 shadow-2xs">
+              <div className="bg-surface border border-line rounded-2xl p-2.5">
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs scrollbar-none">
                   <button
                     onClick={() => setStagingFilter('all')}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
                       stagingFilter === 'all'
-                        ? 'bg-[#0284C7] text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        ? 'bg-accent text-accent-ink'
+                        : 'bg-surface-muted text-ink-muted hover:text-ink'
                     }`}
                   >
                     Tất cả ({stagingItems.length})
                   </button>
                   <button
                     onClick={() => setStagingFilter('new')}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
                       stagingFilter === 'new'
-                        ? 'bg-[#10B981] text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        ? 'bg-accent-2 text-white'
+                        : 'bg-surface-muted text-ink-muted hover:text-ink'
                     }`}
                   >
                     Sách mới ({newCount})
                   </button>
                   <button
                     onClick={() => setStagingFilter('duplicate')}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
                       stagingFilter === 'duplicate'
                         ? 'bg-amber-600 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        : 'bg-surface-muted text-ink-muted hover:text-ink'
                     }`}
                   >
                     Sách trùng ({duplicateCount})
@@ -549,10 +549,10 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   {alertCount > 0 && (
                     <button
                       onClick={() => setStagingFilter('alert')}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg font-bold transition shrink-0 cursor-pointer ${
                         stagingFilter === 'alert'
                           ? 'bg-rose-600 text-white'
-                          : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                          : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
                       }`}
                     >
                       ! Cần duyệt ({alertCount})
@@ -563,15 +563,15 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
 
               {/* Items List */}
               <div className="space-y-1.5 max-h-[58vh] overflow-y-auto pr-0.5">
-                <div className="flex items-center justify-between px-1.5 text-[10px] text-slate-400 font-bold">
+                <div className="flex items-center justify-between px-1.5 text-[10px] text-ink-subtle font-bold">
                   <button
                     onClick={handleToggleSelectAll}
-                    className="flex items-center gap-1.5 hover:text-slate-600 transition cursor-pointer"
+                    className="flex items-center gap-1.5 hover:text-ink transition cursor-pointer"
                   >
                     {filteredItems.every(i => i.selected) ? (
-                      <CheckSquare className="w-3.5 h-3.5 text-[#0284C7]" />
+                      <CheckSquare className="w-3.5 h-3.5 text-accent" />
                     ) : (
-                      <Square className="w-3.5 h-3.5 text-slate-300" />
+                      <Square className="w-3.5 h-3.5 text-ink-subtle" />
                     )}
                     <span>Chọn tất cả ({selectedCount})</span>
                   </button>
@@ -583,7 +583,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
 
                   if (isEditing) {
                     return (
-                      <div key={item.tempId} className="bg-amber-50/50 border border-amber-200 rounded-2xl p-2.5 space-y-2">
+                      <div key={item.tempId} className="bg-amber-50/50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-500/30 rounded-2xl p-2.5 space-y-2">
                         <input
                           type="text"
                           name="nomatch_sync_title"
@@ -597,7 +597,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           value={editForm.title}
                           onChange={e => setEditForm({ ...editForm, title: e.target.value })}
                           placeholder="Tên sách"
-                          className="w-full px-2 py-1.5 text-xs font-bold text-slate-900 bg-white border border-amber-300 rounded-xl focus:outline-none focus:ring-1 focus:ring-amber-500"
+                          className="w-full px-2 py-1.5 text-xs font-bold text-ink bg-surface border border-amber-300 dark:border-amber-500/40 rounded-xl focus:outline-none focus:ring-1 focus:ring-amber-500"
                         />
                         <div className="grid grid-cols-2 gap-2">
                           <input
@@ -613,7 +613,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                             value={editForm.author}
                             onChange={e => setEditForm({ ...editForm, author: e.target.value })}
                             placeholder="Tác giả"
-                            className="px-2 py-1.5 text-xs text-slate-800 bg-white border border-amber-300 rounded-xl focus:outline-none"
+                            className="px-2 py-1.5 text-xs text-ink bg-surface border border-amber-300 dark:border-amber-500/40 rounded-xl focus:outline-none"
                           />
                           <input
                             type="text"
@@ -628,13 +628,13 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                             value={editForm.category}
                             onChange={e => setEditForm({ ...editForm, category: e.target.value })}
                             placeholder="Thể loại"
-                            className="px-2 py-1.5 text-xs text-slate-800 bg-white border border-amber-300 rounded-xl focus:outline-none"
+                            className="px-2 py-1.5 text-xs text-ink bg-surface border border-amber-300 dark:border-amber-500/40 rounded-xl focus:outline-none"
                           />
                         </div>
                         <div className="flex justify-end gap-1.5 pt-0.5">
                           <button
                             onClick={() => setEditingItemId(null)}
-                            className="px-2.5 py-1 text-[10.5px] font-bold bg-slate-200 text-slate-700 rounded-lg hover:bg-slate-300 cursor-pointer"
+                            className="px-2.5 py-1 text-[10.5px] font-bold bg-surface-muted text-ink-muted rounded-lg hover:opacity-90 cursor-pointer"
                           >
                             Hủy
                           </button>
@@ -652,10 +652,10 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   return (
                     <div
                       key={item.tempId}
-                      className={`p-2.5 rounded-xl border transition flex items-center justify-between gap-2 shadow-3xs ${
+                      className={`p-2.5 rounded-xl border transition flex items-center justify-between gap-2 ${
                         item.selected
-                          ? 'bg-white border-slate-200'
-                          : 'bg-slate-100/50 border-slate-200/60 opacity-60 hover:opacity-100'
+                          ? 'bg-surface border-line'
+                          : 'bg-surface-muted/50 border-line opacity-60 hover:opacity-100'
                       }`}
                     >
                       <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -664,21 +664,21 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           className="shrink-0 cursor-pointer"
                         >
                           {item.selected ? (
-                            <CheckSquare className="w-4 h-4 text-[#0284C7]" />
+                            <CheckSquare className="w-4 h-4 text-accent" />
                           ) : (
-                            <Square className="w-4 h-4 text-slate-300" />
+                            <Square className="w-4 h-4 text-ink-subtle" />
                           )}
                         </button>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-bold text-xs text-slate-900 truncate">{item.title}</span>
+                            <span className="font-bold text-xs text-ink truncate">{item.title}</span>
                             {item.sheetName && (scanResult.sheetSummaries?.length || 0) > 1 && (
-                              <span className="text-[9px] bg-sky-100 text-sky-800 px-1.5 py-0.2 rounded font-semibold shrink-0">
+                              <span className="text-[9px] bg-accent-soft text-accent px-1.5 py-0.2 rounded font-semibold shrink-0">
                                 {item.sheetName}
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-slate-400 truncate">
+                          <div className="text-[10px] text-ink-subtle truncate">
                             {item.author || 'Chưa rõ'} • {getCategoryDisplayValue(item.category)}
                             {getMetadataDisplayValue(item.publisher)
                               ? ` • ${getMetadataDisplayValue(item.publisher)}`
@@ -692,15 +692,15 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                         {renderBadge(item.badgeType, item)}
                         <button
                           onClick={() => handleStartEdit(item)}
-                          className="p-1 text-slate-400 hover:text-amber-600 transition cursor-pointer"
+                          className="p-1.5 text-ink-subtle hover:text-amber-600 transition cursor-pointer"
                         >
-                          <Edit3 className="w-3 h-3" />
+                          <Edit3 className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => handleDeleteStagingItem(item.tempId)}
-                          className="p-1 text-slate-400 hover:text-rose-600 transition cursor-pointer"
+                          className="p-1.5 text-ink-subtle hover:text-rose-600 transition cursor-pointer"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
@@ -710,12 +710,12 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
             </div>
           ) : showSheetSelector ? (
             /* ===================================================================
-               MÀN HÌNH SUB-POPUP: CHỌN FILE GOOGLE DRIVE (Khớp 100% Ảnh số 3)
+               MÀN HÌNH SUB-POPUP: CHỌN FILE GOOGLE DRIVE
                =================================================================== */
-            <div className="space-y-4 animate-in fade-in duration-200">
+            <div className="space-y-3 animate-in fade-in duration-200">
               
               {/* Nút Tạo kho sách mới trên Drive */}
-              <div className="p-3.5 bg-white border border-slate-200/80 rounded-2xl shadow-2xs space-y-2.5">
+              <div className="p-3 bg-surface border border-line rounded-2xl space-y-2.5">
                 {showCreateInput ? (
                   <form onSubmit={handleCreateNewSheetForm} className="flex gap-2">
                     <input
@@ -731,12 +731,12 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                       value={newSheetTitle}
                       onChange={e => setNewSheetTitle(e.target.value)}
                       placeholder="Nhập tên kho sách..."
-                      className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-xl text-slate-800 focus:outline-none focus:border-[#0284C7]"
+                      className="flex-1 min-h-[38px] px-3 py-1.5 text-xs bg-surface-muted/60 border border-line rounded-xl text-ink focus:outline-none focus:border-accent"
                     />
                     <button
                       type="submit"
                       disabled={isCreatingSheet || !newSheetTitle.trim()}
-                      className="px-3.5 py-1.5 bg-[#0284C7] hover:bg-[#0369a1] text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1 disabled:opacity-50 shrink-0 cursor-pointer"
+                      className="min-h-[38px] px-3.5 py-1.5 bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1 disabled:opacity-50 shrink-0 cursor-pointer"
                     >
                       {isCreatingSheet ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />}
                       <span>Tạo</span>
@@ -746,7 +746,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowCreateInput(true)}
-                    className="w-full py-2 bg-[#0284C7] hover:bg-[#0369a1] text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 active:scale-95 cursor-pointer"
+                    className="w-full min-h-[40px] py-2 bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 active:scale-95 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Tạo kho sách mới trên Drive</span>
@@ -755,16 +755,16 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
               </div>
 
               {/* Danh sách File Google Sheet khả dụng */}
-              <div className="bg-white border border-slate-200/80 rounded-2xl p-3.5 shadow-2xs space-y-3">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                  <span className="text-xs font-black text-slate-800">
+              <div className="bg-surface border border-line rounded-2xl p-3 space-y-2.5">
+                <div className="flex items-center justify-between border-b border-line pb-2">
+                  <span className="text-xs font-black text-ink">
                     File khả dụng ({driveSheets.length}):
                   </span>
                   <button
                     type="button"
                     onClick={handleLoadDriveSheets}
                     disabled={isLoadingSheets}
-                    className="text-[10.5px] font-bold text-[#1b6b5b] hover:underline flex items-center gap-1"
+                    className="text-[10.5px] font-bold text-accent-2 hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-2.5 h-2.5 ${isLoadingSheets ? 'animate-spin' : ''}`} />
                     <span>Làm mới</span>
@@ -772,8 +772,8 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                 </div>
 
                 {isLoadingSheets ? (
-                  <div className="p-6 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-[#0284C7]" />
+                  <div className="p-6 text-center text-xs text-ink-muted flex items-center justify-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-accent" />
                     <span>Đang duyệt tìm tệp...</span>
                   </div>
                 ) : driveSheets.length > 0 ? (
@@ -785,22 +785,22 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           key={sheet.id}
                           className={`p-2.5 rounded-xl border flex items-center justify-between gap-3 text-xs transition ${
                             isLinked
-                              ? 'bg-emerald-50/70 border-emerald-200 shadow-3xs'
-                              : 'bg-slate-50/70 border-slate-100 hover:bg-slate-50'
+                              ? 'bg-accent-2-soft/70 border-accent-2/35'
+                              : 'bg-surface-muted/50 border-line hover:bg-surface-muted'
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <span className="p-1 bg-[#0284C7]/10 text-[#0284C7] rounded-lg">
+                            <span className="p-1.5 bg-accent-soft text-accent rounded-lg">
                               <FileSpreadsheet className="w-3.5 h-3.5" />
                             </span>
                             <div className="min-w-0 flex-1">
-                              <span className="font-bold text-slate-800 block truncate text-xs">{sheet.name}</span>
+                              <span className="font-bold text-ink block truncate text-xs">{sheet.name}</span>
                             </div>
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
                             {isLinked ? (
-                              <span className="px-2 py-1 bg-emerald-600 text-white text-[10px] font-bold rounded-lg shrink-0 flex items-center gap-1 shadow-3xs">
+                              <span className="px-2 py-1 bg-accent-2 text-white text-[10px] font-bold rounded-lg shrink-0 flex items-center gap-1">
                                 <Check className="w-3 h-3 stroke-[3]" />
                                 <span>Liên kết</span>
                               </span>
@@ -812,7 +812,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                                     await onSelectSpreadsheet(sheet);
                                     setShowSheetSelector(false);
                                   }}
-                                  className="px-2.5 py-1.5 bg-[#0284C7] hover:bg-[#0369a1] text-white font-bold text-[10.5px] rounded-lg transition shrink-0 cursor-pointer shadow-3xs active:scale-95"
+                                  className="px-2.5 py-1.5 bg-accent hover:bg-accent-hover text-accent-ink font-bold text-[10.5px] rounded-lg transition shrink-0 cursor-pointer active:scale-95"
                                 >
                                   Liên kết
                                 </button>
@@ -825,7 +825,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                                 onClick={() => handleDeleteDriveSheet(sheet)}
                                 disabled={deletingSheetId === sheet.id}
                                 title={`Xóa file "${sheet.name}" khỏi Google Drive`}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition active:scale-95 cursor-pointer disabled:opacity-50"
+                                className="p-1.5 text-ink-subtle hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition active:scale-95 cursor-pointer disabled:opacity-50"
                               >
                                 {deletingSheetId === sheet.id ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
@@ -840,7 +840,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                     })}
                   </div>
                 ) : (
-                  <div className="p-4 text-center text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                  <div className="p-4 text-center text-xs text-ink-subtle bg-surface-muted/50 rounded-xl border border-dashed border-line">
                     Chưa có tệp Google Sheet phù hợp. Hãy tạo mới một kho sách!
                   </div>
                 )}
@@ -853,34 +853,34 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   setSheetPendingDelete(null);
                   setShowSheetSelector(false);
                 }}
-                className="w-full py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
+                className="w-full min-h-[40px] py-2 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition cursor-pointer"
               >
                 Quay lại
               </button>
             </div>
           ) : (
             /* ===================================================================
-               MÀN HÌNH CHÍNH CHUẨN (Khớp 100% Ảnh số 2 - Tự động thích ứng màu Sienna)
+               MÀN HÌNH CHÍNH
                =================================================================== */
             <div className="space-y-2.5 animate-in fade-in duration-200">
               
               {/* PHÂN KHU 1: ĐỒNG BỘ GOOGLE SHEET (Chỉ hiển thị khi Online) */}
               {appMode === 'online' ? (
-                <div className="bg-white border border-slate-200/80 rounded-2xl p-3 shadow-2xs space-y-2.5">
+                <div className="bg-surface border border-line rounded-2xl p-3 space-y-2.5">
                   
                   {/* Top Row: Icon + Sheet Name + Đồng bộ button */}
                   <div className="flex items-center justify-between gap-2.5">
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      <div className={`p-2 rounded-xl shrink-0 ${spreadsheetInfo ? 'bg-teal-50 border border-teal-100 text-[#1b6b5b]' : 'bg-amber-50 border border-amber-200 text-amber-700'}`}>
+                      <div className={`p-2 rounded-xl shrink-0 ${spreadsheetInfo ? 'bg-accent-2-soft border border-accent-2/30 text-accent-2' : 'bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300'}`}>
                         <FileSpreadsheet className="w-5 h-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <span className="text-xs sm:text-sm font-black text-slate-900 block leading-tight">
+                        <span className="text-xs sm:text-sm font-black text-ink block leading-tight">
                           {spreadsheetInfo ? spreadsheetInfo.name : 'Chưa liên kết dữ liệu'}
                         </span>
                         {!spreadsheetInfo && (
-                          <span className="text-[10px] sm:text-[11px] text-slate-500 block pt-0.5 font-medium leading-tight">
-                            Kết nối Google Sheet để sao lưu & đồng bộ
+                          <span className="text-[10px] sm:text-[11px] text-ink-muted block pt-0.5 font-medium leading-tight">
+                            Kết nối Google Sheet để sao lưu &amp; đồng bộ
                           </span>
                         )}
                       </div>
@@ -892,12 +892,12 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           type="button"
                           onClick={handleSyncNow}
                           disabled={isSyncingDrive || isProcessing}
-                          className="px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-bold text-xs rounded-xl shadow-3xs transition flex items-center gap-1 active:scale-95 cursor-pointer"
+                          className="min-h-[36px] px-3 py-1.5 bg-surface-muted hover:opacity-90 border border-line text-ink font-bold text-xs rounded-xl transition flex items-center gap-1 active:scale-95 cursor-pointer"
                         >
                           {isSyncingDrive || isProcessing ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
-                            <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+                            <RefreshCw className="w-3.5 h-3.5 text-ink-muted" />
                           )}
                           <span>Đồng bộ</span>
                         </button>
@@ -905,22 +905,22 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                     )}
                   </div>
 
-                  {/* Middle Row: Sync status & Last update timestamp (Chỉ hiển thị khi đã liên kết file) */}
+                  {/* Middle Row: Sync status & Last update timestamp */}
                   {spreadsheetInfo && (
                     <div className="flex items-center justify-between text-[11px] pt-0.5">
-                      <div className="flex items-center gap-1 text-[#1b6b5b] font-bold">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <div className="flex items-center gap-1 text-accent-2 font-bold">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                         <span>Đồng bộ 2 chiều</span>
                       </div>
 
-                      <span className="text-[10px] text-slate-500 font-mono">
+                      <span className="text-[10px] text-ink-subtle font-mono">
                         {lastSyncTime ? `Cập nhật: ${lastSyncTime}` : 'Đã kết nối'}
                       </span>
                     </div>
                   )}
 
                   {/* Bottom Row: Đổi file / Hủy liên kết buttons */}
-                  <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="pt-2 border-t border-line space-y-2">
                     <div className="flex gap-2">
                       <button
                         type="button"
@@ -928,18 +928,18 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           handleLoadDriveSheets();
                           setShowSheetSelector(true);
                         }}
-                        className="flex-1 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
+                        className="flex-1 min-h-[38px] py-1.5 bg-surface hover:bg-surface-muted border border-line text-ink-muted text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
                       >
-                        <ExternalLink className="w-3.5 h-3.5 text-slate-500 rotate-45" />
+                        <ExternalLink className="w-3.5 h-3.5 rotate-45" />
                         <span className="truncate">Tạo, đổi file liên kết</span>
                       </button>
                       {spreadsheetInfo && onSelectSpreadsheet && canUnlinkWorkspace && onUnlinkWorkspace && (
                         <button
                           type="button"
                           onClick={() => setShowUnlinkConfirm(true)}
-                          className="flex-1 py-1.5 bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
+                          className="flex-1 min-h-[38px] py-1.5 bg-surface hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
                         >
-                          <RefreshCw className="w-3.5 h-3.5 text-rose-500 rotate-45" />
+                          <RefreshCw className="w-3.5 h-3.5 rotate-45" />
                           <span>Hủy liên kết</span>
                         </button>
                       )}
@@ -948,9 +948,9 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                 </div>
               ) : (
                 /* THẺ ĐĂNG NHẬP GOOGLE TỐI GIẢN MOBILE FIRST */
-                <div className="bg-white border border-slate-200/90 rounded-2xl p-3 shadow-3xs flex items-center justify-between gap-3">
+                <div className="bg-surface border border-line rounded-2xl p-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <div className="w-8 h-8 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center shrink-0">
+                    <div className="w-8 h-8 rounded-xl bg-accent-soft border border-line flex items-center justify-center shrink-0">
                       <svg className="w-4 h-4" viewBox="0 0 24 24">
                         <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
                         <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
@@ -959,10 +959,10 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                       </svg>
                     </div>
                     <div className="min-w-0">
-                      <h3 className="text-xs font-bold text-slate-900 leading-tight">
+                      <h3 className="text-xs font-bold text-ink leading-tight">
                         Đồng bộ Google Sheets
                       </h3>
-                      <p className="text-[11px] text-slate-500 truncate">
+                      <p className="text-[11px] text-ink-muted truncate">
                         Sao lưu và cập nhật trực tuyến
                       </p>
                     </div>
@@ -972,7 +972,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                     type="button"
                     onClick={handleDirectGoogleLogin}
                     disabled={isLoggingInGoogle}
-                    className="px-3 py-1.5 bg-[#0284C7] hover:bg-[#0369a1] text-white font-bold text-xs rounded-xl shadow-3xs transition active:scale-95 cursor-pointer disabled:opacity-60 shrink-0"
+                    className="min-h-[38px] px-3.5 py-1.5 bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-60 shrink-0"
                   >
                     {isLoggingInGoogle ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -984,7 +984,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
               )}
 
               {/* PHÂN KHU 2: NHẬP / XUẤT FILE TỪ THIẾT BỊ */}
-              <div className="bg-white border border-slate-200/80 rounded-2xl p-2 shadow-2xs space-y-2">
+              <div className="bg-surface border border-line rounded-2xl p-2 space-y-2">
                 <div className="grid grid-cols-2 gap-2">
                   {/* Nhập sách từ file */}
                   <input
@@ -998,7 +998,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isProcessing}
-                    className="h-10 px-2.5 bg-[#10B981] hover:bg-[#059669] text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 shadow-3xs cursor-pointer disabled:opacity-80"
+                    className="h-10 px-2.5 bg-accent-2 hover:bg-accent-2-hover text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer disabled:opacity-80"
                   >
                     {isProcessing ? (
                       <>
@@ -1018,16 +1018,16 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                     type="button"
                     onClick={handleExportExcel}
                     disabled={isProcessing || isExporting}
-                    className="h-10 px-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 shadow-3xs cursor-pointer disabled:opacity-50"
+                    className="h-10 px-2.5 bg-surface-muted hover:opacity-90 border border-line text-ink text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer disabled:opacity-50"
                   >
                     {isExporting ? (
                       <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600 shrink-0" />
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-ink-muted shrink-0" />
                         <span className="truncate">Đang xuất...</span>
                       </>
                     ) : (
                       <>
-                        <Download className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        <Download className="w-3.5 h-3.5 text-ink-muted shrink-0" />
                         <span className="truncate">Xuất Excel</span>
                       </>
                     )}
@@ -1036,14 +1036,14 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
 
               </div>
 
-              {/* PHÂN KHU 3: STATUS BANNER GỌN GÀNG (1 dòng duy nhất) */}
+              {/* PHÂN KHU 3: STATUS BANNER GỌN GÀNG */}
               {appMode === 'online' && spreadsheetInfo && lastSyncTime && (
-                <div className="py-2 px-3 bg-emerald-50 border border-emerald-200/80 rounded-xl flex items-center justify-between gap-1.5 text-xs text-emerald-950 font-bold animate-in fade-in duration-150">
+                <div className="py-2 px-3 bg-accent-2-soft border border-accent-2/30 rounded-xl flex items-center justify-between gap-1.5 text-xs text-ink font-bold animate-in fade-in duration-150">
                   <div className="flex items-center gap-1.5 min-w-0 flex-1 truncate">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <CheckCircle2 className="w-3.5 h-3.5 text-accent-2 shrink-0" />
                     <span className="truncate text-[11px]">Đã đồng bộ</span>
                   </div>
-                  <span className="text-[10px] text-emerald-700 font-mono font-medium shrink-0">
+                  <span className="text-[10px] text-accent-2 font-mono font-medium shrink-0">
                     {lastSyncTime}
                   </span>
                 </div>
@@ -1054,8 +1054,8 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
 
         </div>
 
-        {/* Footer Actions (Luôn cố định ở chân modal để người dùng thao tác tức thì) */}
-        <div className="p-3 bg-white border-t border-slate-200 flex items-center justify-between gap-2.5 shrink-0">
+        {/* Footer Actions */}
+        <div className="p-3 bg-surface border-t border-line flex items-center justify-between gap-2.5 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           {scanResult ? (
             <>
               <button
@@ -1065,7 +1065,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   setStagingItems([]);
                 }}
                 disabled={isProcessing}
-                className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-50 shrink-0"
+                className="min-h-[40px] px-3.5 py-2.5 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-50 shrink-0"
               >
                 Hủy bỏ
               </button>
@@ -1073,7 +1073,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                 type="button"
                 onClick={handleConfirmImport}
                 disabled={isProcessing || selectedCount === 0}
-                className="flex-1 py-2.5 px-4 bg-[#10B981] hover:bg-[#059669] active:scale-95 text-white font-extrabold text-xs rounded-xl shadow-md transition flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                className="flex-1 min-h-[40px] py-2.5 px-4 bg-accent-2 hover:bg-accent-2-hover active:scale-95 text-white font-extrabold text-xs rounded-xl shadow-md transition flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 {isProcessing ? (
                   <>
@@ -1093,7 +1093,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
               <button
                 type="button"
                 onClick={handleCloseModal}
-                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
+                className="min-h-[38px] px-4 py-2 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
               >
                 Đóng
               </button>
@@ -1109,18 +1109,18 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
           onClick={() => setShowUnlinkConfirm(false)}
         >
           <div
-            className="w-full max-w-xs bg-white rounded-3xl shadow-2xl border border-slate-100 p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
+            className="w-full max-w-xs bg-surface rounded-3xl shadow-2xl border border-line p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 border border-amber-100 flex items-center justify-center mx-auto shadow-3xs">
+            <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-300 border border-amber-100 dark:border-amber-500/30 flex items-center justify-center mx-auto">
               <AlertTriangle className="w-6 h-6" />
             </div>
 
             <div className="space-y-1">
-              <h3 className="text-sm font-black text-slate-900">
+              <h3 className="text-sm font-black text-ink">
                 Hủy liên kết với file Sheet?
               </h3>
-              <p className="text-xs text-slate-500 leading-normal">
+              <p className="text-xs text-ink-muted leading-normal">
                 Tệp tin trên Google Drive vẫn được giữ an toàn tuyệt đối.
               </p>
             </div>
@@ -1129,7 +1129,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowUnlinkConfirm(false)}
-                className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
+                className="flex-1 min-h-[40px] py-2.5 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer"
               >
                 Hủy bỏ
               </button>
@@ -1149,7 +1149,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                   }
                 }}
                 disabled={isUnlinkingWorkspace}
-                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs"
+                className="flex-1 min-h-[40px] py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs"
               >
                 {isUnlinkingWorkspace ? 'Đang hủy...' : 'Xác nhận hủy'}
               </button>
@@ -1165,18 +1165,18 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
           onClick={() => !deletingSheetId && setSheetPendingDelete(null)}
         >
           <div
-            className="w-full max-w-xs bg-white rounded-3xl shadow-2xl border border-slate-100 p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
+            className="w-full max-w-xs bg-surface rounded-3xl shadow-2xl border border-line p-5 space-y-4 text-center transform animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center mx-auto shadow-3xs">
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-100 dark:border-rose-500/30 flex items-center justify-center mx-auto">
               <Trash2 className="w-6 h-6" />
             </div>
 
             <div className="space-y-1">
-              <h3 className="text-sm font-black text-slate-900">
+              <h3 className="text-sm font-black text-ink">
                 Xóa file "{sheetPendingDelete.name}"?
               </h3>
-              <p className="text-xs text-slate-500 leading-normal">
+              <p className="text-xs text-ink-muted leading-normal">
                 {spreadsheetInfo?.id === sheetPendingDelete.id
                   ? 'Đây là file đang liên kết! Xóa file sẽ đồng thời hủy liên kết khỏi ứng dụng.'
                   : 'Tệp tin này sẽ bị xóa vĩnh viễn khỏi tài khoản Google Drive của bạn.'}
@@ -1188,7 +1188,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                 type="button"
                 onClick={() => setSheetPendingDelete(null)}
                 disabled={!!deletingSheetId}
-                className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-50"
+                className="flex-1 min-h-[40px] py-2.5 bg-surface-muted hover:opacity-90 text-ink-muted text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-50"
               >
                 Hủy bỏ
               </button>
@@ -1196,7 +1196,7 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                 type="button"
                 onClick={() => executeDeleteSheet(sheetPendingDelete)}
                 disabled={deletingSheetId === sheetPendingDelete.id}
-                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                className="flex-1 min-h-[40px] py-2.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition active:scale-95 cursor-pointer shadow-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
                 {deletingSheetId === sheetPendingDelete.id ? (
                   <>
