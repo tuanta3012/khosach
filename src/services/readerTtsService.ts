@@ -47,6 +47,20 @@ import {
   LANGUAGE_NATIVE_PROMPT_NAMES,
   type LanguageOverrideMode,
 } from '../utils/languageDetection';
+import {
+  buildUnifiedDialogueRewriteInstruction,
+  buildUnifiedDialogueRewritePrompt,
+  buildUnifiedTtsRewriteInstruction,
+  buildUnifiedTtsRewritePrompt,
+  getUnifiedParaphraseTemperature,
+  hydrateCopyrightPolicyState,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  updateCopyrightPolicyState,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
 
 const SETTINGS_STORAGE_KEY = 'khosach_reader_tts_settings_v1';
 const AUDIO_DB_NAME = 'khosach-reader-audio';
@@ -98,6 +112,9 @@ export interface ReaderTtsSettings {
   foreignGender?: ForeignVoiceGender;
   autoLightsOut?: boolean;
   ambientBedEnabled?: boolean;
+  ambientMusicSource?: 'synth' | 'local_folder';
+  ambientMusicFolderUri?: string;
+  ambientMusicFolderName?: string;
 }
 
 export interface ReaderDialogueSegment {
@@ -446,6 +463,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   foreignGender: DEFAULT_FOREIGN_VOICE_GENDER,
   autoLightsOut: true,
   ambientBedEnabled: false,
+  ambientMusicSource: 'synth',
 };
 
 export function resolveEffectiveTtsSettings(
@@ -467,13 +485,13 @@ export function resolveEffectiveTtsSettings(
   };
 }
 
-export const COPYRIGHT_REWRITE_TEMPERATURE = 0.3;
+export const COPYRIGHT_REWRITE_TEMPERATURE = getUnifiedParaphraseTemperature('natural');
 export const COPYRIGHT_REWRITE_MIN_WORD_RATIO = 0.65;
-export const COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO = 1.18;
-export const COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO = 1.25;
+export const COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO = 1.3;
+export const COPYRIGHT_REWRITE_DIALOGUE_MAX_WORD_RATIO = 1.35;
 export const COPYRIGHT_REWRITE_MAX_WORD_RATIO = COPYRIGHT_REWRITE_SINGLE_MAX_WORD_RATIO;
 export const COPYRIGHT_REWRITE_MAX_SPLIT_DEPTH = 1;
-export const COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO = 1.15;
+export const COPYRIGHT_REWRITE_AUTO_TRIM_TARGET_RATIO = 1.25;
 
 export function computeRewriteMaxOutputTokens(
   originalWordCount: number,
@@ -673,62 +691,42 @@ export async function concatenatePcmWavBlobs(blobs: Blob[]): Promise<Blob> {
   return new Blob(blobs, { type: blobs[0]?.type || 'audio/wav' });
 }
 
-export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = [
-  'Bạn là biên tập viên chuẩn hóa văn bản tiếng Việt chuyên dụng cho hệ thống đọc thành tiếng (Text-to-Speech).',
-  'Nhiệm vụ của bạn là diễn đạt lại đoạn văn bản đầu vào theo văn phong tự nhiên, dễ nghe khi đọc thành tiếng, khác biệt về cấu trúc câu và cách dùng từ so với bản gốc nhưng vẫn bảo toàn 100% nội dung.',
-  '',
-  'QUY TẮC BẮT BUỘC:',
-  '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu, ngôi kể và thì động từ. Không tóm tắt, không lược bỏ chi tiết.',
-  '2. Chống phình chữ nghiêm ngặt: Tổng số từ đầu ra PHẢI nằm trong khoảng 0.90x–1.12x (tối đa 1.15x) so với bản gốc. Cấm thêm lời dẫn, lời mở đầu, giải thích, bình luận hoặc nhân hóa dài dòng.',
-  '3. Thay đổi cấu trúc diễn đạt vừa đủ:',
-  '   - Biến đổi cấu trúc ngữ pháp của câu (đảo vế câu hợp lý, tách câu ghép quá dài hoặc nối câu mượt mà).',
-  '   - Thay thế từ nối và từ vựng phổ thông bằng từ đồng nghĩa tiếng Việt tự nhiên, giữ câu chữ súc tích.',
-  '   - Chỉ chuyển đổi số liệu viết tắt/ký hiệu khó đọc thành chữ ngắn gọn khi cần, KHÔNG giải thích rườm rà làm tăng số từ.',
-  '4. Giữ nguyên lời thoại và sắc thái nhân vật; không tách thêm lượt thoại thừa.',
-  '5. Định dạng đầu ra sạch cho TTS: Chỉ trả về duy nhất phần văn bản tiếng Việt đã biên tập, không tiêu đề, không dấu ngoặc vuông hay định dạng Markdown.',
-].join('\n');
+export const COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION = buildUnifiedTtsRewriteInstruction({
+  languageCode: 'vi',
+  depth: 'natural',
+});
 
-export function getCopyrightRewriteSystemInstruction(languageCode?: BookLanguageCode): string {
+export function getCopyrightRewriteSystemInstruction(
+  languageCode?: BookLanguageCode,
+  depth: CopyrightRewriteDepth = 'natural',
+): string {
   if (!languageCode || languageCode === 'vi') {
-    return COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION;
+    return depth === 'natural'
+      ? COPYRIGHT_REWRITE_SYSTEM_INSTRUCTION
+      : buildUnifiedTtsRewriteInstruction({ languageCode: 'vi', depth });
   }
   const langName = LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language';
-  return [
-    `You are an audiobook narration editor for ${langName} Text-to-Speech.`,
-    `Paraphrase the input passage in natural, spoken ${langName}, changing sentence structures and ordinary phrasing while preserving 100% of the meaning and facts.`,
-    '',
-    'MANDATORY RULES:',
-    '1. Preserve all plot events, emotions, character names, places, dates, numbers, narrative point of view, and verb tense. Do not summarize or omit details.',
-    '2. Keep output length strictly within 0.90x–1.12x (max 1.15x) of the original length. Never add intros, commentary, or explanations.',
-    `3. Write strictly in ${langName}. Do NOT translate into Vietnamese or any other language.`,
-    '4. Output clean plain text ready for TTS with no titles, brackets, or Markdown.',
-  ].join('\n');
+  return buildUnifiedTtsRewriteInstruction({ languageCode, languageName: langName, depth });
 }
 
 export function buildCopyrightRewritePrompt(
   chunkText: string,
   originalWordCount?: number,
   languageCode?: BookLanguageCode,
+  depth: CopyrightRewriteDepth = 'natural',
 ): string {
   const words = originalWordCount ?? countVietnameseWords(chunkText);
-  const targetMaxWords = Math.max(8, Math.floor(words * 1.12));
-  if (languageCode && languageCode !== 'vi') {
-    const langName = LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language';
-    return [
-      `Paraphrase the following ${langName} passage (${words} word/character units) for natural TTS narration. Preserve 100% of facts, names, numbers, and point of view; add NO preamble; keep total units <= ${targetMaxWords} (0.90x–1.12x ratio) and keep the text strictly in ${langName}:`,
-      '',
-      '"""',
-      chunkText,
-      '"""',
-    ].join('\n');
-  }
-  return [
-    `Hãy diễn đạt lại đoạn văn bản tiếng Việt dưới đây (bản gốc ${words} từ) để đọc TTS tự nhiên. Giữ nguyên 100% ý, tên riêng, số liệu, ngôi kể; KHÔNG thêm lời dẫn/mở đầu; giữ tổng số từ <= ${targetMaxWords} từ (tỷ lệ 0.90x–1.12x):`,
-    '',
-    '"""',
-    chunkText,
-    '"""',
-  ].join('\n');
+  const langName =
+    languageCode && languageCode !== 'vi'
+      ? LANGUAGE_NATIVE_PROMPT_NAMES[languageCode] || 'the original language'
+      : undefined;
+  return buildUnifiedTtsRewritePrompt({
+    text: chunkText,
+    languageCode,
+    languageName: langName,
+    originalWordCount: words,
+    depth,
+  });
 }
 
 export function buildCompressRewritePrompt(
@@ -772,54 +770,39 @@ export function buildCompressRewritePrompt(
   ].join('\n');
 }
 
-export function buildDialogueCopyrightRewriteSystemInstruction(settings: ReaderTtsSettings): string {
+export function buildDialogueCopyrightRewriteSystemInstruction(
+  settings: ReaderTtsSettings,
+  depth: CopyrightRewriteDepth = 'natural',
+): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
   const routing = resolveDialogueGenderRouting(settings);
-
-  return [
-    'Bạn là biên tập viên cao cấp kiêm đạo diễn lồng tiếng sách nói (AudioBook) tiếng Việt (giọng Hà Nội miền Bắc chuẩn).',
-    'Nhiệm vụ của bạn là viết lại chống trích dẫn/bản quyền và phân vai hội thoại trong cùng một lần xử lý.',
-    '',
-    'QUY TẮC BẮT BUỘC:',
-    '1. Bảo toàn tuyệt đối thông tin: Giữ nguyên toàn bộ tình tiết, hành động, cảm xúc, tên riêng nhân vật, địa danh, thời gian, số liệu, ngôi kể và thứ tự diễn biến. Không lược bỏ chi tiết.',
-    '2. Chống phình chữ nghiêm ngặt: Tổng số từ phần lời nói ("text") PHẢI nằm trong khoảng 0.90x–1.15x so với bản gốc. Cấm thêm lời dẫn mở đầu/kết thúc, bình luận phụ hoặc tách nhỏ thành quá nhiều lượt thoại thừa.',
-    '3. Thay đổi cấu trúc diễn đạt súc tích: Biến đổi trật tự câu và dùng từ đồng nghĩa tiếng Việt tự nhiên cho TTS mà không kéo dài câu.',
-    '4. Giữ nguyên lời thoại và sắc thái nhân vật.',
-    `5. ${routing.systemRule}`,
-    `Preset giọng đọc: ${preset.name} (${preset.id}).`,
-    'Định hướng văn phong preset:',
+  return buildUnifiedDialogueRewriteInstruction({
+    presetName: `${preset.name} (${preset.id})`,
     stylePrompt,
-    '- Đầu ra bắt buộc là JSON thuần object có thuộc tính "segments"; mỗi phần tử gồm "speaker" ("Narrator" hoặc "Character 1") và "text".',
-    '- Chỉ gán Character 1 cho lời thoại trực tiếp có dấu hiệu hội thoại; chỉ trả JSON thuần không markdown fence.',
-  ].join('\n\n');
+    routingSystemRule: routing.systemRule,
+    depth,
+  });
 }
 
 export function buildDialogueCopyrightRewritePrompt(
   chunkText: string,
   settings: ReaderTtsSettings,
   originalWordCount?: number,
+  depth: CopyrightRewriteDepth = 'natural',
 ): string {
   const preset = getTtsVoicePreset(settings.presetId);
   const stylePrompt = settings.stylePrompt?.trim() ? settings.stylePrompt : preset.stylePrompt;
   const routing = resolveDialogueGenderRouting(settings);
   const words = originalWordCount ?? countVietnameseWords(chunkText);
-  const targetMaxWords = Math.max(8, Math.floor(words * 1.15));
-  return [
-    `Hãy biên tập và diễn đạt lại toàn bộ đoạn văn bản tiếng Việt dưới đây (bản gốc ${words} từ) cho TTS giọng Hà Nội miền Bắc chuẩn, đồng thời phân vai hội thoại.`,
-    'Yêu cầu:',
-    '- Trả về đúng JSON format: { "segments": [{ "speaker": "Narrator" | "Character 1", "text": "..." }] }.',
-    routing.promptRule,
-    '- Không tách lượt thoại vụn vặt và không thêm lời dẫn/bình luận ngoài văn bản.',
-    `- Tuân thủ định hướng văn phong preset (${preset.name}):\n${stylePrompt}`,
-    '- Giữ nguyên tên riêng, số liệu, ngôi kể, lời thoại và thứ tự diễn biến.',
-    `- Ràng buộc số từ phần thoại: giữ sát bản gốc từ 0.85x đến 1.15x (mục tiêu <= ${targetMaxWords} từ, tuyệt đối không viết phình dài).`,
-    '',
-    'Văn bản gốc:',
-    '"""',
-    chunkText,
-    '"""',
-  ].join('\n\n');
+  return buildUnifiedDialogueRewritePrompt({
+    text: chunkText,
+    presetName: preset.name,
+    stylePrompt,
+    routingPromptRule: routing.promptRule,
+    originalWordCount: words,
+    depth,
+  });
 }
 
 export function buildDialogueCompressRewritePrompt(
@@ -1389,6 +1372,15 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       foreignGender: stored.foreignGender === 'male' ? 'male' : 'female',
       autoLightsOut: stored.autoLightsOut !== false,
       ambientBedEnabled: stored.ambientBedEnabled === true,
+      ambientMusicSource: stored.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
+      ambientMusicFolderUri:
+        typeof stored.ambientMusicFolderUri === 'string' && stored.ambientMusicFolderUri.trim()
+          ? stored.ambientMusicFolderUri.trim()
+          : undefined,
+      ambientMusicFolderName:
+        typeof stored.ambientMusicFolderName === 'string' && stored.ambientMusicFolderName.trim()
+          ? stored.ambientMusicFolderName.trim()
+          : undefined,
     };
   } catch (error) {
     log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -1398,6 +1390,14 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
 
 export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
   try {
+    const cleanFolderUri =
+      typeof settings.ambientMusicFolderUri === 'string' && settings.ambientMusicFolderUri.trim()
+        ? settings.ambientMusicFolderUri.trim()
+        : undefined;
+    const cleanFolderName =
+      typeof settings.ambientMusicFolderName === 'string' && settings.ambientMusicFolderName.trim()
+        ? settings.ambientMusicFolderName.trim()
+        : undefined;
     const savedSettings = {
       mode: settings.mode,
       singleVoice: settings.singleVoice,
@@ -1418,6 +1418,10 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
       foreignGender: settings.foreignGender === 'male' ? ('male' as const) : ('female' as const),
       autoLightsOut: settings.autoLightsOut !== false,
       ambientBedEnabled: settings.ambientBedEnabled === true,
+      ambientMusicSource:
+        settings.ambientMusicSource === 'local_folder' ? ('local_folder' as const) : ('synth' as const),
+      ...(cleanFolderUri ? { ambientMusicFolderUri: cleanFolderUri } : {}),
+      ...(cleanFolderName ? { ambientMusicFolderName: cleanFolderName } : {}),
     };
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(savedSettings));
   } catch (error) {
@@ -1621,6 +1625,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
     chunkIndex?: number;
     priority?: GeminiRequestPriority;
     languageCode?: BookLanguageCode;
+    depth?: CopyrightRewriteDepth;
     deps?: ReaderTtsRuntimeDeps;
   } = {},
 ): Promise<string> {
@@ -1646,9 +1651,11 @@ export async function rewriteChunkForTtsCopyrightRetry(
   const requestId = options.requestId || createRequestId();
   const priority = options.priority || 'playback';
   const languageCode = options.languageCode;
-  const systemInstruction = getCopyrightRewriteSystemInstruction(languageCode);
+  const depth = options.depth ?? 'natural';
+  const temperature = getUnifiedParaphraseTemperature(depth);
+  const systemInstruction = getCopyrightRewriteSystemInstruction(languageCode, depth);
   const originalWordCount = countVietnameseWords(cleanSource);
-  const prompt = buildCopyrightRewritePrompt(cleanSource, originalWordCount, languageCode);
+  const prompt = buildCopyrightRewritePrompt(cleanSource, originalWordCount, languageCode, depth);
   const estimatedTokens = estimateTokens(prompt, systemInstruction);
   const maxOutputTokens = computeRewriteMaxOutputTokens(originalWordCount, 'single');
   let selectedKeyHash = '';
@@ -1661,7 +1668,8 @@ export async function rewriteChunkForTtsCopyrightRetry(
     textCharacters: cleanSource.length,
     originalWordCount,
     maxOutputTokens,
-    temperature: COPYRIGHT_REWRITE_TEMPERATURE,
+    temperature,
+    rewriteDepth: depth,
     totalKeys: keys.length,
   });
 
@@ -1671,7 +1679,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
       models: [DIALOGUE_MODEL],
       estimatedTokens,
       signal,
-      requestId,
+      requestId: depth === 'deep' ? `${requestId}:deep` : requestId,
       priority,
       execute: async (key, model) => {
         const keyHash = fingerprintKey(key);
@@ -1683,7 +1691,7 @@ export async function rewriteChunkForTtsCopyrightRetry(
             contents: prompt,
             config: {
               systemInstruction,
-              temperature: COPYRIGHT_REWRITE_TEMPERATURE,
+              temperature,
               maxOutputTokens,
             },
           },
@@ -1887,6 +1895,7 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
     requestId?: string;
     chunkIndex?: number;
     priority?: GeminiRequestPriority;
+    depth?: CopyrightRewriteDepth;
     deps?: ReaderTtsRuntimeDeps;
   } = {},
 ): Promise<ReaderDialogueSegment[]> {
@@ -1911,9 +1920,11 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
   const startedAt = Date.now();
   const requestId = options.requestId || createRequestId();
   const priority = options.priority || 'playback';
+  const depth = options.depth ?? 'natural';
+  const temperature = getUnifiedParaphraseTemperature(depth);
   const originalWordCount = countVietnameseWords(cleanSource);
-  const systemInstruction = buildDialogueCopyrightRewriteSystemInstruction(settings);
-  const prompt = buildDialogueCopyrightRewritePrompt(cleanSource, settings, originalWordCount);
+  const systemInstruction = buildDialogueCopyrightRewriteSystemInstruction(settings, depth);
+  const prompt = buildDialogueCopyrightRewritePrompt(cleanSource, settings, originalWordCount, depth);
   const stylePrompt = settings.stylePrompt?.trim()
     ? settings.stylePrompt
     : getTtsVoicePreset(settings.presetId).stylePrompt;
@@ -1929,7 +1940,8 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
     textCharacters: cleanSource.length,
     originalWordCount,
     maxOutputTokens,
-    temperature: COPYRIGHT_REWRITE_TEMPERATURE,
+    temperature,
+    rewriteDepth: depth,
     stylePromptCharacters: stylePrompt.length,
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
@@ -1942,7 +1954,7 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
       models: [DIALOGUE_MODEL],
       estimatedTokens,
       signal,
-      requestId,
+      requestId: depth === 'deep' ? `${requestId}:deep` : requestId,
       priority,
       execute: async (key, model) => {
         const keyHash = fingerprintKey(key);
@@ -1954,7 +1966,7 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
             contents: prompt,
             config: {
               systemInstruction,
-              temperature: COPYRIGHT_REWRITE_TEMPERATURE,
+              temperature,
               maxOutputTokens,
               responseMimeType: 'application/json',
             },
@@ -2162,6 +2174,68 @@ export async function rewriteAndSegmentDialogueForTtsCopyrightRetry(
   }
 }
 
+async function rewriteChunkWithDepthEscalation(
+  chunkText: string,
+  signal: AbortSignal | undefined,
+  options: {
+    requestId?: string;
+    chunkIndex?: number;
+    priority?: GeminiRequestPriority;
+    languageCode?: BookLanguageCode;
+    deps?: ReaderTtsRuntimeDeps;
+  } = {},
+): Promise<string> {
+  try {
+    return await rewriteChunkForTtsCopyrightRetry(chunkText, signal, {
+      ...options,
+      depth: 'natural',
+    });
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      !(error instanceof CopyrightRetryFailedError) ||
+      error.reason !== 'rewrite_copyright_blocked'
+    ) {
+      throw error;
+    }
+    return rewriteChunkForTtsCopyrightRetry(chunkText, signal, {
+      ...options,
+      depth: 'deep',
+    });
+  }
+}
+
+async function rewriteAndSegmentDialogueWithDepthEscalation(
+  chunkText: string,
+  settings: ReaderTtsSettings,
+  signal: AbortSignal | undefined,
+  options: {
+    requestId?: string;
+    chunkIndex?: number;
+    priority?: GeminiRequestPriority;
+    deps?: ReaderTtsRuntimeDeps;
+  } = {},
+): Promise<ReaderDialogueSegment[]> {
+  try {
+    return await rewriteAndSegmentDialogueForTtsCopyrightRetry(chunkText, settings, signal, {
+      ...options,
+      depth: 'natural',
+    });
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      !(error instanceof CopyrightRetryFailedError) ||
+      error.reason !== 'rewrite_copyright_blocked'
+    ) {
+      throw error;
+    }
+    return rewriteAndSegmentDialogueForTtsCopyrightRetry(chunkText, settings, signal, {
+      ...options,
+      depth: 'deep',
+    });
+  }
+}
+
 export interface GenerateReaderTtsAudioOptions {
   priority?: GeminiRequestPriority;
   bookId?: string;
@@ -2180,6 +2254,7 @@ export interface GenerateReaderTtsAudioOptions {
   rewriteVersion?: number;
   textHash?: string;
   forceRewriteOnStart?: boolean;
+  manageCopyrightPolicy?: boolean;
   skipWholeChunkRewriteOn400?: boolean;
   enableCopyrightSplitFallback?: boolean;
   maxSplitDepth?: number;
@@ -2243,13 +2318,27 @@ export async function generateReaderTtsAudio(
       : {}),
   };
 
-  if (options.forceRewriteOnStart) {
+  const shouldManageOnlinePolicy =
+    Boolean(options.bookId) &&
+    options.manageCopyrightPolicy !== false &&
+    options.cachePurpose !== 'voice-preview' &&
+    options.forceRewriteOnStart === undefined &&
+    (options.splitDepth ?? 0) === 0;
+  const onlinePolicyState = shouldManageOnlinePolicy
+    ? await hydrateCopyrightPolicyState(options.bookId, 'tts_online')
+    : null;
+  const onlineAttemptPlan = onlinePolicyState ? planCopyrightAttempt(onlinePolicyState) : null;
+  const effectiveForceRewriteOnStart = Boolean(
+    options.forceRewriteOnStart || onlineAttemptPlan?.preferDirectRewrite,
+  );
+
+  if (effectiveForceRewriteOnStart) {
     let effectiveSettings = settings;
     let rewrittenSegments: ReaderDialogueSegment[];
     let synthText: string;
     if (settings.mode === 'dialogue') {
       try {
-        rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+        rewrittenSegments = await rewriteAndSegmentDialogueWithDepthEscalation(text, settings, signal, {
           requestId,
           chunkIndex: options.chunkIndex,
           priority,
@@ -2276,7 +2365,7 @@ export async function generateReaderTtsAudio(
           mode: 'single',
           singleVoice: settings.narratorVoice || settings.singleVoice,
         };
-        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+        const rewrittenText = await rewriteChunkWithDepthEscalation(text, signal, {
           requestId,
           chunkIndex: options.chunkIndex,
           priority,
@@ -2287,7 +2376,7 @@ export async function generateReaderTtsAudio(
         synthText = rewrittenText;
       }
     } else {
-      const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+      const rewrittenText = await rewriteChunkWithDepthEscalation(text, signal, {
         requestId,
         chunkIndex: options.chunkIndex,
         priority,
@@ -2298,34 +2387,57 @@ export async function generateReaderTtsAudio(
       synthText = rewrittenText;
     }
     const rewriteTextLengthRatio = text.length > 0 ? synthText.length / text.length : undefined;
-    return generateAudioForSegments(
-      rewrittenSegments,
-      effectiveSettings,
-      synthText,
-      signal,
-      true,
-      requestId,
-      priority,
-      options.bookId,
-      options.onModelSelected,
-      options.awaitCacheWrite,
-      options.requireCacheWrite,
-      options.cachePurpose,
-      options.chunkIndex,
-      options.deps,
-      true,
-      {
-        ...cacheIdentity,
-        entryId: options.entryId,
-        getChunkIndex: options.getChunkIndex,
-        getTotalChunks: options.getTotalChunks,
-        rewriteVersion: options.rewriteVersion ?? 1,
-        sourceTextForCacheKey: text,
-        rewriteTextLengthRatio,
-        skipWholeChunkRewriteOn400: true,
-        skipCompression: options.skipCompression,
-      },
-    );
+    try {
+      const rewrittenAudio = await generateAudioForSegments(
+        rewrittenSegments,
+        effectiveSettings,
+        synthText,
+        signal,
+        true,
+        requestId,
+        priority,
+        options.bookId,
+        options.onModelSelected,
+        options.awaitCacheWrite,
+        options.requireCacheWrite,
+        options.cachePurpose,
+        options.chunkIndex,
+        options.deps,
+        true,
+        {
+          ...cacheIdentity,
+          entryId: options.entryId,
+          getChunkIndex: options.getChunkIndex,
+          getTotalChunks: options.getTotalChunks,
+          rewriteVersion: options.rewriteVersion ?? 1,
+          sourceTextForCacheKey: text,
+          rewriteTextLengthRatio,
+          skipWholeChunkRewriteOn400: true,
+          skipCompression: options.skipCompression,
+        },
+      );
+      if (shouldManageOnlinePolicy && options.bookId) {
+        updateCopyrightPolicyState(options.bookId, 'tts_online', (curr) =>
+          recordCopyrightRewriteSuccess(curr),
+        );
+      }
+      return rewrittenAudio;
+    } catch (directRewriteErr) {
+      if (
+        shouldManageOnlinePolicy &&
+        options.bookId &&
+        !signal?.aborted &&
+        (directRewriteErr instanceof CopyrightRetryFailedError || isCopyrightRecitationError(directRewriteErr))
+      ) {
+        updateCopyrightPolicyState(options.bookId, 'tts_online', (curr) =>
+          recordCopyrightRecitationBlocked(curr, {
+            isProbe: onlineAttemptPlan?.isProbe,
+            escalateDirect: true,
+          }),
+        );
+      }
+      throw directRewriteErr;
+    }
   }
 
   const runDirectAttempt = async (): Promise<ReaderAudioResult> => {
@@ -2343,7 +2455,7 @@ export async function generateReaderTtsAudio(
           throw segmentError;
         }
         try {
-          segments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+          segments = await rewriteAndSegmentDialogueWithDepthEscalation(text, settings, signal, {
             requestId,
             chunkIndex: options.chunkIndex,
             priority,
@@ -2368,7 +2480,7 @@ export async function generateReaderTtsAudio(
             mode: 'single',
             singleVoice: settings.narratorVoice || settings.singleVoice,
           };
-          const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+          const rewrittenText = await rewriteChunkWithDepthEscalation(text, signal, {
             requestId,
             chunkIndex: options.chunkIndex,
             priority,
@@ -2413,8 +2525,36 @@ export async function generateReaderTtsAudio(
   };
 
   try {
-    return await runDirectAttempt();
+    const directRes = await runDirectAttempt();
+    if (shouldManageOnlinePolicy && options.bookId) {
+      updateCopyrightPolicyState(options.bookId, 'tts_online', (curr) => {
+        if (directRes.isCopyrightRewrite) {
+          const next = recordCopyrightRecitationBlocked(curr, {
+            isProbe: onlineAttemptPlan?.isProbe,
+            escalateDirect: false,
+          });
+          return recordCopyrightRewriteSuccess(next);
+        }
+        return recordCopyrightOriginalSuccess(curr, {
+          isProbe: onlineAttemptPlan?.isProbe,
+        });
+      });
+    }
+    return directRes;
   } catch (error) {
+    if (
+      shouldManageOnlinePolicy &&
+      options.bookId &&
+      !signal?.aborted &&
+      (error instanceof CopyrightRetryFailedError || isCopyrightRecitationError(error))
+    ) {
+      updateCopyrightPolicyState(options.bookId, 'tts_online', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: onlineAttemptPlan?.isProbe,
+          escalateDirect: true,
+        }),
+      );
+    }
     if (
       signal?.aborted ||
       !options.enableCopyrightSplitFallback ||
@@ -2632,6 +2772,7 @@ export type OnlineTtsStreamResult =
 
 export interface StreamOnlineReaderTtsOptions {
   priority?: GeminiRequestPriority;
+  bookId?: string;
   playbackId?: string;
   afterPlaybackId?: string;
   transitionPauseMs?: number;
@@ -2718,7 +2859,7 @@ export async function streamOnlineReaderTts(
 
     if (targetSettings.mode === 'dialogue') {
       try {
-        rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(partText, targetSettings, signal, {
+        rewrittenSegments = await rewriteAndSegmentDialogueWithDepthEscalation(partText, targetSettings, signal, {
           requestId,
           chunkIndex: options.chunkIndex,
           priority,
@@ -2738,7 +2879,7 @@ export async function streamOnlineReaderTts(
           mode: 'single',
           singleVoice: targetSettings.narratorVoice || targetSettings.singleVoice,
         };
-        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(partText, signal, {
+        const rewrittenText = await rewriteChunkWithDepthEscalation(partText, signal, {
           requestId,
           chunkIndex: options.chunkIndex,
           priority,
@@ -2749,7 +2890,7 @@ export async function streamOnlineReaderTts(
         synthText = rewrittenText;
       }
     } else {
-      const rewrittenText = await rewriteChunkForTtsCopyrightRetry(partText, signal, {
+      const rewrittenText = await rewriteChunkWithDepthEscalation(partText, signal, {
         requestId,
         chunkIndex: options.chunkIndex,
         priority,
@@ -2942,7 +3083,49 @@ export async function streamOnlineReaderTts(
     };
   };
 
+  const streamPolicyBookKey = options.bookId;
+  const streamPolicyState = streamPolicyBookKey
+    ? await hydrateCopyrightPolicyState(streamPolicyBookKey, 'tts_online')
+    : null;
+  const streamAttemptPlan = streamPolicyState ? planCopyrightAttempt(streamPolicyState) : null;
+  const recordStreamPolicy = (outcome: 'original_ok' | 'rewrite_ok' | 'rewrite_after_block' | 'blocked') => {
+    if (!streamPolicyBookKey) return;
+    if (outcome === 'original_ok') {
+      updateCopyrightPolicyState(streamPolicyBookKey, 'tts_online', (curr) =>
+        recordCopyrightOriginalSuccess(curr, { isProbe: streamAttemptPlan?.isProbe }),
+      );
+    } else if (outcome === 'rewrite_ok') {
+      updateCopyrightPolicyState(streamPolicyBookKey, 'tts_online', (curr) =>
+        recordCopyrightRewriteSuccess(curr),
+      );
+    } else if (outcome === 'rewrite_after_block') {
+      updateCopyrightPolicyState(streamPolicyBookKey, 'tts_online', (curr) => {
+        const next = recordCopyrightRecitationBlocked(curr, {
+          isProbe: streamAttemptPlan?.isProbe,
+          escalateDirect: false,
+        });
+        return recordCopyrightRewriteSuccess(next);
+      });
+    } else {
+      updateCopyrightPolicyState(streamPolicyBookKey, 'tts_online', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: streamAttemptPlan?.isProbe,
+          escalateDirect: true,
+        }),
+      );
+    }
+  };
+
+  let initialErrorFromDirect: unknown = null;
+  let skippedOriginalForDirectRewrite = false;
   try {
+    if (streamAttemptPlan?.preferDirectRewrite) {
+      skippedOriginalForDirectRewrite = true;
+      throw Object.assign(new Error('Adaptive direct rewrite mode active.'), {
+        copyrightRecitation: true,
+        status: 400,
+      });
+    }
     let initialSegments: ReaderDialogueSegment[];
     let effectiveSettings = settings;
     if (settings.mode === 'dialogue') {
@@ -2959,14 +3142,17 @@ export async function streamOnlineReaderTts(
       initialSegments = [{ speaker: 'Narrator', text }];
     }
 
-    return await dispatchStreamModels(initialSegments, effectiveSettings, models, text, {
+    const originalStream = await dispatchStreamModels(initialSegments, effectiveSettings, models, text, {
       playbackId: options.playbackId,
       afterPlaybackId: options.afterPlaybackId,
       transitionPauseMs: options.transitionPauseMs,
       startTimeSec: options.startTimeSec,
       subtitle,
     });
+    recordStreamPolicy('original_ok');
+    return originalStream;
   } catch (initialError) {
+    initialErrorFromDirect = initialError;
     if (signal?.aborted || !isCopyrightRecitationError(initialError)) {
       throw initialError;
     }
@@ -2988,6 +3174,7 @@ export async function streamOnlineReaderTts(
           subtitle,
         },
       );
+      recordStreamPolicy(skippedOriginalForDirectRewrite ? 'rewrite_ok' : 'rewrite_after_block');
       return {
         ...streamed,
         isCopyrightRewrite: true,
@@ -2999,8 +3186,13 @@ export async function streamOnlineReaderTts(
         !options.enableCopyrightSplitFallback ||
         !(rewriteOrPostError instanceof CopyrightRetryFailedError || isCopyrightRecitationError(rewriteOrPostError))
       ) {
+        if (!signal?.aborted && (rewriteOrPostError instanceof CopyrightRetryFailedError || isCopyrightRecitationError(rewriteOrPostError))) {
+          recordStreamPolicy('blocked');
+        }
         throw rewriteOrPostError;
       }
+      recordStreamPolicy('blocked');
+      void initialErrorFromDirect;
 
       const halves = splitTextIntoBalancedHalves(text);
       if (!halves) {
@@ -3631,7 +3823,7 @@ async function generateAudioForSegments(
 
       if (settings.mode === 'dialogue') {
         try {
-          rewrittenSegments = await rewriteAndSegmentDialogueForTtsCopyrightRetry(text, settings, signal, {
+          rewrittenSegments = await rewriteAndSegmentDialogueWithDepthEscalation(text, settings, signal, {
             requestId,
             chunkIndex,
             priority,
@@ -3658,7 +3850,7 @@ async function generateAudioForSegments(
             mode: 'single',
             singleVoice: settings.narratorVoice || settings.singleVoice,
           };
-          const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+          const rewrittenText = await rewriteChunkWithDepthEscalation(text, signal, {
             requestId,
             chunkIndex,
             priority,
@@ -3669,7 +3861,7 @@ async function generateAudioForSegments(
           synthText = rewrittenText;
         }
       } else {
-        const rewrittenText = await rewriteChunkForTtsCopyrightRetry(text, signal, {
+        const rewrittenText = await rewriteChunkWithDepthEscalation(text, signal, {
           requestId,
           chunkIndex,
           priority,

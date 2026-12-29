@@ -31,6 +31,7 @@ import {
   Trash2,
   Volume2,
   X,
+  FolderOpen,
 } from 'lucide-react';
 import {
   BackgroundReaderAudio,
@@ -243,6 +244,12 @@ import {
   type AmbientPresetId,
 } from '../services/ambientContextAnalyzer';
 import { ambientAudioService } from '../services/ambientAudioService';
+import {
+  LOCAL_AUDIO_ACCEPT_ATTR,
+  extractFolderNameFromWebFiles,
+  filterSupportedLocalAudioFiles,
+  formatLocalMusicFolderLabel,
+} from '../services/localAmbientPlaylist';
 
 interface ReaderViewProps {
   title: string;
@@ -471,6 +478,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const speechAudioRef = useRef<HTMLAudioElement | null>(null);
   const speechStreamRef = useRef<WebPcmStreamHandle | null>(null);
   const speechAudioUrlRef = useRef<string | null>(null);
+  const localMusicFilesRef = useRef<File[]>([]);
+  const ambientFolderInputRef = useRef<HTMLInputElement | null>(null);
   const nativePlaybackIdRef = useRef<string | null>(null);
   const activeNativePlaybackRef = useRef<{
     playbackId: string;
@@ -659,6 +668,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     isChapterEnd?: boolean;
     isChapterOpening?: boolean;
   }>({});
+  const [ambientMusicNotice, setAmbientMusicNotice] = useState<{
+    text: string;
+    tone: 'ok' | 'warn';
+  } | null>(null);
+  const [ambientLocalTrackCount, setAmbientLocalTrackCount] = useState<number | undefined>(undefined);
+  const [isPickingAmbientFolder, setIsPickingAmbientFolder] = useState(false);
   const [textReadingFallbackNotice, setTextReadingFallbackNotice] = useState<string | null>(null);
   const [ttsChunkLabel, setTtsChunkLabel] = useState('');
   const [ttsNextChunkProgress, setTtsNextChunkProgress] = useState<{
@@ -1185,6 +1200,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       enabled,
       decision,
       playbackPhase: phase,
+      musicSource: activeSettings.ambientMusicSource || 'synth',
+      localFolderUri: activeSettings.ambientMusicFolderUri,
+      localPlaylistFiles: localMusicFilesRef.current,
     });
   };
 
@@ -3316,6 +3334,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         signal,
         {
           priority: isPrefetch ? 'prefetch' : 'playback',
+          bookId: resolvedBookId,
           playbackId: targetPlaybackId,
           afterPlaybackId: options?.afterPlaybackId,
           ...(options?.transitionPauseMs !== undefined
@@ -7362,6 +7381,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setTranslationEditorOpen(false);
     setTranslationProfileError('');
     setTranslationProfileMessage('');
+    setAmbientMusicNotice(null);
+    if (isNativeBackgroundAudio && settings.ambientMusicFolderUri) {
+      const savedUri = settings.ambientMusicFolderUri;
+      void EbookFolderPicker.listAudioFiles({ uri: savedUri })
+        .then((res) => {
+          setAmbientLocalTrackCount(res.count);
+        })
+        .catch(() => {
+          setAmbientLocalTrackCount(undefined);
+        });
+    } else if (!isNativeBackgroundAudio) {
+      setAmbientLocalTrackCount(
+        localMusicFilesRef.current.length > 0 ? localMusicFilesRef.current.length : undefined,
+      );
+    }
     const currentLang = detectedBookLanguageRef.current;
     if (shouldTranslateForeignToVietnamese(currentLang, settings.languageOverride)) {
       void ensureTranslationProfileDraft(currentLang);
@@ -7369,6 +7403,74 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       syncTranslationDraftFields(translationProfileRef.current);
     }
     setTtsSettingsOpen(true);
+  };
+
+  const handlePickAmbientMusicFolder = async () => {
+    setAmbientMusicNotice(null);
+    if (isNativeBackgroundAudio) {
+      setIsPickingAmbientFolder(true);
+      try {
+        const picked = await EbookFolderPicker.pickFolder();
+        if (picked?.cancelled || !picked?.uri) {
+          return;
+        }
+        const scanned = await EbookFolderPicker.listAudioFiles({ uri: picked.uri });
+        const folderName = (scanned.folderName || picked.folderName || 'Thư mục nhạc').trim();
+        setAmbientLocalTrackCount(scanned.count);
+        updateDraftTtsSettings({
+          ambientMusicSource: 'local_folder',
+          ambientMusicFolderUri: picked.uri,
+          ambientMusicFolderName: folderName,
+        });
+        if (scanned.count > 0) {
+          setAmbientMusicNotice({
+            text: `Đã chọn "${folderName}" (${scanned.count} bài).`,
+            tone: 'ok',
+          });
+        } else {
+          setAmbientMusicNotice({
+            text: 'Chưa thấy tệp nhạc hỗ trợ trong thư mục. Tạm dùng nhạc của app.',
+            tone: 'warn',
+          });
+        }
+      } catch (error) {
+        log.warn?.('tts.ambient.pick_folder_failed', { error });
+        setAmbientMusicNotice({
+          text: 'Không thể đọc thư mục nhạc đã chọn. Vui lòng thử lại.',
+          tone: 'warn',
+        });
+      } finally {
+        setIsPickingAmbientFolder(false);
+      }
+      return;
+    }
+    ambientFolderInputRef.current?.click();
+  };
+
+  const handleWebAmbientFolderChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFiles = Array.from(event.currentTarget.files || []);
+    event.currentTarget.value = '';
+    if (rawFiles.length === 0) return;
+    const supportedFiles = filterSupportedLocalAudioFiles(rawFiles);
+    if (supportedFiles.length === 0) {
+      setAmbientMusicNotice({
+        text: 'Không tìm thấy tệp nhạc phù hợp trong thư mục đã chọn.',
+        tone: 'warn',
+      });
+      return;
+    }
+    localMusicFilesRef.current = supportedFiles;
+    const folderName = extractFolderNameFromWebFiles(supportedFiles, 'Thư mục nhạc');
+    setAmbientLocalTrackCount(supportedFiles.length);
+    updateDraftTtsSettings({
+      ambientMusicSource: 'local_folder',
+      ambientMusicFolderUri: undefined,
+      ambientMusicFolderName: folderName,
+    });
+    setAmbientMusicNotice({
+      text: `Đã tải "${folderName}" (${supportedFiles.length} bài).`,
+      tone: 'ok',
+    });
   };
 
   const syncTranslationDraftFields = (profile: TranslationStyleProfile) => {
@@ -7900,7 +8002,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const autoLightsOutChanged =
         (previous.autoLightsOut !== false) !== (draftTtsSettings.autoLightsOut !== false);
       const ambientBedChanged =
-        Boolean(previous.ambientBedEnabled) !== Boolean(draftTtsSettings.ambientBedEnabled);
+        Boolean(previous.ambientBedEnabled) !== Boolean(draftTtsSettings.ambientBedEnabled) ||
+        (previous.ambientMusicSource || 'synth') !== (draftTtsSettings.ambientMusicSource || 'synth') ||
+        (previous.ambientMusicFolderUri || '') !== (draftTtsSettings.ambientMusicFolderUri || '') ||
+        (previous.ambientMusicFolderName || '') !== (draftTtsSettings.ambientMusicFolderName || '');
       const voiceChangedFromPrevious = hasTtsVoiceSettingsChanged(previous, draftTtsSettings);
       const voiceChangedFromOpened = openedBaseline
         ? hasTtsVoiceSettingsChanged(openedBaseline, draftTtsSettings)
@@ -7916,6 +8021,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ...previous,
             autoLightsOut: draftTtsSettings.autoLightsOut,
             ambientBedEnabled: draftTtsSettings.ambientBedEnabled === true,
+            ambientMusicSource:
+              draftTtsSettings.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
+            ambientMusicFolderUri: draftTtsSettings.ambientMusicFolderUri,
+            ambientMusicFolderName: draftTtsSettings.ambientMusicFolderName,
           };
           saveReaderTtsSettings(merged);
           setTtsSettings(merged);
@@ -9813,6 +9922,90 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     />
                   </button>
                 </div>
+
+                {draftTtsSettings.ambientBedEnabled === true && (() => {
+                  const useLocalFolder = draftTtsSettings.ambientMusicSource === 'local_folder';
+                  const hasConfiguredFolder = isNativeBackgroundAudio
+                    ? Boolean(draftTtsSettings.ambientMusicFolderUri)
+                    : localMusicFilesRef.current.length > 0;
+                  const folderLabel = formatLocalMusicFolderLabel(
+                    draftTtsSettings.ambientMusicFolderName,
+                    hasConfiguredFolder ? ambientLocalTrackCount : undefined,
+                  );
+
+                  return (
+                    <div className={`space-y-2 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                      <div className="flex items-center justify-between gap-3">
+                        <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>
+                          Nhạc từ thư mục
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={useLocalFolder}
+                          aria-label="Nhạc từ thư mục"
+                          onClick={() => {
+                            setAmbientMusicNotice(null);
+                            updateDraftTtsSettings({
+                              ambientMusicSource: useLocalFolder ? 'synth' : 'local_folder',
+                            });
+                          }}
+                          className={`relative inline-flex h-7 w-12 shrink-0 touch-manipulation items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                            useLocalFolder
+                              ? 'border-accent bg-accent'
+                              : theme === 'dark'
+                                ? 'border-[#4a4138] bg-[#332c25]'
+                                : 'border-line-strong bg-surface-muted'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                              useLocalFolder ? 'translate-x-6' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {useLocalFolder && (
+                        <>
+                          <input
+                            ref={ambientFolderInputRef}
+                            type="file"
+                            multiple
+                            accept={LOCAL_AUDIO_ACCEPT_ATTR}
+                            className="hidden"
+                            onChange={handleWebAmbientFolderChange}
+                            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                          />
+                          <button
+                            type="button"
+                            disabled={isPickingAmbientFolder}
+                            onClick={() => void handlePickAmbientMusicFolder()}
+                            className={`flex min-h-[40px] w-full touch-manipulation items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60 ${palette.raised} ${palette.border}`}
+                          >
+                            {isPickingAmbientFolder ? (
+                              <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-accent" />
+                            ) : (
+                              <FolderOpen className="h-4 w-4 shrink-0 text-accent" />
+                            )}
+                            <span className={`min-w-0 flex-1 truncate text-xs font-medium ${hasConfiguredFolder ? palette.text : palette.muted}`}>
+                              {folderLabel}
+                            </span>
+                            <span className="shrink-0 text-[11px] font-bold text-accent">
+                              {hasConfiguredFolder ? 'Đổi' : 'Chọn'}
+                            </span>
+                          </button>
+
+                          {ambientMusicNotice && ambientMusicNotice.tone === 'warn' && (
+                            <p className={`text-[11px] ${theme === 'dark' ? 'text-amber-300' : 'text-amber-800'}`}>
+                              {ambientMusicNotice.text}
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {shouldTranslateForeignToVietnamese(detectedBookLanguage, draftLanguageOverride) && (() => {
                   const activeProfile =

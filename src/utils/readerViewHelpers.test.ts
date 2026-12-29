@@ -238,6 +238,12 @@ test('formatAudioBookErrorMessage translates API, network, quota, and codec erro
     /Kết nối mạng bị gián đoạn/i,
   );
   assert.match(
+    formatAudioBookErrorMessage(
+      Object.assign(new Error('Lỗi mạng: Quá thời gian phản hồi (timeout).'), { failureKind: 'TRANSIENT' }),
+    ),
+    /quá thời gian chờ/i,
+  );
+  assert.match(
     formatAudioBookErrorMessage(new Error('opus-encoder-timeout')),
     /bộ nén âm thanh/i,
   );

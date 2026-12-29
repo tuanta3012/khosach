@@ -1,4 +1,10 @@
 import { log } from '../utils/logger';
+import {
+  buildUnifiedOcrParaphraseInstruction,
+  buildUnifiedOcrParaphrasePrompt,
+  getUnifiedParaphraseTemperature,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
 /**
  * Server-Backed Google Gemini Integration Service
  * 
@@ -2440,13 +2446,6 @@ const PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION = [
   'If the page contains only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
 ].join(' ');
 
-const PDF_AUDIOBOOK_OCR_PARAPHRASE_SYSTEM_INSTRUCTION = [
-  'You assist personal audiobook listening from a scanned book excerpt.',
-  'Read the body prose in the image and rewrite it naturally in the same language (e.g. Vietnamese stays Vietnamese), preserving all facts, ideas, tone, and paragraph flow without copying sentences verbatim.',
-  'Do NOT add commentary, intros, or explanations. Omit running headers, footers, page numbers, and watermarks.',
-  'If the image has only blank space, artwork, or no readable body prose, return exactly [EMPTY_PAGE].',
-].join(' ');
-
 export function resolvePdfOcrTimeoutMs(params: {
   priority?: GeminiRequestPriority;
   attempt: number;
@@ -2456,13 +2455,13 @@ export function resolvePdfOcrTimeoutMs(params: {
   const totalKeys = Math.max(1, Math.floor(params.totalKeys || 1));
   if (params.priority === 'playback') {
     if (totalKeys > 1) {
-      if (attempt === 1) return 10_000;
-      if (attempt === 2) return 12_000;
-      return 15_000;
+      if (attempt === 1) return 14_000;
+      if (attempt === 2) return 16_000;
+      return 18_000;
     }
     return attempt === 1 ? 20_000 : 25_000;
   }
-  return 22_000;
+  return 16_000;
 }
 
 export async function ocrScannedPdfPageWithCoordinator(params: {
@@ -2473,6 +2472,7 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
   abortSignal?: AbortSignal;
   priority?: GeminiRequestPriority;
   paraphraseMode?: boolean;
+  paraphraseDepth?: CopyrightRewriteDepth;
   bandHint?: string;
 }): Promise<{ text: string; usedModel: string; usedKey: string }> {
   if (params.abortSignal?.aborted) {
@@ -2496,11 +2496,17 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
   }
 
   const bandSuffix = params.bandHint ? ` (${params.bandHint})` : '';
+  const paraphraseDepth: CopyrightRewriteDepth = params.paraphraseDepth === 'deep' ? 'deep' : 'natural';
   const systemInstruction = params.paraphraseMode
-    ? PDF_AUDIOBOOK_OCR_PARAPHRASE_SYSTEM_INSTRUCTION
+    ? buildUnifiedOcrParaphraseInstruction(paraphraseDepth)
     : PDF_AUDIOBOOK_OCR_SYSTEM_INSTRUCTION;
   const promptText = params.paraphraseMode
-    ? `Naturally paraphrase the readable body prose from scanned PDF page ${params.pageNumber}/${params.totalPages}${bandSuffix} in its original language for personal audiobook listening, preserving full meaning and paragraph structure:`
+    ? buildUnifiedOcrParaphrasePrompt({
+        pageNumber: params.pageNumber,
+        totalPages: params.totalPages,
+        bandHint: params.bandHint,
+        depth: paraphraseDepth,
+      })
     : `Extract clean body prose from scanned PDF page ${params.pageNumber}/${params.totalPages}${bandSuffix} in its original language for audiobook narration:`;
   const contents = [
     {
@@ -2518,12 +2524,12 @@ export async function ocrScannedPdfPageWithCoordinator(params: {
   ];
   const config = {
     systemInstruction,
-    temperature: params.paraphraseMode ? 0.35 : 0.1,
+    temperature: params.paraphraseMode ? getUnifiedParaphraseTemperature(paraphraseDepth) : 0.1,
     maxOutputTokens: 4096,
   };
 
   const requestId = createGeminiRequestId(
-    `ocr:p${params.pageNumber}:${params.bandHint || 'full'}${params.paraphraseMode ? ':para' : ''}`,
+    `ocr:p${params.pageNumber}:${params.bandHint || 'full'}${params.paraphraseMode ? (paraphraseDepth === 'deep' ? ':para-deep' : ':para') : ''}`,
   );
   const startedAt = Date.now();
   const bandLabel = params.bandHint || 'full';

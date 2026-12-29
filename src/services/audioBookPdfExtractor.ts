@@ -33,15 +33,26 @@ import {
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
   splitTrailingPartialParagraph,
+  type PdfOcrBandMemoEntry,
   type PdfOcrFallbackResult,
   type TrailingParagraphCarry,
 } from './pdfOcrHelpers';
+import {
+  hydrateCopyrightPolicyState,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  seedLegacyOcrFlagsIntoPolicy,
+  updateCopyrightPolicyState,
+} from './copyrightPolicy';
 import { log } from '../utils/logger';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 
 export {
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
+  type PdfOcrBandMemoEntry,
   type PdfOcrFallbackResult,
 };
 
@@ -521,6 +532,8 @@ export async function ocrScannedPdfPageWithFallback(params: {
   priority?: GeminiRequestPriority;
   preferBandsFirst?: boolean;
   preferParaphraseFirst?: boolean;
+  preferDirectParaphrase?: boolean;
+  bandResultCache?: Map<string, PdfOcrBandMemoEntry>;
   onFullPageRecitationBlocked?: () => void;
   onParaphraseRequired?: () => void;
   onStatus?: (message: string) => void;
@@ -547,6 +560,8 @@ export async function ocrScannedPdfPageWithFallback(params: {
     priority: params.priority,
     preferBandsFirst: params.preferBandsFirst,
     preferParaphraseFirst: params.preferParaphraseFirst,
+    preferDirectParaphrase: params.preferDirectParaphrase,
+    bandResultCache: params.bandResultCache,
     onFullPageRecitationBlocked: params.onFullPageRecitationBlocked,
     onParaphraseRequired: params.onParaphraseRequired,
     onStatus: params.onStatus,
@@ -1171,6 +1186,14 @@ export async function extractPdfPagesRollingForAudioBook(
       totalPages,
       pdfFingerprint,
     );
+    const ocrPolicyBookKey = params.bookDir || pdfFingerprint;
+    let ocrPolicyState = await hydrateCopyrightPolicyState(ocrPolicyBookKey, 'ocr');
+    if (ocrCache.preferBandsFirst || ocrCache.preferParaphraseFirst) {
+      ocrPolicyState = seedLegacyOcrFlagsIntoPolicy(ocrPolicyBookKey, {
+        preferBandsFirst: ocrCache.preferBandsFirst,
+        preferParaphraseFirst: ocrCache.preferParaphraseFirst,
+      });
+    }
 
     let cursorPage = Math.max(1, Math.floor(params.startFromPage ?? 1));
     let batchIndex = 0;
@@ -1249,25 +1272,23 @@ export async function extractPdfPagesRollingForAudioBook(
                   ocrPagesTotal: totalPages,
                   message: `Đang gửi ảnh trang scan ${pageNumber}/${totalPages} lên Gemini 3.5 Flash Lite để OCR…`,
                 });
+                const attemptPlan = planCopyrightAttempt(ocrPolicyState);
+                let hitFullPageRecitation = false;
+                let hitParaphraseRequired = false;
                 const ocrResult = await ocrScannedPdfPageWithFallback({
                   pdfDoc,
                   pageNumber,
                   totalPages,
                   abortSignal: params.signal,
                   priority: 'background',
-                  preferBandsFirst: ocrCache.preferBandsFirst === true,
-                  preferParaphraseFirst: ocrCache.preferParaphraseFirst === true,
+                  preferDirectParaphrase: attemptPlan.preferDirectRewrite,
+                  preferBandsFirst: attemptPlan.preferSplitFirst,
+                  preferParaphraseFirst: false,
                   onFullPageRecitationBlocked: () => {
-                    if (!ocrCache.preferBandsFirst) {
-                      ocrCache.preferBandsFirst = true;
-                      ocrCacheDirtyCount += 1;
-                    }
+                    hitFullPageRecitation = true;
                   },
                   onParaphraseRequired: () => {
-                    if (!ocrCache.preferParaphraseFirst) {
-                      ocrCache.preferParaphraseFirst = true;
-                      ocrCacheDirtyCount += 1;
-                    }
+                    hitParaphraseRequired = true;
                   },
                   onStatus: (message) => {
                     params.onProgress?.({
@@ -1286,11 +1307,42 @@ export async function extractPdfPagesRollingForAudioBook(
                 pageText = ocrResult.text || '';
                 batchOcrNew += 1;
                 totalOcrNew += 1;
+                const usedParaphrase = Boolean(ocrResult.usedParaphrase || hitParaphraseRequired);
                 if (ocrResult.blockedReason === 'RECITATION') {
+                  ocrPolicyState = updateCopyrightPolicyState(ocrPolicyBookKey, 'ocr', (curr) =>
+                    recordCopyrightRecitationBlocked(curr, {
+                      isProbe: attemptPlan.isProbe,
+                      escalateDirect: true,
+                    }),
+                  );
                   batchBlocked.push(pageNumber);
                   allBlockedPages.push(pageNumber);
                   batchSkippedSet.add(pageNumber);
                 } else {
+                  if (usedParaphrase) {
+                    ocrPolicyState = updateCopyrightPolicyState(ocrPolicyBookKey, 'ocr', (curr) => {
+                      const next = hitParaphraseRequired || hitFullPageRecitation
+                        ? recordCopyrightRecitationBlocked(curr, {
+                            isProbe: attemptPlan.isProbe,
+                            escalateDirect: hitParaphraseRequired,
+                          })
+                        : curr;
+                      return recordCopyrightRewriteSuccess(next);
+                    });
+                  } else if (hitFullPageRecitation) {
+                    ocrPolicyState = updateCopyrightPolicyState(ocrPolicyBookKey, 'ocr', (curr) =>
+                      recordCopyrightRecitationBlocked(curr, {
+                        isProbe: attemptPlan.isProbe,
+                        escalateDirect: false,
+                      }),
+                    );
+                  } else {
+                    ocrPolicyState = updateCopyrightPolicyState(ocrPolicyBookKey, 'ocr', (curr) =>
+                      recordCopyrightOriginalSuccess(curr, {
+                        isProbe: attemptPlan.isProbe,
+                      }),
+                    );
+                  }
                   ocrCache.pages[String(pageNumber)] = {
                     text: pageText,
                     updatedAt: Date.now(),

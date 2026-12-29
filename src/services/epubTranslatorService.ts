@@ -17,6 +17,18 @@ import {
   recordChunkCheckpoint,
   updateEpubJobMetadata,
 } from './epubCheckpointDb';
+import {
+  buildUnifiedTranslationRecitationNote,
+  getUnifiedParaphraseTemperature,
+  hydrateCopyrightPolicyState,
+  isRecitationBlockedReason,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  updateCopyrightPolicyState,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
 
 export const EPUB_GENRES: EpubGenreConfig[] = [
   {
@@ -256,6 +268,8 @@ export async function runParallelEpubTranslation(
   let lastFatalOrKeyError = '';
   let contentFilteredSegmentsCount = 0;
   let lastContentFilterReason = '';
+  const translatePolicyBookKey = job.jobId || `${job.fileName}:${job.fileSize}`;
+  await hydrateCopyrightPolicyState(translatePolicyBookKey, 'translate');
 
   const countCompletedSegments = () => {
     let count = 0;
@@ -312,13 +326,21 @@ export async function runParallelEpubTranslation(
     contentBlockedReason?: string;
     error?: string;
   }> => {
+    const attemptPlan = planCopyrightAttempt(
+      await hydrateCopyrightPolicyState(translatePolicyBookKey, 'translate')
+    );
+    const useDirectNote = attemptPlan.preferDirectRewrite;
+    const basePrompt = buildChunkPrompt(items);
     const firstTry = await executeEpubFlashLiteWithKey({
       key: apiKey,
       systemInstruction,
-      promptText: buildChunkPrompt(items),
+      promptText: useDirectNote
+        ? `${basePrompt}\n\n${buildUnifiedTranslationRecitationNote('natural', 'tiếng Việt')}`
+        : basePrompt,
       responseSchema: CHUNK_RESPONSE_SCHEMA,
       preferredModels: [EPUB_TRANSLATION_MODEL],
       timeoutMs,
+      ...(useDirectNote ? { temperature: getUnifiedParaphraseTemperature('natural') } : {}),
       abortSignal,
       stopSignal: effectiveStopSignal,
     });
@@ -328,6 +350,11 @@ export async function runParallelEpubTranslation(
     }
 
     if (firstTry.success && Array.isArray(firstTry.data)) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        useDirectNote
+          ? recordCopyrightRewriteSuccess(curr)
+          : recordCopyrightOriginalSuccess(curr, { isProbe: attemptPlan.isProbe })
+      );
       return { success: true, parsedMap: extractValidMap(firstTry.data) };
     }
 
@@ -341,6 +368,7 @@ export async function runParallelEpubTranslation(
       };
     }
 
+    const isRecitation = isRecitationBlockedReason(firstTry.contentBlockedReason);
     const isNonRetryableOrBlocked =
       Boolean(firstTry.contentBlockedReason) || firstTry.retryable === false;
     if (!isNonRetryableOrBlocked) {
@@ -351,6 +379,15 @@ export async function runParallelEpubTranslation(
         retryable: firstTry.retryable,
         error: firstTry.error,
       };
+    }
+
+    if (isRecitation) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: attemptPlan.isProbe,
+          escalateDirect: items.length === 1 || useDirectNote,
+        })
+      );
     }
 
     if (items.length > 1) {
@@ -366,45 +403,57 @@ export async function runParallelEpubTranslation(
       return { success: true, parsedMap: merged };
     }
 
-    if (firstTry.contentBlockedReason === 'RECITATION') {
-      const rephraseRes = await executeEpubFlashLiteWithKey({
-        key: apiKey,
-        systemInstruction,
-        promptText: `${buildChunkPrompt(items)}\n\nLưu ý: Dịch thoát ý sang tiếng Việt tự nhiên, diễn đạt lại mạch lạc thay vì bám sát từng cụm từ gốc.`,
-        responseSchema: CHUNK_RESPONSE_SCHEMA,
-        preferredModels: [EPUB_TRANSLATION_MODEL],
-        timeoutMs,
-        temperature: 0.45,
-        abortSignal,
-        stopSignal: effectiveStopSignal,
-      });
-      if (effectiveStopSignal.current || abortSignal.aborted || rephraseRes.aborted) {
-        return { success: false, parsedMap: new Map(), aborted: true, retryable: true };
-      }
-      if (rephraseRes.keyExhausted) {
+    if (isRecitation) {
+      const depths: CopyrightRewriteDepth[] = useDirectNote ? ['deep'] : ['natural', 'deep'];
+      let lastBlockedReason = firstTry.contentBlockedReason || 'RECITATION';
+      for (const depth of depths) {
+        const rephraseRes = await executeEpubFlashLiteWithKey({
+          key: apiKey,
+          systemInstruction,
+          promptText: `${basePrompt}\n\n${buildUnifiedTranslationRecitationNote(depth, 'tiếng Việt')}`,
+          responseSchema: CHUNK_RESPONSE_SCHEMA,
+          preferredModels: [EPUB_TRANSLATION_MODEL],
+          timeoutMs,
+          temperature: getUnifiedParaphraseTemperature(depth),
+          abortSignal,
+          stopSignal: effectiveStopSignal,
+        });
+        if (effectiveStopSignal.current || abortSignal.aborted || rephraseRes.aborted) {
+          return { success: false, parsedMap: new Map(), aborted: true, retryable: true };
+        }
+        if (rephraseRes.keyExhausted) {
+          return {
+            success: false,
+            parsedMap: new Map(),
+            keyExhausted: true,
+            retryable: true,
+            error: rephraseRes.error,
+          };
+        }
+        if (rephraseRes.success && Array.isArray(rephraseRes.data)) {
+          updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+            recordCopyrightRewriteSuccess(curr)
+          );
+          return { success: true, parsedMap: extractValidMap(rephraseRes.data) };
+        }
+        if (rephraseRes.contentBlockedReason) {
+          lastBlockedReason = rephraseRes.contentBlockedReason;
+          if (!isRecitationBlockedReason(rephraseRes.contentBlockedReason)) {
+            break;
+          }
+          continue;
+        }
         return {
           success: false,
           parsedMap: new Map(),
-          keyExhausted: true,
-          retryable: true,
+          rateLimited: rephraseRes.rateLimited,
+          retryable: rephraseRes.retryable,
           error: rephraseRes.error,
         };
       }
-      if (rephraseRes.success && Array.isArray(rephraseRes.data)) {
-        return { success: true, parsedMap: extractValidMap(rephraseRes.data) };
-      }
-      if (rephraseRes.contentBlockedReason) {
-        contentFilteredSegmentsCount += 1;
-        lastContentFilterReason = rephraseRes.contentBlockedReason;
-        return { success: true, parsedMap: new Map() };
-      }
-      return {
-        success: false,
-        parsedMap: new Map(),
-        rateLimited: rephraseRes.rateLimited,
-        retryable: rephraseRes.retryable,
-        error: rephraseRes.error,
-      };
+      contentFilteredSegmentsCount += 1;
+      lastContentFilterReason = lastBlockedReason;
+      return { success: true, parsedMap: new Map() };
     }
 
     if (firstTry.contentBlockedReason) {

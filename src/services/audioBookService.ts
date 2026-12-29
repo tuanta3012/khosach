@@ -50,6 +50,14 @@ import {
   resolveEffectiveLanguageCode,
 } from '../utils/languageDetection';
 import {
+  hydrateCopyrightPolicyState,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  updateCopyrightPolicyState,
+} from './copyrightPolicy';
+import {
   getOrCreateTranslationProfile,
   shouldTranslateForeignToVietnamese,
   translateCleanChunkForTts,
@@ -3477,6 +3485,13 @@ export async function runAudioBookDownload(
             );
           } else {
             const ttsStartedAt = Date.now();
+            const audioBookPolicy = await hydrateCopyrightPolicyState(
+              manifest!.bookId,
+              'audiobook_offline',
+            );
+            const audioBookAttemptPlan = planCopyrightAttempt(audioBookPolicy);
+            const useDirectRewrite =
+              resolvedSplitDepth > 0 || audioBookAttemptPlan.preferDirectRewrite;
             synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
               priority: 'background',
               bookId: manifest!.bookId,
@@ -3493,7 +3508,7 @@ export async function runAudioBookDownload(
               subIndex: cacheScope.subIndex,
               rewriteVersion: cacheScope.rewriteVersion,
               textHash: cacheScope.textHash,
-              forceRewriteOnStart: resolvedSplitDepth > 0,
+              forceRewriteOnStart: useDirectRewrite,
               skipWholeChunkRewriteOn400: resolvedSplitDepth === 0,
               enableCopyrightSplitFallback: false,
               skipCompression: true,
@@ -3511,6 +3526,13 @@ export async function runAudioBookDownload(
             });
             ttsMs = Date.now() - ttsStartedAt;
             recordNetworkActivity();
+            updateCopyrightPolicyState(manifest!.bookId, 'audiobook_offline', (curr) =>
+              synthResult.isCopyrightRewrite || useDirectRewrite
+                ? recordCopyrightRewriteSuccess(curr)
+                : recordCopyrightOriginalSuccess(curr, {
+                    isProbe: audioBookAttemptPlan.isProbe,
+                  }),
+            );
           }
           currentActiveModel = synthResult.model;
           if (params.signal.aborted || workersController.signal.aborted) {
@@ -3718,6 +3740,15 @@ export async function runAudioBookDownload(
               );
             const errMessage = error instanceof Error ? error.message : 'Nội dung bị giới hạn bản quyền/trích dẫn (400).';
             const errorDiagnostics = getErrorDiagnostics(error);
+            const preBlockPlan = planCopyrightAttempt(
+              await hydrateCopyrightPolicyState(manifest!.bookId, 'audiobook_offline'),
+            );
+            updateCopyrightPolicyState(manifest!.bookId, 'audiobook_offline', (curr) =>
+              recordCopyrightRecitationBlocked(curr, {
+                isProbe: preBlockPlan.isProbe,
+                escalateDirect: currentDepth > 0,
+              }),
+            );
             log.tts('audiobook.copyright.detected', {
               isCopyrightRetry: true,
               status: errorDiagnostics.status ?? 400,

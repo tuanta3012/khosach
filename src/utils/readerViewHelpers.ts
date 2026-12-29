@@ -786,14 +786,17 @@ export function formatAudioBookErrorMessage(error: unknown): string {
   ) {
     return 'API Key không hợp lệ hoặc đã hết hạn (401/403). Hãy kiểm tra lại khóa trong Cài đặt.';
   }
-  if (status === 503 || kind === 'TRANSIENT' || /high demand|unavailable|overloaded|\b503\b/i.test(clean)) {
-    return 'Máy chủ Gemini TTS đang quá tải tạm thời (503). Hãy bấm "Thử tải lại" sau ít giây.';
-  }
   if (/encoder|mediacodec|opus|muxer|compressed/i.test(clean)) {
     return 'Lỗi bộ nén âm thanh trên thiết bị khi xử lý đoạn audio.';
   }
-  if (/timeout|timed out|socket|network|failed to fetch|econn|connection|dns|offline|aborted|cancel/i.test(clean)) {
+  if (status === 503 || /high demand|unavailable|overloaded|\b503\b/i.test(clean)) {
+    return 'Máy chủ Gemini TTS đang quá tải tạm thời (503). Hãy bấm "Thử tải lại" sau ít giây.';
+  }
+  if (/timeout|timed out|deadline|socket|network|failed to fetch|econn|connection|dns|offline|aborted|cancel/i.test(clean)) {
     return 'Kết nối mạng bị gián đoạn hoặc quá thời gian chờ. Kiểm tra mạng rồi thử tải tiếp.';
+  }
+  if (kind === 'TRANSIENT') {
+    return 'Máy chủ Gemini TTS đang quá tải tạm thời (503). Hãy bấm "Thử tải lại" sau ít giây.';
   }
   if (status === 400 && clean) {
     return `Yêu cầu tạo âm thanh không hợp lệ (400): ${clean}`;

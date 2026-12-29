@@ -223,3 +223,31 @@ test('saveReaderProgress honors skipCloud and prevents older out-of-order writes
   }
 });
 
+test('saveReaderProgress coalesces concurrent immediate saves and retains the latest progress', async () => {
+  const key = buildCanonicalReaderProgressKey('Van Hoc/Burst Test.pdf');
+  await Promise.all([
+    saveReaderProgress(
+      { fileKey: key, format: 'pdf', locator: '210', progress: 0.2, updatedAt: 1000 },
+      { immediate: true, skipCloud: true },
+    ),
+    saveReaderProgress(
+      { fileKey: key, format: 'pdf', locator: '210', progress: 0.2, updatedAt: 1000 },
+      { immediate: true, skipCloud: true },
+    ),
+    saveReaderProgress(
+      { fileKey: key, format: 'pdf', locator: '212', progress: 0.22, updatedAt: 1200 },
+      { immediate: true, skipCloud: true },
+    ),
+    saveReaderProgress(
+      { fileKey: key, format: 'pdf', locator: '211', progress: 0.21, updatedAt: 1100 },
+      { immediate: true, skipCloud: true },
+    ),
+  ]);
+
+  const loaded = await loadReaderProgress(key);
+  assert.ok(loaded);
+  assert.equal(loaded.locator, '212');
+  assert.equal(loaded.progress, 0.22);
+  assert.equal(loaded.updatedAt, 1200);
+});
+

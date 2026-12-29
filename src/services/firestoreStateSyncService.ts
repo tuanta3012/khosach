@@ -204,6 +204,7 @@ export function buildSyncedTtsPrefsFromLocal(updatedAt = Date.now()): SyncedTtsP
     compressionMode: normalizeAudioBookCompressionMode(compressionMode),
     autoLightsOut: settings.autoLightsOut !== false,
     ambientBedEnabled: settings.ambientBedEnabled === true,
+    ambientMusicSource: settings.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
     updatedAt: Math.max(1, Math.round(updatedAt)),
   };
 }

@@ -602,3 +602,66 @@ test('runPdfOcrWithRecitationFallback skips non-paraphrase pass when preferParap
   assert.equal(secondRes.text, 'Nửa trên.\n\nNửa dưới.');
 });
 
+test('runPdfOcrWithRecitationFallback reuses succeeded half-band from bandResultCache after retry and clears on completion', async () => {
+  const bandResultCache = new Map<string, { text: string; usedParaphrase: boolean }>();
+  const calledBands: string[] = [];
+  let shouldFailTop = true;
+
+  const runOnce = () =>
+    runPdfOcrWithRecitationFallback({
+      pageNumber: 279,
+      totalPages: 1147,
+      preferBandsFirst: true,
+      preferParaphraseFirst: true,
+      bandResultCache,
+      renderFullFn: async () => ({ base64: 'FULL_279', mimeType: 'image/jpeg' }),
+      renderBandsFn: async (bands) =>
+        bands.map((_, idx) => ({ base64: `P279_${idx}`, mimeType: 'image/jpeg' })),
+      ocrPageFn: async (p) => {
+        calledBands.push(p.imageBase64);
+        if (p.imageBase64 === 'P279_0' && shouldFailTop) {
+          throw new Error('Lỗi mạng: Quá thời gian phản hồi (timeout).');
+        }
+        return {
+          text: p.imageBase64 === 'P279_0' ? 'Nửa trên trang 279.' : 'Nửa dưới trang 279.',
+        };
+      },
+    });
+
+  await assert.rejects(runOnce, /timeout/i);
+  assert.equal(bandResultCache.size, 1);
+
+  shouldFailTop = false;
+  const recovered = await runOnce();
+  assert.equal(recovered.text, 'Nửa trên trang 279.\n\nNửa dưới trang 279.');
+  assert.equal(recovered.usedFallback, 'paraphrase');
+  assert.deepEqual(calledBands, ['P279_0', 'P279_1', 'P279_0']);
+  assert.equal(bandResultCache.size, 0);
+});
+
+test('collectPdfTextUnitPages caps prefetch OCR concurrency at 2 pages simultaneously', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const res = await collectPdfTextUnitPages({
+    anchorPage: 232,
+    direction: 1,
+    totalPages: 500,
+    ocrPriority: 'prefetch',
+    extractPage: async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return {
+        text: 'A'.repeat(1200),
+        usedLiveOcr: true,
+        isScannedOcr: true,
+      };
+    },
+  });
+
+  assert.ok(res);
+  assert.ok(maxInFlight <= 2, `Expected prefetch OCR concurrency <= 2, got ${maxInFlight}`);
+});
+

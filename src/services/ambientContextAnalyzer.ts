@@ -5,7 +5,14 @@ export type AmbientPresetId =
   | 'warm_strings'
   | 'night_rain'
   | 'night_wind'
-  | 'soft_stream';
+  | 'soft_stream'
+  | 'lofi_beats'
+  | 'cafe_jazz'
+  | 'cello_meditation'
+  | 'harp_dreams'
+  | 'campfire_night'
+  | 'tibetan_bowls'
+  | 'spring_birds';
 
 export type AmbientPlaybackPhase = 'idle' | 'loading' | 'playing' | 'between' | 'paused';
 
@@ -45,6 +52,13 @@ export const ALL_AMBIENT_PRESETS: readonly AmbientPresetId[] = [
   'night_rain',
   'night_wind',
   'soft_stream',
+  'lofi_beats',
+  'cafe_jazz',
+  'cello_meditation',
+  'harp_dreams',
+  'campfire_night',
+  'tibetan_bowls',
+  'spring_birds',
 ] as const;
 
 const DEEP_MALE_VOICES = new Set(['Enceladus', 'Charon', 'Algenib', 'Orus', 'Fenrir', 'Puck']);
@@ -57,6 +71,13 @@ const PRESET_ORDER_WEIGHT: Record<AmbientPresetId, number> = {
   night_rain: 4,
   night_wind: 5,
   soft_stream: 6,
+  lofi_beats: 7,
+  cafe_jazz: 8,
+  cello_meditation: 9,
+  harp_dreams: 10,
+  campfire_night: 11,
+  tibetan_bowls: 12,
+  spring_birds: 13,
 };
 
 interface MoodRule {
@@ -140,6 +161,69 @@ const SCENE_MOOD_RULES: readonly MoodRule[] = [
       'lời thề', 'nghẹt thở', 'dữ dội', 'bão táp',
       'kich tinh', 'chien truong', 'dinh menh', 'bi trang', 'cao trao', 'hoi hop', 'khan truong',
       'destiny', 'battle', 'tragic', 'climax', 'suspense', 'farewell', 'urgent', 'dramatic',
+    ],
+  },
+  {
+    preset: 'lofi_beats',
+    weight: 2.3,
+    tokens: [
+      'chill', 'study', 'relax', 'thư giãn', 'buổi tối', 'đêm khuya', 'nhẹ nhàng', 'lững lờ',
+      'thanh bình', 'thong thả', 'gác mái', 'cửa sổ', 'mưa nhẹ', 'hoài niệm',
+      'lofi', 'beats', 'cozy', 'evening', 'study session',
+    ],
+  },
+  {
+    preset: 'cafe_jazz',
+    weight: 2.3,
+    tokens: [
+      'cà phê', 'quán nhỏ', 'góc phố', 'bản nhạc', 'jazz', 'giai điệu', 'thưởng thức',
+      'trầm ngâm', 'trò chuyện', 'tâm tình', 'gặp gỡ', 'buổi chiều',
+      'cafe', 'coffee', 'lounge', 'smooth jazz', 'saxophone', 'rhodes',
+    ],
+  },
+  {
+    preset: 'cello_meditation',
+    weight: 2.4,
+    tokens: [
+      'trầm buồn', 'suy ngẫm', 'thâm trầm', 'nội tâm', 'cô độc', 'trầm mặc', 'triết lý',
+      'chiêm nghiệm', 'bi thương', 'lặng thầm', 'tận cùng',
+      'cello', 'meditation', 'deep', 'melancholy', 'reflective', 'soulful',
+    ],
+  },
+  {
+    preset: 'harp_dreams',
+    weight: 2.4,
+    tokens: [
+      'cổ tích', 'thần tiên', 'huyền ảo', 'giấc mơ', 'cung điện', 'tiên nữ', 'phép thuật',
+      'long lanh', 'huyền bí', 'thanh tao', 'suối nguồn',
+      'harp', 'dreams', 'fairy tale', 'magic', 'ethereal', 'sparkling', 'fantasy',
+    ],
+  },
+  {
+    preset: 'campfire_night',
+    weight: 2.5,
+    tokens: [
+      'lửa trại', 'đêm đông', 'ấm áp', 'bập bùng', 'trò chuyện', 'kể chuyện', 'ngoài trời',
+      'cắm trại', 'rừng sâu', 'ngôi sao', 'trời đêm',
+      'campfire', 'fire', 'crackling', 'warmth', 'outdoors', 'stars', 'night camping',
+    ],
+  },
+  {
+    preset: 'tibetan_bowls',
+    weight: 2.5,
+    tokens: [
+      'thiền', 'tỉnh thức', 'an lạc', 'giác ngộ', 'tâm linh', 'năng lượng', 'chữa lành',
+      'buông xả', 'chánh niệm', 'yoga', 'thanh tịnh',
+      'tibetan bowl', 'singing bowl', 'meditation', 'mindfulness', 'healing', 'chakra', 'zen',
+    ],
+  },
+  {
+    preset: 'spring_birds',
+    weight: 2.5,
+    tokens: [
+      'mùa xuân', 'chim hót', 'buổi sáng', 'bình minh', 'khu vườn', 'hoa nở', 'cành cây',
+      'trong lành', 'tươi mát', 'đồng cỏ', 'nắng vàng',
+      'spring', 'birds', 'chirping', 'morning', 'garden', 'fresh', 'nature', 'meadow',
     ],
   },
 ];
@@ -265,6 +349,13 @@ export function analyzeAmbientContext(input: AmbientContextInput): AmbientContex
     night_rain: 0.1,
     night_wind: 0.1,
     soft_stream: 0.15,
+    lofi_beats: 0.2,
+    cafe_jazz: 0.2,
+    cello_meditation: 0.15,
+    harp_dreams: 0.18,
+    campfire_night: 0.12,
+    tibetan_bowls: 0.15,
+    spring_birds: 0.18,
   };
 
   const presetId = (input.presetId || 'literature').trim();

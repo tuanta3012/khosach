@@ -1,5 +1,6 @@
 package com.khosach.ebookfolderpicker;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -44,6 +45,8 @@ public final class AmbientBedEngine {
         }
     };
 
+    private final LocalAmbientFolderPlayer localPlayer = new LocalAmbientFolderPlayer();
+
     private boolean enabled = false;
     private String preset = "vov_piano";
     private int variation = 0;
@@ -51,8 +54,35 @@ public final class AmbientBedEngine {
     private float pauseVolume = 0.20f;
     private int crossfadeMs = 1400;
     private String phase = "idle"; // idle | loading | playing | between | paused
+    private String musicSource = "synth"; // synth | local_folder
+    private String localFolderUri = "";
     private float externalFocusScale = 1.0f;
     private boolean released = false;
+
+    public AmbientBedEngine() {
+        localPlayer.setEmptyFolderListener(emptyUri -> {
+            boolean startSynth = false;
+            synchronized (lock) {
+                if (released) return;
+                if ("local_folder".equals(musicSource)
+                    && emptyUri != null
+                    && emptyUri.equals(localFolderUri)
+                    && shouldBeAudibleLocked()
+                    && workerThread == null) {
+                    startWorkerLocked();
+                    startSynth = true;
+                }
+                lock.notifyAll();
+            }
+            if (startSynth) {
+                Log.i(TAG, "Falling back to synth ambient bed because local folder has no playable audio.");
+            }
+        });
+    }
+
+    public void setContext(Context context) {
+        localPlayer.setContext(context);
+    }
 
     private Thread workerThread = null;
     private volatile AudioTrack activeTrack = null;
@@ -88,6 +118,39 @@ public final class AmbientBedEngine {
         int crossfadeMs,
         String phase
     ) {
+        updateConfig(
+            enabled,
+            preset,
+            variation,
+            speakingVolume,
+            pauseVolume,
+            crossfadeMs,
+            phase,
+            "synth",
+            ""
+        );
+    }
+
+    public void updateConfig(
+        boolean enabled,
+        String preset,
+        int variation,
+        float speakingVolume,
+        float pauseVolume,
+        int crossfadeMs,
+        String phase,
+        String musicSource,
+        String localFolderUri
+    ) {
+        final boolean cfgEnabled;
+        final boolean useLocal;
+        final String cfgFolderUri;
+        final float cfgSpeakingVol;
+        final float cfgPauseVol;
+        final int cfgCrossfadeMs;
+        final String cfgPhase;
+        final float cfgFocusScale;
+
         synchronized (lock) {
             if (released) return;
             this.enabled = enabled;
@@ -101,31 +164,74 @@ public final class AmbientBedEngine {
             if (phase != null && !phase.trim().isEmpty()) {
                 this.phase = phase.trim();
             }
-            if (shouldBeAudibleLocked() && workerThread == null) {
+            this.musicSource = "local_folder".equals(musicSource != null ? musicSource.trim() : "")
+                ? "local_folder"
+                : "synth";
+            this.localFolderUri = localFolderUri != null ? localFolderUri.trim() : "";
+
+            useLocal = shouldUseLocalFolderLocked();
+            if (!useLocal && shouldBeAudibleLocked() && workerThread == null) {
                 startWorkerLocked();
             }
+            cfgEnabled = this.enabled;
+            cfgFolderUri = this.localFolderUri;
+            cfgSpeakingVol = this.speakingVolume;
+            cfgPauseVol = this.pauseVolume;
+            cfgCrossfadeMs = this.crossfadeMs;
+            cfgPhase = this.phase;
+            cfgFocusScale = this.externalFocusScale;
             lock.notifyAll();
         }
+
+        localPlayer.updateConfig(
+            cfgEnabled && useLocal,
+            useLocal,
+            useLocal ? cfgFolderUri : "",
+            cfgSpeakingVol,
+            cfgPauseVol,
+            cfgCrossfadeMs,
+            useLocal ? cfgPhase : "idle",
+            cfgFocusScale
+        );
     }
 
     public void setPhase(String phase) {
+        final boolean useLocal;
+        final String nextPhase;
         synchronized (lock) {
             if (released) return;
             String next = phase != null ? phase.trim() : "idle";
             if (next.equals(this.phase)) return;
             this.phase = next;
-            if (shouldBeAudibleLocked() && workerThread == null) {
+            useLocal = shouldUseLocalFolderLocked();
+            nextPhase = next;
+            if (!useLocal && shouldBeAudibleLocked() && workerThread == null) {
                 startWorkerLocked();
             }
             lock.notifyAll();
         }
+        localPlayer.setPhase(useLocal ? nextPhase : "idle");
     }
 
     public void setAudioFocusScale(float scale) {
+        final float clamped;
         synchronized (lock) {
             if (released) return;
             this.externalFocusScale = clamp(scale, 0.0f, 1.0f);
+            clamped = this.externalFocusScale;
             lock.notifyAll();
+        }
+        localPlayer.setAudioFocusScale(clamped);
+    }
+
+    public void skipToNextTrack() {
+        final boolean useLocal;
+        synchronized (lock) {
+            if (released) return;
+            useLocal = shouldUseLocalFolderLocked();
+        }
+        if (useLocal) {
+            localPlayer.skipToNextTrack();
         }
     }
 
@@ -143,6 +249,7 @@ public final class AmbientBedEngine {
             this.prevLoop = null;
             lock.notifyAll();
         }
+        localPlayer.resetToIdle();
         releaseTrackQuietly(trackToStop);
     }
 
@@ -160,6 +267,7 @@ public final class AmbientBedEngine {
             this.workerThread = null;
             lock.notifyAll();
         }
+        localPlayer.stopImmediately();
         releaseTrackQuietly(trackToStop);
         if (threadToJoin != null && threadToJoin != Thread.currentThread()) {
             try {
@@ -171,12 +279,19 @@ public final class AmbientBedEngine {
         }
     }
 
+    private boolean shouldUseLocalFolderLocked() {
+        return "local_folder".equals(musicSource)
+            && localFolderUri != null
+            && !localFolderUri.isEmpty()
+            && localPlayer.hasPlayableTracks(localFolderUri);
+    }
+
     private boolean shouldBeAudibleLocked() {
         return enabled && ("playing".equals(phase) || "loading".equals(phase) || "between".equals(phase));
     }
 
     private float computeTargetGainLocked() {
-        if (!shouldBeAudibleLocked()) {
+        if (!shouldBeAudibleLocked() || shouldUseLocalFolderLocked()) {
             return 0.0f;
         }
         float base = ("loading".equals(phase) || "between".equals(phase)) ? pauseVolume : speakingVolume;
@@ -207,7 +322,7 @@ public final class AmbientBedEngine {
                 synchronized (lock) {
                     isReleased = released;
                     if (isReleased) break;
-                    wantsAudible = shouldBeAudibleLocked();
+                    wantsAudible = shouldBeAudibleLocked() && !shouldUseLocalFolderLocked();
                     targetGain = computeTargetGainLocked();
 
                     if (!wantsAudible && currentMasterGain <= 0.0003f) {

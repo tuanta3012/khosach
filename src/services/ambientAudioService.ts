@@ -6,6 +6,14 @@ import type {
   AmbientPresetId,
 } from './ambientContextAnalyzer';
 
+import {
+  createLocalTrackQueue,
+  resolveEffectiveAmbientMusicSource,
+  stepAmbientVolume,
+  type AmbientMusicSource,
+  type LocalTrackQueue,
+} from './localAmbientPlaylist';
+
 export interface AmbientLoopSynthOptions {
   sampleRate?: number;
   durationSec?: number;
@@ -15,6 +23,9 @@ export interface AmbientUpdateParams {
   enabled: boolean;
   decision: AmbientContextDecision;
   playbackPhase: AmbientPlaybackPhase;
+  musicSource?: AmbientMusicSource;
+  localFolderUri?: string;
+  localPlaylistFiles?: File[];
 }
 
 const DEFAULT_SAMPLE_RATE = 24000;
@@ -303,20 +314,161 @@ export function synthesizeAmbientLoopSamples(
     return buf;
   }
 
-  // soft_stream
-  let b0 = 0;
-  let b1 = 0;
-  let flow = 0;
+  if (preset === 'soft_stream') {
+    let b0 = 0;
+    let b1 = 0;
+    let flow = 0;
+    for (let i = 0; i < totalSamples; i += 1) {
+      const white = prng() * 2 - 1;
+      b0 = 0.985 * b0 + white * 0.08;
+      b1 = 0.88 * b1 + white * 0.14;
+      const rippleLfo = 0.72 + 0.28 * Math.sin((2 * Math.PI * i) / (sampleRate * 2.667) + varIdx);
+      const trickleFreq = 360 + 180 * Math.sin((2 * Math.PI * i) / (sampleRate * 3.2));
+      flow = 0.92 * flow + 0.08 * Math.sin((2 * Math.PI * trickleFreq * i) / sampleRate) * (b1 * 2.0);
+      buf[i] = (b0 * 0.65 + flow * 0.45) * rippleLfo;
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 1850);
+    return buf;
+  }
+
+  if (preset === 'lofi_beats') {
+    const chordDur = durationSec / progression.length;
+    for (let c = 0; c < progression.length; c += 1) {
+      const chord = progression[c];
+      const baseT = c * chordDur;
+      addWarmNote(buf, sampleRate, baseT + 0.02, chordDur * 0.9, chord[0], 0.3, 'piano');
+      addWarmNote(buf, sampleRate, baseT + 0.35, chordDur * 0.8, chord[2], 0.22, 'piano');
+      addWarmNote(buf, sampleRate, baseT + 0.7, chordDur * 0.7, chord[3], 0.18, 'piano');
+    }
+    // Vinyl hiss + faint kick pulse
+    for (let i = 0; i < totalSamples; i += 1) {
+      const vinyl = (prng() - 0.5) * 0.035;
+      const tSec = i / sampleRate;
+      const beat = (tSec % 1.2) < 0.15 ? Math.sin((tSec / 0.15) * Math.PI) * 0.12 : 0;
+      buf[i] += vinyl + beat;
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 1700);
+    return buf;
+  }
+
+  if (preset === 'cafe_jazz') {
+    const chordDur = durationSec / progression.length;
+    for (let c = 0; c < progression.length; c += 1) {
+      const chord = progression[c];
+      const baseT = c * chordDur;
+      addWarmNote(buf, sampleRate, baseT + 0.05, chordDur * 0.85, chord[1], 0.32, 'piano');
+      addWarmNote(buf, sampleRate, baseT + 0.5, chordDur * 0.7, chord[3], 0.24, 'piano');
+      addWarmNote(buf, sampleRate, baseT + 1.1, chordDur * 0.6, chord[4], 0.2, 'piano');
+    }
+    // Brushed cymbal shimmer
+    for (let i = 0; i < totalSamples; i += 1) {
+      const white = (prng() - 0.5) * 0.04;
+      const env = 0.5 + 0.5 * Math.sin((2 * Math.PI * i) / (sampleRate * 0.6));
+      buf[i] += white * env;
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 2200);
+    return buf;
+  }
+
+  if (preset === 'cello_meditation') {
+    const chordDur = durationSec / progression.length;
+    for (let c = 0; c < progression.length; c += 1) {
+      const chord = progression[c];
+      const startIdx = Math.floor(c * chordDur * sampleRate);
+      const segSamples = Math.floor(chordDur * sampleRate);
+      const rootFreq = chord[0] * 0.5;
+      for (let i = 0; i < segSamples; i += 1) {
+        const idx = startIdx + i;
+        if (idx >= totalSamples) break;
+        const t = i / sampleRate;
+        const u = i / segSamples;
+        const env = Math.sin(Math.PI * u);
+        const vibrato = 1 + 0.003 * Math.sin(2 * Math.PI * 4.2 * t);
+        const cell = Math.sin(2 * Math.PI * rootFreq * vibrato * t) + 0.4 * Math.sin(2 * Math.PI * (rootFreq * 2) * t) + 0.15 * Math.sin(2 * Math.PI * (rootFreq * 3) * t);
+        buf[idx] += env * cell * 0.28;
+      }
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 1200);
+    return buf;
+  }
+
+  if (preset === 'harp_dreams') {
+    const notes = FLUTE_SCALES_BY_VARIATION[varIdx];
+    const harpNotesCount = 12;
+    const interval = durationSec / harpNotesCount;
+    for (let h = 0; h < harpNotesCount; h += 1) {
+      const f = notes[h % notes.length] * 1.5;
+      const startT = h * interval + prng() * 0.1;
+      addWarmNote(buf, sampleRate, startT, 1.8, f, 0.25, 'guitar');
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 2600);
+    return buf;
+  }
+
+  if (preset === 'campfire_night') {
+    const chordDur = durationSec / progression.length;
+    for (let c = 0; c < progression.length; c += 1) {
+      const chord = progression[c];
+      const baseT = c * chordDur;
+      addWarmNote(buf, sampleRate, baseT + 0.1, chordDur * 0.8, chord[0], 0.28, 'guitar');
+      addWarmNote(buf, sampleRate, baseT + 0.6, chordDur * 0.7, chord[2], 0.22, 'guitar');
+    }
+    // Crackling campfire sparks & crickets
+    let b0 = 0;
+    for (let i = 0; i < totalSamples; i += 1) {
+      const white = prng() * 2 - 1;
+      b0 = 0.99 * b0 + white * 0.1;
+      const crackle = prng() < 0.0008 ? (prng() - 0.5) * 0.6 : 0;
+      const cricket = 0.04 * Math.sin(2 * Math.PI * 4200 * (i / sampleRate)) * (Math.sin((i / sampleRate) * 18) > 0.6 ? 1 : 0);
+      buf[i] += b0 * 0.08 + crackle + cricket;
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 2400);
+    return buf;
+  }
+
+  if (preset === 'tibetan_bowls') {
+    const bowlFreqs = [146.83, 220.0, 293.66, 392.0];
+    const bowlDur = durationSec / bowlFreqs.length;
+    for (let b = 0; b < bowlFreqs.length; b += 1) {
+      const freq = bowlFreqs[b];
+      const startIdx = Math.floor(b * bowlDur * sampleRate);
+      const segSamples = Math.floor(bowlDur * sampleRate * 1.2);
+      for (let i = 0; i < segSamples; i += 1) {
+        const idx = startIdx + i;
+        if (idx >= totalSamples) break;
+        const t = i / sampleRate;
+        const env = Math.exp(-0.8 * t);
+        const wave = Math.sin(2 * Math.PI * freq * t) + 0.3 * Math.sin(2 * Math.PI * (freq * 2.01) * t) + 0.1 * Math.sin(2 * Math.PI * (freq * 3.02) * t);
+        buf[idx] += env * wave * 0.25;
+      }
+    }
+    applySeamlessLoopAndLowpass(buf, sampleRate, 1900);
+    return buf;
+  }
+
+  // spring_birds
+  let streamNoise = 0;
   for (let i = 0; i < totalSamples; i += 1) {
     const white = prng() * 2 - 1;
-    b0 = 0.985 * b0 + white * 0.08;
-    b1 = 0.88 * b1 + white * 0.14;
-    const rippleLfo = 0.72 + 0.28 * Math.sin((2 * Math.PI * i) / (sampleRate * 2.667) + varIdx);
-    const trickleFreq = 360 + 180 * Math.sin((2 * Math.PI * i) / (sampleRate * 3.2));
-    flow = 0.92 * flow + 0.08 * Math.sin((2 * Math.PI * trickleFreq * i) / sampleRate) * (b1 * 2.0);
-    buf[i] = (b0 * 0.65 + flow * 0.45) * rippleLfo;
+    streamNoise = 0.98 * streamNoise + white * 0.07;
+    buf[i] = streamNoise * 0.2;
   }
-  applySeamlessLoopAndLowpass(buf, sampleRate, 1850);
+  const birdCalls = 6;
+  for (let b = 0; b < birdCalls; b += 1) {
+    const startSec = b * (durationSec / birdCalls) + prng() * 0.4;
+    const startIdx = Math.floor(startSec * sampleRate);
+    const callLen = Math.floor(0.18 * sampleRate);
+    const baseF = 2400 + prng() * 1200;
+    for (let j = 0; j < callLen; j += 1) {
+      const idx = startIdx + j;
+      if (idx >= totalSamples) break;
+      const u = j / callLen;
+      const freq = baseF + 600 * Math.sin(u * Math.PI * 4);
+      const env = Math.sin(Math.PI * u);
+      buf[idx] += env * 0.12 * Math.sin((2 * Math.PI * freq * j) / sampleRate);
+    }
+  }
+  applySeamlessLoopAndLowpass(buf, sampleRate, 3200);
   return buf;
 }
 
@@ -377,6 +529,8 @@ class AmbientAudioController {
   }
 
   public stop(): void {
+    const prevSource = this.lastParams?.musicSource || 'synth';
+    const prevFolderUri = this.lastParams?.localFolderUri || '';
     this.lastParams = null;
     if (Capacitor.isNativePlatform()) {
       const resetDecision: AmbientContextDecision = {
@@ -392,15 +546,38 @@ class AmbientAudioController {
         enabled: false,
         decision: resetDecision,
         playbackPhase: 'idle',
+        musicSource: prevSource,
+        localFolderUri: prevFolderUri,
       });
       return;
     }
     this.fadeOutAndStopWeb(650);
+    this.scheduleLocalVolumeRamp(0, 650, true);
+  }
+
+  public skipToNextLocalTrack(): void {
+    if (Capacitor.isNativePlatform()) {
+      void BackgroundReaderAudio.skipAmbientTrack().catch(() => undefined);
+      return;
+    }
+    const files = this.lastParams?.localPlaylistFiles || [];
+    if (files.length === 0) return;
+    this.localConsecutiveErrors = 0;
+    const nextIdx = this.localQueue ? this.localQueue.next() : 0;
+    this.startWebLocalTrack(files, nextIdx, true);
   }
 
   private syncNative(params: AmbientUpdateParams): void {
     const { enabled, decision, playbackPhase } = params;
-    const bridgeKey = `${enabled ? 1 : 0}|${decision.preset}|${decision.variation}|${decision.speakingVolume}|${decision.pauseVolume}|${decision.crossfadeMs}|${playbackPhase}`;
+    const effectiveSource = resolveEffectiveAmbientMusicSource({
+      source: params.musicSource,
+      isNative: true,
+      localFolderUri: params.localFolderUri,
+    });
+    const cleanFolderUri = effectiveSource === 'local_folder'
+      ? (params.localFolderUri || '').trim()
+      : '';
+    const bridgeKey = `${enabled ? 1 : 0}|${decision.preset}|${decision.variation}|${decision.speakingVolume}|${decision.pauseVolume}|${decision.crossfadeMs}|${playbackPhase}|${effectiveSource}|${cleanFolderUri}`;
     if (bridgeKey === this.lastNativeKey) return;
     this.lastNativeKey = bridgeKey;
     void BackgroundReaderAudio.setAmbientBed({
@@ -411,6 +588,8 @@ class AmbientAudioController {
       pauseVolume: decision.pauseVolume,
       crossfadeMs: decision.crossfadeMs,
       playbackPhase,
+      musicSource: effectiveSource,
+      localFolderUri: cleanFolderUri,
     }).catch(() => undefined);
   }
 
@@ -453,8 +632,189 @@ class AmbientAudioController {
     return audioBuf;
   }
 
+  private localAudioElement: HTMLAudioElement | null = null;
+  private localFilesKey = '';
+  private localQueue: LocalTrackQueue | null = null;
+  private currentObjectUrl = '';
+  private localCurrentVolume = 0;
+  private localTargetVolume = 0;
+  private localRampDurationMs = 550;
+  private localRampTimer: number | null = null;
+  private localPauseWhenSilent = false;
+  private localConsecutiveErrors = 0;
+  private static readonly LOCAL_RAMP_TICK_MS = 35;
+  private static readonly MAX_LOCAL_CONSECUTIVE_ERRORS = 8;
+
+  private ensureLocalAudio(): HTMLAudioElement | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.localAudioElement) {
+      const audio = new Audio();
+      audio.loop = false;
+      audio.preload = 'auto';
+      audio.volume = 0;
+      audio.onended = () => {
+        this.localConsecutiveErrors = 0;
+        const files = this.lastParams?.localPlaylistFiles || [];
+        if (files.length === 0 || !this.lastParams) return;
+        const target = computeAmbientPlaybackTargetState(this.lastParams);
+        if (!target.shouldPlay) return;
+        const nextIdx = this.localQueue ? this.localQueue.next() : 0;
+        this.startWebLocalTrack(files, nextIdx, false);
+      };
+      audio.onerror = () => {
+        const files = this.lastParams?.localPlaylistFiles || [];
+        if (files.length === 0 || !this.lastParams) return;
+        const target = computeAmbientPlaybackTargetState(this.lastParams);
+        if (!target.shouldPlay) return;
+        this.localConsecutiveErrors += 1;
+        if (this.localConsecutiveErrors >= Math.min(AmbientAudioController.MAX_LOCAL_CONSECUTIVE_ERRORS, files.length)) {
+          return;
+        }
+        const nextIdx = this.localQueue ? this.localQueue.next() : 0;
+        window.setTimeout(() => {
+          const latest = this.lastParams;
+          if (!latest || !computeAmbientPlaybackTargetState(latest).shouldPlay) return;
+          this.startWebLocalTrack(latest.localPlaylistFiles || [], nextIdx, false);
+        }, 200);
+      };
+      this.localAudioElement = audio;
+    }
+    return this.localAudioElement;
+  }
+
+  private clearLocalRampTimer(): void {
+    if (this.localRampTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.localRampTimer);
+      this.localRampTimer = null;
+    }
+  }
+
+  private revokeLocalObjectUrl(): void {
+    if (this.currentObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.currentObjectUrl);
+      } catch {}
+      this.currentObjectUrl = '';
+    }
+  }
+
+  private startWebLocalTrack(files: File[], fileIdx: number, resetVolume: boolean): void {
+    const file = files[fileIdx];
+    const audio = this.ensureLocalAudio();
+    if (!file || !audio) return;
+    this.revokeLocalObjectUrl();
+    this.currentObjectUrl = URL.createObjectURL(file);
+    audio.src = this.currentObjectUrl;
+    if (resetVolume) {
+      this.localCurrentVolume = 0;
+      audio.volume = 0;
+    }
+    audio.load();
+    const latest = this.lastParams;
+    if (latest && computeAmbientPlaybackTargetState(latest).shouldPlay) {
+      void audio.play().catch(() => undefined);
+      const target = computeAmbientPlaybackTargetState(latest);
+      this.scheduleLocalVolumeRamp(
+        target.targetGain,
+        resetVolume ? Math.max(450, target.crossfadeMs) : 450,
+        false,
+      );
+    }
+  }
+
+  private scheduleLocalVolumeRamp(
+    targetVolume: number,
+    durationMs: number,
+    pauseWhenSilent: boolean,
+  ): void {
+    const audio = this.localAudioElement;
+    if (!audio || typeof window === 'undefined') return;
+    this.localTargetVolume = Math.min(1, Math.max(0, targetVolume));
+    this.localRampDurationMs = Math.max(120, durationMs);
+    this.localPauseWhenSilent = pauseWhenSilent;
+
+    if (this.localRampTimer !== null) return;
+    this.localRampTimer = window.setInterval(() => {
+      const currentAudio = this.localAudioElement;
+      if (!currentAudio) {
+        this.clearLocalRampTimer();
+        return;
+      }
+      const span = Math.max(0.05, Math.max(this.localTargetVolume, this.localCurrentVolume));
+      const maxDelta = Math.max(
+        0.002,
+        span * (AmbientAudioController.LOCAL_RAMP_TICK_MS / this.localRampDurationMs),
+      );
+      this.localCurrentVolume = stepAmbientVolume(
+        this.localCurrentVolume,
+        this.localTargetVolume,
+        maxDelta,
+      );
+      currentAudio.volume = Math.min(1, Math.max(0, this.localCurrentVolume));
+
+      if (Math.abs(this.localCurrentVolume - this.localTargetVolume) <= 0.0005) {
+        this.localCurrentVolume = this.localTargetVolume;
+        currentAudio.volume = this.localTargetVolume;
+        this.clearLocalRampTimer();
+        if (this.localPauseWhenSilent && this.localTargetVolume <= 0.0005) {
+          currentAudio.pause();
+        }
+      }
+    }, AmbientAudioController.LOCAL_RAMP_TICK_MS);
+  }
+
   private syncWeb(params: AmbientUpdateParams): void {
     const target = computeAmbientPlaybackTargetState(params);
+    const files = params.localPlaylistFiles || [];
+    const effectiveSource = resolveEffectiveAmbientMusicSource({
+      source: params.musicSource,
+      isNative: false,
+      localFileCount: files.length,
+    });
+
+    if (effectiveSource === 'local_folder') {
+      // Fade out synth source smoothly if switching from synth to local folder
+      if (this.activeSource) {
+        this.fadeOutAndStopWeb(Math.min(700, target.crossfadeMs));
+      }
+
+      const audio = this.ensureLocalAudio();
+      if (!audio) return;
+
+      const filesKey = files.map((f) => `${f.name}:${f.size}:${f.lastModified}`).join('|');
+      if (filesKey !== this.localFilesKey) {
+        this.localFilesKey = filesKey;
+        this.localConsecutiveErrors = 0;
+        this.localQueue = createLocalTrackQueue(files.length);
+        this.startWebLocalTrack(files, this.localQueue.currentIndex(), true);
+      }
+
+      if (!target.shouldPlay) {
+        this.scheduleLocalVolumeRamp(0, 680, true);
+        return;
+      }
+
+      if (audio.paused) {
+        if (!audio.src && this.localQueue) {
+          this.startWebLocalTrack(files, this.localQueue.currentIndex(), true);
+        } else {
+          void audio.play().catch(() => undefined);
+        }
+      }
+      const rampMs = this.localCurrentVolume <= 0.001
+        ? Math.max(450, target.crossfadeMs)
+        : target.targetGain > this.localCurrentVolume
+          ? 550
+          : 420;
+      this.scheduleLocalVolumeRamp(target.targetGain, rampMs, false);
+      return;
+    }
+
+    // Smoothly fade out and pause local audio if switching back to synth
+    if (this.localAudioElement && !this.localAudioElement.paused) {
+      this.scheduleLocalVolumeRamp(0, 500, true);
+    }
+
     if (!target.shouldPlay) {
       this.fadeOutAndStopWeb(target.crossfadeMs);
       return;
@@ -528,7 +888,14 @@ class AmbientAudioController {
     this.stopSuspendTimer = window.setTimeout(() => {
       this.stopSuspendTimer = null;
       const latest = this.lastParams;
-      if (latest && computeAmbientPlaybackTargetState(latest).shouldPlay) return;
+      if (latest && computeAmbientPlaybackTargetState(latest).shouldPlay) {
+        const latestSource = resolveEffectiveAmbientMusicSource({
+          source: latest.musicSource,
+          isNative: false,
+          localFileCount: latest.localPlaylistFiles?.length || 0,
+        });
+        if (latestSource === 'synth') return;
+      }
       if (this.activeSource) {
         try {
           this.activeSource.stop();

@@ -2890,6 +2890,43 @@ public class EbookFolderPickerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void listAudioFiles(PluginCall call) {
+        String uriValue = call.getString("uri");
+        if (uriValue == null || uriValue.trim().isEmpty()) {
+            call.reject("Thiếu đường dẫn thư mục nhạc.");
+            return;
+        }
+        final String cleanUri = uriValue.trim();
+        executor.execute(() -> {
+            try {
+                Uri treeUri = Uri.parse(cleanUri);
+                DocumentFile folder = DocumentFile.fromTreeUri(getContext(), treeUri);
+                if (folder == null || !folder.isDirectory()) {
+                    call.reject("Không thể truy cập thư mục nhạc đã chọn.");
+                    return;
+                }
+                String folderName = folder.getName() == null ? "Nhạc nền" : folder.getName();
+                List<LocalAmbientFolderPlayer.AudioFileEntry> entries =
+                    LocalAmbientFolderPlayer.scanAudioFilesInTree(getContext(), cleanUri, 2000);
+                JSArray filesArray = new JSArray();
+                for (LocalAmbientFolderPlayer.AudioFileEntry entry : entries) {
+                    JSObject obj = new JSObject();
+                    obj.put("name", entry.name);
+                    obj.put("uri", entry.uri.toString());
+                    filesArray.put(obj);
+                }
+                JSObject response = new JSObject();
+                response.put("folderName", folderName);
+                response.put("count", entries.size());
+                response.put("files", filesArray);
+                call.resolve(response);
+            } catch (Exception error) {
+                call.reject("Không thể đọc danh sách tệp nhạc trong thư mục.", error);
+            }
+        });
+    }
+
+    @PluginMethod
     public void readEpubMetadata(PluginCall call) {
         String uriValue = call.getString("uri");
         JSArray paths = call.getArray("relativePaths");

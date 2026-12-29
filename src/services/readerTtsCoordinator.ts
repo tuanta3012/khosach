@@ -1418,6 +1418,7 @@ export class TtsApiCoordinator {
       const transientFailuresByKey = new Map<string, number>();
       let attemptCount = 0;
       let modelTransientFailures = 0;
+      let ocrMaxAttemptsReached = false;
       shouldTryFallback = false;
 
       const preCheckNow = this.now();
@@ -1611,7 +1612,11 @@ export class TtsApiCoordinator {
           this.onEvent?.('quota.no-key-available', {
             requestId,
             model,
-            reason: canFallbackFromPool ? 'round-exhausted-fallback' : 'no-slot-available',
+            reason: canFallbackFromPool
+              ? 'round-exhausted-fallback'
+              : ocrMaxAttemptsReached
+                ? 'ocr-max-attempts-reached'
+                : 'no-slot-available',
             totalKeys: uniqueKeys.length,
             availableKeysCount: availability.availableKeysCount,
             keyStates: this.getQuotaSummary(uniqueKeys, model, checkNow),
@@ -1721,11 +1726,13 @@ export class TtsApiCoordinator {
                 (sum, count) => sum + count,
                 0,
               );
+              const isSplitBandRequest = Boolean(requestId?.includes(':section '));
               const maxOcrKeyAttempts =
-                priority === 'playback' && uniqueKeys.length > 2
+                priority === 'playback' && uniqueKeys.length > 2 && !isSplitBandRequest
                   ? 3
                   : Math.min(5, uniqueKeys.length);
               if (totalOcrTransientFailures >= maxOcrKeyAttempts) {
+                ocrMaxAttemptsReached = true;
                 for (const candidateKey of uniqueKeys) {
                   roundFailed.add(candidateKey);
                 }

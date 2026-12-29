@@ -450,6 +450,14 @@ export default function App() {
       foreignGender: prefs.foreignGender,
       autoLightsOut: prefs.autoLightsOut !== false,
       ambientBedEnabled: prefs.ambientBedEnabled === true,
+      ambientMusicSource:
+        prefs.ambientMusicSource === 'local_folder' && current.ambientMusicFolderUri
+          ? 'local_folder'
+          : current.ambientMusicSource === 'local_folder' && !prefs.ambientMusicSource
+            ? 'local_folder'
+            : 'synth',
+      ambientMusicFolderUri: current.ambientMusicFolderUri,
+      ambientMusicFolderName: current.ambientMusicFolderName,
     });
     saveAudioBookCompressionMode(prefs.compressionMode);
     ttsPrefsUpdatedAtRef.current = prefs.updatedAt;

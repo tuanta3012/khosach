@@ -85,6 +85,9 @@ export interface SyncedTtsPrefs {
   compressionMode: 'light' | 'medium' | 'max';
   autoLightsOut?: boolean;
   ambientBedEnabled?: boolean;
+  ambientMusicSource?: 'synth' | 'local_folder';
+  ambientMusicFolderUri?: string;
+  ambientMusicFolderName?: string;
   updatedAt: number;
 }
 

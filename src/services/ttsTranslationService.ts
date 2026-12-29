@@ -21,6 +21,19 @@ import {
   type TranslationGlossaryEntry,
   type TranslationStyleProfile,
 } from './ttsTranslationCache';
+import {
+  buildUnifiedTranslationRecitationNote,
+  getUnifiedParaphraseTemperature,
+  hydrateCopyrightPolicyState,
+  isUnifiedCopyrightRecitationError,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  splitTextBalancedForCopyright,
+  updateCopyrightPolicyState,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
 import { log } from '../utils/logger';
 
 export type {
@@ -422,6 +435,7 @@ export function formatProfileSummaryLine(profile: TranslationStyleProfile): stri
 
 export function buildChunkTranslationSystemInstruction(
   profile: TranslationStyleProfile,
+  options?: { recitationDepth?: CopyrightRewriteDepth },
 ): string {
   const genre = getTranslationGenreOption(profile.genreId);
   const langLabel = getLanguageDisplayLabel(profile.sourceLanguage);
@@ -429,6 +443,9 @@ export function buildChunkTranslationSystemInstruction(
     profile.glossary.length > 0
       ? profile.glossary.map((g) => `- ${g.source} => ${g.target}`).join('\n')
       : '';
+  const recitationNote = options?.recitationDepth
+    ? buildUnifiedTranslationRecitationNote(options.recitationDepth, 'tiếng Việt')
+    : '';
 
   return [
     `Bạn là dịch giả sách xuất bản chuyên nghiệp, dịch từ ${langLabel} sang tiếng Việt để đọc thành sách nói (audiobook).`,
@@ -446,6 +463,7 @@ export function buildChunkTranslationSystemInstruction(
     '2. Dịch ĐẦY ĐỦ toàn bộ ý nghĩa, không tóm tắt, không lược bỏ chi tiết, không tự bịa thêm.',
     '3. Diễn đạt tiếng Việt tự nhiên, giàu nhịp điệu, nghe mượt tai; giữ nguyên lời thoại tự nhiên (giữ dấu ngoặc kép hoặc gạch đầu dòng hội thoại hợp lý).',
     '4. Nếu có đoạn đuôi bản dịch trước, phải nối tiếp liền mạch thì, nhịp văn và đại từ xưng hô. TUYỆT ĐỐI KHÔNG lặp lại câu chữ đã xuất hiện trong đoạn đuôi đó.',
+    recitationNote ? `5. ${recitationNote}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -821,51 +839,188 @@ export async function translateCleanChunkForTts(params: {
       }
 
       params.onPhaseChange?.('translating_chunk');
-      const systemInstruction = buildChunkTranslationSystemInstruction(profile);
-      const prompt = buildChunkTranslationPrompt({
-        cleanSourceText: cleanSource,
-        previousTranslatedTail: resolvedPrevTail || undefined,
-        previousSourceExcerpt: !resolvedPrevTail ? params.previousSourceExcerpt : undefined,
-      });
-
       const coordinator = params.deps?.coordinator || geminiApiCoordinator;
       const postApi = params.deps?.postApi || postReaderApi;
+      const policyState = await hydrateCopyrightPolicyState(params.bookId, 'tts_translate');
+      const attemptPlan = planCopyrightAttempt(policyState);
 
-      const { result: rawTranslated } = await coordinator.executeAcrossModels({
-        keys: resolveKeys,
-        models: [TRANSLATION_MODEL],
-        estimatedTokens: estimatePromptTokens(systemInstruction, prompt, cleanSource),
-        signal: params.signal,
-        requestId: `tts-translate-chunk:${params.bookId}:${params.chunkIndex ?? 'x'}`,
-        priority: params.priority || 'playback',
-        execute: async (key, model) => {
-          const response = await postApi(
-            '/api/gemini/generate',
-            {
-              model,
-              contents: prompt,
-              config: {
-                systemInstruction,
-                temperature: 0.35,
+      const requestTranslation = async (
+        sourcePiece: string,
+        prevTail: string,
+        prevSource: string | undefined,
+        options: { recitationDepth?: CopyrightRewriteDepth; suffix: string },
+      ): Promise<string> => {
+        if (params.signal?.aborted) {
+          throw new DOMException('Đã hủy yêu cầu dịch sách.', 'AbortError');
+        }
+        const systemInstruction = buildChunkTranslationSystemInstruction(profile, {
+          recitationDepth: options.recitationDepth,
+        });
+        const prompt = buildChunkTranslationPrompt({
+          cleanSourceText: sourcePiece,
+          previousTranslatedTail: prevTail || undefined,
+          previousSourceExcerpt: !prevTail ? prevSource : undefined,
+        });
+        const temperature = options.recitationDepth
+          ? getUnifiedParaphraseTemperature(options.recitationDepth)
+          : 0.35;
+        const { result: rawTranslated } = await coordinator.executeAcrossModels({
+          keys: resolveKeys,
+          models: [TRANSLATION_MODEL],
+          estimatedTokens: estimatePromptTokens(systemInstruction, prompt, sourcePiece),
+          signal: params.signal,
+          requestId: `tts-translate-chunk:${params.bookId}:${params.chunkIndex ?? 'x'}${options.suffix}`,
+          priority: params.priority || 'playback',
+          execute: async (key, model) => {
+            const response = await postApi(
+              '/api/gemini/generate',
+              {
+                model,
+                contents: prompt,
+                config: {
+                  systemInstruction,
+                  temperature,
+                },
               },
-            },
-            key,
-            params.signal,
+              key,
+              params.signal,
+            );
+            return extractTextFromGeminiResponse(response.data);
+          },
+        });
+        if (params.signal?.aborted) {
+          throw new DOMException('Đã hủy yêu cầu dịch sách.', 'AbortError');
+        }
+        let cleaned = cleanTranslatedTextForTts(rawTranslated);
+        if (prevTail) {
+          cleaned = stripRepeatedTailPrefix(cleaned, prevTail);
+        }
+        if (!cleaned) {
+          throw new Error('Gemini không trả về bản dịch tiếng Việt hợp lệ.');
+        }
+        return cleaned;
+      };
+
+      const maxSplitDepth = 2;
+      let usedRewrite = false;
+      let encounteredRecitation = false;
+      let hitDeepRewriteOrSplit = false;
+
+      const translateWithRecovery = async (
+        sourcePiece: string,
+        prevTail: string,
+        prevSource: string | undefined,
+        splitDepth: number,
+        preferNaturalFirst: boolean,
+        suffixPrefix: string,
+      ): Promise<string> => {
+        const tiers: Array<CopyrightRewriteDepth | undefined> = preferNaturalFirst
+          ? ['natural', 'deep']
+          : [undefined, 'natural', 'deep'];
+
+        let lastRecitationError: unknown = null;
+        for (const tier of tiers) {
+          const tierSuffix = tier ? `${suffixPrefix}:${tier}` : suffixPrefix;
+          try {
+            const text = await requestTranslation(sourcePiece, prevTail, prevSource, {
+              recitationDepth: tier,
+              suffix: tierSuffix,
+            });
+            if (tier) {
+              usedRewrite = true;
+              if (tier === 'deep') {
+                hitDeepRewriteOrSplit = true;
+              }
+            }
+            return text;
+          } catch (error) {
+            if (params.signal?.aborted) throw error;
+            if (!isUnifiedCopyrightRecitationError(error)) {
+              throw error;
+            }
+            encounteredRecitation = true;
+            lastRecitationError = error;
+            if (tier === 'natural') {
+              hitDeepRewriteOrSplit = true;
+            }
+            log.warn(
+              `[TTS Translation] Recitation blocked (${tier ?? 'original'}) chunk=${params.chunkIndex ?? 'x'} depth=${splitDepth}, escalating...`,
+            );
+          }
+        }
+
+        if (splitDepth < maxSplitDepth) {
+          const halves = splitTextBalancedForCopyright(sourcePiece);
+          if (halves) {
+            hitDeepRewriteOrSplit = true;
+            usedRewrite = true;
+            const [left, right] = halves;
+            const leftTranslated = await translateWithRecovery(
+              left,
+              prevTail,
+              prevSource,
+              splitDepth + 1,
+              true,
+              `${suffixPrefix}:L${splitDepth + 1}`,
+            );
+            const leftTail = extractTailExcerpt(leftTranslated);
+            const rightTranslated = await translateWithRecovery(
+              right,
+              leftTail,
+              undefined,
+              splitDepth + 1,
+              true,
+              `${suffixPrefix}:R${splitDepth + 1}`,
+            );
+            return `${leftTranslated}\n\n${rightTranslated}`.trim();
+          }
+        }
+
+        const blockedErr =
+          lastRecitationError instanceof Error
+            ? lastRecitationError
+            : new Error('Đoạn văn bị bộ lọc bản quyền chặn khi dịch sang tiếng Việt.');
+        throw blockedErr;
+      };
+
+      let translatedText: string;
+      try {
+        translatedText = await translateWithRecovery(
+          cleanSource,
+          resolvedPrevTail,
+          params.previousSourceExcerpt,
+          0,
+          attemptPlan.preferDirectRewrite,
+          '',
+        );
+      } catch (error) {
+        if (!params.signal?.aborted && isUnifiedCopyrightRecitationError(error)) {
+          updateCopyrightPolicyState(params.bookId, 'tts_translate', (curr) =>
+            recordCopyrightRecitationBlocked(curr, {
+              isProbe: attemptPlan.isProbe,
+              escalateDirect: true,
+            }),
           );
-          return extractTextFromGeminiResponse(response.data);
-        },
-      });
-
-      if (params.signal?.aborted) {
-        throw new DOMException('Đã hủy yêu cầu dịch sách.', 'AbortError');
+        }
+        throw error;
       }
 
-      let translatedText = cleanTranslatedTextForTts(rawTranslated);
-      if (resolvedPrevTail) {
-        translatedText = stripRepeatedTailPrefix(translatedText, resolvedPrevTail);
-      }
-      if (!translatedText) {
-        throw new Error('Gemini không trả về bản dịch tiếng Việt hợp lệ.');
+      if (usedRewrite) {
+        updateCopyrightPolicyState(params.bookId, 'tts_translate', (curr) => {
+          const next = encounteredRecitation
+            ? recordCopyrightRecitationBlocked(curr, {
+                isProbe: attemptPlan.isProbe,
+                escalateDirect: hitDeepRewriteOrSplit,
+              })
+            : curr;
+          return recordCopyrightRewriteSuccess(next);
+        });
+      } else {
+        updateCopyrightPolicyState(params.bookId, 'tts_translate', (curr) =>
+          recordCopyrightOriginalSuccess(curr, {
+            isProbe: attemptPlan.isProbe,
+          }),
+        );
       }
 
       const tailExcerpt = extractTailExcerpt(translatedText);
@@ -887,6 +1042,7 @@ export async function translateCleanChunkForTts(params: {
         sourceChars: cleanSource.length,
         translatedChars: translatedText.length,
         usedPrevTail: Boolean(resolvedPrevTail),
+        usedCopyrightRewrite: usedRewrite,
         model: TRANSLATION_MODEL,
       });
 

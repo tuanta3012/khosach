@@ -747,6 +747,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         Double pauseVolObj = call.getDouble("pauseVolume", 0.20);
         Integer crossfadeMsObj = call.getInt("crossfadeMs", 1400);
         String playbackPhase = call.getString("playbackPhase", "idle");
+        String musicSource = call.getString("musicSource", "synth");
+        String localFolderUri = call.getString("localFolderUri", "");
         BackgroundReaderService.updateStaticAmbientConfig(
             enabled,
             preset,
@@ -754,8 +756,19 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             speakingVolObj != null ? speakingVolObj.floatValue() : 0.07f,
             pauseVolObj != null ? pauseVolObj.floatValue() : 0.20f,
             crossfadeMsObj != null ? crossfadeMsObj : 1400,
-            playbackPhase
+            playbackPhase,
+            musicSource,
+            localFolderUri
         );
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void skipAmbientTrack(PluginCall call) {
+        BackgroundReaderService service = BackgroundReaderService.getInstance();
+        if (service != null) {
+            service.skipAmbientTrack();
+        }
         call.resolve();
     }
 

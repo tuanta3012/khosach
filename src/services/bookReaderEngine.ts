@@ -45,6 +45,7 @@ import {
 import {
   collectPdfTextUnitPages,
   splitTrailingPartialParagraph,
+  type PdfOcrBandMemoEntry,
   type TrailingParagraphCarry,
 } from './pdfOcrHelpers';
 import {
@@ -52,6 +53,15 @@ import {
   writeLocalPdfOcrCache,
 } from './pdfOcrLocalCache';
 import { defaultAudioBookStorage } from './audioBookStorage';
+import {
+  hydrateCopyrightPolicyState,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  seedLegacyOcrFlagsIntoPolicy,
+  updateCopyrightPolicyState,
+} from './copyrightPolicy';
 import { getEffectiveGeminiKeys } from './geminiService';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -3318,6 +3328,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private ocrCacheWriteDirty = false;
   private fullPageRecitationCount = 0;
   private paraphraseRequiredCount = 0;
+  private readonly ocrBandMemo = new Map<string, PdfOcrBandMemoEntry>();
   private readonly pendingUnitCarry = new Map<number, TrailingParagraphCarry>();
 
   private pagesRoot: HTMLDivElement | null = null;
@@ -3470,6 +3481,7 @@ class PdfReaderEngine implements BookReaderEngine {
     this.rawPageTextCache.clear();
     this.ocrCache = null;
     this.ocrCacheLoadPromise = null;
+    this.ocrBandMemo.clear();
     this.pendingUnitCarry.clear();
     this.frontMatterSkippedPagesCache = null;
     this.canvas.width = 0;
@@ -3747,8 +3759,16 @@ class PdfReaderEngine implements BookReaderEngine {
         totalPages,
         this.pdfFingerprint,
       );
+      const policyBookKey = bookDir || this.pdfFingerprint;
       if (local) {
         this.ocrCache = local;
+        await hydrateCopyrightPolicyState(policyBookKey, 'ocr');
+        if (local.preferBandsFirst || local.preferParaphraseFirst) {
+          seedLegacyOcrFlagsIntoPolicy(policyBookKey, {
+            preferBandsFirst: local.preferBandsFirst,
+            preferParaphraseFirst: local.preferParaphraseFirst,
+          });
+        }
         if (local.preferBandsFirst) {
           this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
         }
@@ -3775,6 +3795,13 @@ class PdfReaderEngine implements BookReaderEngine {
         this.pdfFingerprint,
       );
       this.ocrCache = loaded;
+      await hydrateCopyrightPolicyState(policyBookKey, 'ocr');
+      if (loaded.preferBandsFirst || loaded.preferParaphraseFirst) {
+        seedLegacyOcrFlagsIntoPolicy(policyBookKey, {
+          preferBandsFirst: loaded.preferBandsFirst,
+          preferParaphraseFirst: loaded.preferParaphraseFirst,
+        });
+      }
       if (loaded.preferBandsFirst) {
         this.fullPageRecitationCount = Math.max(this.fullPageRecitationCount, 1);
       }
@@ -4203,37 +4230,70 @@ class PdfReaderEngine implements BookReaderEngine {
       throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
     }
 
+    const policyBookKey = this.pdfOcrContext?.bookDir || this.pdfFingerprint;
+    const currentPolicy = await hydrateCopyrightPolicyState(policyBookKey, 'ocr');
+    const attemptPlan = planCopyrightAttempt(currentPolicy);
+    let hitFullPageRecitation = false;
+    let hitParaphraseRequired = false;
+
     const ocrResult = await ocrScannedPdfPageWithFallback({
       pdfDoc: document,
       pageNumber,
       totalPages: document.numPages,
       abortSignal: options?.signal,
       priority: options?.ocrPriority ?? 'playback',
-      preferBandsFirst: this.fullPageRecitationCount >= 1 || this.ocrCache?.preferBandsFirst === true,
-      preferParaphraseFirst: this.paraphraseRequiredCount >= 1 || this.ocrCache?.preferParaphraseFirst === true,
+      preferDirectParaphrase: attemptPlan.preferDirectRewrite,
+      preferBandsFirst: attemptPlan.preferSplitFirst,
+      preferParaphraseFirst: false,
+      bandResultCache: this.ocrBandMemo,
       onFullPageRecitationBlocked: () => {
+        hitFullPageRecitation = true;
         this.fullPageRecitationCount += 1;
-        if (this.ocrCache) {
-          this.ocrCache.preferBandsFirst = true;
-          this.scheduleOcrCachePersist();
-        }
       },
       onParaphraseRequired: () => {
+        hitParaphraseRequired = true;
         this.paraphraseRequiredCount += 1;
-        if (this.ocrCache) {
-          this.ocrCache.preferParaphraseFirst = true;
-          this.scheduleOcrCachePersist();
-        }
       },
       onStatus: notifyStatus,
     });
     const extractedText = (ocrResult.text || '').trim();
     this.scannedOcrPages.add(pageNumber);
     if (ocrResult.blockedReason === 'RECITATION') {
+      updateCopyrightPolicyState(policyBookKey, 'ocr', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: attemptPlan.isProbe,
+          escalateDirect: true,
+        }),
+      );
       // Không ghi chuỗi rỗng do bị chặn vào cache ổ đĩa để có thể thử lại sau
       this.rawPageTextCache.set(pageNumber, '');
       notifyStatus?.(`Trang ${pageNumber}/${document.numPages} bị Google AI hạn chế trích dẫn, đang chuyển trang tiếp theo…`);
       return { text: '', usedLiveOcr: true, isScannedOcr: true };
+    }
+    const usedParaphrase = Boolean(ocrResult.usedParaphrase || hitParaphraseRequired);
+    if (usedParaphrase) {
+      updateCopyrightPolicyState(policyBookKey, 'ocr', (curr) => {
+        const next = hitParaphraseRequired || hitFullPageRecitation
+          ? recordCopyrightRecitationBlocked(curr, {
+              isProbe: attemptPlan.isProbe,
+              escalateDirect: hitParaphraseRequired,
+            })
+          : curr;
+        return recordCopyrightRewriteSuccess(next);
+      });
+    } else if (hitFullPageRecitation) {
+      updateCopyrightPolicyState(policyBookKey, 'ocr', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: attemptPlan.isProbe,
+          escalateDirect: false,
+        }),
+      );
+    } else {
+      updateCopyrightPolicyState(policyBookKey, 'ocr', (curr) =>
+        recordCopyrightOriginalSuccess(curr, {
+          isProbe: attemptPlan.isProbe,
+        }),
+      );
     }
     this.rawPageTextCache.set(pageNumber, extractedText);
     ocrCache.pages[String(pageNumber)] = {

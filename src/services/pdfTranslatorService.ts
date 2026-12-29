@@ -22,6 +22,18 @@ import { getEpubGenreConfig } from './epubTranslatorService';
 import { recordPdfUnitCheckpoint, updateEpubJobMetadata } from './epubCheckpointDb';
 import { buildPdfTranslationUnits, renderPdfPageForVision } from './pdfDigitalService';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
+import {
+  buildUnifiedTranslationRecitationNote,
+  getUnifiedParaphraseTemperature,
+  hydrateCopyrightPolicyState,
+  isRecitationBlockedReason,
+  planCopyrightAttempt,
+  recordCopyrightOriginalSuccess,
+  recordCopyrightRecitationBlocked,
+  recordCopyrightRewriteSuccess,
+  updateCopyrightPolicyState,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
 
 const MAX_RETRIES_PER_UNIT = 5;
 const TEXT_HEDGE_DELAY_MS = 13_000;
@@ -300,6 +312,8 @@ export async function runParallelPdfTranslation(
   let lastFatalOrKeyError = '';
   let contentFilteredUnitsCount = 0;
   let lastContentFilterReason = '';
+  const translatePolicyBookKey = job.jobId || `${job.fileName}:${job.fileSize}`;
+  await hydrateCopyrightPolicyState(translatePolicyBookKey, 'translate');
 
   const countCompletedPages = () => Object.keys(translatedPdfPages).length;
 
@@ -407,15 +421,22 @@ export async function runParallelPdfTranslation(
       `Hãy dịch toàn bộ nội dung trang này sang tiếng Việt tự nhiên theo mảng JSON [{tag, html}].`,
     ].join('\n\n');
 
+    const attemptPlan = planCopyrightAttempt(
+      await hydrateCopyrightPolicyState(translatePolicyBookKey, 'translate')
+    );
+    const useDirectNote = attemptPlan.preferDirectRewrite;
     let res = await executePdfVisionFlashLiteWithKey({
       key: apiKey,
       systemInstruction: visionSystemInstruction,
-      promptText: basePromptText,
+      promptText: useDirectNote
+        ? `${basePromptText}\n\n${buildUnifiedTranslationRecitationNote('natural', 'tiếng Việt')}`
+        : basePromptText,
       imageBase64: rendered.base64,
       imageMimeType: rendered.mimeType,
       responseSchema: VISION_PAGE_RESPONSE_SCHEMA,
       preferredModels,
       timeoutMs,
+      ...(useDirectNote ? { temperature: getUnifiedParaphraseTemperature('natural') } : {}),
       abortSignal,
       stopSignal: effectiveStopSignal,
     });
@@ -424,25 +445,51 @@ export async function runParallelPdfTranslation(
       return { success: false, aborted: true, retryable: true };
     }
 
-    if (!res.success && res.contentBlockedReason === 'RECITATION') {
-      const rephrasePrompt = `${basePromptText}\n\nLưu ý: Dịch thoát ý sang tiếng Việt tự nhiên, diễn đạt lại mạch lạc thay vì bám sát từng cụm từ gốc.`;
-      const retryRes = await executePdfVisionFlashLiteWithKey({
-        key: apiKey,
-        systemInstruction: visionSystemInstruction,
-        promptText: rephrasePrompt,
-        imageBase64: rendered.base64,
-        imageMimeType: rendered.mimeType,
-        responseSchema: VISION_PAGE_RESPONSE_SCHEMA,
-        preferredModels,
-        timeoutMs,
-        temperature: 0.45,
-        abortSignal,
-        stopSignal: effectiveStopSignal,
-      });
-      if (effectiveStopSignal.current || retryRes.aborted || abortSignal.aborted) {
-        return { success: false, aborted: true, retryable: true };
+    if (res.success && Array.isArray(res.data)) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        useDirectNote
+          ? recordCopyrightRewriteSuccess(curr)
+          : recordCopyrightOriginalSuccess(curr, { isProbe: attemptPlan.isProbe })
+      );
+    }
+
+    if (!res.success && isRecitationBlockedReason(res.contentBlockedReason)) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: attemptPlan.isProbe,
+          escalateDirect: useDirectNote,
+        })
+      );
+      const depths: CopyrightRewriteDepth[] = useDirectNote ? ['deep'] : ['natural', 'deep'];
+      for (const depth of depths) {
+        const rephrasePrompt = `${basePromptText}\n\n${buildUnifiedTranslationRecitationNote(depth, 'tiếng Việt')}`;
+        const retryRes = await executePdfVisionFlashLiteWithKey({
+          key: apiKey,
+          systemInstruction: visionSystemInstruction,
+          promptText: rephrasePrompt,
+          imageBase64: rendered.base64,
+          imageMimeType: rendered.mimeType,
+          responseSchema: VISION_PAGE_RESPONSE_SCHEMA,
+          preferredModels,
+          timeoutMs,
+          temperature: getUnifiedParaphraseTemperature(depth),
+          abortSignal,
+          stopSignal: effectiveStopSignal,
+        });
+        if (effectiveStopSignal.current || retryRes.aborted || abortSignal.aborted) {
+          return { success: false, aborted: true, retryable: true };
+        }
+        res = retryRes;
+        if (res.success && Array.isArray(res.data)) {
+          updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+            recordCopyrightRewriteSuccess(curr)
+          );
+          break;
+        }
+        if (!isRecitationBlockedReason(res.contentBlockedReason)) {
+          break;
+        }
       }
-      res = retryRes;
     }
 
     if (!res.success && res.contentBlockedReason) {
@@ -630,12 +677,22 @@ export async function runParallelPdfTranslation(
     contentBlockedReason?: string;
     error?: string;
   }> => {
+    const attemptPlan = planCopyrightAttempt(
+      await hydrateCopyrightPolicyState(translatePolicyBookKey, 'translate')
+    );
+    const useDirectNote = attemptPlan.preferDirectRewrite;
     const firstTry = await translateTextItemsBatch(
       items,
       apiKey,
       preferredModels,
       timeoutMs,
-      abortSignal
+      abortSignal,
+      useDirectNote
+        ? {
+            temperature: getUnifiedParaphraseTemperature('natural'),
+            extraNote: buildUnifiedTranslationRecitationNote('natural', 'tiếng Việt'),
+          }
+        : undefined
     );
 
     if (firstTry.aborted || firstTry.keyExhausted) {
@@ -643,13 +700,28 @@ export async function runParallelPdfTranslation(
     }
 
     if (firstTry.success) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        useDirectNote
+          ? recordCopyrightRewriteSuccess(curr)
+          : recordCopyrightOriginalSuccess(curr, { isProbe: attemptPlan.isProbe })
+      );
       return firstTry;
     }
 
+    const isRecitation = isRecitationBlockedReason(firstTry.contentBlockedReason);
     const isNonRetryableOrBlocked =
       Boolean(firstTry.contentBlockedReason) || firstTry.retryable === false;
     if (!isNonRetryableOrBlocked) {
       return firstTry;
+    }
+
+    if (isRecitation) {
+      updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+        recordCopyrightRecitationBlocked(curr, {
+          isProbe: attemptPlan.isProbe,
+          escalateDirect: items.length === 1 || useDirectNote,
+        })
+      );
     }
 
     if (items.length > 1) {
@@ -674,28 +746,42 @@ export async function runParallelPdfTranslation(
     }
 
     // Đơn vị chỉ còn đúng 1 block và vẫn bị Google AI chặn nội dung
-    if (firstTry.contentBlockedReason === 'RECITATION') {
-      const rephraseRes = await translateTextItemsBatch(
-        items,
-        apiKey,
-        preferredModels,
-        timeoutMs,
-        abortSignal,
-        {
-          temperature: 0.45,
-          extraNote:
-            'Hãy dịch thoát ý tự nhiên sang tiếng Việt, diễn đạt lại mạch lạc thay vì bám sát cấu trúc gốc.',
+    if (isRecitation) {
+      const depths: CopyrightRewriteDepth[] = useDirectNote ? ['deep'] : ['natural', 'deep'];
+      let lastBlockedReason = firstTry.contentBlockedReason || 'RECITATION';
+      for (const depth of depths) {
+        const rephraseRes = await translateTextItemsBatch(
+          items,
+          apiKey,
+          preferredModels,
+          timeoutMs,
+          abortSignal,
+          {
+            temperature: getUnifiedParaphraseTemperature(depth),
+            extraNote: buildUnifiedTranslationRecitationNote(depth, 'tiếng Việt'),
+          }
+        );
+        if (rephraseRes.aborted || rephraseRes.keyExhausted) {
+          return rephraseRes;
         }
-      );
-      if (rephraseRes.aborted || rephraseRes.keyExhausted || rephraseRes.success) {
+        if (rephraseRes.success) {
+          updateCopyrightPolicyState(translatePolicyBookKey, 'translate', (curr) =>
+            recordCopyrightRewriteSuccess(curr)
+          );
+          return rephraseRes;
+        }
+        if (rephraseRes.contentBlockedReason) {
+          lastBlockedReason = rephraseRes.contentBlockedReason;
+          if (!isRecitationBlockedReason(rephraseRes.contentBlockedReason)) {
+            break;
+          }
+          continue;
+        }
         return rephraseRes;
       }
-      if (rephraseRes.contentBlockedReason) {
-        contentFilteredUnitsCount += 1;
-        lastContentFilterReason = rephraseRes.contentBlockedReason;
-        return { success: true, translatedMap: new Map() };
-      }
-      return rephraseRes;
+      contentFilteredUnitsCount += 1;
+      lastContentFilterReason = lastBlockedReason;
+      return { success: true, translatedMap: new Map() };
     }
 
     if (firstTry.contentBlockedReason) {

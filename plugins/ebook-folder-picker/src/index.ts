@@ -91,6 +91,7 @@ export interface EbookFolderPickerPlugin {
   pickFolder(): Promise<PickedEbookFolder>;
   ensureDefaultEbooksFolder(): Promise<PickedEbookFolder>;
   listEbooks(options: { uri: string }): Promise<EbookFolderContents>;
+  listAudioFiles(options: { uri: string }): Promise<{ folderName: string; count: number; files: Array<{ name: string; uri: string }> }>;
   readEpubMetadata(options: { uri: string; relativePaths: string[] }): Promise<{ items: EpubMetadataReadResult[] }>;
   writeEpubMetadata(options: {
     uri: string;
@@ -383,7 +384,10 @@ export interface BackgroundReaderAudioPlugin {
     pauseVolume?: number;
     crossfadeMs?: number;
     playbackPhase?: string;
+    musicSource?: 'synth' | 'local_folder';
+    localFolderUri?: string;
   }): Promise<void>;
+  skipAmbientTrack(): Promise<void>;
   stopSession(): Promise<void>;
   getLastOfflinePosition(options: {
     folderUri: string;

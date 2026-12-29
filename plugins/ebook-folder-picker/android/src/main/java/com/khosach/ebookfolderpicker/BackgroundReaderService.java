@@ -338,6 +338,8 @@ public class BackgroundReaderService extends Service {
         final float pauseVolume;
         final int crossfadeMs;
         final String requestedPhase;
+        final String musicSource;
+        final String localFolderUri;
 
         AmbientConfig(
             boolean enabled,
@@ -348,6 +350,20 @@ public class BackgroundReaderService extends Service {
             int crossfadeMs,
             String requestedPhase
         ) {
+            this(enabled, preset, variation, speakingVolume, pauseVolume, crossfadeMs, requestedPhase, "synth", "");
+        }
+
+        AmbientConfig(
+            boolean enabled,
+            String preset,
+            int variation,
+            float speakingVolume,
+            float pauseVolume,
+            int crossfadeMs,
+            String requestedPhase,
+            String musicSource,
+            String localFolderUri
+        ) {
             this.enabled = enabled;
             this.preset = preset != null ? preset : "vov_piano";
             this.variation = variation;
@@ -355,6 +371,10 @@ public class BackgroundReaderService extends Service {
             this.pauseVolume = pauseVolume;
             this.crossfadeMs = crossfadeMs;
             this.requestedPhase = requestedPhase != null ? requestedPhase : "idle";
+            this.musicSource = "local_folder".equals(musicSource != null ? musicSource.trim() : "")
+                ? "local_folder"
+                : "synth";
+            this.localFolderUri = localFolderUri != null ? localFolderUri.trim() : "";
         }
     }
 
@@ -825,6 +845,30 @@ public class BackgroundReaderService extends Service {
         int crossfadeMs,
         String requestedPhase
     ) {
+        updateStaticAmbientConfig(
+            enabled,
+            preset,
+            variation,
+            speakingVolume,
+            pauseVolume,
+            crossfadeMs,
+            requestedPhase,
+            "synth",
+            ""
+        );
+    }
+
+    public static void updateStaticAmbientConfig(
+        boolean enabled,
+        String preset,
+        int variation,
+        float speakingVolume,
+        float pauseVolume,
+        int crossfadeMs,
+        String requestedPhase,
+        String musicSource,
+        String localFolderUri
+    ) {
         AmbientConfig next = new AmbientConfig(
             enabled,
             preset,
@@ -832,13 +876,19 @@ public class BackgroundReaderService extends Service {
             speakingVolume,
             pauseVolume,
             crossfadeMs,
-            requestedPhase
+            requestedPhase,
+            musicSource,
+            localFolderUri
         );
         lastAmbientConfig = next;
         BackgroundReaderService service = instance;
         if (service != null) {
             service.applyAmbientConfig(next);
         }
+    }
+
+    public void skipAmbientTrack() {
+        mainHandler.post(ambientBedEngine::skipToNextTrack);
     }
 
     private String resolveEffectiveAmbientPhaseLockedOnMain() {
@@ -926,7 +976,9 @@ public class BackgroundReaderService extends Service {
                 cfg.speakingVolume,
                 cfg.pauseVolume,
                 cfg.crossfadeMs,
-                effectivePhase
+                effectivePhase,
+                cfg.musicSource,
+                cfg.localFolderUri
             );
         });
     }
@@ -936,6 +988,7 @@ public class BackgroundReaderService extends Service {
         super.onCreate();
         instance = this;
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        ambientBedEngine.setContext(getApplicationContext());
         createNotificationChannel();
         initMediaSession();
         initWakeLocks();

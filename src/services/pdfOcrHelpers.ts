@@ -1,3 +1,8 @@
+import {
+  isUnifiedCopyrightRecitationError,
+  type CopyrightRewriteDepth,
+} from './copyrightPolicy';
+
 export interface PdfOcrImageBand {
   startRatio: number;
   endRatio: number;
@@ -13,7 +18,15 @@ export interface PdfOcrFallbackResult {
   text: string;
   blockedReason?: 'RECITATION';
   usedFallback?: 'bands' | 'paraphrase' | 'skipped';
+  usedParaphrase?: boolean;
 }
+
+export interface PdfOcrBandMemoEntry {
+  text: string;
+  usedParaphrase: boolean;
+}
+
+const MAX_OCR_BAND_MEMO_ENTRIES = 32;
 
 export interface PdfOcrCallParams {
   imageBase64: string;
@@ -23,6 +36,7 @@ export interface PdfOcrCallParams {
   abortSignal?: AbortSignal;
   priority?: 'playback' | 'prefetch' | 'interactive' | 'normal' | 'background';
   paraphraseMode?: boolean;
+  paraphraseDepth?: CopyrightRewriteDepth;
   bandHint?: string;
 }
 
@@ -197,21 +211,7 @@ export function isLikelyBlankEncodedPdfBand(params: {
 }
 
 export function isRecitationBlockedError(error: unknown): boolean {
-  if (!error) return false;
-  if (typeof error === 'object') {
-    const rec = error as { contentBlockedReason?: unknown; message?: unknown; cause?: unknown };
-    if (String(rec.contentBlockedReason || '').toUpperCase() === 'RECITATION') {
-      return true;
-    }
-    const msg = typeof rec.message === 'string' ? rec.message : '';
-    if (/recitation|trùng khớp tài liệu bản quyền|bản quyền\/trích dẫn/i.test(msg)) {
-      return true;
-    }
-    if (rec.cause && rec.cause !== error) {
-      return isRecitationBlockedError(rec.cause);
-    }
-  }
-  return /recitation|trùng khớp tài liệu bản quyền|bản quyền\/trích dẫn/i.test(String(error));
+  return isUnifiedCopyrightRecitationError(error);
 }
 
 function normalizeBandOverlapLine(line: string): string {
@@ -547,6 +547,8 @@ export async function runPdfOcrWithRecitationFallback(params: {
   priority?: 'playback' | 'prefetch' | 'interactive' | 'normal' | 'background';
   preferBandsFirst?: boolean;
   preferParaphraseFirst?: boolean;
+  preferDirectParaphrase?: boolean;
+  bandResultCache?: Map<string, PdfOcrBandMemoEntry>;
   onStatus?: (message: string) => void;
   renderedFull?: PdfOcrRenderedImage;
   renderFullFn: () => Promise<PdfOcrRenderedImage>;
@@ -573,7 +575,10 @@ export async function runPdfOcrWithRecitationFallback(params: {
 
   let fullImage = params.renderedFull;
   let fullPageFailedReason: 'recitation' | 'timeout' | null = null;
-  if (!params.preferBandsFirst) {
+  const shouldTryFullPageParaphraseFirst = Boolean(params.preferDirectParaphrase);
+  const shouldTryFullPage = shouldTryFullPageParaphraseFirst || !params.preferBandsFirst;
+
+  if (shouldTryFullPage) {
     if (!fullImage) {
       const renderStart = Date.now();
       fullImage = await params.renderFullFn();
@@ -595,8 +600,18 @@ export async function runPdfOcrWithRecitationFallback(params: {
         totalPages: params.totalPages,
         abortSignal: params.abortSignal,
         priority: params.priority,
+        ...(shouldTryFullPageParaphraseFirst
+          ? { paraphraseMode: true, paraphraseDepth: 'natural' as const }
+          : {}),
       });
-      return { text: (fullResult.text || '').trim() };
+      if (shouldTryFullPageParaphraseFirst) {
+        return {
+          text: (fullResult.text || '').trim(),
+          usedFallback: 'paraphrase',
+          usedParaphrase: true,
+        };
+      }
+      return { text: (fullResult.text || '').trim(), usedParaphrase: false };
     } catch (error) {
       if (params.abortSignal?.aborted) {
         throw error;
@@ -640,6 +655,26 @@ export async function runPdfOcrWithRecitationFallback(params: {
     blocked: boolean;
   }
 
+  const saveBandMemo = (cacheKey: string, entry: PdfOcrBandMemoEntry) => {
+    const cache = params.bandResultCache;
+    if (!cache || !entry.text) return;
+    if (cache.has(cacheKey)) cache.delete(cacheKey);
+    cache.set(cacheKey, entry);
+    while (cache.size > MAX_OCR_BAND_MEMO_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  };
+
+  const clearPageBandMemo = () => {
+    const cache = params.bandResultCache;
+    if (!cache) return;
+    for (let idx = 0; idx < DEFAULT_OCR_HALF_BANDS.length; idx += 1) {
+      cache.delete(`${params.pageNumber}::section ${idx + 1}/2`);
+    }
+  };
+
   const processHalf = async (halfIdx: number): Promise<HalfBandOutcome> => {
     if (params.abortSignal?.aborted) {
       throw new DOMException('Đã hủy nhận diện chữ trang scan.', 'AbortError');
@@ -649,6 +684,15 @@ export async function runPdfOcrWithRecitationFallback(params: {
       return { text: '', usedParaphrase: false, blocked: false };
     }
     const partLabel = `section ${halfIdx + 1}/2`;
+    const memoKey = `${params.pageNumber}::${partLabel}`;
+    const cachedBand = params.bandResultCache?.get(memoKey);
+    if (cachedBand && cachedBand.text) {
+      return {
+        text: cachedBand.text,
+        usedParaphrase: cachedBand.usedParaphrase,
+        blocked: false,
+      };
+    }
     if (!params.preferParaphraseFirst) {
       try {
         const halfRes = await params.ocrPageFn({
@@ -660,8 +704,10 @@ export async function runPdfOcrWithRecitationFallback(params: {
           priority: params.priority,
           bandHint: partLabel,
         });
+        const cleanText = halfRes.text?.trim() || '';
+        saveBandMemo(memoKey, { text: cleanText, usedParaphrase: false });
         return {
-          text: halfRes.text?.trim() || '',
+          text: cleanText,
           usedParaphrase: false,
           blocked: false,
         };
@@ -672,29 +718,37 @@ export async function runPdfOcrWithRecitationFallback(params: {
       }
     }
 
-    // Không chia nhỏ ảnh thêm lần nữa; diễn đạt lại trực tiếp trên nửa trang
-    try {
-      const paraRes = await params.ocrPageFn({
-        imageBase64: halfImg.base64,
-        imageMimeType: halfImg.mimeType,
-        pageNumber: params.pageNumber,
-        totalPages: params.totalPages,
-        abortSignal: params.abortSignal,
-        priority: params.priority,
-        paraphraseMode: true,
-        bandHint: partLabel,
-      });
-      return {
-        text: paraRes.text?.trim() || '',
-        usedParaphrase: true,
-        blocked: false,
-      };
-    } catch (paraError) {
-      if (params.abortSignal?.aborted || !isRecitationBlockedError(paraError)) {
-        throw paraError;
+    // Tầng 1 & 2 trên nửa trang: diễn đạt tự nhiên, nếu vẫn dính bản quyền nặng thì nâng lên diễn đạt sâu hơn 1 lượt
+    const startDepth: CopyrightRewriteDepth =
+      shouldTryFullPageParaphraseFirst && fullPageFailedReason === 'recitation' ? 'deep' : 'natural';
+    const depthSequence: CopyrightRewriteDepth[] = startDepth === 'deep' ? ['deep'] : ['natural', 'deep'];
+    for (const depth of depthSequence) {
+      try {
+        const paraRes = await params.ocrPageFn({
+          imageBase64: halfImg.base64,
+          imageMimeType: halfImg.mimeType,
+          pageNumber: params.pageNumber,
+          totalPages: params.totalPages,
+          abortSignal: params.abortSignal,
+          priority: params.priority,
+          paraphraseMode: true,
+          paraphraseDepth: depth,
+          bandHint: partLabel,
+        });
+        const cleanText = paraRes.text?.trim() || '';
+        saveBandMemo(memoKey, { text: cleanText, usedParaphrase: true });
+        return {
+          text: cleanText,
+          usedParaphrase: true,
+          blocked: false,
+        };
+      } catch (paraError) {
+        if (params.abortSignal?.aborted || !isRecitationBlockedError(paraError)) {
+          throw paraError;
+        }
       }
-      return { text: '', usedParaphrase: true, blocked: true };
     }
+    return { text: '', usedParaphrase: true, blocked: true };
   };
 
   const outcomes = await Promise.all(
@@ -712,6 +766,7 @@ export async function runPdfOcrWithRecitationFallback(params: {
     nonEmptyOutcomes.some((o) => !o.usedParaphrase);
 
   const mergedText = mergeOverlappingOcrBands(collectedBands, { hasMixedParaphrase });
+  clearPageBandMemo();
   if (usedFallback === 'paraphrase') {
     params.onParaphraseRequired?.();
   }
@@ -722,15 +777,15 @@ export async function runPdfOcrWithRecitationFallback(params: {
       outputChars: mergedText.length,
       durationMs: Math.max(0, Date.now() - fallbackStart),
     });
-    return { text: mergedText, usedFallback };
+    return { text: mergedText, usedFallback, usedParaphrase: usedFallback === 'paraphrase' };
   }
 
   if (hadBlockedSubBand) {
     params.onSkipped?.();
-    return { text: '', blockedReason: 'RECITATION', usedFallback: 'skipped' };
+    return { text: '', blockedReason: 'RECITATION', usedFallback: 'skipped', usedParaphrase: true };
   }
 
-  return { text: '' };
+  return { text: '', usedParaphrase: usedFallback === 'paraphrase' };
 }
 
 export interface PdfUnitPageExtraction {
@@ -937,12 +992,12 @@ export async function collectPdfTextUnitPages(
     }
   } else {
     // Chế độ prefetch / background khi nghe liên tục: gom tối đa 6 trang (~6.800 ký tự ≈ 1.100–1.300 từ)
-    // và OCR song song theo lô (tối đa 3 luồng đồng thời) để đủ ngữ cảnh chia tròn đoạn văn.
+    // và OCR song song theo lô (tối đa 2 trang đồng thời = tối đa 4 luồng nửa trang) để tránh nghẽn burst 503/timeout.
     const maxPagesPerUnit = 6;
     const targetRawChars = 6800;
     const softMaxRawChars = 8600;
     const minBeforeSoftStop = 5600;
-    const batchConcurrency = 3;
+    const batchConcurrency = 2;
     let probePage = firstNonEmptyPage + direction;
     let hitSoftCap = false;
 

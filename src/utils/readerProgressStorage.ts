@@ -554,10 +554,13 @@ export async function recordReaderOpened(
 export const READER_PROGRESS_SAVE_COALESCE_MS = 350;
 
 const lastSavedFingerprintByFileKey = new Map<string, string>();
+const lastSavedImmediateJsonFingerprintByFileKey = new Map<string, string>();
+const inFlightProgressPersistByFileKey = new Map<string, Promise<void>>();
 const pendingProgressSavesByFileKey = new Map<string, {
   progress: ReaderProgress;
   fingerprint: string;
   immediateJson?: boolean;
+  immediateCloud?: boolean;
   resolvers: Array<() => void>;
   rejectors: Array<(error: unknown) => void>;
 }>();
@@ -638,6 +641,9 @@ async function persistReaderProgressImmediate(
     };
     transaction.oncomplete = () => {
       lastSavedFingerprintByFileKey.set(progress.fileKey, fingerprint);
+      if (immediateJson) {
+        lastSavedImmediateJsonFingerprintByFileKey.set(progress.fileKey, fingerprint);
+      }
       const durationMs = Date.now() - startedAt;
       if (immediateJson || durationMs >= 150) {
         log.debug(`[ReaderProgress] save event=success durationMs=${durationMs}`);
@@ -666,26 +672,13 @@ async function persistReaderProgressImmediate(
   });
 }
 
-export async function flushPendingReaderProgressSave(
-  fileKey?: string,
-  options?: { immediateCloud?: boolean },
-): Promise<void> {
-  const targets = fileKey
-    ? [fileKey]
-    : [...new Set([
-        ...pendingProgressSavesByFileKey.keys(),
-        ...progressSaveTimersByFileKey.keys(),
-      ])];
-  await Promise.all(targets.map(async (key) => {
-    const timer = progressSaveTimersByFileKey.get(key);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      progressSaveTimersByFileKey.delete(key);
-    }
+async function drainPendingReaderProgressSave(key: string): Promise<void> {
+  while (true) {
     const pending = pendingProgressSavesByFileKey.get(key);
     if (!pending) return;
     pendingProgressSavesByFileKey.delete(key);
-    if (options?.immediateCloud && cloudSyncHook) {
+
+    if (pending.immediateCloud && cloudSyncHook) {
       const binding = registeredBindingsByKey.get(key);
       cloudSyncHook({
         fileKey: key,
@@ -697,16 +690,64 @@ export async function flushPendingReaderProgressSave(
         folderUri: binding?.folderUri,
       });
     }
+
+    const needImmediateJson = Boolean(pending.immediateJson || pending.immediateCloud);
+    const sameSavedFingerprint = lastSavedFingerprintByFileKey.get(key) === pending.fingerprint;
+    const sameImmediateJson = !needImmediateJson || lastSavedImmediateJsonFingerprintByFileKey.get(key) === pending.fingerprint;
+    if (sameSavedFingerprint && sameImmediateJson) {
+      for (const resolve of pending.resolvers) resolve();
+      continue;
+    }
+
     try {
       await persistReaderProgressImmediate(
         pending.progress,
         pending.fingerprint,
-        Boolean(pending.immediateJson || options?.immediateCloud),
+        needImmediateJson,
       );
       for (const resolve of pending.resolvers) resolve();
     } catch (error) {
       for (const reject of pending.rejectors) reject(error);
     }
+  }
+}
+
+export async function flushPendingReaderProgressSave(
+  fileKey?: string,
+  options?: { immediateCloud?: boolean },
+): Promise<void> {
+  const targets = fileKey
+    ? [fileKey]
+    : [...new Set([
+        ...pendingProgressSavesByFileKey.keys(),
+        ...progressSaveTimersByFileKey.keys(),
+        ...inFlightProgressPersistByFileKey.keys(),
+      ])];
+  await Promise.all(targets.map(async (key) => {
+    const timer = progressSaveTimersByFileKey.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      progressSaveTimersByFileKey.delete(key);
+    }
+    const pending = pendingProgressSavesByFileKey.get(key);
+    if (pending && options?.immediateCloud) {
+      pending.immediateCloud = true;
+      pending.immediateJson = true;
+    }
+    const existingInFlight = inFlightProgressPersistByFileKey.get(key);
+    if (existingInFlight) {
+      await existingInFlight;
+      if (!pendingProgressSavesByFileKey.has(key)) return;
+    }
+    if (!pendingProgressSavesByFileKey.has(key)) return;
+
+    const runPromise = drainPendingReaderProgressSave(key).finally(() => {
+      if (inFlightProgressPersistByFileKey.get(key) === runPromise) {
+        inFlightProgressPersistByFileKey.delete(key);
+      }
+    });
+    inFlightProgressPersistByFileKey.set(key, runPromise);
+    await runPromise;
   }));
 }
 
@@ -729,15 +770,20 @@ export async function saveReaderProgress(
 
   const fingerprint = buildProgressFingerprint(progress);
   const hasPending = pendingProgressSavesByFileKey.has(progress.fileKey);
-  if (!options?.immediate && !hasPending && lastSavedFingerprintByFileKey.get(progress.fileKey) === fingerprint) {
+  const sameSavedFingerprint = lastSavedFingerprintByFileKey.get(progress.fileKey) === fingerprint;
+  const sameImmediateJson =
+    !options?.immediate || lastSavedImmediateJsonFingerprintByFileKey.get(progress.fileKey) === fingerprint;
+  if (!hasPending && sameSavedFingerprint && sameImmediateJson) {
     return;
   }
 
   return new Promise<void>((resolve, reject) => {
     const existing = pendingProgressSavesByFileKey.get(progress.fileKey);
     if (existing) {
-      existing.progress = progress;
-      existing.fingerprint = fingerprint;
+      if (progress.updatedAt >= existing.progress.updatedAt) {
+        existing.progress = progress;
+        existing.fingerprint = fingerprint;
+      }
       if (options?.immediate) existing.immediateJson = true;
       existing.resolvers.push(resolve);
       existing.rejectors.push(reject);
