@@ -21,6 +21,7 @@ import {
   createDefaultZLibraryConfig,
   getZLibraryAccounts,
   getZLibraryDownloadCandidates,
+  isConfirmedZLibraryAccountQuotaError,
   isZLibraryConfigured,
   isZLibraryQuotaError,
   markZLibraryAccountExhausted,
@@ -57,8 +58,16 @@ import {
 } from './zlibraryService';
 import {
   diversifyAndRankRecommendations,
+  scoreZLibraryRecommendationItem,
+  splitAuthors,
   ZLIBRARY_TASTE_HISTORY_STORAGE_KEY,
 } from './zlibraryTasteProfile';
+import {
+  blendAiRecommendationsIntoFeed,
+  clearZLibraryAiRecommendationsCache,
+  fetchZLibraryAiRecommendations,
+  getCachedZLibraryAiRecommendations,
+} from './zlibraryAiRecommender';
 
 test('isZLibraryConfigured requires the service to be enabled and credentials to exist', () => {
   assert.equal(
@@ -832,9 +841,9 @@ test('classic recommendations exclude religious books by title, author, and meta
   );
 });
 
-test('recommendation mixer keeps the 80/20 ratio and balances all four topics', () => {
+test('recommendation mixer keeps the 60/30/10 language ratio and balances all four topics', () => {
   const topics: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'downloaded', 'trending'];
-  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'other', count: number) =>
+  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'en' | 'other_lang', count: number) =>
     Array.from({ length: count }, (_, index): ZLibraryBookItem => ({
       id: `${topic}-${pool}-${index}`,
       hash: `${topic}-${pool}-${index}`,
@@ -842,16 +851,20 @@ test('recommendation mixer keeps the 80/20 ratio and balances all four topics', 
       title: `Book ${index}`,
       author: 'Author',
       format: 'epub',
+      language: pool === 'vi' ? 'Vietnamese' : pool === 'en' ? 'English' : 'French',
       recommendationPool: pool,
       recommendationTopic: topic,
     }));
   const viBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'vi', 10)]));
-  const otherBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other', 10)]));
+  const enBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'en', 10)]));
+  const otherLangBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other_lang', 10)]));
 
-  const result = mixZLibraryRecommendationPools(viBuckets, otherBuckets, 30, 1);
+  const result = mixZLibraryRecommendationPools(viBuckets, enBuckets, 30, 1, otherLangBuckets);
   assert.equal(result.items.length, 30);
-  assert.equal(result.viCount, 24);
-  assert.equal(result.otherCount, 6);
+  assert.equal(result.viCount, 18);
+  assert.equal(result.enCount, 9);
+  assert.equal(result.otherLangCount, 3);
+  assert.equal(result.otherCount, 12);
   assert.equal(result.fallbackUsed, false);
   assert.deepEqual(
     new Set(result.items.map((item) => item.recommendationTopic)),
@@ -859,9 +872,9 @@ test('recommendation mixer keeps the 80/20 ratio and balances all four topics', 
   );
 });
 
-test('recommendation mixer uses other-language books only for a Vietnamese shortage', () => {
+test('recommendation mixer backfills gracefully when Vietnamese bucket is smaller than target', () => {
   const topics: ZLibraryRecommendationCriteria[] = ['classic_vn', 'popular', 'downloaded', 'trending'];
-  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'other', count: number) =>
+  const makeBucket = (topic: ZLibraryRecommendationCriteria, pool: 'vi' | 'en' | 'other_lang', count: number) =>
     Array.from({ length: count }, (_, index): ZLibraryBookItem => ({
       id: `${topic}-${pool}-${index}`,
       hash: `${topic}-${pool}-${index}`,
@@ -869,15 +882,17 @@ test('recommendation mixer uses other-language books only for a Vietnamese short
       title: `Book ${index}`,
       author: 'Author',
       format: 'epub',
+      language: pool === 'vi' ? 'Vietnamese' : pool === 'en' ? 'English' : 'Japanese',
       recommendationPool: pool,
       recommendationTopic: topic,
     }));
-  const viBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'vi', 5)]));
-  const otherBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other', 5)]));
+  const viBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'vi', 3)]));
+  const enBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'en', 5)]));
+  const otherLangBuckets = new Map(topics.map((topic) => [topic, makeBucket(topic, 'other_lang', 2)]));
 
-  const result = mixZLibraryRecommendationPools(viBuckets, otherBuckets, 30, 1);
-  assert.equal(result.viCount, 20);
-  assert.equal(result.otherCount, 10);
+  const result = mixZLibraryRecommendationPools(viBuckets, enBuckets, 30, 1, otherLangBuckets);
+  assert.equal(result.viCount, 12);
+  assert.equal(result.otherCount, 18);
   assert.equal(result.items.length, 30);
   assert.equal(result.fallbackUsed, true);
 });
@@ -1856,6 +1871,484 @@ test('fetchMixedZLibraryRecommendations merges multiple formats of the same book
     clearZLibraryRecommendationsCache();
   }
 });
+
+test('EAPI ignores 429 shared proxy mirrors during pool probe and fails over on 429 responses', async () => {
+  const originalFetch = globalThis.fetch;
+  const primaryOrigin = 'https://articles-429-test.example';
+  const healthyAlt = 'https://zlibrary-429-test.example';
+  const proxyOrigin = 'https://proxy.zlibraryproxies.workers.dev';
+  const storageKey = `khosach_zlib_mirror_pool_v1:${encodeURIComponent(primaryOrigin)}`;
+  localStorage.removeItem(storageKey);
+
+  const searchOrigins: string[] = [];
+  let failPrimarySearchOnce = false;
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/eapi/info/domains') {
+      if (url.origin === proxyOrigin) {
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({ domains: [proxyOrigin, healthyAlt] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.pathname === '/eapi/book/search') {
+      searchOrigins.push(url.origin);
+      if (url.origin === primaryOrigin && failPrimarySearchOnce) {
+        failPrimarySearchOnce = false;
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          success: 1,
+          pagination: { current: 1, total_items: 0 },
+          books: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected EAPI request: ${url.toString()}`);
+  };
+
+  try {
+    const freshModuleUrl = new URL('./zlibraryService.ts', import.meta.url);
+    freshModuleUrl.searchParams.set('rateLimit429Test', String(Date.now()));
+    const freshService = await import(freshModuleUrl.href);
+    const config = {
+      enabled: true,
+      mirrorUrl: primaryOrigin,
+      remixUserId: '12345',
+      remixUserKey: 'test-session-key',
+      email: '',
+      preferVietnamese: false,
+    };
+
+    // First search populates mirror pool (including 429 workers.dev proxy); probe should reject 429 proxy.
+    await freshService.searchZLibraryBooks(config, 'first query');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Second search never switches to the 429 workers.dev proxy.
+    await freshService.searchZLibraryBooks(config, 'second query');
+    assert.equal(searchOrigins.includes(proxyOrigin), false);
+
+    // If primary starts returning 429 mid-session, EAPI retries transparently against healthyAlt.
+    failPrimarySearchOnce = true;
+    await freshService.searchZLibraryBooks(config, 'third query');
+    await freshService.searchZLibraryBooks(config, 'fourth query');
+    assert.equal(searchOrigins.includes(proxyOrigin), false);
+    assert.ok(searchOrigins.includes(healthyAlt));
+    assert.equal(searchOrigins[searchOrigins.length - 1], healthyAlt);
+  } finally {
+    globalThis.fetch = originalFetch;
+    localStorage.removeItem(storageKey);
+  }
+});
+
+test('isConfirmedZLibraryAccountQuotaError and formatZLibraryError separate HTTP 429 from daily quota exhaustion', () => {
+  const rateLimitErr = new Error('Mirror Z-Library đang giới hạn tần suất truy cập (HTTP 429).');
+  assert.equal(isZLibraryQuotaError(rateLimitErr), true);
+  assert.equal(isConfirmedZLibraryAccountQuotaError(rateLimitErr), false);
+  assert.match(formatZLibraryError(rateLimitErr), /HTTP 429|giới hạn tần suất/i);
+  assert.doesNotMatch(formatZLibraryError(rateLimitErr), /hết lượt tải trong ngày trên tài khoản/i);
+
+  const accountQuotaErr = new Error('Tài khoản hiện tại không đủ quyền hoặc đã hết lượt tải sách này.');
+  assert.equal(isConfirmedZLibraryAccountQuotaError(accountQuotaErr), true);
+  assert.match(formatZLibraryError(accountQuotaErr), /hết lượt tải trong ngày trên tài khoản/i);
+
+  const dailyLimitErr = new Error('Daily limit reached');
+  assert.equal(isConfirmedZLibraryAccountQuotaError(dailyLimitErr), true);
+  assert.match(formatZLibraryError(dailyLimitErr), /hết lượt tải trong ngày trên tài khoản/i);
+});
+
+test('splitAuthors preserves inverted "Last, First" names and canonicalizes token order', () => {
+  assert.deepEqual(splitAuthors('Carnegie, Dale'), ['Dale Carnegie']);
+  assert.deepEqual(splitAuthors('Harari, Yuval Noah; Kahneman, Daniel'), ['Yuval Noah Harari', 'Daniel Kahneman']);
+
+  const profile = buildZLibraryTasteProfile({
+    localEbooks: [
+      {
+        id: 'eb-order',
+        title: 'Rừng Na Uy',
+        author: 'Murakami, Haruki',
+        category: 'Văn học',
+        filePath: 'rung-na-uy.epub',
+        format: 'epub',
+        fileAvailable: true,
+        lastProgress: 0.85,
+      },
+    ],
+    history: { downloads: [], clicks: [], dismissedIds: [] },
+    preferVietnamese: true,
+  });
+
+  const scored = scoreZLibraryRecommendationItem(
+    {
+      id: '2001',
+      hash: 'h2001',
+      externalSourceId: 'zlibrary:2001:h2001',
+      title: 'Biên Niên Ký Chim Vặn Dây Cót',
+      author: 'Murakami Haruki',
+      format: 'epub',
+      language: 'Vietnamese',
+    },
+    profile,
+  );
+  assert.equal(scored.source, 'author');
+  assert.ok(scored.score >= 55);
+});
+
+test('taste profile rewards deep reading and penalizes dismissed authors, tags, and editions', () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  try {
+    const deepBook: EbookRecord = {
+      id: 'eb-deep',
+      title: 'Hoàng Tử Bé',
+      author: 'Tac Gia Doc Sau',
+      category: 'Văn học',
+      filePath: 'deep.epub',
+      format: 'epub',
+      fileAvailable: true,
+      lastProgress: 0.9,
+      isCompleted: true,
+    };
+    const skimBook: EbookRecord = {
+      id: 'eb-skim',
+      title: 'Sách Mở Nhầm',
+      author: 'Tac Gia Luot',
+      category: 'Kinh doanh',
+      filePath: 'skim.epub',
+      format: 'epub',
+      fileAvailable: true,
+      lastProgress: 0.02,
+    };
+
+    dismissZLibraryBook({
+      externalSourceId: 'zlibrary:301:d301',
+      title: 'Chủ Đề Không Hợp Gu',
+      author: 'Tac Gia An',
+      recommendationTags: ['Kinh dị'],
+      editionKeys: ['ta:chu de khong hop gu||tac gia an'],
+    });
+
+    const profile = buildZLibraryTasteProfile({
+      localEbooks: [deepBook, skimBook],
+      preferVietnamese: true,
+    });
+
+    const deepAuthorWeight = profile.authorWeights.get('tac gia doc sau')?.weight || 0;
+    const skimAuthorWeight = profile.authorWeights.get('tac gia luot')?.weight || 0;
+    assert.ok(deepAuthorWeight > skimAuthorWeight * 1.8);
+    assert.ok(profile.dismissedEditionKeys.has('ta:chu de khong hop gu||tac gia an'));
+
+    const penalized = scoreZLibraryRecommendationItem(
+      {
+        id: '302',
+        hash: 'd302',
+        externalSourceId: 'zlibrary:302:d302',
+        title: 'Cuốn Khác Cùng Tác Giả Bị Ẩn',
+        author: 'Tac Gia An',
+        format: 'epub',
+        language: 'Vietnamese',
+        recommendationTags: ['Kinh dị'],
+      },
+      profile,
+    );
+    assert.ok(penalized.score < 0);
+  } finally {
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
+test('diversifyAndRankRecommendations respects 60% VI / 30% EN / 10% Other distribution', () => {
+  const profile = buildZLibraryTasteProfile({
+    localEbooks: [],
+    localBooks: [],
+    history: { downloads: [], clicks: [], dismissedIds: [] },
+    preferVietnamese: true,
+  });
+
+  const makeCandidates = (prefix: string, lang: string, pool: 'vi' | 'en' | 'other_lang', count: number): ZLibraryBookItem[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `${prefix}-${idx}`,
+      hash: `h${prefix}${idx}`,
+      externalSourceId: `zlibrary:${prefix}-${idx}:h${prefix}${idx}`,
+      title: lang === 'Vietnamese' ? `Sách Việt Số ${idx}` : `${lang} Title ${idx}`,
+      author: `Author ${prefix} ${idx}`,
+      format: 'epub',
+      language: lang,
+      recommendationPool: pool,
+      recommendationSource: 'discover',
+    }));
+
+  const allCandidates = [
+    ...makeCandidates('v', 'Vietnamese', 'vi', 25),
+    ...makeCandidates('e', 'English', 'en', 15),
+    ...makeCandidates('f', 'French', 'other_lang', 8),
+  ];
+
+  const ranked = diversifyAndRankRecommendations(allCandidates, profile, {
+    limit: 30,
+    shuffleSeed: 'ratio-60-30-10',
+  });
+
+  assert.equal(ranked.length, 30);
+  const viCount = ranked.filter((item) => item.recommendationPool === 'vi').length;
+  const enCount = ranked.filter((item) => item.recommendationPool === 'en').length;
+  const otherLangCount = ranked.filter((item) => item.recommendationPool === 'other_lang').length;
+  assert.equal(viCount, 18);
+  assert.equal(enCount, 9);
+  assert.equal(otherLangCount, 3);
+});
+
+test('fetchZLibraryAiRecommendations verifies Gemini picks on Z-Library and excludes library/dismissed items', async () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  clearZLibraryAiRecommendationsCache();
+  clearZLibraryHistoryCache();
+  const originalFetch = globalThis.fetch;
+
+  dismissZLibraryBook({
+    externalSourceId: 'zlibrary:950:skip950',
+    title: 'Excluded By Dismiss',
+    author: 'Ignored Author',
+    editionKeys: ['ta:excluded by dismiss||ignored author'],
+  });
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/eapi/info/domains') {
+      return new Response(JSON.stringify({ domains: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/eapi/user/book/downloaded') {
+      return new Response(JSON.stringify({ success: 1, books: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/eapi/book/search') {
+      const bodyText = String(init?.body || '');
+      const params = new URLSearchParams(bodyText);
+      const q = (params.get('message') || '').toLowerCase();
+
+      if (q.includes('siddhartha')) {
+        return new Response(JSON.stringify({
+          success: 1,
+          books: [{
+            id: 951,
+            hash: 'ai951',
+            title: 'Siddhartha - Câu Chuyện Dòng Sông',
+            author: 'Hermann Hesse',
+            extension: 'epub',
+            language: 'Vietnamese',
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (q.includes('atomic habits')) {
+        return new Response(JSON.stringify({
+          success: 1,
+          books: [{
+            id: 952,
+            hash: 'ai952',
+            title: 'Atomic Habits',
+            author: 'James Clear',
+            extension: 'epub',
+            language: 'English',
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (q.includes('excluded by dismiss')) {
+        return new Response(JSON.stringify({
+          success: 1,
+          books: [{
+            id: 953,
+            hash: 'ai953',
+            title: 'Excluded By Dismiss',
+            author: 'Ignored Author',
+            extension: 'pdf',
+            language: 'English',
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (q.includes('le petit prince')) {
+        return new Response(JSON.stringify({
+          success: 1,
+          books: [{
+            id: 954,
+            hash: 'ai954',
+            title: 'Le Petit Prince',
+            author: 'Antoine de Saint-Exupéry',
+            extension: 'epub',
+            language: 'French',
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ success: 1, books: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    const res = await fetchZLibraryAiRecommendations(
+      {
+        enabled: true,
+        mirrorUrl: 'https://ai-rec-test.example',
+        remixUserId: '777',
+        remixUserKey: 'secret',
+        email: '',
+      },
+      {
+        forceRefresh: true,
+        localEbooks: [{
+          id: 'eb-owned-habits',
+          title: 'Atomic Habits',
+          author: 'James Clear',
+          filePath: 'atomic.epub',
+          format: 'epub',
+          fileAvailable: true,
+        }],
+        suggestionGenerator: async () => [
+          { title: 'Siddhartha', author: 'Hermann Hesse', language: 'vi', reason: 'Hợp gu triết lý nhẹ nhàng' },
+          { title: 'Atomic Habits', author: 'James Clear', language: 'en', reason: 'Đã có trong kho cần bị loại' },
+          { title: 'Excluded By Dismiss', author: 'Ignored Author', language: 'en', reason: 'Đã ẩn trước đó cần bị loại' },
+          { title: 'Le Petit Prince', author: 'Antoine de Saint-Exupéry', language: 'other_lang', reason: 'Kinh điển tiếng Pháp' },
+        ],
+      },
+    );
+
+    assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(res.items.length, 2);
+    assert.ok(res.items.some((b) => b.id === '951' && b.recommendationSource === 'ai'));
+    assert.ok(res.items.some((b) => b.id === '954' && b.recommendationPool === 'other_lang'));
+    assert.equal(res.items.some((b) => b.title.includes('Atomic Habits')), false);
+    assert.equal(res.items.some((b) => b.title.includes('Excluded By Dismiss')), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryAiRecommendationsCache();
+    clearZLibraryHistoryCache();
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
+test('blendAiRecommendationsIntoFeed preserves 60/30/10 pool balance and deduplicates editions', () => {
+  const makeBook = (
+    id: string,
+    title: string,
+    author: string,
+    language: string,
+    pool: 'vi' | 'en' | 'other_lang',
+    source: 'discover' | 'ai' = 'discover',
+  ): ZLibraryBookItem => ({
+    id,
+    hash: `h${id}`,
+    externalSourceId: `zlibrary:${id}:h${id}`,
+    title,
+    author,
+    format: 'epub',
+    language,
+    recommendationPool: pool,
+    recommendationSource: source,
+  });
+
+  const baseItems: ZLibraryBookItem[] = [
+    ...Array.from({ length: 18 }, (_, i) => makeBook(`bv-${i}`, `Sách Việt ${i}`, `Tác Giả Việt ${i}`, 'Vietnamese', 'vi')),
+    ...Array.from({ length: 9 }, (_, i) => makeBook(`be-${i}`, `English Book ${i}`, `English Author ${i}`, 'English', 'en')),
+    ...Array.from({ length: 3 }, (_, i) => makeBook(`bo-${i}`, `Livre ${i}`, `Auteur ${i}`, 'French', 'other_lang')),
+  ];
+
+  const aiItems: ZLibraryBookItem[] = [
+    // Duplicate of bv-0 by title+author (different externalSourceId) -> should be deduplicated
+    makeBook('dup-v0', 'Sách Việt 0', 'Tác Giả Việt 0', 'Vietnamese', 'vi', 'ai'),
+    makeBook('av-1', 'Sách AI Việt 1', 'Nguyễn Nhật Ánh', 'Vietnamese', 'vi', 'ai'),
+    makeBook('av-2', 'Sách AI Việt 2', 'Nam Cao', 'Vietnamese', 'vi', 'ai'),
+    makeBook('ae-1', 'Thinking Fast and Slow', 'Daniel Kahneman', 'English', 'en', 'ai'),
+    makeBook('ao-1', 'Kafuka on the Shore', 'Haruki Murakami', 'Japanese', 'other_lang', 'ai'),
+  ];
+
+  const blended = blendAiRecommendationsIntoFeed(baseItems, aiItems, 30);
+  assert.equal(blended.length, 30);
+
+  // Deduplication prevents 'dup-v0' from entering feed alongside 'bv-0'
+  assert.equal(blended.some((b) => b.id === 'dup-v0'), false);
+  assert.ok(blended.some((b) => b.id === 'av-1'));
+  assert.ok(blended.some((b) => b.id === 'av-2'));
+  assert.ok(blended.some((b) => b.id === 'ae-1'));
+  assert.ok(blended.some((b) => b.id === 'ao-1'));
+
+  const viCount = blended.filter((b) => b.recommendationPool === 'vi').length;
+  const enCount = blended.filter((b) => b.recommendationPool === 'en').length;
+  const otherCount = blended.filter((b) => b.recommendationPool === 'other_lang').length;
+  assert.equal(viCount, 18);
+  assert.equal(enCount, 9);
+  assert.equal(otherCount, 3);
+});
+
+test('getCachedZLibraryAiRecommendations restores persisted AI suggestions from localStorage', async () => {
+  localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  clearZLibraryAiRecommendationsCache();
+  clearZLibraryHistoryCache();
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/eapi/info/domains') {
+      return new Response(JSON.stringify({ domains: [] }), { status: 200 });
+    }
+    if (url.pathname === '/eapi/user/book/downloaded') {
+      return new Response(JSON.stringify({ success: 1, books: [] }), { status: 200 });
+    }
+    if (url.pathname === '/eapi/book/search') {
+      return new Response(JSON.stringify({
+        success: 1,
+        books: [{
+          id: 991,
+          hash: 'ai991',
+          title: 'Nhà Giả Kim',
+          author: 'Paulo Coelho',
+          extension: 'epub',
+          language: 'Vietnamese',
+        }],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  const config = {
+    enabled: true,
+    mirrorUrl: 'https://ai-persist-test.example',
+    remixUserId: '888',
+    remixUserKey: 'secret',
+    email: '',
+  };
+
+  try {
+    const fetched = await fetchZLibraryAiRecommendations(config, {
+      suggestionGenerator: async () => [
+        { title: 'Nhà Giả Kim', author: 'Paulo Coelho', language: 'vi', reason: 'Hợp gu triết lý nhẹ' },
+      ],
+    });
+    assert.equal(fetched.items.length, 1);
+
+    const persistedRaw = localStorage.getItem('khosach_zlib_ai_recs_cache_v1');
+    assert.ok(persistedRaw && persistedRaw.includes('Nhà Giả Kim'));
+
+    const cached = getCachedZLibraryAiRecommendations(config);
+    assert.equal(cached.length, 1);
+    assert.equal(cached[0].id, '991');
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZLibraryAiRecommendationsCache();
+    clearZLibraryHistoryCache();
+    localStorage.removeItem(ZLIBRARY_TASTE_HISTORY_STORAGE_KEY);
+  }
+});
+
 
 
 

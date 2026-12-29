@@ -304,16 +304,26 @@ function extractDurationMs(args: unknown[]): number | undefined {
 
 function detectAnomalyTags(level: LogLevel, text: string): string[] {
   const tags: string[] = [];
-  const lower = text.toLowerCase();
-  if (level === 'ERROR' || level === 'WARN' || lower.includes('error') || lower.includes('fail')) {
-    if (/\b429\b|rate[\s_-]*limit|rpm|tpm|resource_exhausted/.test(lower)) tags.push('429');
-    if (/\b503\b|overload|unavailable/.test(lower)) tags.push('503');
-    if (/\b400\b|http400|"status":400/.test(lower)) tags.push('400');
+  const cleanedLower = text
+    .toLowerCase()
+    .replace(/"[a-z0-9_.-]+":\s*false\b/g, '')
+    .replace(/\b[a-z0-9_.-]+=false\b/g, '');
+  if (
+    level === 'ERROR' ||
+    level === 'WARN' ||
+    cleanedLower.includes('error') ||
+    cleanedLower.includes('fail')
+  ) {
+    if (/\b429\b|http429|rate[\s_-]*limit|\brpm\b|\btpm\b|resource_exhausted/.test(cleanedLower)) {
+      tags.push('429');
+    }
+    if (/\b503\b|overload|unavailable/.test(cleanedLower)) tags.push('503');
+    if (/\b400\b|http400|"status":\s*400/.test(cleanedLower)) tags.push('400');
   }
-  if (/timeout|timed[\s_-]*out|deadline/.test(lower)) tags.push('timeout');
-  if (/recitation|copyright/.test(lower)) tags.push('recitation');
-  if (/no-slot-available|no-key-available|all-keys-/.test(lower)) tags.push('no-slot');
-  if (/fallback|queued-fallback|recitation\.split/.test(lower)) tags.push('fallback');
+  if (/\btimeout\b|timed[\s_-]*out|\bdeadline\b/.test(cleanedLower)) tags.push('timeout');
+  if (/recitation|copyright/.test(cleanedLower)) tags.push('recitation');
+  if (/no-slot-available|no-key-available|all-keys-/.test(cleanedLower)) tags.push('no-slot');
+  if (/fallback|queued-fallback|recitation\.split/.test(cleanedLower)) tags.push('fallback');
   return tags;
 }
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, type FC } from 'react';
+import { useState, useEffect, useRef, type FC } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
   ChevronDown,
@@ -31,6 +31,7 @@ import {
   testZLibraryConnection,
   upsertZLibraryAccount,
   ZLIBRARY_CONFIG_CHANGED_EVENT,
+  ZLIBRARY_QUOTA_CHANGED_EVENT,
   type ZLibraryAccount,
   type ZLibraryConfig,
 } from '../services/zlibraryService';
@@ -88,6 +89,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
   const isNative = Capacitor.isNativePlatform();
   const accounts = getZLibraryAccounts(config);
   const isSignedIn = hasZLibrarySession(config) && accounts.length > 0;
+  const autoReverifiedAccountsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!isOpen) {
@@ -112,10 +114,61 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       }
     };
     window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, syncConfig);
+    window.addEventListener(ZLIBRARY_QUOTA_CHANGED_EVENT, syncConfig);
     return () => {
       window.removeEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, syncConfig);
+      window.removeEventListener(ZLIBRARY_QUOTA_CHANGED_EVENT, syncConfig);
     };
   }, []);
+
+  useEffect(() => {
+    if (!isOpen || !isExpanded) return;
+    const latest = loadZLibraryConfig();
+    if (!hasZLibrarySession(latest)) return;
+    const suspectAccounts = getZLibraryAccounts(latest).filter((acc) => {
+      if (!isZLibraryAccountExhaustedToday(acc)) return false;
+      if (autoReverifiedAccountsRef.current.has(acc.remixUserId)) return false;
+      const confirmedFull =
+        typeof acc.quotaLimit === 'number' &&
+        acc.quotaLimit > 0 &&
+        typeof acc.quotaUsed === 'number' &&
+        acc.quotaUsed >= acc.quotaLimit;
+      return !confirmedFull;
+    });
+    if (suspectAccounts.length === 0) return;
+    for (const acc of suspectAccounts) {
+      autoReverifiedAccountsRef.current.add(acc.remixUserId);
+    }
+    let cancelled = false;
+    void (async () => {
+      let working = loadZLibraryConfig();
+      let updatedAny = false;
+      const results = await Promise.allSettled(
+        suspectAccounts.map(async (acc) => ({
+          accountId: acc.remixUserId,
+          quota: await fetchZLibraryProfile({
+            ...working,
+            remixUserId: acc.remixUserId,
+            remixUserKey: acc.remixUserKey,
+            email: acc.email,
+          }),
+        })),
+      );
+      if (cancelled) return;
+      for (const item of results) {
+        if (item.status !== 'fulfilled') continue;
+        working = applyQuotaToZLibraryAccount(working, item.value.accountId, item.value.quota);
+        updatedAny = true;
+      }
+      if (updatedAny) {
+        const saved = saveZLibraryConfig(working, { notify: false });
+        setConfig(saved);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isExpanded]);
 
   const persistConfig = (next: ZLibraryConfig, shouldSyncShared = false) => {
     const saved = saveZLibraryConfig(
@@ -159,14 +212,33 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       const result = await testZLibraryConnection({ ...config, mirrorUrl: validatedMirror });
       setSuggestedDomains(result.domains);
       const latest = loadZLibraryConfig();
+      let working: ZLibraryConfig = { ...latest, mirrorUrl: validatedMirror };
       if (result.quota && latest.remixUserId) {
-        persistConfig(
-          applyQuotaToZLibraryAccount(
-            { ...latest, mirrorUrl: validatedMirror },
-            latest.remixUserId,
-            result.quota,
-          ),
+        working = applyQuotaToZLibraryAccount(working, latest.remixUserId, result.quota);
+      }
+      const otherAccounts = getZLibraryAccounts(working).filter(
+        (acc) => acc.remixUserId !== latest.remixUserId,
+      );
+      if (otherAccounts.length > 0) {
+        const settled = await Promise.allSettled(
+          otherAccounts.map(async (acc) => ({
+            accountId: acc.remixUserId,
+            quota: await fetchZLibraryProfile({
+              ...working,
+              remixUserId: acc.remixUserId,
+              remixUserKey: acc.remixUserKey,
+              email: acc.email,
+            }),
+          })),
         );
+        for (const item of settled) {
+          if (item.status === 'fulfilled') {
+            working = applyQuotaToZLibraryAccount(working, item.value.accountId, item.value.quota);
+          }
+        }
+      }
+      if (working !== latest) {
+        persistConfig(working);
       }
       if (result.warning) {
         setStatusMessage({

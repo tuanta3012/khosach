@@ -38,6 +38,12 @@ import {
   type ZLibraryLibraryIndex,
   type ZLibraryMixedRecommendationsResult,
 } from '../services/zlibraryService';
+import {
+  blendAiRecommendationsIntoFeed,
+  clearZLibraryAiRecommendationsCache,
+  fetchZLibraryAiRecommendations,
+  getCachedZLibraryAiRecommendations,
+} from '../services/zlibraryAiRecommender';
 import { normalizeForComparison } from '../utils/fuzzyMatcher';
 import { loadLocalEbookSelection, type LocalEbookSelection } from '../utils/localEbookStorage';
 import { useToast } from '../context/ToastContext';
@@ -46,6 +52,51 @@ import { BookCover } from './BookCover';
 import { ZLibraryBookDetailModal, type ItemDownloadState } from './ZLibraryBookDetailModal';
 
 type RecommendationLoadTrigger = 'initial' | 'refresh' | 'manual';
+
+function mergeZLibraryBatch(
+  existing: readonly ZLibraryBookItem[],
+  incoming: readonly ZLibraryBookItem[],
+): { next: ZLibraryBookItem[]; added: number } {
+  const next = [...existing];
+  const indexByEditionKey = new Map<string, number>();
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < next.length; i += 1) {
+    indexById.set(next[i].externalSourceId.trim().toLowerCase(), i);
+    for (const ek of buildZLibraryEditionKeys(next[i])) {
+      if (!indexByEditionKey.has(ek)) indexByEditionKey.set(ek, i);
+    }
+  }
+  let added = 0;
+  for (const item of incoming) {
+    const idKey = item.externalSourceId.trim().toLowerCase();
+    const editionKeys = buildZLibraryEditionKeys(item);
+    let matchIdx = indexById.get(idKey);
+    if (matchIdx === undefined) {
+      for (const ek of editionKeys) {
+        const found = indexByEditionKey.get(ek);
+        if (found !== undefined) {
+          matchIdx = found;
+          break;
+        }
+      }
+    }
+    if (matchIdx !== undefined) {
+      const merged = mergeZLibraryBookItems(next[matchIdx], item);
+      next[matchIdx] = merged;
+      indexById.set(merged.externalSourceId.trim().toLowerCase(), matchIdx);
+      for (const ek of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
+        indexByEditionKey.set(ek, matchIdx);
+      }
+      continue;
+    }
+    const nextIdx = next.length;
+    next.push(item);
+    indexById.set(idKey, nextIdx);
+    for (const ek of editionKeys) indexByEditionKey.set(ek, nextIdx);
+    added += 1;
+  }
+  return { next, added };
+}
 
 export interface ZLibraryRecommendationsSectionProps {
   localEbooks: EbookRecord[];
@@ -320,9 +371,12 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   const [selectedBookForModal, setSelectedBookForModal] = useState<ZLibraryBookItem | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, ItemDownloadState>>({});
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
+  const [dismissedEditionKeys, setDismissedEditionKeys] = useState<Set<string>>(() => new Set());
 
   const requestIdRef = useRef(0);
   const activeRequestRef = useRef<{ requestId: number; page: number; trigger: RecommendationLoadTrigger } | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiSessionIdRef = useRef(0);
   const rawItemsRef = useRef<ZLibraryBookItem[]>([]);
   const localEbooksRef = useRef(localEbooks);
   const localBooksRef = useRef(localBooks);
@@ -345,6 +399,9 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
     if (!isZLibraryConfigured(latestConfig)) {
       requestIdRef.current += 1;
+      aiSessionIdRef.current += 1;
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
       activeRequestRef.current = null;
       setIsLoading(false);
       setIsLoadingMore(false);
@@ -365,6 +422,9 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     activeRequestRef.current = { requestId: reqId, page: targetPage, trigger };
     const startedAt = Date.now();
     if (targetPage === 1) {
+      aiSessionIdRef.current += 1;
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
       setLoadMoreHint(null);
       setIsLoading(true);
       setIsLoadingMore(false);
@@ -394,58 +454,63 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       if (reqId !== requestIdRef.current) return;
 
       let newItemsCount = 0;
-      const mergeBatchIntoList = (
-        existing: ZLibraryBookItem[],
-        incoming: ZLibraryBookItem[],
-      ): { next: ZLibraryBookItem[]; added: number } => {
-        const next = [...existing];
-        const indexByEditionKey = new Map<string, number>();
-        const indexById = new Map<string, number>();
-        for (let i = 0; i < next.length; i += 1) {
-          indexById.set(next[i].externalSourceId.trim().toLowerCase(), i);
-          for (const ek of buildZLibraryEditionKeys(next[i])) {
-            if (!indexByEditionKey.has(ek)) indexByEditionKey.set(ek, i);
-          }
-        }
-        let added = 0;
-        for (const item of incoming) {
-          const idKey = item.externalSourceId.trim().toLowerCase();
-          const editionKeys = buildZLibraryEditionKeys(item);
-          let matchIdx = indexById.get(idKey);
-          if (matchIdx === undefined) {
-            for (const ek of editionKeys) {
-              const found = indexByEditionKey.get(ek);
-              if (found !== undefined) {
-                matchIdx = found;
-                break;
-              }
-            }
-          }
-          if (matchIdx !== undefined) {
-            const merged = mergeZLibraryBookItems(next[matchIdx], item);
-            next[matchIdx] = merged;
-            indexById.set(merged.externalSourceId.trim().toLowerCase(), matchIdx);
-            for (const ek of [...editionKeys, ...buildZLibraryEditionKeys(merged)]) {
-              indexByEditionKey.set(ek, matchIdx);
-            }
-            continue;
-          }
-          const nextIdx = next.length;
-          next.push(item);
-          indexById.set(idKey, nextIdx);
-          for (const ek of editionKeys) indexByEditionKey.set(ek, nextIdx);
-          added += 1;
-        }
-        return { next, added };
-      };
-
       if (targetPage === 1) {
-        const { next, added } = mergeBatchIntoList([], result.items);
+        const cachedAiItems = isRefresh
+          ? []
+          : getCachedZLibraryAiRecommendations(
+              latestConfig,
+              localEbooksRef.current,
+              localBooksRef.current,
+            );
+        const initialPageItems = cachedAiItems.length > 0
+          ? blendAiRecommendationsIntoFeed(result.items, cachedAiItems, 30)
+          : result.items;
+        const { next, added } = mergeZLibraryBatch([], initialPageItems);
         rawItemsRef.current = next;
         setRawItems(next);
         newItemsCount = added;
+
+        if (isRefresh || cachedAiItems.length === 0) {
+          const aiSessionId = ++aiSessionIdRef.current;
+          const controller = new AbortController();
+          aiAbortRef.current = controller;
+          void fetchZLibraryAiRecommendations(latestConfig, {
+            localEbooks: localEbooksRef.current,
+            localBooks: localBooksRef.current,
+            excludeIds: next.map((item) => item.externalSourceId),
+            forceRefresh: isRefresh,
+            abortSignal: controller.signal,
+          })
+            .then((aiResult) => {
+              if (
+                controller.signal.aborted ||
+                aiSessionId !== aiSessionIdRef.current ||
+                rawItemsRef.current.length === 0 ||
+                aiResult.items.length === 0
+              ) {
+                return;
+              }
+              const { next: withAi, added: aiAdded } = mergeZLibraryBatch(
+                rawItemsRef.current,
+                aiResult.items,
+              );
+              if (aiAdded > 0) {
+                rawItemsRef.current = withAi;
+                setRawItems(withAi);
+              }
+            })
+            .catch((aiErr) => {
+              if (controller.signal.aborted) return;
+              log.debug('[ZLibraryRecommendations] Bỏ qua gợi ý AI nền:', aiErr);
+            })
+            .finally(() => {
+              if (aiAbortRef.current === controller) {
+                aiAbortRef.current = null;
+              }
+            });
+        }
       } else {
-        const { next, added } = mergeBatchIntoList(rawItemsRef.current, result.items);
+        const { next, added } = mergeZLibraryBatch(rawItemsRef.current, result.items);
         rawItemsRef.current = next;
         setRawItems(next);
         newItemsCount = added;
@@ -503,6 +568,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
   useEffect(() => {
     const handleConfigChange = () => {
       setConfig(loadZLibraryConfig());
+      clearZLibraryAiRecommendationsCache();
       void loadRecommendations(true, 1, 'refresh');
     };
     window.addEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
@@ -510,6 +576,12 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       window.removeEventListener(ZLIBRARY_CONFIG_CHANGED_EVENT, handleConfigChange);
     };
   }, [loadRecommendations]);
+
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     void loadRecommendations(false, 1, 'initial');
@@ -537,7 +609,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
       const extKey = item.externalSourceId.trim().toLowerCase();
       if (seen.has(extKey) || dismissedIds.has(extKey)) continue;
       const editionKeys = buildZLibraryEditionKeys(item);
-      if (editionKeys.some((ek) => seenEditionKeys.has(ek))) continue;
+      if (editionKeys.some((ek) => seenEditionKeys.has(ek) || dismissedEditionKeys.has(ek))) continue;
 
       let matched = cache.get(extKey);
       if (!matched) {
@@ -567,7 +639,7 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
     }
 
     return results;
-  }, [rawItems, libraryIndex, dismissedIds, searchFilterQuery, downloadStates]);
+  }, [rawItems, libraryIndex, dismissedIds, dismissedEditionKeys, searchFilterQuery, downloadStates]);
 
   const handleScrollToTop = useCallback(() => {
     const scrollEl = sectionRef.current?.closest('#book-list-scroll-area');
@@ -583,12 +655,27 @@ export const ZLibraryRecommendationsSection: FC<ZLibraryRecommendationsSectionPr
 
   const handleDismissBook = useCallback((item: ZLibraryBookItem) => {
     const extKey = item.externalSourceId.trim().toLowerCase();
-    dismissZLibraryBook(item.externalSourceId);
+    const editionKeys = buildZLibraryEditionKeys(item);
+    dismissZLibraryBook({
+      externalSourceId: item.externalSourceId,
+      title: item.title,
+      author: item.author,
+      language: item.language,
+      recommendationTags: item.recommendationTags,
+      editionKeys,
+    });
     setDismissedIds((prev) => {
       const next = new Set(prev);
       next.add(extKey);
       return next;
     });
+    if (editionKeys.length > 0) {
+      setDismissedEditionKeys((prev) => {
+        const next = new Set(prev);
+        for (const ek of editionKeys) next.add(ek);
+        return next;
+      });
+    }
     showToast('Đã ẩn sách khỏi danh sách đề xuất.', 'info');
   }, [showToast]);
 

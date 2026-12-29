@@ -216,3 +216,30 @@ test('high-volume burst logging preserves ERROR entries, redacts secrets, and co
   clearStoredLogs();
 });
 
+test('does not miscount false boolean flags as recitation, fallback, or 429 anomalies while still catching genuine ones', () => {
+  installMockLocalStorage();
+  clearStoredLogs();
+  initDiagnosticLogger('1.1.88');
+
+  log.tts('translation.chunk.success', { usedCopyrightRewrite: false, model: 'gemini-3.5-flash-lite' });
+  log.debug('[ReaderProgress] load event=success found=false primary=false fallback=false durationMs=36');
+  log.tts('api.request.failover', { rpmUsed: 1, tpmUsed: 2048, timeoutMs: 5000, usedFallback: false });
+
+  const cleanReport = getStoredLogsText('1.1.88');
+  assert.match(
+    cleanReport,
+    /Bất thường API\/Hệ thống: 429=0, 503=0, 400=0, timeout=0, recitation=0, no-slot=0, fallback=0/,
+  );
+
+  log.tts('translation.chunk.success', { usedCopyrightRewrite: true });
+  log.tts('model.fallback.start', { model: 'gemini-3.8-flash-lite-tts' });
+
+  const flaggedReport = getStoredLogsText('1.1.88');
+  assert.match(
+    flaggedReport,
+    /Bất thường API\/Hệ thống: 429=0, 503=0, 400=0, timeout=0, recitation=1, no-slot=0, fallback=1/,
+  );
+
+  clearStoredLogs();
+});
+
