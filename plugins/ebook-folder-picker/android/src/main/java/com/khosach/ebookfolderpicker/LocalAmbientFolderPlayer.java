@@ -4,11 +4,15 @@ import android.content.Context;
 import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
+import android.media.audiofx.DynamicsProcessing;
+import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.util.Log;
+import androidx.annotation.RequiresApi;
 import androidx.documentfile.provider.DocumentFile;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -21,6 +25,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Plays shuffled audio files (MP3, M4A, WAV, AAC, FLAC, OGG, OPUS, etc.) from a user-selected
@@ -42,10 +47,14 @@ final class LocalAmbientFolderPlayer {
     static final class AudioFileEntry {
         final String name;
         final Uri uri;
+        final long sizeBytes;
+        final long lastModifiedMs;
 
-        AudioFileEntry(String name, Uri uri) {
+        AudioFileEntry(String name, Uri uri, long sizeBytes, long lastModifiedMs) {
             this.name = name;
             this.uri = uri;
+            this.sizeBytes = sizeBytes;
+            this.lastModifiedMs = lastModifiedMs;
         }
     }
 
@@ -55,7 +64,15 @@ final class LocalAmbientFolderPlayer {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "KhoSach-LocalAmbientLoudness");
+        t.setDaemon(true);
+        t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2));
+        return t;
+    });
+    private final LocalAmbientLoudnessAnalyzer loudnessAnalyzer = new LocalAmbientLoudnessAnalyzer();
     private final Random random = new Random();
+    private AtomicBoolean currentAnalysisCancel = new AtomicBoolean(false);
 
     interface EmptyFolderListener {
         void onEmptyFolder(String folderUri);
@@ -82,10 +99,14 @@ final class LocalAmbientFolderPlayer {
     private int consecutiveErrors = 0;
 
     private MediaPlayer mediaPlayer = null;
+    private LoudnessEnhancer loudnessEnhancer = null;
+    private Object dynamicsProcessing = null;
     private boolean playerPrepared = false;
     private boolean playerPreparing = false;
     private int playbackGeneration = 0;
     private float currentGain = 0.0f;
+    private float currentTrackGain = LocalAmbientLoudnessAnalyzer.DEFAULT_INITIAL_TRACK_GAIN;
+    private float targetTrackGain = LocalAmbientLoudnessAnalyzer.DEFAULT_INITIAL_TRACK_GAIN;
     private boolean rampScheduled = false;
 
     private final Runnable rampRunnable = new Runnable() {
@@ -104,6 +125,16 @@ final class LocalAmbientFolderPlayer {
             } else {
                 currentGain += (diff > 0.0f ? stepPerTick : -stepPerTick);
             }
+
+            float trackSpan = Math.max(0.15f, Math.max(targetTrackGain, currentTrackGain));
+            float trackStep = Math.max(0.004f, trackSpan * ((float) RAMP_TICK_MS / 450.0f));
+            float trackDiff = targetTrackGain - currentTrackGain;
+            if (Math.abs(trackDiff) <= trackStep) {
+                currentTrackGain = targetTrackGain;
+            } else {
+                currentTrackGain += (trackDiff > 0.0f ? trackStep : -trackStep);
+            }
+
             applyGainToPlayer(currentGain);
 
             boolean shouldAudible = shouldBeAudible();
@@ -111,7 +142,7 @@ final class LocalAmbientFolderPlayer {
                 pauseOrReleaseWhenSilent();
                 return;
             }
-            if (Math.abs(target - currentGain) > 0.0005f) {
+            if (Math.abs(target - currentGain) > 0.0005f || Math.abs(targetTrackGain - currentTrackGain) > 0.002f) {
                 scheduleRampTick();
             }
         }
@@ -236,6 +267,7 @@ final class LocalAmbientFolderPlayer {
             phase = "idle";
             currentGain = 0.0f;
             scanGeneration += 1;
+            cancelActiveAnalysis();
             if (rampScheduled) {
                 mainHandler.removeCallbacks(rampRunnable);
                 rampScheduled = false;
@@ -243,6 +275,7 @@ final class LocalAmbientFolderPlayer {
             releasePlayerOnMain();
         });
         scanExecutor.shutdownNow();
+        analysisExecutor.shutdownNow();
     }
 
     private boolean shouldBeAudible() {
@@ -287,6 +320,7 @@ final class LocalAmbientFolderPlayer {
         scanInFlight = true;
         scanningFolderUri = folderUriString;
         scanExecutor.execute(() -> {
+            loudnessAnalyzer.ensureCacheLoaded(ctx);
             List<AudioFileEntry> found = scanAudioFilesInTree(ctx, folderUriString, MAX_TRACKS);
             mainHandler.post(() -> {
                 if (released || gen != scanGeneration) return;
@@ -345,9 +379,22 @@ final class LocalAmbientFolderPlayer {
         int trackIndex = shuffledOrder.get(orderPosition % shuffledOrder.size());
         AudioFileEntry entry = tracks.get(trackIndex);
         releasePlayerOnMain();
+        cancelActiveAnalysis();
         if (restartFade) {
             currentGain = 0.0f;
         }
+        final String cacheKey = LocalAmbientLoudnessAnalyzer.buildCacheKey(
+            entry.uri.toString(),
+            entry.sizeBytes,
+            entry.lastModifiedMs
+        );
+        LocalAmbientLoudnessAnalyzer.LoudnessProfile cached = loudnessAnalyzer.getCached(ctx, cacheKey);
+        float initialTrackGain = cached != null
+            ? cached.gainFactor
+            : LocalAmbientLoudnessAnalyzer.DEFAULT_INITIAL_TRACK_GAIN;
+        currentTrackGain = initialTrackGain;
+        targetTrackGain = initialTrackGain;
+
         final int playGen = ++playbackGeneration;
         try {
             MediaPlayer player = new MediaPlayer();
@@ -358,7 +405,7 @@ final class LocalAmbientFolderPlayer {
                     .build()
             );
             player.setDataSource(ctx, entry.uri);
-            player.setVolume(currentGain, currentGain);
+            player.setVolume(0.0f, 0.0f);
             player.setOnPreparedListener(mp -> {
                 if (released || playGen != playbackGeneration || mp != mediaPlayer) {
                     releaseQuietly(mp);
@@ -367,9 +414,10 @@ final class LocalAmbientFolderPlayer {
                 playerPreparing = false;
                 playerPrepared = true;
                 consecutiveErrors = 0;
+                attachAudioEffectsOnMain(mp);
                 if (shouldBeAudible()) {
                     try {
-                        mp.setVolume(currentGain, currentGain);
+                        applyGainToPlayer(currentGain);
                         mp.start();
                     } catch (Exception error) {
                         Log.w(TAG, "Unable to start prepared ambient track: " + entry.name, error);
@@ -399,9 +447,36 @@ final class LocalAmbientFolderPlayer {
             playerPreparing = true;
             playerPrepared = false;
             player.prepareAsync();
+            if (cached == null) {
+                startBackgroundTrackAnalysis(ctx, entry, cacheKey, playGen);
+            }
         } catch (Exception error) {
             Log.w(TAG, "Could not open ambient track: " + entry.name, error);
             handleTrackFailureOnMain();
+        }
+    }
+
+    private void cancelActiveAnalysis() {
+        currentAnalysisCancel.set(true);
+        currentAnalysisCancel = new AtomicBoolean(false);
+    }
+
+    private void startBackgroundTrackAnalysis(Context ctx, AudioFileEntry entry, String cacheKey, int playGen) {
+        final AtomicBoolean cancelToken = currentAnalysisCancel;
+        final boolean hasDynamicLimiter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P;
+        try {
+            analysisExecutor.execute(() -> {
+                if (released || cancelToken.get()) return;
+                LocalAmbientLoudnessAnalyzer.LoudnessProfile profile =
+                    loudnessAnalyzer.analyzeAndCacheTrack(ctx, entry.uri, cacheKey, hasDynamicLimiter, cancelToken);
+                if (profile == null || cancelToken.get()) return;
+                mainHandler.post(() -> {
+                    if (released || playGen != playbackGeneration || cancelToken.get()) return;
+                    targetTrackGain = profile.gainFactor;
+                    scheduleRampTick();
+                });
+            });
+        } catch (Exception ignored) {
         }
     }
 
@@ -446,13 +521,128 @@ final class LocalAmbientFolderPlayer {
         orderPosition = 0;
     }
 
-    private void applyGainToPlayer(float gain) {
+    private void attachAudioEffectsOnMain(MediaPlayer mp) {
+        releaseAudioEffectsOnMain();
+        int sessionId;
+        try {
+            sessionId = mp.getAudioSessionId();
+        } catch (Exception ignored) {
+            return;
+        }
+        if (sessionId <= 0) return;
+
+        // LoudnessEnhancer (API 19+): lets quiet tracks boost smoothly above MediaPlayer's 1.0 ceiling
+        try {
+            LoudnessEnhancer enhancer = new LoudnessEnhancer(sessionId);
+            enhancer.setTargetGain(0);
+            enhancer.setEnabled(true);
+            loudnessEnhancer = enhancer;
+        } catch (Exception error) {
+            Log.w(TAG, "LoudnessEnhancer unavailable on this device", error);
+            loudnessEnhancer = null;
+        }
+
+        // DynamicsProcessing (API 28+): gentle wideband compression + peak limiter to tame loud crescendos
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            dynamicsProcessing = createDynamicsProcessingApi28(sessionId);
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.P)
+    private static Object createDynamicsProcessingApi28(int sessionId) {
+        try {
+            DynamicsProcessing.Config.Builder builder = new DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                2,
+                false, 0,
+                true, 1,
+                false, 0,
+                true
+            );
+            DynamicsProcessing.Mbc mbc = new DynamicsProcessing.Mbc(true, true, 1);
+            DynamicsProcessing.MbcBand band = new DynamicsProcessing.MbcBand(
+                true,
+                20000.0f,
+                18.0f,
+                240.0f,
+                4.0f,
+                -18.0f,
+                10.0f,
+                -90.0f,
+                1.0f,
+                0.0f,
+                0.0f
+            );
+            mbc.setBand(0, band);
+            builder.setMbcAllChannelsTo(mbc);
+
+            DynamicsProcessing.Limiter limiter = new DynamicsProcessing.Limiter(
+                true,
+                true,
+                0,
+                2.0f,
+                60.0f,
+                10.0f,
+                -3.0f,
+                0.0f
+            );
+            builder.setLimiterAllChannelsTo(limiter);
+
+            DynamicsProcessing dp = new DynamicsProcessing(0, sessionId, builder.build());
+            dp.setEnabled(true);
+            return dp;
+        } catch (Exception error) {
+            Log.w(TAG, "DynamicsProcessing unavailable on this device", error);
+            return null;
+        }
+    }
+
+    private void releaseAudioEffectsOnMain() {
+        LoudnessEnhancer le = loudnessEnhancer;
+        loudnessEnhancer = null;
+        if (le != null) {
+            try {
+                le.release();
+            } catch (Exception ignored) {
+            }
+        }
+        Object dpObj = dynamicsProcessing;
+        dynamicsProcessing = null;
+        if (dpObj != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            releaseDynamicsProcessingApi28(dpObj);
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.P)
+    private static void releaseDynamicsProcessingApi28(Object dpObj) {
+        try {
+            ((DynamicsProcessing) dpObj).release();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void applyGainToPlayer(float duckGain) {
         MediaPlayer mp = mediaPlayer;
         if (mp == null || !playerPrepared) return;
-        float g = clamp(gain, 0.0f, 0.6f);
+        float safeDuck = clamp(duckGain, 0.0f, 1.0f);
+        float safeTrack = clamp(
+            currentTrackGain,
+            LocalAmbientLoudnessAnalyzer.MIN_TRACK_GAIN,
+            LocalAmbientLoudnessAnalyzer.MAX_TRACK_GAIN
+        );
+        float effectiveGain = safeDuck * safeTrack;
+        LocalAmbientLoudnessAnalyzer.GainSplit split =
+            LocalAmbientLoudnessAnalyzer.splitPlayerVolumeAndBoost(effectiveGain);
         try {
-            mp.setVolume(g, g);
+            mp.setVolume(split.playerVolume, split.playerVolume);
         } catch (Exception ignored) {
+        }
+        LoudnessEnhancer le = loudnessEnhancer;
+        if (le != null) {
+            try {
+                le.setTargetGain(split.boostMillibels);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -474,6 +664,7 @@ final class LocalAmbientFolderPlayer {
 
     private void releasePlayerOnMain() {
         playbackGeneration += 1;
+        releaseAudioEffectsOnMain();
         MediaPlayer mp = mediaPlayer;
         mediaPlayer = null;
         playerPrepared = false;
@@ -510,7 +701,9 @@ final class LocalAmbientFolderPlayer {
             String[] projection = new String[] {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
             };
 
             while (!pendingDirs.isEmpty() && results.size() < limit) {
@@ -521,6 +714,8 @@ final class LocalAmbientFolderPlayer {
                     int idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
                     int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
                     int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                    int sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+                    int modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
                     while (cursor.moveToNext() && results.size() < limit) {
                         if (idIdx < 0 || nameIdx < 0) continue;
                         String docId = cursor.getString(idIdx);
@@ -535,7 +730,9 @@ final class LocalAmbientFolderPlayer {
                         }
                         if (isSupportedAudioFile(displayName, mimeType)) {
                             Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                            results.add(new AudioFileEntry(displayName, docUri));
+                            long sizeBytes = (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) ? cursor.getLong(sizeIdx) : 0L;
+                            long lastModifiedMs = (modIdx >= 0 && !cursor.isNull(modIdx)) ? cursor.getLong(modIdx) : 0L;
+                            results.add(new AudioFileEntry(displayName, docUri, sizeBytes, lastModifiedMs));
                         }
                     }
                 } catch (Exception dirError) {
