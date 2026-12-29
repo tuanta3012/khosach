@@ -1,6 +1,7 @@
 import { log } from '../utils/logger';
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import { normalizeAmbientVolumePercent } from './localAmbientPlaylist';
 import {
   NORMALIZE_FIELD_KEYS,
   type BookRecord,
@@ -271,6 +272,9 @@ export function normalizeSyncedTtsPrefs(raw: unknown): SyncedTtsPrefs | undefine
     ambientBedEnabled: raw.ambientBedEnabled === true,
     ...(raw.ambientMusicSource === 'local_folder' || raw.ambientMusicSource === 'synth'
       ? { ambientMusicSource: raw.ambientMusicSource }
+      : {}),
+    ...(typeof raw.ambientVolumePercent === 'number' && Number.isFinite(raw.ambientVolumePercent)
+      ? { ambientVolumePercent: normalizeAmbientVolumePercent(raw.ambientVolumePercent) }
       : {}),
     updatedAt,
   };

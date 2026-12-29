@@ -458,6 +458,10 @@ export default function App() {
             : 'synth',
       ambientMusicFolderUri: current.ambientMusicFolderUri,
       ambientMusicFolderName: current.ambientMusicFolderName,
+      ambientVolumePercent:
+        typeof prefs.ambientVolumePercent === 'number' && Number.isFinite(prefs.ambientVolumePercent)
+          ? prefs.ambientVolumePercent
+          : current.ambientVolumePercent,
     });
     saveAudioBookCompressionMode(prefs.compressionMode);
     ttsPrefsUpdatedAtRef.current = prefs.updatedAt;

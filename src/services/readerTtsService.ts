@@ -17,6 +17,10 @@ import {
   resolveInterChunkPauseMsForAmbient,
 } from './readerTextChunker';
 import {
+  DEFAULT_AMBIENT_VOLUME_PERCENT,
+  normalizeAmbientVolumePercent,
+} from './localAmbientPlaylist';
+import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
   PRIMARY_TTS_MODEL,
@@ -115,6 +119,7 @@ export interface ReaderTtsSettings {
   ambientMusicSource?: 'synth' | 'local_folder';
   ambientMusicFolderUri?: string;
   ambientMusicFolderName?: string;
+  ambientVolumePercent?: number;
 }
 
 export interface ReaderDialogueSegment {
@@ -464,6 +469,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   autoLightsOut: true,
   ambientBedEnabled: false,
   ambientMusicSource: 'synth',
+  ambientVolumePercent: DEFAULT_AMBIENT_VOLUME_PERCENT,
 };
 
 export function resolveEffectiveTtsSettings(
@@ -1381,6 +1387,7 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
         typeof stored.ambientMusicFolderName === 'string' && stored.ambientMusicFolderName.trim()
           ? stored.ambientMusicFolderName.trim()
           : undefined,
+      ambientVolumePercent: normalizeAmbientVolumePercent(stored.ambientVolumePercent),
     };
   } catch (error) {
     log.warn('[Reader TTS] Không thể đọc cấu hình giọng đọc:', error);
@@ -1420,6 +1427,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
       ambientBedEnabled: settings.ambientBedEnabled === true,
       ambientMusicSource:
         settings.ambientMusicSource === 'local_folder' ? ('local_folder' as const) : ('synth' as const),
+      ambientVolumePercent: normalizeAmbientVolumePercent(settings.ambientVolumePercent),
       ...(cleanFolderUri ? { ambientMusicFolderUri: cleanFolderUri } : {}),
       ...(cleanFolderName ? { ambientMusicFolderName: cleanFolderName } : {}),
     };

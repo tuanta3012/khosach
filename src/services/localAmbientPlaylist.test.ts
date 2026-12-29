@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_AMBIENT_VOLUME_PERCENT,
   LOCAL_AUDIO_ACCEPT_ATTR,
+  MAX_AMBIENT_VOLUME_PERCENT,
+  MIN_AMBIENT_VOLUME_PERCENT,
   createLocalTrackQueue,
   createShuffledIndices,
   extractFolderNameFromWebFiles,
@@ -10,6 +13,7 @@ import {
   getAudioFileExtension,
   isSupportedLocalAudioFileName,
   normalizeAmbientMusicSource,
+  normalizeAmbientVolumePercent,
   resolveEffectiveAmbientMusicSource,
   stepAmbientVolume,
 } from './localAmbientPlaylist';
@@ -119,4 +123,12 @@ test('stepAmbientVolume ramps smoothly and clamps to [0, 1]', () => {
   assert.equal(stepAmbientVolume(0.2, 0.07, 0.04), 0.16);
   assert.equal(stepAmbientVolume(0.08, 0.07, 0.04), 0.07);
   assert.equal(stepAmbientVolume(-0.5, 2, 0.1), 0.1);
+});
+
+test('normalizeAmbientVolumePercent defaults cleanly and clamps to supported bounds', () => {
+  assert.equal(normalizeAmbientVolumePercent(undefined), DEFAULT_AMBIENT_VOLUME_PERCENT);
+  assert.equal(normalizeAmbientVolumePercent(Number.NaN), DEFAULT_AMBIENT_VOLUME_PERCENT);
+  assert.equal(normalizeAmbientVolumePercent(2), MIN_AMBIENT_VOLUME_PERCENT);
+  assert.equal(normalizeAmbientVolumePercent(500), MAX_AMBIENT_VOLUME_PERCENT);
+  assert.equal(normalizeAmbientVolumePercent(145.4), 145);
 });

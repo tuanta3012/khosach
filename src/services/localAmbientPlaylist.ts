@@ -160,6 +160,18 @@ export function resolveEffectiveAmbientMusicSource(params: {
   return (params.localFileCount || 0) > 0 ? 'local_folder' : 'synth';
 }
 
+export const DEFAULT_AMBIENT_VOLUME_PERCENT = 100;
+export const MIN_AMBIENT_VOLUME_PERCENT = 10;
+export const MAX_AMBIENT_VOLUME_PERCENT = 250;
+
+export function normalizeAmbientVolumePercent(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_AMBIENT_VOLUME_PERCENT;
+  }
+  const rounded = Math.round(raw);
+  return Math.min(MAX_AMBIENT_VOLUME_PERCENT, Math.max(MIN_AMBIENT_VOLUME_PERCENT, rounded));
+}
+
 export function stepAmbientVolume(
   current: number,
   target: number,

@@ -183,8 +183,8 @@ final class LocalAmbientFolderPlayer {
             if (released) return;
             this.enabled = enabled;
             this.activeMode = useLocalFolder && !cleanUri.isEmpty();
-            this.speakingVolume = clamp(speakingVolume, 0.0f, 0.35f);
-            this.pauseVolume = clamp(pauseVolume, 0.0f, 0.45f);
+            this.speakingVolume = clamp(speakingVolume, 0.0f, 0.55f);
+            this.pauseVolume = clamp(pauseVolume, 0.0f, 0.75f);
             this.crossfadeMs = Math.max(300, Math.min(3500, crossfadeMs));
             this.phase = cleanPhase;
             this.externalFocusScale = clamp(externalFocusScale, 0.0f, 1.0f);

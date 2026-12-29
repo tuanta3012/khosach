@@ -23,6 +23,7 @@ import type {
   SyncedZLibraryTasteState,
 } from '../types';
 import { getCachedDeviceIdSync, getOrResolveDeviceIdentity } from '../utils/deviceIdentity';
+import { normalizeAmbientVolumePercent } from './localAmbientPlaylist';
 import { log } from '../utils/logger';
 import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { loadAudioBookCompressionMode, normalizeAudioBookCompressionMode } from './audioPackager';
@@ -205,6 +206,7 @@ export function buildSyncedTtsPrefsFromLocal(updatedAt = Date.now()): SyncedTtsP
     autoLightsOut: settings.autoLightsOut !== false,
     ambientBedEnabled: settings.ambientBedEnabled === true,
     ambientMusicSource: settings.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
+    ambientVolumePercent: normalizeAmbientVolumePercent(settings.ambientVolumePercent),
     updatedAt: Math.max(1, Math.round(updatedAt)),
   };
 }

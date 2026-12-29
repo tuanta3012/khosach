@@ -98,4 +98,20 @@ test('computeAmbientPlaybackTargetState handles auto-ducking, pause swell, and o
   });
   assert.equal(between.shouldPlay, true);
   assert.equal(between.targetGain, SAMPLE_DECISION.pauseVolume);
+
+  const quieter = computeAmbientPlaybackTargetState({
+    enabled: true,
+    decision: SAMPLE_DECISION,
+    playbackPhase: 'playing',
+    volumePercent: 50,
+  });
+  assert.ok(Math.abs(quieter.targetGain - SAMPLE_DECISION.speakingVolume * 0.5) < 0.0002);
+
+  const louder = computeAmbientPlaybackTargetState({
+    enabled: true,
+    decision: SAMPLE_DECISION,
+    playbackPhase: 'between',
+    volumePercent: 200,
+  });
+  assert.ok(Math.abs(louder.targetGain - SAMPLE_DECISION.pauseVolume * 2.0) < 0.0002);
 });

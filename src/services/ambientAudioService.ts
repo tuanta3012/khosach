@@ -8,6 +8,7 @@ import type {
 
 import {
   createLocalTrackQueue,
+  normalizeAmbientVolumePercent,
   resolveEffectiveAmbientMusicSource,
   stepAmbientVolume,
   type AmbientMusicSource,
@@ -37,6 +38,7 @@ export interface AmbientUpdateParams {
   musicSource?: AmbientMusicSource;
   localFolderUri?: string;
   localPlaylistFiles?: File[];
+  volumePercent?: number;
 }
 
 const DEFAULT_SAMPLE_RATE = 24000;
@@ -504,9 +506,11 @@ export function computeAmbientPlaybackTargetState(params: AmbientUpdateParams): 
       shouldPlay: false,
     };
   }
-  const targetGain = playbackPhase === 'loading' || playbackPhase === 'between'
+  const volumeScale = normalizeAmbientVolumePercent(params.volumePercent) / 100;
+  const baseTarget = playbackPhase === 'loading' || playbackPhase === 'between'
     ? decision.pauseVolume
     : decision.speakingVolume;
+  const targetGain = Math.min(0.85, Math.max(0, Number((baseTarget * volumeScale).toFixed(4))));
   return {
     enabled,
     preset: decision.preset,
@@ -589,15 +593,18 @@ class AmbientAudioController {
     const cleanFolderUri = effectiveSource === 'local_folder'
       ? (params.localFolderUri || '').trim()
       : '';
-    const bridgeKey = `${enabled ? 1 : 0}|${decision.preset}|${decision.variation}|${decision.speakingVolume}|${decision.pauseVolume}|${decision.crossfadeMs}|${playbackPhase}|${effectiveSource}|${cleanFolderUri}`;
+    const volumeScale = normalizeAmbientVolumePercent(params.volumePercent) / 100;
+    const scaledSpeakingVolume = Math.min(0.55, Math.max(0, Number((decision.speakingVolume * volumeScale).toFixed(4))));
+    const scaledPauseVolume = Math.min(0.75, Math.max(0, Number((decision.pauseVolume * volumeScale).toFixed(4))));
+    const bridgeKey = `${enabled ? 1 : 0}|${decision.preset}|${decision.variation}|${scaledSpeakingVolume}|${scaledPauseVolume}|${decision.crossfadeMs}|${playbackPhase}|${effectiveSource}|${cleanFolderUri}`;
     if (bridgeKey === this.lastNativeKey) return;
     this.lastNativeKey = bridgeKey;
     void BackgroundReaderAudio.setAmbientBed({
       enabled,
       preset: decision.preset,
       variation: decision.variation,
-      speakingVolume: decision.speakingVolume,
-      pauseVolume: decision.pauseVolume,
+      speakingVolume: scaledSpeakingVolume,
+      pauseVolume: scaledPauseVolume,
       crossfadeMs: decision.crossfadeMs,
       playbackPhase,
       musicSource: effectiveSource,

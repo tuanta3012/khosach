@@ -88,6 +88,7 @@ export interface SyncedTtsPrefs {
   ambientMusicSource?: 'synth' | 'local_folder';
   ambientMusicFolderUri?: string;
   ambientMusicFolderName?: string;
+  ambientVolumePercent?: number;
   updatedAt: number;
 }
 

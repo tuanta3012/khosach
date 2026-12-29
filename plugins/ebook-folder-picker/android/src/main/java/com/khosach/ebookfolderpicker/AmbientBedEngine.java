@@ -158,8 +158,8 @@ public final class AmbientBedEngine {
                 this.preset = sanitizePreset(preset);
             }
             this.variation = Math.abs(variation) % 4;
-            this.speakingVolume = clamp(speakingVolume, 0.0f, 0.35f);
-            this.pauseVolume = clamp(pauseVolume, 0.0f, 0.45f);
+            this.speakingVolume = clamp(speakingVolume, 0.0f, 0.55f);
+            this.pauseVolume = clamp(pauseVolume, 0.0f, 0.75f);
             this.crossfadeMs = Math.max(300, Math.min(3500, crossfadeMs));
             if (phase != null && !phase.trim().isEmpty()) {
                 this.phase = phase.trim();

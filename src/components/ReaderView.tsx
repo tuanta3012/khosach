@@ -245,10 +245,14 @@ import {
 } from '../services/ambientContextAnalyzer';
 import { ambientAudioService } from '../services/ambientAudioService';
 import {
+  DEFAULT_AMBIENT_VOLUME_PERCENT,
   LOCAL_AUDIO_ACCEPT_ATTR,
+  MAX_AMBIENT_VOLUME_PERCENT,
+  MIN_AMBIENT_VOLUME_PERCENT,
   extractFolderNameFromWebFiles,
   filterSupportedLocalAudioFiles,
   formatLocalMusicFolderLabel,
+  normalizeAmbientVolumePercent,
 } from '../services/localAmbientPlaylist';
 
 interface ReaderViewProps {
@@ -1203,6 +1207,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       musicSource: activeSettings.ambientMusicSource || 'synth',
       localFolderUri: activeSettings.ambientMusicFolderUri,
       localPlaylistFiles: localMusicFilesRef.current,
+      volumePercent: normalizeAmbientVolumePercent(activeSettings.ambientVolumePercent),
     });
   };
 
@@ -8005,7 +8010,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         Boolean(previous.ambientBedEnabled) !== Boolean(draftTtsSettings.ambientBedEnabled) ||
         (previous.ambientMusicSource || 'synth') !== (draftTtsSettings.ambientMusicSource || 'synth') ||
         (previous.ambientMusicFolderUri || '') !== (draftTtsSettings.ambientMusicFolderUri || '') ||
-        (previous.ambientMusicFolderName || '') !== (draftTtsSettings.ambientMusicFolderName || '');
+        (previous.ambientMusicFolderName || '') !== (draftTtsSettings.ambientMusicFolderName || '') ||
+        normalizeAmbientVolumePercent(previous.ambientVolumePercent) !==
+          normalizeAmbientVolumePercent(draftTtsSettings.ambientVolumePercent);
       const voiceChangedFromPrevious = hasTtsVoiceSettingsChanged(previous, draftTtsSettings);
       const voiceChangedFromOpened = openedBaseline
         ? hasTtsVoiceSettingsChanged(openedBaseline, draftTtsSettings)
@@ -8025,6 +8032,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               draftTtsSettings.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
             ambientMusicFolderUri: draftTtsSettings.ambientMusicFolderUri,
             ambientMusicFolderName: draftTtsSettings.ambientMusicFolderName,
+            ambientVolumePercent: normalizeAmbientVolumePercent(draftTtsSettings.ambientVolumePercent),
           };
           saveReaderTtsSettings(merged);
           setTtsSettings(merged);
@@ -9925,6 +9933,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                 {draftTtsSettings.ambientBedEnabled === true && (() => {
                   const useLocalFolder = draftTtsSettings.ambientMusicSource === 'local_folder';
+                  const draftAmbientVolumePercent = normalizeAmbientVolumePercent(
+                    draftTtsSettings.ambientVolumePercent,
+                  );
                   const hasConfiguredFolder = isNativeBackgroundAudio
                     ? Boolean(draftTtsSettings.ambientMusicFolderUri)
                     : localMusicFilesRef.current.length > 0;
@@ -9934,8 +9945,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   );
 
                   return (
-                    <div className={`space-y-2 rounded-xl border px-3 py-2.5 ${palette.card}`}>
-                      <div className="flex items-center justify-between gap-3">
+                    <div className={`space-y-2.5 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className={`flex items-center gap-1.5 text-xs font-bold ${palette.text}`}>
+                            <Volume2 className="h-3.5 w-3.5 shrink-0 text-accent" />
+                            <span>Âm lượng nhạc nền</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {draftAmbientVolumePercent !== DEFAULT_AMBIENT_VOLUME_PERCENT && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateDraftTtsSettings({
+                                    ambientVolumePercent: DEFAULT_AMBIENT_VOLUME_PERCENT,
+                                  })
+                                }
+                                className="rounded px-1.5 py-0.5 text-[10px] font-bold text-accent hover:bg-accent/10"
+                              >
+                                Mặc định
+                              </button>
+                            )}
+                            <span className={`min-w-[38px] text-right text-xs font-bold tabular-nums ${palette.text}`}>
+                              {draftAmbientVolumePercent}%
+                            </span>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={MIN_AMBIENT_VOLUME_PERCENT}
+                          max={MAX_AMBIENT_VOLUME_PERCENT}
+                          step={5}
+                          value={draftAmbientVolumePercent}
+                          aria-label="Âm lượng nhạc nền"
+                          onChange={(event) =>
+                            updateDraftTtsSettings({
+                              ambientVolumePercent: normalizeAmbientVolumePercent(Number(event.target.value)),
+                            })
+                          }
+                          className="h-7 w-full touch-none cursor-pointer accent-[var(--accent)]"
+                        />
+                      </div>
+
+                      <div className={`flex items-center justify-between gap-3 border-t pt-2 ${palette.border}`}>
                         <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>
                           Nhạc từ thư mục
                         </div>
