@@ -7765,7 +7765,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               lastNativeQueueSyncCountRef.current = snapshot.manifest.completedChunks;
               void BackgroundReaderAudio.updateOfflineQueue({
                 queueSessionId: activeOfflineQueueRef.current.queueSessionId,
-                items: buildOfflineQueueItems(snapshot.manifest),
+                items: buildOfflineQueueItems(snapshot.manifest, {
+                  ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+                }),
               }).catch(() => undefined);
             }
           }
@@ -7793,7 +7795,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         lastNativeQueueSyncCountRef.current = finalManifest.completedChunks;
         void BackgroundReaderAudio.updateOfflineQueue({
           queueSessionId: activeOfflineQueueRef.current.queueSessionId,
-          items: buildOfflineQueueItems(finalManifest),
+          items: buildOfflineQueueItems(finalManifest, {
+            ambientBedEnabled: ttsSettingsRef.current.ambientBedEnabled === true,
+          }),
         }).catch(() => undefined);
       }
     } catch (error) {
@@ -8047,6 +8051,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     ? 'paused'
                     : 'idle';
             syncAmbientBed(livePhase, { settingsOverride: merged, forceReanalyze: true });
+            if (
+              isNativeBackgroundAudio &&
+              activeOfflineQueueRef.current &&
+              offlineManifestRef.current
+            ) {
+              void BackgroundReaderAudio.updateOfflineQueue({
+                queueSessionId: activeOfflineQueueRef.current.queueSessionId,
+                items: buildOfflineQueueItems(offlineManifestRef.current, {
+                  ambientBedEnabled: merged.ambientBedEnabled === true,
+                }),
+              }).catch(() => undefined);
+            }
           }
           onTtsPrefsChanged?.();
         }

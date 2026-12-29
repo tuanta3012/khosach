@@ -2434,6 +2434,7 @@ export async function runAudioBookDownload(
           sourceEndOffset,
           chapterTextLength: firstSpan?.chapterTextLength ?? sourceChapter?.textLength ?? chunk.endOffset,
           sourceSpans: chunk.sourceSpans,
+          ...(chunk.isChapterEnd ? { isChapterEnd: true } : {}),
           textHash: computeChunkTextHash(chunk.text),
           durationMs: 0,
           status: 'pending',

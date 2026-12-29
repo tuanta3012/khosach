@@ -86,7 +86,7 @@ public class BackgroundReaderService extends Service {
             this.filePath = filePath != null ? filePath : "";
             this.subtitle = subtitle != null ? subtitle : "";
             this.durationMs = Math.max(0L, durationMs);
-            this.pauseAfterMs = Math.max(0, Math.min(4000, pauseAfterMs));
+            this.pauseAfterMs = Math.max(0, Math.min(10000, pauseAfterMs));
         }
     }
 
@@ -291,7 +291,7 @@ public class BackgroundReaderService extends Service {
             this.headers = headers;
             this.bodyJson = bodyJson;
             this.initialSeekMs = Math.max(0, initialSeekMs);
-            this.preGapMs = Math.max(0, Math.min(4000, preGapMs));
+            this.preGapMs = Math.max(0, Math.min(10000, preGapMs));
             this.createdAtMs = android.os.SystemClock.elapsedRealtime();
             if (this.initialSeekMs > 0) {
                 this.pendingSeekBytes = ((long) this.initialSeekMs * 48L) & ~1L;
@@ -2760,12 +2760,13 @@ public class BackgroundReaderService extends Service {
             int nextIndex = queueCurrentIndex + 1;
             if (nextIndex >= 0 && nextIndex < queueItems.size()) {
                 long pauseMs = finishedItem != null
-                    ? Math.max(0L, Math.min(4000L, finishedItem.pauseAfterMs))
+                    ? Math.max(0L, Math.min(10000L, finishedItem.pauseAfterMs))
                     : 500L;
                 if (isAmbientBedEnabled() && pauseMs > 0L) {
-                    long ambientMinPause = pauseMs >= 800L ? 2400L : 1400L;
-                    if (pauseMs < ambientMinPause) {
-                        pauseMs = ambientMinPause;
+                    if (pauseMs < 400L) {
+                        pauseMs = 900L;
+                    } else if (pauseMs < 800L) {
+                        pauseMs = 3000L;
                     }
                 }
                 queueCurrentIndex = nextIndex;

@@ -369,7 +369,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             : 0;
         Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
         final int transitionPauseMs = transitionPauseObj != null
-            ? Math.max(0, Math.min(4000, transitionPauseObj))
+            ? Math.max(0, Math.min(10000, transitionPauseObj))
             : 0;
 
         if (url == null || url.trim().isEmpty() || body == null || body.isEmpty()) {
@@ -467,7 +467,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
         Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
         final int transitionPauseMs = transitionPauseObj != null
-            ? Math.max(0, Math.min(4000, transitionPauseObj))
+            ? Math.max(0, Math.min(10000, transitionPauseObj))
             : 0;
 
         streamExecutor.execute(() -> {

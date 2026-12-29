@@ -124,15 +124,29 @@ test('resolveOfflineChunkPauseMs distinguishes normal, chapter, copyright-split,
   const markedChapterEnd = { ...c0, isChapterEnd: true };
   assert.equal(resolveOfflineChunkPauseMs(markedChapterEnd, c1), 900);
 
-  assert.equal(resolveOfflineChunkPauseMs(c0, c1, { ambientBedEnabled: true }), 1400);
-  assert.equal(resolveOfflineChunkPauseMs(c1, c2, { ambientBedEnabled: true }), 2400);
+  assert.equal(resolveOfflineChunkPauseMs(c0, c1, { ambientBedEnabled: true }), 3000);
+  assert.equal(resolveOfflineChunkPauseMs(c1, c2, { ambientBedEnabled: true }), 5000);
   assert.equal(resolveOfflineChunkPauseMs(splitLeft, splitRight, { ambientBedEnabled: true }), 900);
   assert.equal(resolveOfflineChunkPauseMs(c2, null, { ambientBedEnabled: true }), 0);
 
   const ambientItems = buildOfflineQueueItems(manifest, { ambientBedEnabled: true });
-  assert.equal(ambientItems[0]?.pauseAfterMs, 1400);
-  assert.equal(ambientItems[1]?.pauseAfterMs, 2400);
+  assert.equal(ambientItems[0]?.pauseAfterMs, 3000);
+  assert.equal(ambientItems[1]?.pauseAfterMs, 5000);
   assert.equal(ambientItems[2]?.pauseAfterMs, 0);
+
+  // Split chunk that ends a chapter: left -> right uses split pause (900ms), right -> next chapter uses chapter pause (5000ms)
+  const splitChapterLeft = { ...c1, parentChunkIndex: 1, splitDepth: 1, subIndex: 0, isChapterEnd: false };
+  const splitChapterRight = { ...c1, index: 2, parentChunkIndex: 1, splitDepth: 1, subIndex: 1, isChapterEnd: true };
+  assert.equal(resolveOfflineChunkPauseMs(splitChapterLeft, splitChapterRight, { ambientBedEnabled: true }), 900);
+  assert.equal(resolveOfflineChunkPauseMs(splitChapterRight, c2, { ambientBedEnabled: true }), 5000);
+  assert.equal(resolveOfflineChunkPauseMs(splitChapterRight, c2, { ambientBedEnabled: false }), 900);
+
+  // Legacy manifest without sourceSpans/isChapterEnd still detects chapter boundaries via chapterIndex/spineIndex
+  const legacyCh0A = { ...c0, sourceSpans: undefined, isChapterEnd: undefined };
+  const legacyCh0B = { ...c1, sourceSpans: undefined, isChapterEnd: undefined };
+  const legacyCh1 = { ...c2, sourceSpans: undefined, isChapterEnd: undefined };
+  assert.equal(resolveOfflineChunkPauseMs(legacyCh0A, legacyCh0B, { ambientBedEnabled: true }), 3000);
+  assert.equal(resolveOfflineChunkPauseMs(legacyCh0B, legacyCh1, { ambientBedEnabled: true }), 5000);
 });
 
 test('computeChunkSyncPosition calculates bounded fraction and character offset', () => {

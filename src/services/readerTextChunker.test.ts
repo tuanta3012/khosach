@@ -172,20 +172,10 @@ test('resolveInterChunkPauseMsForAmbient preserves snappy default gaps and expan
   assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, false), 900);
   assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, false), 300);
 
-  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, true), AMBIENT_INTER_CHUNK_PAUSE_MS);
-  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, true), AMBIENT_CHAPTER_TRANSITION_PAUSE_MS);
-  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, true), AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS);
-});
-
-
-test('resolveInterChunkPauseMsForAmbient preserves snappy default gaps and expands ambient breathing gaps when enabled', () => {
-  assert.equal(resolveInterChunkPauseMsForAmbient(0, true), 0);
-  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, false), 500);
-  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, false), 900);
-  assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, false), 300);
-
-  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, true), AMBIENT_INTER_CHUNK_PAUSE_MS);
-  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, true), AMBIENT_CHAPTER_TRANSITION_PAUSE_MS);
+  assert.equal(AMBIENT_INTER_CHUNK_PAUSE_MS, 3000);
+  assert.equal(AMBIENT_CHAPTER_TRANSITION_PAUSE_MS, 5000);
+  assert.equal(resolveInterChunkPauseMsForAmbient(INTER_CHUNK_PAUSE_MS, true), 3000);
+  assert.equal(resolveInterChunkPauseMsForAmbient(CHAPTER_TRANSITION_PAUSE_MS, true), 5000);
   assert.equal(resolveInterChunkPauseMsForAmbient(COPYRIGHT_SPLIT_PAUSE_MS, true), AMBIENT_COPYRIGHT_SPLIT_PAUSE_MS);
 });
 
