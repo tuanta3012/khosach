@@ -4,15 +4,11 @@ import android.content.Context;
 import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
-import android.media.audiofx.DynamicsProcessing;
-import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.util.Log;
-import androidx.annotation.RequiresApi;
 import androidx.documentfile.provider.DocumentFile;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -99,14 +95,13 @@ final class LocalAmbientFolderPlayer {
     private int consecutiveErrors = 0;
 
     private MediaPlayer mediaPlayer = null;
-    private LoudnessEnhancer loudnessEnhancer = null;
-    private Object dynamicsProcessing = null;
     private boolean playerPrepared = false;
     private boolean playerPreparing = false;
     private int playbackGeneration = 0;
     private float currentGain = 0.0f;
     private float currentTrackGain = LocalAmbientLoudnessAnalyzer.DEFAULT_INITIAL_TRACK_GAIN;
     private float targetTrackGain = LocalAmbientLoudnessAnalyzer.DEFAULT_INITIAL_TRACK_GAIN;
+    private float lastAppliedPlayerVolume = -1.0f;
     private boolean rampScheduled = false;
 
     private final Runnable rampRunnable = new Runnable() {
@@ -127,7 +122,7 @@ final class LocalAmbientFolderPlayer {
             }
 
             float trackSpan = Math.max(0.15f, Math.max(targetTrackGain, currentTrackGain));
-            float trackStep = Math.max(0.004f, trackSpan * ((float) RAMP_TICK_MS / 450.0f));
+            float trackStep = Math.max(0.003f, trackSpan * ((float) RAMP_TICK_MS / 650.0f));
             float trackDiff = targetTrackGain - currentTrackGain;
             if (Math.abs(trackDiff) <= trackStep) {
                 currentTrackGain = targetTrackGain;
@@ -414,7 +409,7 @@ final class LocalAmbientFolderPlayer {
                 playerPreparing = false;
                 playerPrepared = true;
                 consecutiveErrors = 0;
-                attachAudioEffectsOnMain(mp);
+                lastAppliedPlayerVolume = -1.0f;
                 if (shouldBeAudible()) {
                     try {
                         applyGainToPlayer(currentGain);
@@ -463,21 +458,24 @@ final class LocalAmbientFolderPlayer {
 
     private void startBackgroundTrackAnalysis(Context ctx, AudioFileEntry entry, String cacheKey, int playGen) {
         final AtomicBoolean cancelToken = currentAnalysisCancel;
-        final boolean hasDynamicLimiter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P;
-        try {
-            analysisExecutor.execute(() -> {
-                if (released || cancelToken.get()) return;
-                LocalAmbientLoudnessAnalyzer.LoudnessProfile profile =
-                    loudnessAnalyzer.analyzeAndCacheTrack(ctx, entry.uri, cacheKey, hasDynamicLimiter, cancelToken);
-                if (profile == null || cancelToken.get()) return;
-                mainHandler.post(() -> {
-                    if (released || playGen != playbackGeneration || cancelToken.get()) return;
-                    targetTrackGain = profile.gainFactor;
-                    scheduleRampTick();
+        // Delay slightly so MediaPlayer fills its initial playback buffer with zero codec/I/O contention
+        mainHandler.postDelayed(() -> {
+            if (released || playGen != playbackGeneration || cancelToken.get()) return;
+            try {
+                analysisExecutor.execute(() -> {
+                    if (released || cancelToken.get()) return;
+                    LocalAmbientLoudnessAnalyzer.LoudnessProfile profile =
+                        loudnessAnalyzer.analyzeAndCacheTrack(ctx, entry.uri, cacheKey, false, cancelToken);
+                    if (profile == null || cancelToken.get()) return;
+                    mainHandler.post(() -> {
+                        if (released || playGen != playbackGeneration || cancelToken.get()) return;
+                        targetTrackGain = profile.gainFactor;
+                        scheduleRampTick();
+                    });
                 });
-            });
-        } catch (Exception ignored) {
-        }
+            } catch (Exception ignored) {
+            }
+        }, 700L);
     }
 
     private void handleTrackFailureOnMain() {
@@ -521,106 +519,11 @@ final class LocalAmbientFolderPlayer {
         orderPosition = 0;
     }
 
-    private void attachAudioEffectsOnMain(MediaPlayer mp) {
-        releaseAudioEffectsOnMain();
-        int sessionId;
-        try {
-            sessionId = mp.getAudioSessionId();
-        } catch (Exception ignored) {
-            return;
-        }
-        if (sessionId <= 0) return;
-
-        // LoudnessEnhancer (API 19+): lets quiet tracks boost smoothly above MediaPlayer's 1.0 ceiling
-        try {
-            LoudnessEnhancer enhancer = new LoudnessEnhancer(sessionId);
-            enhancer.setTargetGain(0);
-            enhancer.setEnabled(true);
-            loudnessEnhancer = enhancer;
-        } catch (Exception error) {
-            Log.w(TAG, "LoudnessEnhancer unavailable on this device", error);
-            loudnessEnhancer = null;
-        }
-
-        // DynamicsProcessing (API 28+): gentle wideband compression + peak limiter to tame loud crescendos
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            dynamicsProcessing = createDynamicsProcessingApi28(sessionId);
-        }
-    }
-
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private static Object createDynamicsProcessingApi28(int sessionId) {
-        try {
-            DynamicsProcessing.Config.Builder builder = new DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                false, 0,
-                true, 1,
-                false, 0,
-                true
-            );
-            DynamicsProcessing.Mbc mbc = new DynamicsProcessing.Mbc(true, true, 1);
-            DynamicsProcessing.MbcBand band = new DynamicsProcessing.MbcBand(
-                true,
-                20000.0f,
-                18.0f,
-                240.0f,
-                4.0f,
-                -18.0f,
-                10.0f,
-                -90.0f,
-                1.0f,
-                0.0f,
-                0.0f
-            );
-            mbc.setBand(0, band);
-            builder.setMbcAllChannelsTo(mbc);
-
-            DynamicsProcessing.Limiter limiter = new DynamicsProcessing.Limiter(
-                true,
-                true,
-                0,
-                2.0f,
-                60.0f,
-                10.0f,
-                -3.0f,
-                0.0f
-            );
-            builder.setLimiterAllChannelsTo(limiter);
-
-            DynamicsProcessing dp = new DynamicsProcessing(0, sessionId, builder.build());
-            dp.setEnabled(true);
-            return dp;
-        } catch (Exception error) {
-            Log.w(TAG, "DynamicsProcessing unavailable on this device", error);
-            return null;
-        }
-    }
-
-    private void releaseAudioEffectsOnMain() {
-        LoudnessEnhancer le = loudnessEnhancer;
-        loudnessEnhancer = null;
-        if (le != null) {
-            try {
-                le.release();
-            } catch (Exception ignored) {
-            }
-        }
-        Object dpObj = dynamicsProcessing;
-        dynamicsProcessing = null;
-        if (dpObj != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            releaseDynamicsProcessingApi28(dpObj);
-        }
-    }
-
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private static void releaseDynamicsProcessingApi28(Object dpObj) {
-        try {
-            ((DynamicsProcessing) dpObj).release();
-        } catch (Exception ignored) {
-        }
-    }
-
+    /**
+     * Pure scalar MediaPlayer volume control without attaching DynamicsProcessing or
+     * LoudnessEnhancer effects onto the session (prevents FFT artifacts, vendor HAL
+     * crackling/distortion, and Binder IPC zipper noise).
+     */
     private void applyGainToPlayer(float duckGain) {
         MediaPlayer mp = mediaPlayer;
         if (mp == null || !playerPrepared) return;
@@ -630,19 +533,14 @@ final class LocalAmbientFolderPlayer {
             LocalAmbientLoudnessAnalyzer.MIN_TRACK_GAIN,
             LocalAmbientLoudnessAnalyzer.MAX_TRACK_GAIN
         );
-        float effectiveGain = safeDuck * safeTrack;
-        LocalAmbientLoudnessAnalyzer.GainSplit split =
-            LocalAmbientLoudnessAnalyzer.splitPlayerVolumeAndBoost(effectiveGain);
-        try {
-            mp.setVolume(split.playerVolume, split.playerVolume);
-        } catch (Exception ignored) {
+        float nextVolume = clamp(safeDuck * safeTrack, 0.0f, LocalAmbientLoudnessAnalyzer.MAX_PLAYER_VOLUME);
+        if (Math.abs(nextVolume - lastAppliedPlayerVolume) <= 0.0008f) {
+            return;
         }
-        LoudnessEnhancer le = loudnessEnhancer;
-        if (le != null) {
-            try {
-                le.setTargetGain(split.boostMillibels);
-            } catch (Exception ignored) {
-            }
+        lastAppliedPlayerVolume = nextVolume;
+        try {
+            mp.setVolume(nextVolume, nextVolume);
+        } catch (Exception ignored) {
         }
     }
 
@@ -664,7 +562,7 @@ final class LocalAmbientFolderPlayer {
 
     private void releasePlayerOnMain() {
         playbackGeneration += 1;
-        releaseAudioEffectsOnMain();
+        lastAppliedPlayerVolume = -1.0f;
         MediaPlayer mp = mediaPlayer;
         mediaPlayer = null;
         playerPrepared = false;

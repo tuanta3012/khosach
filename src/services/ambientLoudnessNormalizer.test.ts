@@ -92,7 +92,7 @@ test('computeNormalizedTrackGain protects peak headroom and caps loud choruses m
   const withoutLimiter = computeNormalizedTrackGain(dynamicMetrics, false);
   assert.ok(Math.abs(withLimiter - HIGH_ENERGY_RMS_CAP_COMPRESSED / 0.25) < 0.001);
   assert.ok(Math.abs(withoutLimiter - HIGH_ENERGY_RMS_CAP_STRICT / 0.25) < 0.001);
-  assert.ok(withoutLimiter < withLimiter);
+  assert.equal(withLimiter, withoutLimiter);
 });
 
 test('measureLoudnessMetricsFromChannels ignores long silent intros/outros and detects loud spikes', () => {
@@ -124,18 +124,14 @@ test('selectSampleWindowStarts covers track evenly and handles short audio', () 
   }
 });
 
-test('splitPlayerVolumeAndBoost routes attenuation to player and boost to LoudnessEnhancer millibels', () => {
-  assert.deepEqual(splitPlayerVolumeAndBoost(0.45, 1.0), {
+test('splitPlayerVolumeAndBoost never applies LoudnessEnhancer boost (zero DSP distortion)', () => {
+  assert.deepEqual(splitPlayerVolumeAndBoost(0.45, 0.9), {
     playerVolume: 0.45,
     boostMillibels: 0,
   });
-  const doubled = splitPlayerVolumeAndBoost(2.0, 1.0);
-  assert.equal(doubled.playerVolume, 1.0);
-  assert.ok(Math.abs(doubled.boostMillibels - 602) <= 2, `got ${doubled.boostMillibels}`);
-
-  const capped = splitPlayerVolumeAndBoost(10.0, 1.0);
-  assert.equal(capped.playerVolume, 1.0);
-  assert.equal(capped.boostMillibels, MAX_BOOST_MILLIBELS);
+  const clamped = splitPlayerVolumeAndBoost(2.0, 0.9);
+  assert.equal(clamped.playerVolume, 0.9);
+  assert.equal(clamped.boostMillibels, MAX_BOOST_MILLIBELS);
 });
 
 test('AmbientLoudnessCache persists across instances, handles corrupt JSON, and evicts LRU entries', () => {
@@ -164,7 +160,7 @@ test('AmbientLoudnessCache persists across instances, handles corrupt JSON, and 
   assert.equal(cache2.get(keyB)?.gainFactor, 0.25);
 
   // Corrupt JSON does not throw
-  storage.setItem('khosach_ambient_loudness_cache_v1', '{broken-json');
+  storage.setItem('khosach_ambient_loudness_cache_v2', '{broken-json');
   const cache3 = new AmbientLoudnessCache({ storage, maxEntries: 10 });
   assert.equal(cache3.get(keyA), null);
   assert.equal(cache3.size(), 0);

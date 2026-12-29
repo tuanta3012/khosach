@@ -16,6 +16,7 @@ import {
 import {
   AmbientLoudnessCache,
   DEFAULT_INITIAL_TRACK_GAIN,
+  MAX_PLAYER_VOLUME,
   MAX_TRACK_GAIN,
   MIN_TRACK_GAIN,
   buildLocalTrackCacheKey,
@@ -561,6 +562,7 @@ class AmbientAudioController {
       });
       return;
     }
+    this.clearLocalAnalysisTimer();
     this.fadeOutAndStopWeb(650);
     this.scheduleLocalVolumeRamp(0, 650, true);
   }
@@ -643,15 +645,12 @@ class AmbientAudioController {
   }
 
   private localAudioElement: HTMLAudioElement | null = null;
-  private localSourceNode: MediaElementAudioSourceNode | null = null;
-  private localNormGainNode: GainNode | null = null;
-  private localCompressorNode: DynamicsCompressorNode | null = null;
-  private localDuckGainNode: GainNode | null = null;
-  private localWebGraphFailed = false;
   private localLoudnessCache = new AmbientLoudnessCache();
   private localTrackGeneration = 0;
   private localCurrentTrackGain = DEFAULT_INITIAL_TRACK_GAIN;
   private localTargetTrackGain = DEFAULT_INITIAL_TRACK_GAIN;
+  private lastAppliedLocalAudioVolume = -1;
+  private localAnalysisTimer: number | null = null;
   private localFilesKey = '';
   private localQueue: LocalTrackQueue | null = null;
   private currentObjectUrl = '';
@@ -664,7 +663,8 @@ class AmbientAudioController {
   private static readonly LOCAL_RAMP_TICK_MS = 35;
   private static readonly MAX_LOCAL_CONSECUTIVE_ERRORS = 8;
   private static readonly MAX_WEB_DECODE_FILE_BYTES = 45 * 1024 * 1024;
-  private static readonly TRACK_GAIN_RAMP_MS = 450;
+  private static readonly TRACK_GAIN_RAMP_MS = 650;
+  private static readonly ANALYSIS_START_DELAY_MS = 550;
 
   private ensureLocalAudio(): HTMLAudioElement | null {
     if (typeof window === 'undefined') return null;
@@ -673,6 +673,7 @@ class AmbientAudioController {
       audio.loop = false;
       audio.preload = 'auto';
       audio.volume = 0;
+      this.lastAppliedLocalAudioVolume = 0;
       audio.onended = () => {
         this.localConsecutiveErrors = 0;
         const files = this.lastParams?.localPlaylistFiles || [];
@@ -700,77 +701,25 @@ class AmbientAudioController {
       };
       this.localAudioElement = audio;
     }
-    this.ensureLocalWebGraph(this.localAudioElement);
     return this.localAudioElement;
   }
 
   /**
-   * Routes local HTMLAudioElement through:
-   * source -> per-track normalization GainNode -> DynamicsCompressorNode -> ducking GainNode -> destination.
-   * Placing the compressor BEFORE ducking guarantees loud peaks are tamed identically during speech and pauses.
+   * Applies clean scalar volume directly to HTMLAudioElement without routing through
+   * Web Audio DynamicsCompressorNode (avoids automatic makeup-gain distortion, crackling
+   * on WebView resume, and overlapping setTargetAtTime automation artifacts).
    */
-  private ensureLocalWebGraph(audio: HTMLAudioElement): boolean {
-    if (this.localWebGraphFailed) return false;
-    if (this.localSourceNode && this.localNormGainNode && this.localCompressorNode && this.localDuckGainNode) {
-      return true;
-    }
-    const ctx = this.ensureWebContext();
-    if (!ctx || typeof ctx.createMediaElementSource !== 'function' || typeof ctx.createDynamicsCompressor !== 'function') {
-      this.localWebGraphFailed = true;
-      return false;
-    }
-    try {
-      const source = ctx.createMediaElementSource(audio);
-      const normGain = ctx.createGain();
-      normGain.gain.value = this.localCurrentTrackGain;
-
-      const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = -18;
-      compressor.knee.value = 12;
-      compressor.ratio.value = 6;
-      compressor.attack.value = 0.015;
-      compressor.release.value = 0.25;
-
-      const duckGain = ctx.createGain();
-      duckGain.gain.value = this.localCurrentVolume;
-
-      source.connect(normGain);
-      normGain.connect(compressor);
-      compressor.connect(duckGain);
-      duckGain.connect(ctx.destination);
-
-      // Hand full volume control over to the Web Audio nodes so quiet tracks can boost > 1.0
-      audio.volume = 1.0;
-
-      this.localSourceNode = source;
-      this.localNormGainNode = normGain;
-      this.localCompressorNode = compressor;
-      this.localDuckGainNode = duckGain;
-      return true;
-    } catch {
-      this.localWebGraphFailed = true;
-      return false;
-    }
-  }
-
   private applyLocalOutputGains(duckGain: number, trackGain: number): void {
+    const audio = this.localAudioElement;
+    if (!audio) return;
     const safeDuck = Math.min(1, Math.max(0, duckGain));
     const safeTrack = Math.min(MAX_TRACK_GAIN, Math.max(MIN_TRACK_GAIN, trackGain));
-    if (this.localNormGainNode && this.localDuckGainNode && this.audioCtx) {
-      const now = this.audioCtx.currentTime;
-      try {
-        this.localNormGainNode.gain.setTargetAtTime(safeTrack, now, 0.025);
-        this.localDuckGainNode.gain.setTargetAtTime(safeDuck, now, 0.02);
-      } catch {
-        this.localNormGainNode.gain.value = safeTrack;
-        this.localDuckGainNode.gain.value = safeDuck;
-      }
+    const nextVolume = Math.min(MAX_PLAYER_VOLUME, Math.max(0, safeDuck * safeTrack));
+    if (Math.abs(nextVolume - this.lastAppliedLocalAudioVolume) <= 0.0008) {
       return;
     }
-    const audio = this.localAudioElement;
-    if (audio) {
-      audio.volume = Math.min(1, Math.max(0, safeDuck * safeTrack));
-    }
+    this.lastAppliedLocalAudioVolume = nextVolume;
+    audio.volume = nextVolume;
   }
 
   private measureSampledWebChannels(buffer: AudioBuffer): Float32Array[] {
@@ -800,34 +749,52 @@ class AmbientAudioController {
     return sampledChannels;
   }
 
+  private clearLocalAnalysisTimer(): void {
+    if (this.localAnalysisTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.localAnalysisTimer);
+      this.localAnalysisTimer = null;
+    }
+  }
+
   private analyzeWebLocalTrackAsync(file: File, cacheKey: string, trackGen: number): void {
-    if (file.size <= 0 || file.size > AmbientAudioController.MAX_WEB_DECODE_FILE_BYTES) {
+    this.clearLocalAnalysisTimer();
+    if (typeof window === 'undefined' || file.size <= 0 || file.size > AmbientAudioController.MAX_WEB_DECODE_FILE_BYTES) {
       return;
     }
-    const ctx = this.ensureWebContext();
-    if (!ctx || typeof ctx.decodeAudioData !== 'function') return;
+    this.localAnalysisTimer = window.setTimeout(() => {
+      this.localAnalysisTimer = null;
+      if (trackGen !== this.localTrackGeneration) return;
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const ctx = this.audioCtx && this.audioCtx.state !== 'closed' ? this.audioCtx : (AudioCtx ? new AudioCtx() : null);
+      const ownsCtx = ctx !== null && ctx !== this.audioCtx;
+      if (!ctx || typeof ctx.decodeAudioData !== 'function') return;
 
-    void file.arrayBuffer()
-      .then((arrayBuffer) => {
-        if (trackGen !== this.localTrackGeneration) return null;
-        return ctx.decodeAudioData(arrayBuffer);
-      })
-      .then((audioBuffer) => {
-        if (!audioBuffer || trackGen !== this.localTrackGeneration) return;
-        const sampled = this.measureSampledWebChannels(audioBuffer);
-        const metrics = measureLoudnessMetricsFromChannels(sampled, audioBuffer.sampleRate, 0.4);
-        if (!metrics) return;
-        const hasLimiter = Boolean(this.localCompressorNode);
-        const gainFactor = computeNormalizedTrackGain(metrics, hasLimiter);
-        this.localLoudnessCache.set(cacheKey, metrics, gainFactor);
-        if (trackGen === this.localTrackGeneration) {
-          this.localTargetTrackGain = gainFactor;
-          this.ensureLocalRampRunning();
-        }
-      })
-      .catch(() => {
-        // Unsupported/corrupt file for Web Audio decode: keep safe fallback gain silently
-      });
+      void file.arrayBuffer()
+        .then((arrayBuffer) => {
+          if (trackGen !== this.localTrackGeneration) return null;
+          return ctx.decodeAudioData(arrayBuffer);
+        })
+        .then((audioBuffer) => {
+          if (!audioBuffer || trackGen !== this.localTrackGeneration) return;
+          const sampled = this.measureSampledWebChannels(audioBuffer);
+          const metrics = measureLoudnessMetricsFromChannels(sampled, audioBuffer.sampleRate, 0.4);
+          if (!metrics) return;
+          const gainFactor = computeNormalizedTrackGain(metrics, false);
+          this.localLoudnessCache.set(cacheKey, metrics, gainFactor);
+          if (trackGen === this.localTrackGeneration) {
+            this.localTargetTrackGain = gainFactor;
+            this.ensureLocalRampRunning();
+          }
+        })
+        .catch(() => {
+          // Unsupported/corrupt file for Web Audio decode: keep safe fallback gain silently
+        })
+        .finally(() => {
+          if (ownsCtx && ctx.state !== 'closed') {
+            void ctx.close().catch(() => undefined);
+          }
+        });
+    }, AmbientAudioController.ANALYSIS_START_DELAY_MS);
   }
 
   private clearLocalRampTimer(): void {
@@ -852,6 +819,7 @@ class AmbientAudioController {
     if (!file || !audio) return;
     this.localTrackGeneration += 1;
     const trackGen = this.localTrackGeneration;
+    this.clearLocalAnalysisTimer();
 
     const cacheKey = buildLocalTrackCacheKey(file.name, file.size, file.lastModified);
     const cached = this.localLoudnessCache.get(cacheKey);
@@ -865,6 +833,7 @@ class AmbientAudioController {
     if (resetVolume) {
       this.localCurrentVolume = 0;
     }
+    this.lastAppliedLocalAudioVolume = -1;
     this.applyLocalOutputGains(this.localCurrentVolume, this.localCurrentTrackGain);
     audio.load();
 
@@ -874,9 +843,6 @@ class AmbientAudioController {
 
     const latest = this.lastParams;
     if (latest && computeAmbientPlaybackTargetState(latest).shouldPlay) {
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume().catch(() => undefined);
-      }
       void audio.play().catch(() => undefined);
       const target = computeAmbientPlaybackTargetState(latest);
       this.scheduleLocalVolumeRamp(
@@ -908,7 +874,7 @@ class AmbientAudioController {
 
       const trackSpan = Math.max(0.15, Math.max(this.localTargetTrackGain, this.localCurrentTrackGain));
       const trackDelta = Math.max(
-        0.004,
+        0.003,
         trackSpan * (AmbientAudioController.LOCAL_RAMP_TICK_MS / AmbientAudioController.TRACK_GAIN_RAMP_MS),
       );
       const trackDiff = this.localTargetTrackGain - this.localCurrentTrackGain;
@@ -929,9 +895,6 @@ class AmbientAudioController {
         this.clearLocalRampTimer();
         if (this.localPauseWhenSilent && this.localTargetVolume <= 0.0005) {
           currentAudio.pause();
-          if (!this.activeSource && this.audioCtx && this.audioCtx.state === 'running') {
-            void this.audioCtx.suspend().catch(() => undefined);
-          }
         }
       }
     }, AmbientAudioController.LOCAL_RAMP_TICK_MS);
@@ -979,10 +942,6 @@ class AmbientAudioController {
       if (!target.shouldPlay) {
         this.scheduleLocalVolumeRamp(0, 680, true);
         return;
-      }
-
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume().catch(() => undefined);
       }
 
       if (audio.paused) {
@@ -1101,10 +1060,7 @@ class AmbientAudioController {
         this.activeSlotGain = null;
       }
       this.activeKey = '';
-      const localStillPlaying = Boolean(
-        this.localSourceNode && this.localAudioElement && !this.localAudioElement.paused,
-      );
-      if (!localStillPlaying && this.audioCtx && this.audioCtx.state === 'running') {
+      if (this.audioCtx && this.audioCtx.state === 'running') {
         void this.audioCtx.suspend().catch(() => undefined);
       }
     }, Math.round(fadeSec * 1000) + 120);

@@ -10,14 +10,15 @@
 export const TARGET_MUSIC_RMS = 0.10;
 export const SILENCE_GATE_RMS = 0.008;
 export const MIN_TRACK_GAIN = 0.15; // ~ -16.48 dB
-export const MAX_TRACK_GAIN = 4.0; // ~ +12.04 dB
-export const PEAK_HEADROOM = 0.92; // ~ -0.72 dBFS
-export const HIGH_ENERGY_RMS_CAP_STRICT = 0.18; // Android API 23-27 fallback (no DynamicsProcessing)
-export const HIGH_ENERGY_RMS_CAP_COMPRESSED = 0.24; // With active real-time compressor/limiter
-export const DEFAULT_INITIAL_TRACK_GAIN = 0.75; // Safe start while an uncached track analyzes
+export const MAX_TRACK_GAIN = 3.0; // ~ +9.54 dB (clean gain without hiss/clipping)
+export const PEAK_HEADROOM = 0.88; // ~ -1.11 dBFS clean analog headroom
+export const HIGH_ENERGY_RMS_CAP_STRICT = 0.16; // Keeps loud choruses below speech without distorting DSP
+export const HIGH_ENERGY_RMS_CAP_COMPRESSED = 0.16; // Unified clean cap (no compressor/limiter distortion)
+export const DEFAULT_INITIAL_TRACK_GAIN = 0.55; // Conservative start while an uncached track analyzes
+export const MAX_PLAYER_VOLUME = 0.90; // Keeps speakers/Bluetooth DACs cleanly below digital clipping
 export const MAX_LOUDNESS_CACHE_ENTRIES = 2000;
-export const LOUDNESS_CACHE_STORAGE_KEY = 'khosach_ambient_loudness_cache_v1';
-export const MAX_BOOST_MILLIBELS = 1200; // +12 dB cap for LoudnessEnhancer
+export const LOUDNESS_CACHE_STORAGE_KEY = 'khosach_ambient_loudness_cache_v2';
+export const MAX_BOOST_MILLIBELS = 0; // Hardware LoudnessEnhancer disabled to prevent crackling/distortion
 
 export interface AmbientTrackMetrics {
   activeRms: number;
@@ -69,7 +70,7 @@ export function computePercentile(sortedValues: readonly number[], percentile: n
 
 export function computeNormalizedTrackGain(
   metrics: AmbientTrackMetrics,
-  hasDynamicLimiter = true,
+  _hasDynamicLimiter = false,
 ): number {
   const activeRms = Number.isFinite(metrics.activeRms) ? metrics.activeRms : 0;
   if (activeRms <= 0.0001) {
@@ -80,10 +81,7 @@ export function computeNormalizedTrackGain(
 
   const highEnergyRms = Number.isFinite(metrics.highEnergyRms) ? metrics.highEnergyRms : 0;
   if (highEnergyRms > 0.0001) {
-    const energyCap = hasDynamicLimiter
-      ? HIGH_ENERGY_RMS_CAP_COMPRESSED
-      : HIGH_ENERGY_RMS_CAP_STRICT;
-    const highEnergyLimit = energyCap / highEnergyRms;
+    const highEnergyLimit = HIGH_ENERGY_RMS_CAP_STRICT / highEnergyRms;
     if (highEnergyLimit < gain) {
       gain = highEnergyLimit;
     }
@@ -199,22 +197,13 @@ export function measureLoudnessMetricsFromChannels(
 
 export function splitPlayerVolumeAndBoost(
   effectiveGain: number,
-  maxPlayerVolume = 1.0,
+  maxPlayerVolume = MAX_PLAYER_VOLUME,
 ): GainSplitResult {
   const safeMax = clamp(maxPlayerVolume, 0.1, 1.0);
   const safeGain = Number.isFinite(effectiveGain) ? Math.max(0, effectiveGain) : 0;
-  if (safeGain <= safeMax) {
-    return {
-      playerVolume: safeGain,
-      boostMillibels: 0,
-    };
-  }
-  const ratio = safeGain / safeMax;
-  const db = 20 * Math.log10(ratio);
-  const boostMillibels = clamp(Math.round(db * 100), 0, MAX_BOOST_MILLIBELS);
   return {
-    playerVolume: safeMax,
-    boostMillibels,
+    playerVolume: Math.min(safeMax, safeGain),
+    boostMillibels: 0,
   };
 }
 

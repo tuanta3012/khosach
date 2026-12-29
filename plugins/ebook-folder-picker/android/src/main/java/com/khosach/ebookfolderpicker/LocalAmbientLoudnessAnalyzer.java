@@ -34,17 +34,18 @@ import org.json.JSONObject;
  */
 final class LocalAmbientLoudnessAnalyzer {
     private static final String TAG = "LocalAmbientLoudness";
-    private static final String CACHE_FILE_NAME = "ambient_loudness_cache_v1.json";
+    private static final String CACHE_FILE_NAME = "ambient_loudness_cache_v2.json";
 
     static final float TARGET_MUSIC_RMS = 0.10f; // ~ -20.0 dBFS
     static final float SILENCE_GATE_RMS = 0.008f; // ~ -42 dBFS
     static final float MIN_TRACK_GAIN = 0.15f; // ~ -16.48 dB
-    static final float MAX_TRACK_GAIN = 4.0f; // ~ +12.04 dB
-    static final float PEAK_HEADROOM = 0.92f; // ~ -0.72 dBFS
-    static final float HIGH_ENERGY_RMS_CAP_STRICT = 0.18f; // API 23-27 fallback (no DynamicsProcessing)
-    static final float HIGH_ENERGY_RMS_CAP_COMPRESSED = 0.24f; // API 28+ with DynamicsProcessing
-    static final float DEFAULT_INITIAL_TRACK_GAIN = 0.75f;
-    static final int MAX_BOOST_MILLIBELS = 1200; // +12 dB cap
+    static final float MAX_TRACK_GAIN = 3.0f; // ~ +9.54 dB clean gain without hiss/clipping
+    static final float PEAK_HEADROOM = 0.88f; // ~ -1.11 dBFS clean analog headroom
+    static final float HIGH_ENERGY_RMS_CAP_STRICT = 0.16f; // Keeps loud choruses below speech without DSP distortion
+    static final float HIGH_ENERGY_RMS_CAP_COMPRESSED = 0.16f;
+    static final float DEFAULT_INITIAL_TRACK_GAIN = 0.55f;
+    static final float MAX_PLAYER_VOLUME = 0.90f; // Clean analog headroom below full scale
+    static final int MAX_BOOST_MILLIBELS = 0; // LoudnessEnhancer disabled to prevent crackling/clipping
 
     private static final int MAX_CACHE_ENTRIES = 2000;
     private static final int MAX_SAMPLE_WINDOWS = 8;
@@ -221,8 +222,7 @@ final class LocalAmbientLoudnessAnalyzer {
         float gain = TARGET_MUSIC_RMS / activeRms;
 
         if (isFinite(highEnergyRms) && highEnergyRms > 0.0001f) {
-            float energyCap = hasDynamicLimiter ? HIGH_ENERGY_RMS_CAP_COMPRESSED : HIGH_ENERGY_RMS_CAP_STRICT;
-            float highLimit = energyCap / highEnergyRms;
+            float highLimit = HIGH_ENERGY_RMS_CAP_STRICT / highEnergyRms;
             if (highLimit < gain) {
                 gain = highLimit;
             }
@@ -242,14 +242,7 @@ final class LocalAmbientLoudnessAnalyzer {
         if (!isFinite(effectiveGain) || effectiveGain <= 0.0f) {
             return new GainSplit(0.0f, 0);
         }
-        if (effectiveGain <= 1.0f) {
-            return new GainSplit(effectiveGain, 0);
-        }
-        double db = 20.0 * Math.log10(effectiveGain);
-        int millibels = (int) Math.round(db * 100.0);
-        if (millibels < 0) millibels = 0;
-        if (millibels > MAX_BOOST_MILLIBELS) millibels = MAX_BOOST_MILLIBELS;
-        return new GainSplit(1.0f, millibels);
+        return new GainSplit(clamp(effectiveGain, 0.0f, MAX_PLAYER_VOLUME), 0);
     }
 
     static long[] selectSampleWindowStartsUs(long durationUs, long windowUs, int maxWindows) {
@@ -364,9 +357,23 @@ final class LocalAmbientLoudnessAnalyzer {
             long frameSampleCount = 0L;
             long targetFrameSamples = Math.max(256L, (long) (Math.max(8000, sampleRate) * Math.max(1, channelCount) * FRAME_DURATION_SEC));
 
-            for (long windowStartUs : windowStartsUs) {
+            for (int wIdx = 0; wIdx < windowStartsUs.length; wIdx += 1) {
+                long windowStartUs = windowStartsUs[wIdx];
                 if (cancelled.get() || System.currentTimeMillis() >= deadlineMs) {
                     break;
+                }
+                if (wIdx > 0) {
+                    if (frameSampleCount >= 256L) {
+                        frameRmsList.add((float) Math.sqrt(frameSumSq / frameSampleCount));
+                    }
+                    frameSumSq = 0.0;
+                    frameSampleCount = 0L;
+                    try {
+                        Thread.sleep(10L);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
                 try {
                     extractor.seekTo(windowStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
