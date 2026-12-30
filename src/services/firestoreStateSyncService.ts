@@ -25,6 +25,7 @@ import type {
 import { getCachedDeviceIdSync, getOrResolveDeviceIdentity } from '../utils/deviceIdentity';
 import { normalizeAmbientVolumePercent } from './localAmbientPlaylist';
 import { log } from '../utils/logger';
+import { getStorageItem, setStorageItem } from '../utils/safeStorage';
 import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { loadAudioBookCompressionMode, normalizeAudioBookCompressionMode } from './audioPackager';
 import {
@@ -145,13 +146,13 @@ export function loadLocalReaderPrefs(): SyncedReaderPrefs {
     pdfZoom: 1,
     updatedAt: 0,
   };
-  if (typeof localStorage === 'undefined') return defaults;
+  const raw = getStorageItem(READER_PREFS_STORAGE_KEY);
+  if (!raw) return defaults;
   try {
-    const raw = localStorage.getItem(READER_PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
     const parsed: unknown = JSON.parse(raw);
     return normalizeSyncedReaderPrefs(parsed) || defaults;
-  } catch {
+  } catch (err) {
+    log.debug('[FirestoreState] Invalid reader prefs cache, using defaults:', err);
     return defaults;
   }
 }
@@ -176,11 +177,7 @@ export function saveLocalReaderPrefs(prefs: Partial<SyncedReaderPrefs> & { updat
         ? Math.round(prefs.updatedAt)
         : Date.now(),
   };
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(READER_PREFS_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {}
+  setStorageItem(READER_PREFS_STORAGE_KEY, JSON.stringify(next));
   return next;
 }
 

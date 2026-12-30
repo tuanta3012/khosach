@@ -200,8 +200,6 @@ import {
   reconcileEbookAudioBookStatus,
 } from './services/audioBookService';
 import { sanitizeAudioBookFolderName } from './services/audioBookStorage';
-import { batchFindBookCovers } from './services/bookCoverService';
-import { runUnifiedLibraryNormalization } from './services/libraryNormalizationService';
 import { saveAudioBookCompressionMode } from './services/audioPackager';
 import {
   AUDIOBOOK_CLEANUP_DELAY_MS,
@@ -2538,6 +2536,7 @@ export default function App() {
 
       try {
         log.info(`[AutoCover] Phát hiện ${missingCoverBooks.length} sách chưa có URL bìa sau đồng bộ. Tự động tìm kiếm ngầm...`);
+        const { batchFindBookCovers } = await import('./services/bookCoverService');
         const res = await batchFindBookCovers(missingCoverBooks, {
           overwriteExisting: false,
           enrichSummary: false,
@@ -2861,19 +2860,23 @@ export default function App() {
             remote.hasAudioBook !== undefined &&
             Math.max(remote.audioBookUpdatedAt || 0, remote.audioBookCleanedAt || 0) >
               Math.max(book.audioBookUpdatedAt || 0, book.audioBookCleanedAt || 0);
-          if (!winner) continue;
-          if (winner.source !== 'firestore' && !hasRemoteCompletion && !remoteAudioBookNewer) continue;
+          if (!winner && !hasRemoteCompletion && !remoteAudioBookNewer) continue;
+          if (winner && winner.source !== 'firestore' && !hasRemoteCompletion && !remoteAudioBookNewer) continue;
 
           const localUpdatedAt = book.lastReaderUpdatedAt || 0;
-          const isNewer = winner.source === 'firestore' && winner.updatedAt > localUpdatedAt;
-          const newlyCompleted = Boolean((winner.isCompleted || remote.isCompleted) && !book.isCompleted);
+          const isNewer = Boolean(winner && winner.source === 'firestore' && winner.updatedAt > localUpdatedAt);
+          const newlyCompleted = Boolean((winner?.isCompleted || remote.isCompleted) && !book.isCompleted);
           if (!isNewer && !newlyCompleted && !remoteAudioBookNewer) continue;
           if (newlyCompleted) {
             hasNewlyCompletedBook = true;
           }
+          const localDeviceId = getCachedDeviceIdSync() || undefined;
+          const remoteFromOtherDevice = Boolean(
+            remote.audioBookUpdatedBy && localDeviceId && remote.audioBookUpdatedBy !== localDeviceId,
+          );
 
           patches.set(book.id, {
-            ...(isNewer
+            ...(isNewer && winner
               ? {
                   lastLocator: winner.locator,
                   lastProgress: winner.progress,
@@ -2902,8 +2905,8 @@ export default function App() {
             ...(newlyCompleted
               ? {
                   isCompleted: true,
-                  ...(winner.completedAt || remote.completedAt
-                    ? { completedAt: winner.completedAt || remote.completedAt }
+                  ...(winner?.completedAt || remote.completedAt
+                    ? { completedAt: winner?.completedAt || remote.completedAt }
                     : {}),
                 }
               : {}),
@@ -2918,7 +2921,14 @@ export default function App() {
                   ...(remote.audioBookCleanedAt !== undefined
                     ? { audioBookCleanedAt: remote.audioBookCleanedAt }
                     : {}),
-                  ...(remote.hasAudioBook ? { audioBookLocalStatus: book.audioBookLocalStatus || 'syncing' } : { audioBookLocalStatus: undefined }),
+                  ...(remote.hasAudioBook
+                    ? {
+                        audioBookLocalStatus:
+                          book.audioBookLocalStatus === 'ready' && !remoteFromOtherDevice
+                            ? 'ready'
+                            : book.audioBookLocalStatus || 'syncing',
+                      }
+                    : { audioBookLocalStatus: undefined }),
                 }
               : {}),
           });
@@ -3589,7 +3599,9 @@ export default function App() {
           saveKnownSpreadsheet(updatedSheet);
           try {
             localStorage.setItem('library_spreadsheet_info_v2', JSON.stringify(updatedSheet));
-          } catch {}
+          } catch (err) {
+            log.debug('[Workspace] Không thể lưu tên file cập nhật vào localStorage:', err);
+          }
         }
 
         const metadata = await fetchSheetConfigMetadata(token, activeSheet.id);
@@ -3620,7 +3632,9 @@ export default function App() {
             const sharedResult = await fetchAllSharedApiKeys(token, activeSheet.id, userEmailClean, false);
             const personalSet = new Set(getStoredGeminiApiKeys());
             saveStoredSharedGeminiApiKeys(sharedResult.keys.filter((k) => !personalSet.has(k)));
-          } catch {}
+          } catch (err) {
+            log.debug('[Workspace] Không thể cập nhật shared API keys:', err);
+          }
         }
       } catch (err) {
         log.warn('[Workspace] Không thể kiểm tra trạng thái liên kết:', err);
@@ -3632,7 +3646,10 @@ export default function App() {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') void checkWorkspaceLink(false);
     };
-    const timer = window.setInterval(() => void checkWorkspaceLink(true), WORKSPACE_LINK_CHECK_INTERVAL_MS);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void checkWorkspaceLink(true);
+    }, WORKSPACE_LINK_CHECK_INTERVAL_MS);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
@@ -3649,7 +3666,9 @@ export default function App() {
           await StatusBar.setOverlaysWebView({ overlay: false });
           await syncCurrentNativeSystemBars();
         }
-      } catch {}
+      } catch (err) {
+        log.debug('[StatusBar] Không thể khởi tạo thanh trạng thái native:', err);
+      }
     };
     initStatusBar();
   }, []);
@@ -3790,7 +3809,10 @@ export default function App() {
       if (document.visibilityState === 'visible') void pollRelay(false);
     };
     document.addEventListener('visibilitychange', onVisibility);
-    const intervalTimer = setInterval(() => void pollRelay(true), intervalMs);
+    const intervalTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void pollRelay(true);
+    }, intervalMs);
     if (!isLinkedMember && Date.now() - lastRelayPollAtRef.current > RELAY_UNLINKED_VISIBILITY_COOLDOWN_MS) {
       void pollRelay(true);
     }
@@ -4042,6 +4064,7 @@ export default function App() {
           `[AutoNormalize] Bắt đầu hiệu chỉnh tự động hợp nhất ${pending.length} cuốn • trường=[${activeFields.join(', ')}]...`,
         );
 
+        const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
         const result = await runUnifiedLibraryNormalization({
           mode: 'auto',
           target: 'paper',
@@ -4291,6 +4314,7 @@ export default function App() {
           log.info(
             `[EbookAutoNormalize] Bắt đầu hiệu chỉnh tự động ${pending.length}/${ebookBooks.length} ebook • trường=[${activeFields.join(', ')}]...`,
           );
+          const { runUnifiedLibraryNormalization } = await import('./services/libraryNormalizationService');
           const result = await runUnifiedLibraryNormalization({
             mode: 'auto',
             target: 'ebook',

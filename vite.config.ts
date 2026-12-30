@@ -8,11 +8,11 @@ function stripChatAttachmentsPlugin(): Plugin {
   return {
     name: 'strip-aistudio-chat-attachments',
     closeBundle() {
-      const targetDir = path.resolve(__dirname, 'dist', 'assets', 'aistudio');
+      const targetDir = path.resolve(import.meta.dirname, 'dist', 'assets', 'aistudio');
       if (fs.existsSync(targetDir)) {
         fs.rmSync(targetDir, { recursive: true, force: true });
       }
-      const parentAssetsDir = path.resolve(__dirname, 'dist', 'assets');
+      const parentAssetsDir = path.resolve(import.meta.dirname, 'dist', 'assets');
       if (fs.existsSync(parentAssetsDir) && fs.readdirSync(parentAssetsDir).length === 0) {
         fs.rmSync(parentAssetsDir, { recursive: true, force: true });
       }
@@ -48,7 +48,7 @@ function copyDirectoryRecursive(sourceDir: string, targetDir: string): void {
 }
 
 function pdfjsAssetsPlugin(): Plugin {
-  const pdfjsRoot = path.resolve(__dirname, 'node_modules', 'pdfjs-dist');
+  const pdfjsRoot = path.resolve(import.meta.dirname, 'node_modules', 'pdfjs-dist');
   return {
     name: 'khosach-pdfjs-assets',
     configureServer(server) {
@@ -73,7 +73,7 @@ function pdfjsAssetsPlugin(): Plugin {
       });
     },
     closeBundle() {
-      const distPdfjsRoot = path.resolve(__dirname, 'dist', 'pdfjs');
+      const distPdfjsRoot = path.resolve(import.meta.dirname, 'dist', 'pdfjs');
       for (const dir of PDFJS_ASSET_DIRS) {
         copyDirectoryRecursive(path.join(pdfjsRoot, dir), path.join(distPdfjsRoot, dir));
       }
@@ -82,7 +82,7 @@ function pdfjsAssetsPlugin(): Plugin {
 }
 
 export default defineConfig(() => {
-  const pkgRaw = fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8');
+  const pkgRaw = fs.readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgRaw) as { version?: string; buildAab?: boolean };
 
   return {
@@ -98,8 +98,8 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
-        '@khosach/ebook-folder-picker': path.resolve(__dirname, 'plugins/ebook-folder-picker/src/index.ts'),
+        '@': path.resolve(import.meta.dirname, '.'),
+        '@khosach/ebook-folder-picker': path.resolve(import.meta.dirname, 'plugins/ebook-folder-picker/src/index.ts'),
       },
     },
     optimizeDeps: {

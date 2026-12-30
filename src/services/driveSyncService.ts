@@ -1,4 +1,5 @@
 import { BookRecord, NORMALIZE_FIELD_KEYS, NormalizeFieldKey, UserRole } from '../types';
+import { getStorageItem, setStorageItem } from '../utils/safeStorage';
 import { sanitizeDocId, sanitizeSingleCategory, smartDriveFetch } from '../utils/driveSyncClient';
 import { getAccessToken } from './googleAuthService';
 
@@ -131,13 +132,14 @@ export const APP_PROPERTY_VALUE = 'khosach_app';
  * Đọc danh sách các file Google Sheet do App tạo đã lưu trong bộ nhớ máy
  */
 export function getKnownSpreadsheets(): SpreadsheetInfo[] {
+  const raw = getStorageItem(KNOWN_SPREADSHEETS_STORAGE_KEY);
+  if (!raw) return [];
   try {
-    const raw = localStorage.getItem(KNOWN_SPREADSHEETS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch {}
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed as SpreadsheetInfo[];
+  } catch (err) {
+    log.debug('[DriveSync] Invalid known spreadsheets cache:', err);
+  }
   return [];
 }
 
@@ -156,8 +158,10 @@ export function saveKnownSpreadsheet(sheet: SpreadsheetInfo): void {
       webViewLink: sheet.webViewLink || `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
     });
     const updated = Array.from(map.values());
-    localStorage.setItem(KNOWN_SPREADSHEETS_STORAGE_KEY, JSON.stringify(updated));
-  } catch {}
+    setStorageItem(KNOWN_SPREADSHEETS_STORAGE_KEY, JSON.stringify(updated));
+  } catch (err) {
+    log.debug('[DriveSync] Failed to save known spreadsheet:', err);
+  }
 }
 
 /**
@@ -168,8 +172,10 @@ export function removeKnownSpreadsheet(sheetId: string): void {
   try {
     const current = getKnownSpreadsheets();
     const filtered = current.filter((s) => s.id !== sheetId);
-    localStorage.setItem(KNOWN_SPREADSHEETS_STORAGE_KEY, JSON.stringify(filtered));
-  } catch {}
+    setStorageItem(KNOWN_SPREADSHEETS_STORAGE_KEY, JSON.stringify(filtered));
+  } catch (err) {
+    log.debug('[DriveSync] Failed to remove known spreadsheet:', err);
+  }
 }
 
 const readStateCache = new Map<string, { timestamp: number; data: { metadata: SheetConfigMetadata; members: FamilyMember[] } | null }>();
@@ -3568,22 +3574,23 @@ const IGNORED_DUPLICATES_LOCAL_KEY = 'library_ignored_duplicates_v2';
  * Đọc danh sách các cặp sách đã xác nhận không trùng từ bộ nhớ thiết bị
  */
 export function getLocalIgnoredDuplicatePairs(scope?: 'paper' | 'ebook'): string[] {
+  const raw = getStorageItem(IGNORED_DUPLICATES_LOCAL_KEY);
+  if (!raw) return [];
   try {
-    const raw = localStorage.getItem(IGNORED_DUPLICATES_LOCAL_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const pairs = parsed.filter((pair): pair is string => typeof pair === 'string');
-        if (!scope) return pairs;
-        const prefix = `${scope}::`;
-        return pairs.flatMap((pair) => {
-          if (pair.startsWith(prefix)) return [pair.slice(prefix.length)];
-          const isLegacyPair = !pair.startsWith('paper::') && !pair.startsWith('ebook::');
-          return scope === 'paper' && isLegacyPair ? [pair] : [];
-        });
-      }
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const pairs = parsed.filter((pair): pair is string => typeof pair === 'string');
+      if (!scope) return pairs;
+      const prefix = `${scope}::`;
+      return pairs.flatMap((pair) => {
+        if (pair.startsWith(prefix)) return [pair.slice(prefix.length)];
+        const isLegacyPair = !pair.startsWith('paper::') && !pair.startsWith('ebook::');
+        return scope === 'paper' && isLegacyPair ? [pair] : [];
+      });
     }
-  } catch {}
+  } catch (err) {
+    log.debug('[DriveSync] Invalid ignored duplicate pairs cache:', err);
+  }
   return [];
 }
 
@@ -3591,9 +3598,7 @@ export function getLocalIgnoredDuplicatePairs(scope?: 'paper' | 'ebook'): string
  * Lưu danh sách các cặp sách đã xác nhận không trùng vào bộ nhớ thiết bị
  */
 export function saveLocalIgnoredDuplicatePairs(pairs: string[]): void {
-  try {
-    localStorage.setItem(IGNORED_DUPLICATES_LOCAL_KEY, JSON.stringify(Array.from(new Set(pairs))));
-  } catch {}
+  setStorageItem(IGNORED_DUPLICATES_LOCAL_KEY, JSON.stringify(Array.from(new Set(pairs))));
 }
 
 /**

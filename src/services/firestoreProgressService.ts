@@ -19,6 +19,7 @@ import {
 import type { EbookRecord } from '../types';
 import { getCachedDeviceIdSync, getOrResolveDeviceIdentity } from '../utils/deviceIdentity';
 import { log } from '../utils/logger';
+import { getStorageItem, removeStorageItem, setStorageItem } from '../utils/safeStorage';
 import type { ReaderAudioResumePosition, ReaderProgress } from '../utils/readerProgressStorage';
 import { normalizeProgressRelativePath } from '../utils/readerProgressStorage';
 import { normalizePath } from './ebookLibraryService';
@@ -88,7 +89,7 @@ export async function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export const ACTIVE_PROGRESS_WINDOW_LIMIT = 150;
+export const ACTIVE_PROGRESS_WINDOW_LIMIT = 300;
 export const COMPLETED_DOC_PRUNE_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 export const FIRESTORE_PROGRESS_DEBOUNCE_MS = 4_000;
 
@@ -263,7 +264,9 @@ export async function computeProgressBookKey(rawPath: string): Promise<string> {
       const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
       return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
     }
-  } catch {}
+  } catch (err) {
+    log.debug('[FirestoreProgress] crypto.subtle SHA-256 unavailable, using JS fallback:', err);
+  }
   return sha256HexFallback(normalized);
 }
 
@@ -335,10 +338,9 @@ function isPermissionDeniedError(error: unknown): boolean {
 }
 
 function loadPersistedPendingQueue(): void {
-  if (typeof localStorage === 'undefined') return;
+  const raw = getStorageItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY);
+  if (!raw) return;
   try {
-    const raw = localStorage.getItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY);
-    if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     for (const [bookKey, entry] of Object.entries(parsed as Record<string, unknown>)) {
@@ -360,21 +362,22 @@ function loadPersistedPendingQueue(): void {
         });
       }
     }
-  } catch {
-    // Ignore malformed retry cache
+  } catch (err) {
+    log.debug('[FirestoreProgress] Ignoring malformed retry cache:', err);
   }
 }
 
 function savePersistedPendingQueue(): void {
-  if (typeof localStorage === 'undefined') return;
+  if (pendingQueueByBookKey.size === 0) {
+    removeStorageItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY);
+    return;
+  }
   try {
-    if (pendingQueueByBookKey.size === 0) {
-      localStorage.removeItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY);
-      return;
-    }
     const serialized = Object.fromEntries(pendingQueueByBookKey.entries());
-    localStorage.setItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY, JSON.stringify(serialized));
-  } catch {}
+    setStorageItem(PENDING_FIRESTORE_PROGRESS_QUEUE_KEY, JSON.stringify(serialized));
+  } catch (err) {
+    log.debug('[FirestoreProgress] Failed to persist pending queue:', err);
+  }
 }
 
 loadPersistedPendingQueue();
@@ -571,6 +574,58 @@ export function subscribeEbookProgressWindow(
         },
       ),
     { label: 'ebook_progress' },
+  );
+}
+
+/**
+ * Subscribe to a single book progress doc directly so books older than the active realtime window
+ * can still receive live cross-device updates when opened.
+ */
+export function subscribeSingleEbookProgress(
+  userId: string,
+  bookKey: string,
+  onDoc: (docData: RemoteEbookProgressDoc | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const cleanUid = (userId || '').trim();
+  const cleanKey = (bookKey || '').trim().toLowerCase();
+  if (!cleanUid || cleanUid.length > USER_ID_MAX_LEN || !/^[a-f0-9]{64}$/.test(cleanKey)) {
+    return () => {};
+  }
+  const path = `users/${cleanUid}/ebook_progress/${cleanKey}`;
+  const docRef = doc(getSharedFirestore(), 'users', cleanUid, 'ebook_progress', cleanKey);
+  return createResilientFirestoreSubscription(
+    ({ onHealthy, onTransientError }) =>
+      onSnapshot(
+        docRef,
+        (snap) => {
+          onHealthy();
+          if (!snap.exists()) {
+            knownRemoteDocsByBookKey.delete(cleanKey);
+            onDoc(null);
+            return;
+          }
+          const parsed = parseRemoteDoc(snap.data());
+          if (parsed) {
+            knownRemoteDocsByBookKey.set(parsed.bookKey, parsed);
+          }
+          onDoc(parsed);
+        },
+        (error) => {
+          if (isPermissionDeniedError(error)) {
+            void handleFirestoreError(error, OperationType.GET, path).catch((wrappedErr) => {
+              onError?.(wrappedErr);
+            });
+            return;
+          }
+          if (onTransientError(error)) {
+            return;
+          }
+          log.warn('[FirestoreProgress] Lỗi lắng nghe tiến độ sách đơn lẻ:', error);
+          onError?.(error);
+        },
+      ),
+    { label: `ebook_progress:${cleanKey.slice(0, 8)}` },
   );
 }
 

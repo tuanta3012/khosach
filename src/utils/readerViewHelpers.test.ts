@@ -39,6 +39,8 @@ import {
   shouldPreservePrefetchedAudioOnPause,
   shouldRetryOnlinePrefetch,
   shouldSwitchOnlineTtsFallbackModel,
+  formatRemoteAudioBookSyncNotice,
+  isRemoteAudioBookSyncing,
   sliceOnlineChunkForContinuation,
   updateOnlinePlaybackMsPerCharacter,
 } from './readerViewHelpers';
@@ -1432,4 +1434,84 @@ test('sliceOnlineChunkForContinuation advances to a sentence boundary near elaps
   assert.ok(sliced.chunk.text.startsWith('Câu thứ '));
   assert.equal(sliced.chunk.sourceSpans?.[0]?.startOffset, 1000 + sliced.sliceOffset);
 });
+
+test('isRemoteAudioBookSyncing detects unsynced remote AudioBook and clears when local audio exists or cleaned', () => {
+  // Chờ đồng bộ từ máy khác (chưa có tệp cục bộ)
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: true, audioBookLocalStatus: 'syncing', audioBookUpdatedBy: 'tablet1' },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    true,
+  );
+  // Thiếu audioBookLocalStatus nhưng updatedBy là máy khác
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: true, audioBookUpdatedBy: 'tablet1' },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    true,
+  );
+  // Bản ghi cũ không có updatedBy và chưa ready
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: true },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    true,
+  );
+  // Đã có tệp cục bộ (một phần hoặc đủ) -> không còn chờ đồng bộ
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: true, audioBookLocalStatus: 'syncing', audioBookUpdatedBy: 'tablet1' },
+      { hasLocalPlayableAudio: true, localDeviceId: 'phone1' },
+    ),
+    false,
+  );
+  // Đã bị dọn dẹp
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      {
+        hasAudioBook: true,
+        audioBookLocalStatus: 'syncing',
+        audioBookUpdatedBy: 'tablet1',
+        audioBookCleanedAt: Date.now(),
+      },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    false,
+  );
+  // Tạo trên chính máy này và đang ready (ví dụ tự xóa thư mục thủ công)
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: true, audioBookLocalStatus: 'ready', audioBookUpdatedBy: 'phone1' },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    false,
+  );
+  // Chưa từng có AudioBook
+  assert.equal(
+    isRemoteAudioBookSyncing(
+      { hasAudioBook: false },
+      { hasLocalPlayableAudio: false, localDeviceId: 'phone1' },
+    ),
+    false,
+  );
+});
+
+test('formatRemoteAudioBookSyncNotice produces concise Vietnamese messages', () => {
+  assert.equal(
+    formatRemoteAudioBookSyncNotice('tablet1'),
+    'Đã tạo trên tablet1. Chờ đồng bộ tệp.',
+  );
+  assert.equal(
+    formatRemoteAudioBookSyncNotice(''),
+    'Đã tạo trên máy khác. Chờ đồng bộ tệp trước khi tải lại.',
+  );
+  assert.equal(
+    formatRemoteAudioBookSyncNotice(undefined),
+    'Đã tạo trên máy khác. Chờ đồng bộ tệp trước khi tải lại.',
+  );
+});
+
 

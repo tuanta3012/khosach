@@ -323,7 +323,15 @@ function resolveRequestApiKey(req: Request, keySlotIndex?: unknown): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  const jsonDefault = express.json({ limit: '512kb' });
+  const jsonLarge = express.json({ limit: '25mb' });
+  app.use((req: Request, res: Response, next) => {
+    if (req.path === '/api/gemini/generate' || req.path === '/api/gemini/stream') {
+      jsonLarge(req, res, next);
+      return;
+    }
+    jsonDefault(req, res, next);
+  });
 
   // 1. Trạng thái Gemini API trên máy chủ (không bao giờ trả về chuỗi API Key)
   app.get('/api/gemini/status', (_req: Request, res: Response) => {
@@ -1172,6 +1180,36 @@ async function startServer() {
     'vi.wikipedia.org',
   ]);
 
+  const isAllowedOgUrl = (candidate: URL): boolean =>
+    candidate.protocol === 'https:' && ALLOWED_OG_HOSTS.has(candidate.hostname.toLowerCase());
+
+  const fetchAllowedOgResponse = async (initialUrl: URL): Promise<globalThis.Response | null> => {
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop <= 5; hop++) {
+      if (!isAllowedOgUrl(currentUrl)) return null;
+      const response = await fetch(currentUrl.toString(), {
+        signal: AbortSignal.timeout(5500),
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location || hop === 5) return null;
+        try {
+          currentUrl = new URL(location, currentUrl);
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      return response;
+    }
+    return null;
+  };
+
   app.get('/api/covers/og', async (req: Request, res: Response) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     if (!rawUrl || rawUrl.length > 500) {
@@ -1180,19 +1218,17 @@ async function startServer() {
     }
     try {
       const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:' || !ALLOWED_OG_HOSTS.has(parsed.hostname.toLowerCase())) {
+      if (!isAllowedOgUrl(parsed)) {
         res.json({ imageUrl: '' });
         return;
       }
-      const upstream = await fetch(parsed.toString(), {
-        signal: AbortSignal.timeout(5500),
-        redirect: 'follow',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-      });
-      if (!upstream.ok) {
+      const upstream = await fetchAllowedOgResponse(parsed);
+      if (!upstream || !upstream.ok) {
+        res.json({ imageUrl: '' });
+        return;
+      }
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml+xml')) {
         res.json({ imageUrl: '' });
         return;
       }

@@ -1307,3 +1307,45 @@ export function sliceOnlineChunkForContinuation<
     },
   };
 }
+
+export interface RemoteAudioBookSyncBookMeta {
+  hasAudioBook?: boolean;
+  audioBookLocalStatus?: 'ready' | 'syncing';
+  audioBookUpdatedBy?: string;
+  audioBookCleanedAt?: number;
+}
+
+/**
+ * Xác định sách đã có AudioBook trên thiết bị khác nhưng tệp chưa đồng bộ về máy hiện tại.
+ */
+export function isRemoteAudioBookSyncing(
+  book: RemoteAudioBookSyncBookMeta | null | undefined,
+  options: {
+    hasLocalPlayableAudio: boolean;
+    localDeviceId?: string;
+  },
+): boolean {
+  if (!book || book.hasAudioBook !== true) return false;
+  if (book.audioBookCleanedAt) return false;
+  if (options.hasLocalPlayableAudio) return false;
+  if (book.audioBookLocalStatus === 'syncing') return true;
+  if (
+    book.audioBookUpdatedBy &&
+    options.localDeviceId &&
+    book.audioBookUpdatedBy !== options.localDeviceId
+  ) {
+    return true;
+  }
+  if (!book.audioBookUpdatedBy && book.audioBookLocalStatus !== 'ready') {
+    return true;
+  }
+  return false;
+}
+
+export function formatRemoteAudioBookSyncNotice(audioBookUpdatedBy?: string): string {
+  const origin = audioBookUpdatedBy?.trim();
+  return origin
+    ? `Đã tạo trên ${origin}. Chờ đồng bộ tệp.`
+    : 'Đã tạo trên máy khác. Chờ đồng bộ tệp trước khi tải lại.';
+}
+

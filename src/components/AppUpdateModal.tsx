@@ -1,7 +1,7 @@
 import { log } from '../utils/logger';
 import React, { useState } from 'react';
 import { ArrowUpCircle, X, Download, CheckCircle2, Loader2 } from 'lucide-react';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { FileOpener } from '@capacitor-community/file-opener';
@@ -9,19 +9,23 @@ import { Share } from '@capacitor/share';
 import { IS_BUILD_AAB } from '../config/buildConfig';
 
 async function openExternalUrl(url: string): Promise<void> {
-  if (!url) return;
+  if (!url || !/^https?:\/\//i.test(url)) return;
   if (Capacitor.isNativePlatform()) {
     try {
       await Browser.open({ url });
       return;
     } catch (err) {
-      log.warn('Browser.open failed, fallback to location:', err);
+      log.warn('Browser.open failed, fallback to anchor:', err);
     }
   }
-  const opened = window.open(url, '_blank', 'noopener,noreferrer');
-  if (!opened) {
-    window.location.href = url;
-  }
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
 }
 
 export interface UpdateInfo {
@@ -73,9 +77,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           setDownloadProgress(progressVal);
         }, 150);
 
-        let filesystemListener: any = null;
+        let filesystemListener: PluginListenerHandle | null = null;
         try {
-          filesystemListener = await Filesystem.addListener('progress' as any, (progress: any) => {
+          filesystemListener = await Filesystem.addListener('progress', (progress: { bytes?: number; bytesWritten?: number; chunk?: number; contentLength?: number }) => {
             const bytes = progress.bytes || progress.bytesWritten || 0;
             const total = progress.chunk || progress.contentLength || 0;
             if (total > 0) {
@@ -189,7 +193,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         setIsDownloading(false);
         onClose();
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       log.error('Update download error:', err);
       setStatusMessage('Chuyển sang trình duyệt...');
       setTimeout(() => {

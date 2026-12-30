@@ -71,7 +71,7 @@ service cloud.firestore {
         && data.lastProgress is number && data.lastProgress >= 0 && data.lastProgress <= 1
         && data.lastReaderUpdatedAt is number
         && (!('lastOpenedAt' in data) || data.lastOpenedAt is number)
-        && (!('lastTtsLocator' in data) || data.lastTtsLocator is string)
+        && (!('lastTtsLocator' in data) || (data.lastTtsLocator is string && data.lastTtsLocator.size() <= 1024))
         && (!('lastTtsOffset' in data) || data.lastTtsOffset is number)
         && (!('lastAudioChunkIndex' in data) || data.lastAudioChunkIndex is number)
         && (!('lastAudioTimeSec' in data) || data.lastAudioTimeSec is number)
@@ -88,14 +88,67 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRecentEbookEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['normalizedPath', 'lastOpenedAt'])
+        && entry.keys().hasOnly(['normalizedPath', 'format', 'lastOpenedAt'])
+        && entry.normalizedPath is string && entry.normalizedPath.size() > 0 && entry.normalizedPath.size() <= 512
+        && (!('format' in entry) || entry.format in ['epub', 'pdf'])
+        && entry.lastOpenedAt is number && entry.lastOpenedAt >= 0;
+    }
+
     function isValidRecentEbooksState(val) {
       return val is map
         && val.keys().hasAll(['items', 'updatedAt'])
         && val.keys().hasOnly(['items', 'updatedAt'])
         && val.items is list
         && val.items.size() <= 50
-        && (val.items.size() == 0 || val.items[0] is map)
+        && (val.items.size() == 0 || (
+          isValidRecentEbookEntry(val.items[0]) &&
+          isValidRecentEbookEntry(val.items[val.items.size() - 1])
+        ))
         && val.updatedAt is number;
+    }
+
+    function isValidReaderPrefsMap(val) {
+      return val is map
+        && val.keys().hasOnly(['theme', 'fontSize', 'pdfZoom', 'updatedAt'])
+        && (!('theme' in val) || val.theme in ['light', 'sepia', 'dark'])
+        && (!('fontSize' in val) || (val.fontSize is number && val.fontSize >= 12 && val.fontSize <= 32))
+        && (!('pdfZoom' in val) || (val.pdfZoom is number && val.pdfZoom >= 1 && val.pdfZoom <= 3))
+        && (!('updatedAt' in val) || val.updatedAt is number);
+    }
+
+    function isValidTtsPrefsMap(val) {
+      return val is map
+        && val.keys().size() <= 24
+        && (!('updatedAt' in val) || val.updatedAt is number);
+    }
+
+    function isValidZLibraryQuotaMap(val) {
+      return val is map
+        && val.keys().hasOnly(['date', 'byAccount', 'updatedAt'])
+        && (!('date' in val) || (val.date is string && val.date.size() <= 16))
+        && (!('byAccount' in val) || (val.byAccount is map && val.byAccount.size() <= 50))
+        && (!('updatedAt' in val) || val.updatedAt is number);
+    }
+
+    function isValidZLibraryTasteMap(val) {
+      return val is map
+        && val.keys().hasOnly(['downloads', 'clicks', 'dismissedIds', 'updatedAt'])
+        && (!('downloads' in val) || (val.downloads is list && val.downloads.size() <= 200))
+        && (!('clicks' in val) || (val.clicks is list && val.clicks.size() <= 200))
+        && (!('dismissedIds' in val) || (val.dismissedIds is list && val.dismissedIds.size() <= 500))
+        && (!('updatedAt' in val) || val.updatedAt is number);
+    }
+
+    function isValidLibraryCurationMap(val) {
+      return val is map
+        && val.keys().hasOnly(['deletedBooks', 'blockedFiles', 'ignoredDuplicatePairs', 'updatedAt'])
+        && (!('deletedBooks' in val) || (val.deletedBooks is map && val.deletedBooks.size() <= 1000))
+        && (!('blockedFiles' in val) || (val.blockedFiles is list && val.blockedFiles.size() <= 300))
+        && (!('ignoredDuplicatePairs' in val) || (val.ignoredDuplicatePairs is list && val.ignoredDuplicatePairs.size() <= 300))
+        && (!('updatedAt' in val) || val.updatedAt is number);
     }
 
     function isValidUserSyncPreferences(data) {
@@ -113,15 +166,30 @@ service cloud.firestore {
           'updatedAt'
         ])
         && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
-        && (!('readerPrefs' in data) || data.readerPrefs is map)
-        && (!('ttsPrefs' in data) || data.ttsPrefs is map)
-        && (!('zlibraryQuota' in data) || data.zlibraryQuota is map)
-        && (!('zlibraryTaste' in data) || data.zlibraryTaste is map)
-        && (!('libraryCuration' in data) || data.libraryCuration is map)
+        && (!('readerPrefs' in data) || isValidReaderPrefsMap(data.readerPrefs))
+        && (!('ttsPrefs' in data) || isValidTtsPrefsMap(data.ttsPrefs))
+        && (!('zlibraryQuota' in data) || isValidZLibraryQuotaMap(data.zlibraryQuota))
+        && (!('zlibraryTaste' in data) || isValidZLibraryTasteMap(data.zlibraryTaste))
+        && (!('libraryCuration' in data) || isValidLibraryCurationMap(data.libraryCuration))
         && (!('recentEbooks' in data) || isValidRecentEbooksState(data.recentEbooks))
         && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidBookmarkEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['id', 'locator', 'label', 'createdAt', 'updatedAt'])
+        && entry.keys().hasOnly(['id', 'locator', 'label', 'note', 'color', 'progress', 'createdAt', 'updatedAt', 'deleted'])
+        && entry.id is string && entry.id.size() > 0 && entry.id.size() <= 128
+        && entry.locator is string && entry.locator.size() <= 1024
+        && entry.label is string && entry.label.size() <= 300
+        && (!('note' in entry) || (entry.note is string && entry.note.size() <= 2000))
+        && (!('color' in entry) || entry.color in ['amber', 'sky', 'emerald', 'rose'])
+        && (!('progress' in entry) || (entry.progress is number && entry.progress >= 0 && entry.progress <= 1))
+        && entry.createdAt is number
+        && entry.updatedAt is number
+        && (!('deleted' in entry) || entry.deleted is bool);
     }
 
     function isValidEbookBookmarksDoc(data) {
@@ -140,7 +208,10 @@ service cloud.firestore {
         && data.bookKey is string && isValidBookKey(data.bookKey)
         && data.normalizedPath is string && data.normalizedPath.size() > 0 && data.normalizedPath.size() <= 512
         && data.items is list && data.items.size() <= 100
-        && (data.items.size() == 0 || data.items[0] is map)
+        && (data.items.size() == 0 || (
+          isValidBookmarkEntry(data.items[0]) &&
+          isValidBookmarkEntry(data.items[data.items.size() - 1])
+        ))
         && data.updatedAtMs is number
         && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 64))
         && data.createdAt is timestamp
@@ -177,12 +248,26 @@ service cloud.firestore {
         && (!('lastCheckedAt' in data) || data.lastCheckedAt is number);
     }
 
+    function isValidConsensusRule(rule) {
+      return rule is map
+        && rule.keys().hasAll(['id', 'title', 'targetField', 'pattern', 'action', 'updatedAt'])
+        && rule.id is string && rule.id.size() > 0 && rule.id.size() <= 128
+        && rule.title is string && rule.title.size() <= 200
+        && rule.targetField is string && rule.targetField.size() <= 64
+        && rule.pattern is string && rule.pattern.size() <= 300
+        && rule.action is string && rule.action.size() <= 64
+        && rule.updatedAt is number && rule.updatedAt > 0;
+    }
+
     function isValidConsensusRegistry(data) {
       return data.keys().hasAll(['rules', 'totalRules', 'updatedAt'])
         && data.keys().hasOnly(['rules', 'totalRules', 'updatedAt', 'version'])
         && data.rules is list
         && data.rules.size() <= 500
-        && (data.rules.size() == 0 || data.rules[0] is map)
+        && (data.rules.size() == 0 || (
+          isValidConsensusRule(data.rules[0]) &&
+          isValidConsensusRule(data.rules[data.rules.size() - 1])
+        ))
         && data.totalRules is number
         && data.totalRules >= 0
         && data.totalRules <= 500
@@ -254,6 +339,29 @@ service cloud.firestore {
         && incoming().bookKey == existing().bookKey
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'normalizedPath',
+          'title',
+          'format',
+          'lastLocator',
+          'lastProgress',
+          'lastOpenedAt',
+          'lastReaderUpdatedAt',
+          'lastTtsLocator',
+          'lastTtsOffset',
+          'lastAudioChunkIndex',
+          'lastAudioTimeSec',
+          'lastAudioDurationSec',
+          'isCompleted',
+          'completedAt',
+          'hasAudioBook',
+          'audioBookUpdatedAt',
+          'audioBookUpdatedBy',
+          'audioBookCleanupScheduledAt',
+          'audioBookCleanedAt',
+          'deviceId',
+          'updatedAt'
+        ])
         && (!('isCompleted' in existing()) || existing().isCompleted == false || incoming().isCompleted == true)
         && (!('completedAt' in existing()) || incoming().completedAt == existing().completedAt)
         && isValidEbookProgress(incoming());
@@ -282,6 +390,16 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'readerPrefs',
+          'ttsPrefs',
+          'zlibraryQuota',
+          'zlibraryTaste',
+          'libraryCuration',
+          'recentEbooks',
+          'deviceId',
+          'updatedAt'
+        ])
         && isValidUserSyncPreferences(incoming());
       allow delete: if false;
     }
@@ -307,6 +425,13 @@ service cloud.firestore {
         && incoming().bookKey == existing().bookKey
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'normalizedPath',
+          'items',
+          'updatedAtMs',
+          'deviceId',
+          'updatedAt'
+        ])
         && isValidEbookBookmarksDoc(incoming());
       allow delete: if isVerifiedUser()
         && isOwner(userId)
