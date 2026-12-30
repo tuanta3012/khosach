@@ -9009,11 +9009,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 theme === 'dark'
                   ? 'border-amber-800/70 bg-amber-950/90 text-amber-100'
                   : theme === 'sepia'
-                    ? 'border-amber-300 bg-amber-50/95 text-amber-950'
-                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                    ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
+                    : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
               }`}
             >
-              <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
               <div className="min-w-0 flex-1">
                 <p className="font-bold">Đã chuyển sang chế độ đọc văn bản</p>
                 <p className="mt-0.5 leading-snug opacity-90">{textReadingFallbackNotice}</p>
@@ -9022,7 +9022,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 type="button"
                 onClick={() => setTextReadingFallbackNotice(null)}
                 aria-label="Đóng thông báo chuyển chế độ đọc văn bản"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-black/10"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -9036,17 +9036,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 theme === 'dark'
                   ? 'border-amber-800/70 bg-amber-950/85 text-amber-100'
                   : theme === 'sepia'
-                    ? 'border-amber-300 bg-amber-50/95 text-amber-950'
-                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                    ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
+                    : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
               }`}
             >
-              <Headphones className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <Headphones className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
               <p className="min-w-0 flex-1 truncate font-medium">{remoteAudioBookFallbackNotice}</p>
               <button
                 type="button"
                 onClick={() => setRemoteAudioBookFallbackNotice(null)}
                 aria-label="Đóng thông báo chờ đồng bộ AudioBook"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-black/10"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -9056,6 +9056,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <div
             ref={contentRef}
             className={`reader-content relative min-h-0 flex-1 box-border overscroll-contain ${
+              theme === 'dark'
+                ? 'bg-[#110f0d]'
+                : theme === 'sepia'
+                  ? 'bg-[#f4ecd8]'
+                  : 'bg-white'
+            } ${
               format === 'pdf'
                 ? 'overflow-auto scroll-auto touch-pan-x touch-pan-y'
                 : 'overflow-hidden touch-pan-y'
@@ -9594,7 +9600,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               ? isPartialRangeMode
                                 ? `Đã tải ${audioBookRangeSummary.rangeCompleted}/${audioBookRangeSummary.rangeTotal} đoạn còn lại · sẵn sàng phát`
                                 : `Đã tải ${audioBookManifest?.completedChunks || 0}/${audioBookManifest?.totalChunks || 0} đoạn · sẵn sàng phát`
-                              : 'Bắt đầu từ vị trí sách đang mở'
+                              : isRemoteAudioBookPendingSync
+                                ? 'Chờ đồng bộ AudioBook'
+                                : 'Bắt đầu từ vị trí sách đang mở'
                       )}
                     </p>
                     {ttsNextChunkProgress && (
@@ -9656,6 +9664,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       type="button"
                       onClick={openAudioBookSheet}
                       disabled={status !== 'ready'}
+                      title={
+                        audioBookAvailability === 'complete'
+                          ? 'Đã tải AudioBook Offline'
+                          : isRangeComplete
+                            ? 'Đã tải xong phần còn lại'
+                            : audioBookAvailability === 'partial'
+                              ? 'Tiếp tục tải sách nói'
+                              : isRemoteAudioBookPendingSync
+                                ? 'Chờ đồng bộ AudioBook từ máy khác'
+                                : 'Tải sách nói offline'
+                      }
                       aria-label={
                         audioBookAvailability === 'complete'
                           ? 'Đã tải AudioBook Offline'
@@ -9667,13 +9686,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                                 ? 'AudioBook đang chờ đồng bộ từ máy khác'
                                 : 'Tải sách nói offline'
                       }
-                      className={`flex h-10 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition disabled:opacity-40 ${
+                      className={`relative flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg border text-xs font-bold transition disabled:opacity-40 ${
+                        isRemoteAudioBookPendingSync
+                          ? 'w-10 sm:w-auto sm:px-2.5'
+                          : !isDownloadingAudioBook && audioBookAvailability !== 'complete' && !isRangeComplete && audioBookAvailability !== 'partial'
+                            ? 'w-10 sm:w-auto sm:px-2.5'
+                            : 'px-2.5'
+                      } ${
                         audioBookAvailability === 'complete' || isRangeComplete
                           ? 'border-accent-2/40 bg-accent-2-soft text-accent-2'
                           : isDownloadingAudioBook
                             ? 'border-accent/40 bg-accent-soft text-accent'
                             : audioBookAvailability === 'partial' || isRemoteAudioBookPendingSync
-                              ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              ? theme === 'dark'
+                                ? 'border-amber-700/80 bg-amber-950/60 text-amber-300'
+                                : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/80 dark:bg-amber-950/60 dark:text-amber-300'
                               : theme === 'dark'
                                 ? 'border-[#3a332c] bg-[#24201c] text-[#f0eae1] hover:bg-[#2f2923]'
                                 : theme === 'sepia'
@@ -9694,17 +9721,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       ) : audioBookAvailability === 'partial' ? (
                         <>
                           <HardDriveDownload className="h-4 w-4" />
-                          <span>Tiếp {displayPercent}%</span>
+                          <span>{displayPercent}%</span>
                         </>
                       ) : isRemoteAudioBookPendingSync ? (
                         <>
                           <Headphones className="h-4 w-4" />
-                          <span>Chờ đồng bộ</span>
+                          <span className="hidden sm:inline">Chờ đồng bộ</span>
+                          <span
+                            aria-hidden="true"
+                            className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500 sm:hidden"
+                          />
                         </>
                       ) : (
                         <>
                           <Download className="h-4 w-4" />
-                          <span className="hidden xs:inline sm:inline">Tải Audio</span>
+                          <span className="hidden sm:inline">Tải Audio</span>
                         </>
                       )}
                     </button>

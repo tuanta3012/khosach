@@ -2,6 +2,7 @@ import React from 'react';
 import {
   ChevronRight,
   Download,
+  Headphones,
   LoaderCircle,
   Pause,
   Play,
@@ -145,6 +146,12 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
         segmentActive: 'bg-accent text-white shadow-xs',
         trackBg: 'bg-[#2b251f]',
         dangerOutline: 'border-rose-800 text-rose-400 hover:bg-rose-950/40',
+        amberBanner: 'border-amber-500/40 bg-amber-950/40 text-amber-200',
+        amberIcon: 'text-amber-400',
+        roseBanner: 'border-rose-500/40 bg-rose-950/40 text-rose-200',
+        roseText: 'text-rose-200',
+        amberText: 'text-amber-200',
+        previewMarker: 'border-[#4a4138] bg-[#2f2923]',
       }
     : theme === 'sepia'
       ? {
@@ -159,6 +166,12 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
           segmentActive: 'bg-accent text-white shadow-xs',
           trackBg: 'bg-[#dfd2b5]',
           dangerOutline: 'border-rose-300 text-rose-700 hover:bg-rose-50/70',
+          amberBanner: 'border-amber-300 bg-amber-100/70 text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200',
+          amberIcon: 'text-amber-700 dark:text-amber-400',
+          roseBanner: 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200',
+          roseText: 'text-rose-900 dark:text-rose-200',
+          amberText: 'text-amber-900 dark:text-amber-200',
+          previewMarker: 'border-[#c5b392] bg-[#dfd2b5]',
         }
       : {
           panel: 'bg-surface text-ink',
@@ -171,8 +184,15 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
           segmentIdle: 'text-ink-muted hover:text-ink',
           segmentActive: 'bg-accent text-white shadow-xs',
           trackBg: 'bg-line',
-          dangerOutline: 'border-rose-200 text-rose-600 hover:bg-rose-50',
+          dangerOutline: 'border-rose-200 text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-400 dark:hover:bg-rose-950/40',
+          amberBanner: 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200',
+          amberIcon: 'text-amber-600 dark:text-amber-400',
+          roseBanner: 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200',
+          roseText: 'text-rose-900 dark:text-rose-200',
+          amberText: 'text-amber-900 dark:text-amber-200',
+          previewMarker: 'border-line-strong bg-line dark:border-[#4a4138] dark:bg-[#2f2923]',
         };
+
   const activeManifest = audioBookManifest;
   const effectiveVoiceSettings = getEffectiveTtsSettings(ttsSettings);
   const commonVoiceConfig = toAudioBookVoiceConfig(effectiveVoiceSettings);
@@ -198,9 +218,9 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
   const singleObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.singleVoice);
   const displayVoiceLanguage = displayVoiceConfig.languageCode || 'vi';
   const voiceSummary = displayVoiceLanguage !== 'vi'
-    ? `${getLanguageDisplayLabel(displayVoiceLanguage)} · Giọng ${(displayVoiceConfig.foreignGender || 'female') === 'male' ? 'Nam' : 'Nữ'} phổ biến (${displayVoiceConfig.singleVoice})`
+    ? `${getLanguageDisplayLabel(displayVoiceLanguage)} · Giọng ${(displayVoiceConfig.foreignGender || 'female') === 'male' ? 'Nam' : 'Nữ'} (${displayVoiceConfig.singleVoice})`
     : displayVoiceConfig.mode === 'dialogue'
-      ? `Hội thoại · Dẫn: ${narratorObj?.name || displayVoiceConfig.narratorVoice} · Nhân vật chính: ${char1Obj?.name || char1VoiceId}`
+      ? `Hội thoại · ${narratorObj?.name || displayVoiceConfig.narratorVoice} & ${char1Obj?.name || char1VoiceId}`
       : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
   const activePreset = getAudioBookCompressionPreset(audioBookCompressionMode);
   const compressionModes: AudioBookCompressionMode[] = ['light', 'medium', 'max'];
@@ -214,6 +234,12 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
     Boolean(activeManifest?.chunks.some((c) => c.status === 'paused_400'));
   const isErrorAudioBook = audioBookDownload.state === 'error' || isPaused400AudioBook;
   const hasPartialProgress = audioBookAvailability === 'partial' || displayCompletedChunks > 0;
+  const isCompactPendingSyncView =
+    isRemoteAudioBookPendingSync &&
+    !remoteAudioBookOverwriteConfirm &&
+    !hasPartialProgress &&
+    !isDownloadingAudioBook &&
+    !isErrorAudioBook;
   const rangeStartDisplay = audioBookRangeSummary.startIndex + 1;
   const relativeActiveChunk =
     isPartialRangeMode && activeAudioBookChunk > 0
@@ -241,9 +267,9 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
   const chunkDetailLabel = isFullComplete
     ? `Đã tải đủ ${displayTotalChunks} đoạn offline`
     : isShowingRangeComplete
-      ? `Đã tải đủ ${audioBookRangeSummary.rangeTotal} đoạn (từ đoạn ${rangeStartDisplay}–${displayTotalChunks}/${displayTotalChunks})`
+      ? `Đã tải đủ ${audioBookRangeSummary.rangeTotal} đoạn (${rangeStartDisplay}–${displayTotalChunks}/${displayTotalChunks})`
       : isPausingAudioBook
-        ? `Đang hoàn tất lưu (${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0} đoạn)`
+        ? `Đang lưu (${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0} đoạn)`
         : audioBookDownload.state === 'preparing'
           ? (displayTotalChunks > 0
               ? isPartialRangeMode
@@ -253,24 +279,24 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
           : isDownloadingAudioBook
             ? (activeAudioBookChunk > 0
                 ? isPartialRangeMode
-                  ? `Đang xử lý đoạn ${relativeActiveChunk}/${effectiveDisplayTotal || 0} (toàn sách: ${activeAudioBookChunk}/${displayTotalChunks}) · ~${audioBookDownload.currentChunkPercent || 0}%`
-                  : `Đang xử lý đoạn ${activeAudioBookChunk}/${displayTotalChunks || 0} · ~${audioBookDownload.currentChunkPercent || 0}%`
-                : `Đang khởi chạy tải (${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0})…`)
+                  ? `Đoạn ${relativeActiveChunk}/${effectiveDisplayTotal || 0} (tổng ${activeAudioBookChunk}/${displayTotalChunks}) · ~${audioBookDownload.currentChunkPercent || 0}%`
+                  : `Đoạn ${activeAudioBookChunk}/${displayTotalChunks || 0} · ~${audioBookDownload.currentChunkPercent || 0}%`
+                : `Đang khởi chạy (${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0})…`)
             : isPaused400AudioBook
-              ? `Đoạn ${(audioBookDownload.paused400Chunks?.[0] ?? audioBookDownload.currentChunkIndex) + 1}/${displayTotalChunks || 0} cần thử lại (giữ nguyên ${effectiveDisplayCompleted} đoạn)`
+              ? `Đoạn ${(audioBookDownload.paused400Chunks?.[0] ?? audioBookDownload.currentChunkIndex) + 1}/${displayTotalChunks || 0} cần thử lại (giữ ${effectiveDisplayCompleted} đoạn)`
               : isErrorAudioBook
                 ? (audioBookDownload.currentChunkIndex < displayTotalChunks && displayTotalChunks > 0
-                    ? `Gặp lỗi tại đoạn ${audioBookDownload.currentChunkIndex + 1}/${displayTotalChunks}`
+                    ? `Lỗi tại đoạn ${audioBookDownload.currentChunkIndex + 1}/${displayTotalChunks}`
                     : hasPartialProgress
                       ? `Đã lưu ${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0} đoạn`
                       : 'Chưa hoàn tất tải')
                 : hasPartialProgress
                   ? isPartialRangeMode
-                    ? `Còn ${audioBookRangeSummary.remainingInRange} đoạn chưa tải (từ đoạn ${rangeStartDisplay}–${displayTotalChunks})`
+                    ? `Còn ${audioBookRangeSummary.remainingInRange} đoạn (từ đoạn ${rangeStartDisplay}–${displayTotalChunks})`
                     : `Còn ${Math.max(0, displayTotalChunks - displayCompletedChunks)} đoạn chưa tải`
                   : isRemoteAudioBookPendingSync
                     ? ''
-                    : 'Sẵn sàng tải AudioBook về máy';
+                    : 'Sẵn sàng tải về máy';
   const showRangeBar = isPartialRangeMode && audioBookRangeSummary.startIndex > 0;
   const barStartPercent = showRangeBar ? audioBookRangeSummary.startPercent : 0;
   const barFillPercent = showRangeBar ? audioBookRangeSummary.completedPercent : displayPercent;
@@ -293,14 +319,14 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
         aria-modal="true"
         aria-labelledby="audiobook-sheet-title"
         onClick={(event) => event.stopPropagation()}
-        className={`flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border shadow-2xl sm:rounded-2xl ${sheetPalette.panel} ${sheetPalette.border}`}
+        className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border shadow-2xl sm:rounded-2xl ${sheetPalette.panel} ${sheetPalette.border}`}
         style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
       >
-        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-slate-400/40 sm:hidden" />
+        <div className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-slate-400/35 sm:hidden" />
 
-        <header className={`flex shrink-0 items-center justify-between gap-3 border-b px-4 py-3 ${sheetPalette.border}`}>
+        <header className={`flex shrink-0 items-center justify-between gap-2.5 border-b px-4 py-2.5 ${sheetPalette.border}`}>
           <div className="min-w-0">
-            <h2 id="audiobook-sheet-title" className="truncate text-base font-bold tracking-tight">
+            <h2 id="audiobook-sheet-title" className="truncate text-[15px] font-bold tracking-tight">
               Tải AudioBook Offline
             </h2>
             <p className={`truncate text-xs ${sheetPalette.muted}`}>{safeTitle}</p>
@@ -309,297 +335,324 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
             type="button"
             onClick={closeAudioBookSheet}
             aria-label="Đóng bảng tải AudioBook"
-            className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full transition-colors ${sheetPalette.muted}`}
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-black/5 dark:hover:bg-white/10 ${sheetPalette.muted}`}
           >
-            <X className="h-5 w-5" />
+            <X className="h-4.5 w-4.5" />
           </button>
         </header>
 
-        <div className={`min-h-0 flex-1 divide-y overflow-y-auto overscroll-contain px-4 ${sheetPalette.border} ${sheetPalette.surface}`}>
-          <div>
-            <div className="flex min-h-[52px] items-center justify-between gap-3 py-2.5">
-              <div className="min-w-0 flex-1">
-                <span className={`block text-[11px] font-medium ${sheetPalette.muted}`}>
-                  {hasManifestLanguageMismatch ? 'Giọng đọc của bản offline hiện có' : 'Giọng đọc'}
-                </span>
-                <span className={`mt-0.5 block break-words text-xs font-semibold leading-snug ${sheetPalette.text}`}>
-                  {voiceSummary}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  closeAudioBookSheet();
-                  openTtsSettings();
-                }}
-                className="flex min-h-11 shrink-0 items-center gap-0.5 pl-2 text-xs font-bold text-accent"
-              >
-                <span>Đổi giọng</span>
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-            {hasManifestLanguageMismatch && (
+        <div className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 ${sheetPalette.surface}`}>
+          {isCompactPendingSyncView ? (
+            <div className="space-y-2.5 py-3">
               <div
-                className={`mb-2.5 rounded-xl border px-3 py-2 text-[11px] leading-relaxed ${
-                  theme === 'dark'
-                    ? 'border-amber-500/40 bg-amber-950/35 text-amber-200'
-                    : 'border-amber-200 bg-amber-50 text-amber-800'
-                }`}
+                role="status"
+                className={`flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs leading-snug ${sheetPalette.amberBanner}`}
               >
-                Bản offline hiện có dùng <strong>{getLanguageDisplayLabel(storedVoiceLanguage)}</strong>, khác với cấu hình đang chọn (<strong>{getLanguageDisplayLabel(targetVoiceLanguage)}</strong>). Khi bấm Phát ở trình đọc, app sẽ đọc trực tuyến theo cấu hình mới hoặc bạn có thể tải lại AudioBook.
+                <Headphones className={`mt-0.5 h-4 w-4 shrink-0 ${sheetPalette.amberIcon}`} />
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold">
+                    {formatRemoteAudioBookSyncNotice(remoteAudioBookUpdatedBy)}
+                  </p>
+                  {remoteAudioBookRecheckHint && (
+                    <p className="mt-0.5 text-[11px] opacity-85">{remoteAudioBookRecheckHint}</p>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
 
-          <div className="py-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className={`text-xs font-bold ${sheetPalette.text}`}>Nén AudioBook</span>
-              <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
-                Opus .ogg · {activePreset.estimatedMbPerHour}
-              </span>
+              <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 ${sheetPalette.raised}`}>
+                <div className="min-w-0 flex-1">
+                  <span className={`block text-[11px] ${sheetPalette.muted}`}>Giọng đọc</span>
+                  <span className={`block truncate text-xs font-semibold ${sheetPalette.text}`}>
+                    {voiceSummary}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAudioBookSheet();
+                    openTtsSettings();
+                  }}
+                  className="flex h-8 shrink-0 items-center gap-0.5 pl-1 text-xs font-bold text-accent"
+                >
+                  <span>Đổi</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
-            <div
-              role="radiogroup"
-              aria-label="Chế độ nén AudioBook Opus"
-              className={`grid grid-cols-3 gap-1.5 rounded-2xl p-1 ${sheetPalette.segmentBg}`}
-            >
-              {compressionModes.map((modeKey) => {
-                const preset = AUDIOBOOK_COMPRESSION_PRESETS[modeKey];
-                const selected = audioBookCompressionMode === modeKey;
-                return (
-                  <button
-                    key={modeKey}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    disabled={isDownloadingAudioBook}
-                    onClick={() => {
-                      const saved = saveAudioBookCompressionMode(modeKey);
-                      setAudioBookCompressionMode(saved);
-                      onTtsPrefsChanged?.();
-                    }}
-                    className={`flex min-h-[48px] flex-col items-center justify-center rounded-xl px-2 py-1.5 text-center transition disabled:opacity-60 ${
-                      selected ? sheetPalette.segmentActive : sheetPalette.segmentIdle
-                    }`}
-                  >
-                    <span className="text-xs font-bold leading-tight">{preset.label}</span>
-                    <span className="mt-0.5 text-[11px] tabular-nums leading-tight opacity-85">
-                      {preset.opusBitrateKbps} kbps
+          ) : (
+            <div className={`divide-y ${sheetPalette.border}`}>
+              <div>
+                <div className="flex min-h-[44px] items-center justify-between gap-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <span className={`block text-[11px] font-medium ${sheetPalette.muted}`}>
+                      {hasManifestLanguageMismatch ? 'Giọng đọc bản offline hiện có' : 'Giọng đọc'}
                     </span>
+                    <span className={`mt-0.5 block break-words text-xs font-semibold leading-snug ${sheetPalette.text}`}>
+                      {voiceSummary}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeAudioBookSheet();
+                      openTtsSettings();
+                    }}
+                    className="flex h-9 shrink-0 items-center gap-0.5 pl-2 text-xs font-bold text-accent"
+                  >
+                    <span>Đổi giọng</span>
+                    <ChevronRight className="h-4 w-4" />
                   </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {audioBookAvailability !== 'complete' && (!isRemoteAudioBookPendingSync || remoteAudioBookOverwriteConfirm) && (
-            <label className="flex min-h-[48px] cursor-pointer touch-manipulation items-start gap-3 py-2.5">
-              <input
-                type="checkbox"
-                checked={downloadPrioritizeCurrent}
-                disabled={isDownloadingAudioBook}
-                onChange={(event) => setDownloadPrioritizeCurrent(event.target.checked)}
-                className="mt-0.5 h-4 w-4 shrink-0 rounded border-line-strong accent-[var(--accent)] disabled:opacity-60"
-              />
-              <span className="min-w-0 flex-1">
-                <span className={`block text-xs font-bold leading-snug ${sheetPalette.text}`}>
-                  Tải từ vị trí hiện tại đến hết sách
-                </span>
-                <span className={`mt-0.5 block text-[11px] leading-snug tabular-nums ${sheetPalette.muted}`}>
-                  {downloadPrioritizeCurrent
-                    ? currentOfflineChunkIndex > 0
-                      ? `Bắt đầu từ đoạn ${currentOfflineChunkIndex + 1} đến hết sách`
-                      : 'Tự lấy vị trí đang đọc và tải đến hết sách'
-                    : 'Bỏ chọn: tải đầy đủ từ đầu sách (đoạn 1)'}
-                </span>
-              </span>
-            </label>
-          )}
-
-          <div className="py-3">
-            <div className="flex min-h-[20px] items-center justify-between gap-2 text-xs font-bold tabular-nums">
-              <span className="shrink-0">
-                {effectiveDisplayCompleted}/{effectiveDisplayTotal || 0} đoạn ({displayPercent}%)
-              </span>
-              <span
-                className={`max-w-[55%] truncate ${
-                  isComplete
-                    ? 'text-accent-2'
-                    : isErrorAudioBook
-                      ? 'text-rose-600 dark:text-rose-400'
-                      : isRemoteAudioBookPendingSync
-                        ? 'text-amber-600 dark:text-amber-400'
-                        : 'text-accent'
-                }`}
-              >
-                {headerStatusLabel}
-              </span>
-            </div>
-            <div className={`relative mt-2 h-2 w-full overflow-hidden rounded-full ${sheetPalette.trackBg}`}>
-              {(showRangeBar || previewStartPercent > 0) && (
-                <div
-                  aria-hidden="true"
-                  className={`absolute inset-y-0 left-0 border-r ${
-                    theme === 'dark'
-                      ? 'border-[#4a4138] bg-[#2f2923]'
-                      : 'border-line-strong bg-line'
-                  }`}
-                  style={{ width: `${showRangeBar ? barStartPercent : previewStartPercent}%` }}
-                />
-              )}
-              <div
-                className={`absolute inset-y-0 transition-all duration-300 ${
-                  showRangeBar ? 'rounded-r-full' : 'rounded-full'
-                } ${
-                  isComplete
-                    ? 'bg-accent-2'
-                    : isErrorAudioBook
-                      ? 'bg-rose-500'
-                      : 'bg-accent'
-                }`}
-                style={{
-                  left: `${barStartPercent}%`,
-                  width: `${barFillPercent}%`,
-                }}
-              />
-            </div>
-            {showRangeBar && (
-              <div className={`mt-1 flex items-center justify-between text-[10px] tabular-nums ${sheetPalette.muted}`}>
-                <span>Đã bỏ qua: đoạn 1–{audioBookRangeSummary.startIndex}</span>
-                <span>Phạm vi tải: đoạn {rangeStartDisplay}–{displayTotalChunks}</span>
-              </div>
-            )}
-            <div className="mt-2 flex min-h-[20px] items-center justify-between gap-2 text-[11px] tabular-nums">
-              <span className={`min-w-0 truncate ${sheetPalette.muted}`}>
-                {chunkDetailLabel}
-              </span>
-              {displayedModelName && (
-                <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
-                  {displayedModelName}
-                </span>
-              )}
-            </div>
-            {isErrorAudioBook ? (
-              <div
-                role="alert"
-                className={`mt-2.5 rounded-xl border px-3 py-2 text-[11px] leading-relaxed break-words ${
-                  theme === 'dark'
-                    ? 'border-rose-500/40 bg-rose-950/40 text-rose-200'
-                    : 'border-rose-200 bg-rose-50 text-rose-700'
-                }`}
-              >
-                {audioBookDownload.message || 'Tải AudioBook offline tạm gián đoạn.'}
-                {isPaused400AudioBook && (
-                  <div className="mt-2 space-y-1.5">
-                    {activeManifest?.chunks
-                      .filter((chunk) => chunk.status === 'paused_400')
-                      .map((chunk) => (
-                        <div
-                          key={chunk.entryId || `${chunk.index}-${chunk.splitDepth || 0}-${chunk.subIndex || 0}`}
-                          className="flex items-center justify-between gap-2"
-                        >
-                          <span>Đoạn {chunk.index + 1} · tạm dừng 400</span>
-                          <button
-                            type="button"
-                            onClick={() => void skipPaused400ChunkInSheet(chunk.index)}
-                            className="shrink-0 rounded-lg border border-current px-2 py-1 text-[10px] font-bold"
-                          >
-                            Bỏ qua
-                          </button>
-                        </div>
-                      ))}
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void startAudioBookDownload(undefined, { continueOnPaused400: true })}
-                        className="rounded-lg border border-current px-2.5 py-1 text-[10px] font-bold"
-                      >
-                        Tải tiếp đoạn khác
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void startAudioBookDownload(undefined, { paused400Policy: 'skip' })}
-                        className="rounded-lg border border-current/60 px-2.5 py-1 text-[10px] font-semibold"
-                      >
-                        Tự bỏ qua lỗi 400
-                      </button>
-                    </div>
+                </div>
+                {hasManifestLanguageMismatch && (
+                  <div className={`mb-2 rounded-xl border px-3 py-1.5 text-[11px] leading-relaxed ${sheetPalette.amberBanner}`}>
+                    Bản offline hiện có dùng <strong>{getLanguageDisplayLabel(storedVoiceLanguage)}</strong>, khác với cấu hình đang chọn (<strong>{getLanguageDisplayLabel(targetVoiceLanguage)}</strong>). App sẽ đọc trực tuyến theo cấu hình mới hoặc bạn có thể tải lại.
                   </div>
                 )}
               </div>
-            ) : isRemoteAudioBookPendingSync ? (
-              <div
-                role="status"
-                className={`mt-2.5 rounded-xl border px-3 py-2 text-xs leading-snug ${
-                  theme === 'dark'
-                    ? 'border-amber-500/40 bg-amber-950/35 text-amber-200'
-                    : 'border-amber-200 bg-amber-50 text-amber-900'
-                }`}
-              >
-                <p className="font-medium">
-                  {formatRemoteAudioBookSyncNotice(remoteAudioBookUpdatedBy)}
-                </p>
-                {remoteAudioBookRecheckHint && (
-                  <p className="mt-1 text-[11px] opacity-85">{remoteAudioBookRecheckHint}</p>
+
+              <div className="py-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className={`text-xs font-bold ${sheetPalette.text}`}>Nén AudioBook</span>
+                  <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
+                    Opus .ogg · {activePreset.estimatedMbPerHour}
+                  </span>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="Chế độ nén AudioBook Opus"
+                  className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${sheetPalette.segmentBg}`}
+                >
+                  {compressionModes.map((modeKey) => {
+                    const preset = AUDIOBOOK_COMPRESSION_PRESETS[modeKey];
+                    const selected = audioBookCompressionMode === modeKey;
+                    return (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        disabled={isDownloadingAudioBook}
+                        onClick={() => {
+                          const saved = saveAudioBookCompressionMode(modeKey);
+                          setAudioBookCompressionMode(saved);
+                          onTtsPrefsChanged?.();
+                        }}
+                        className={`flex min-h-[42px] flex-col items-center justify-center rounded-lg px-2 py-1 text-center transition disabled:opacity-60 ${
+                          selected ? sheetPalette.segmentActive : sheetPalette.segmentIdle
+                        }`}
+                      >
+                        <span className="text-xs font-bold leading-tight">{preset.label}</span>
+                        <span className="mt-0.5 text-[10px] tabular-nums leading-tight opacity-85">
+                          {preset.opusBitrateKbps} kbps
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {audioBookAvailability !== 'complete' && (!isRemoteAudioBookPendingSync || remoteAudioBookOverwriteConfirm) && (
+                <label className="flex min-h-[44px] cursor-pointer touch-manipulation items-start gap-2.5 py-2">
+                  <input
+                    type="checkbox"
+                    checked={downloadPrioritizeCurrent}
+                    disabled={isDownloadingAudioBook}
+                    onChange={(event) => setDownloadPrioritizeCurrent(event.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-line-strong accent-[var(--accent)] disabled:opacity-60"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className={`block text-xs font-bold leading-snug ${sheetPalette.text}`}>
+                      Tải từ vị trí hiện tại đến hết sách
+                    </span>
+                    <span className={`mt-0.5 block text-[11px] leading-snug tabular-nums ${sheetPalette.muted}`}>
+                      {downloadPrioritizeCurrent
+                        ? currentOfflineChunkIndex > 0
+                          ? `Bắt đầu từ đoạn ${currentOfflineChunkIndex + 1} đến hết sách`
+                          : 'Tự lấy vị trí đang đọc và tải đến hết sách'
+                        : 'Bỏ chọn: tải đầy đủ từ đầu sách (đoạn 1)'}
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              <div className="py-2.5">
+                <div className="flex min-h-[18px] items-center justify-between gap-2 text-xs font-bold tabular-nums">
+                  <span className="shrink-0">
+                    {effectiveDisplayCompleted}/{effectiveDisplayTotal || 0} đoạn ({displayPercent}%)
+                  </span>
+                  <span
+                    className={`max-w-[55%] truncate ${
+                      isComplete
+                        ? 'text-accent-2'
+                        : isErrorAudioBook
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : isRemoteAudioBookPendingSync
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-accent'
+                    }`}
+                  >
+                    {headerStatusLabel}
+                  </span>
+                </div>
+                <div className={`relative mt-1.5 h-2 w-full overflow-hidden rounded-full ${sheetPalette.trackBg}`}>
+                  {(showRangeBar || previewStartPercent > 0) && (
+                    <div
+                      aria-hidden="true"
+                      className={`absolute inset-y-0 left-0 border-r ${sheetPalette.previewMarker}`}
+                      style={{ width: `${showRangeBar ? barStartPercent : previewStartPercent}%` }}
+                    />
+                  )}
+                  <div
+                    className={`absolute inset-y-0 transition-all duration-300 ${
+                      showRangeBar ? 'rounded-r-full' : 'rounded-full'
+                    } ${
+                      isComplete
+                        ? 'bg-accent-2'
+                        : isErrorAudioBook
+                          ? 'bg-rose-500'
+                          : 'bg-accent'
+                    }`}
+                    style={{
+                      left: `${barStartPercent}%`,
+                      width: `${barFillPercent}%`,
+                    }}
+                  />
+                </div>
+                {showRangeBar && (
+                  <div className={`mt-1 flex items-center justify-between text-[10px] tabular-nums ${sheetPalette.muted}`}>
+                    <span>Bỏ qua: 1–{audioBookRangeSummary.startIndex}</span>
+                    <span>Phạm vi: {rangeStartDisplay}–{displayTotalChunks}</span>
+                  </div>
+                )}
+                {(chunkDetailLabel || displayedModelName) && (
+                  <div className="mt-1.5 flex min-h-[18px] items-center justify-between gap-2 text-[11px] tabular-nums">
+                    <span className={`min-w-0 truncate ${sheetPalette.muted}`}>
+                      {chunkDetailLabel}
+                    </span>
+                    {displayedModelName && (
+                      <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                        {displayedModelName}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {isErrorAudioBook ? (
+                  <div
+                    role="alert"
+                    className={`mt-2 rounded-xl border px-3 py-2 text-[11px] leading-relaxed break-words ${sheetPalette.roseBanner}`}
+                  >
+                    {audioBookDownload.message || 'Tải AudioBook offline tạm gián đoạn.'}
+                    {isPaused400AudioBook && (
+                      <div className="mt-2 space-y-1.5">
+                        {activeManifest?.chunks
+                          .filter((chunk) => chunk.status === 'paused_400')
+                          .map((chunk) => (
+                            <div
+                              key={chunk.entryId || `${chunk.index}-${chunk.splitDepth || 0}-${chunk.subIndex || 0}`}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span>Đoạn {chunk.index + 1} · tạm dừng 400</span>
+                              <button
+                                type="button"
+                                onClick={() => void skipPaused400ChunkInSheet(chunk.index)}
+                                className="shrink-0 rounded-lg border border-current px-2 py-1 text-[10px] font-bold"
+                              >
+                                Bỏ qua
+                              </button>
+                            </div>
+                          ))}
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => void startAudioBookDownload(undefined, { continueOnPaused400: true })}
+                            className="rounded-lg border border-current px-2.5 py-1 text-[10px] font-bold"
+                          >
+                            Tải tiếp đoạn khác
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void startAudioBookDownload(undefined, { paused400Policy: 'skip' })}
+                            className="rounded-lg border border-current/60 px-2.5 py-1 text-[10px] font-semibold"
+                          >
+                            Tự bỏ qua lỗi 400
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : isRemoteAudioBookPendingSync ? (
+                  <div
+                    role="status"
+                    className={`mt-2 rounded-xl border px-3 py-2 text-xs leading-snug ${sheetPalette.amberBanner}`}
+                  >
+                    <p className="font-medium">
+                      {formatRemoteAudioBookSyncNotice(remoteAudioBookUpdatedBy)}
+                    </p>
+                    {remoteAudioBookRecheckHint && (
+                      <p className="mt-0.5 text-[11px] opacity-85">{remoteAudioBookRecheckHint}</p>
+                    )}
+                  </div>
+                ) : (
+                  audioBookDownload.message && (
+                    <p className={`mt-1 text-[11px] leading-relaxed break-words ${sheetPalette.muted}`}>
+                      {audioBookDownload.message}
+                    </p>
+                  )
                 )}
               </div>
-            ) : (
-              <p className={`mt-1.5 text-[11px] leading-relaxed break-words ${sheetPalette.muted}`}>
-                {audioBookDownload.message || 'Thông tin tải sẽ được cập nhật tại đây.'}
-              </p>
-            )}
-          </div>
 
-          {audioBookDeleteConfirm && (
-            <div className={`py-3 ${theme === 'dark' ? 'text-rose-200' : 'text-rose-900'}`}>
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-xs font-bold">Xóa gói AudioBook đã tải?</p>
-                <div className="flex shrink-0 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setAudioBookDeleteConfirm(false)}
-                    className={`min-h-10 rounded-xl border px-3 text-xs font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
-                  >
-                    Hủy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteAudioBook()}
-                    className="min-h-10 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white hover:bg-rose-700"
-                  >
-                    Xóa
-                  </button>
+              {audioBookDeleteConfirm && (
+                <div className={`py-2.5 ${sheetPalette.roseText}`}>
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-bold">Xóa gói AudioBook đã tải?</p>
+                    <div className="flex shrink-0 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAudioBookDeleteConfirm(false)}
+                        className={`h-9 rounded-xl border px-3 text-xs font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteAudioBook()}
+                        className="h-9 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white hover:bg-rose-700"
+                      >
+                        Xóa
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          )}
+              )}
 
-          {isRemoteAudioBookPendingSync && remoteAudioBookOverwriteConfirm && (
-            <div className={`py-3 ${theme === 'dark' ? 'text-amber-200' : 'text-amber-900'}`}>
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-xs font-bold">Tải lại sẽ tạo bản mới trên máy này?</p>
-                <div className="flex shrink-0 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setRemoteAudioBookOverwriteConfirm(false)}
-                    className={`min-h-10 rounded-xl border px-3 text-xs font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
-                  >
-                    Hủy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void startAudioBookDownload(undefined, { allowOverwriteRemoteSync: true })}
-                    className="min-h-10 rounded-xl bg-accent px-3 text-xs font-bold text-white hover:bg-accent-hover"
-                  >
-                    Tải lại
-                  </button>
+              {isRemoteAudioBookPendingSync && remoteAudioBookOverwriteConfirm && (
+                <div className={`py-2.5 ${sheetPalette.amberText}`}>
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-bold">Tạo bản mới trên máy này?</p>
+                    <div className="flex shrink-0 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRemoteAudioBookOverwriteConfirm(false)}
+                        className={`h-9 rounded-xl border px-3 text-xs font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void startAudioBookDownload(undefined, { allowOverwriteRemoteSync: true })}
+                        className="h-9 rounded-xl bg-accent px-3 text-xs font-bold text-white hover:bg-accent-hover"
+                      >
+                        Tải lại
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
         </div>
 
-        <footer className={`shrink-0 border-t px-4 py-3 ${sheetPalette.border} ${sheetPalette.surface}`}>
+        <footer className={`shrink-0 border-t px-4 py-2.5 ${sheetPalette.border} ${sheetPalette.surface}`}>
           <div className="flex gap-2">
             {(audioBookAvailability === 'complete' || isShowingRangeComplete) && !isDownloadingAudioBook ? (
               <>
@@ -611,7 +664,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                       void startReadingAloud({ forceUseManifestFromCurrentPosition: true });
                     }
                   }}
-                  className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent-2 px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-2-hover active:scale-[0.98] transition-transform"
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-accent-2 px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-2-hover active:scale-[0.98] transition-transform"
                 >
                   <Play className="h-4 w-4 fill-current shrink-0" />
                   <span>Nghe offline</span>
@@ -620,7 +673,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   <button
                     type="button"
                     onClick={() => void startAudioBookDownload(commonVoiceConfig)}
-                    className="flex min-h-12 flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
+                    className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs sm:text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
                   >
                     <Download className="h-4 w-4 shrink-0" />
                     <span className="truncate">Tải lại ({getLanguageDisplayLabel(targetVoiceLanguage)})</span>
@@ -630,7 +683,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   type="button"
                   onClick={() => setAudioBookDeleteConfirm(true)}
                   aria-label="Xóa AudioBook đã tải"
-                  className={`flex min-h-12 items-center justify-center gap-1.5 rounded-xl border px-3 sm:px-4 text-xs sm:text-sm font-bold ${sheetPalette.dangerOutline}`}
+                  className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border px-3 sm:px-4 text-xs sm:text-sm font-bold ${sheetPalette.dangerOutline}`}
                 >
                   <Trash2 className="h-4 w-4 shrink-0" />
                   <span>Xóa</span>
@@ -641,7 +694,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 type="button"
                 onClick={pauseAudioBookDownload}
                 disabled={isPausingAudioBook}
-                className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 text-sm font-bold text-white hover:bg-amber-600 disabled:opacity-70 active:scale-[0.98] transition-transform"
+                className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 text-sm font-bold text-white hover:bg-amber-600 disabled:opacity-70 active:scale-[0.98] transition-transform"
               >
                 {isPausingAudioBook
                   ? <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -653,12 +706,12 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 <button
                   type="button"
                   onClick={() => void startAudioBookDownload()}
-                  className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
                 >
                   <Download className="h-4 w-4" />
                   <span className="tabular-nums">
                     {isPaused400AudioBook
-                      ? `Thử lại đoạn lỗi (400) · ${displayPercent}%`
+                      ? `Thử lại (400) · ${displayPercent}%`
                       : isErrorAudioBook
                         ? `Thử tải tiếp · ${displayPercent}%`
                         : hasManifestLanguageMismatch
@@ -672,7 +725,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   type="button"
                   onClick={() => setAudioBookDeleteConfirm(true)}
                   aria-label="Xóa AudioBook đã tải"
-                  className={`flex min-h-12 items-center justify-center gap-1.5 rounded-xl border px-4 text-sm font-bold ${sheetPalette.dangerOutline}`}
+                  className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-sm font-bold ${sheetPalette.dangerOutline}`}
                 >
                   <Trash2 className="h-4 w-4" />
                   <span>Xóa</span>
@@ -684,7 +737,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   type="button"
                   onClick={() => void recheckRemoteAudioBook()}
                   disabled={isRecheckingRemoteAudioBook}
-                  className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover disabled:opacity-70 active:scale-[0.98] transition-transform"
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover disabled:opacity-70 active:scale-[0.98] transition-transform"
                 >
                   {isRecheckingRemoteAudioBook
                     ? <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -694,7 +747,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 <button
                   type="button"
                   onClick={() => setRemoteAudioBookOverwriteConfirm(true)}
-                  className={`flex min-h-12 items-center justify-center gap-1.5 rounded-xl border px-4 text-sm font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
+                  className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border px-4 text-sm font-bold ${sheetPalette.raised} ${sheetPalette.text}`}
                 >
                   <Download className="h-4 w-4" />
                   <span>Tải lại</span>
@@ -704,7 +757,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
               <button
                 type="button"
                 onClick={() => void startAudioBookDownload()}
-                className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
+                className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
               >
                 <Download className="h-4 w-4" />
                 <span>

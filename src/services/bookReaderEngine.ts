@@ -562,6 +562,7 @@ class EpubReaderEngine implements BookReaderEngine {
   private lastLayoutWidth = 0;
   private cancelActivePin: (() => void) | null = null;
   private maskedContainer: HTMLElement | null = null;
+  private maskedContainerTimer: ReturnType<typeof setTimeout> | null = null;
   private latestStartLocation: {
     cfi: string;
     index: number;
@@ -940,6 +941,30 @@ class EpubReaderEngine implements BookReaderEngine {
     }
     if (this.destroyed) return;
     this.patchContinuousManager();
+    this.clearTransitionMask();
+    {
+      const manager = this.getViewManager();
+      const views = manager?.views?.all?.() || [];
+      const hasDisplayedView = views.some((view) => Boolean(view.displayed && view.contents?.document));
+      if (savedLocator && !hasDisplayedView) {
+        log.warn('[Reader] Vị trí cũ không hiển thị được nội dung; lùi về đầu sách.');
+        await rendition.display(undefined);
+        if (this.destroyed) return;
+        this.patchContinuousManager();
+      }
+      const activeViews = this.getViewManager()?.views?.all?.() || [];
+      for (const view of activeViews) {
+        if (view.displayed) {
+          if (view.contents?.document) {
+            this.applyThemeToDocument(view.contents.document);
+          }
+          view.show?.();
+        }
+      }
+      if (this.getViewManager()?.container?.style.opacity === '0') {
+        this.getViewManager()!.container!.style.opacity = '';
+      }
+    }
 
     if (!loadedCachedLocations) {
       this.locationsGenerationTimer = setTimeout(() => {
@@ -1342,8 +1367,16 @@ class EpubReaderEngine implements BookReaderEngine {
     // để người dùng không thấy các khung hình trung gian (đầu chương -> chèn chương trước -> nhảy tới fragment).
       const maskContainer = isScrolledVertical ? manager?.container || null : null;
       if (maskContainer) {
+        if (this.maskedContainerTimer !== null) {
+          clearTimeout(this.maskedContainerTimer);
+          this.maskedContainerTimer = null;
+        }
         this.maskedContainer = maskContainer;
         maskContainer.style.opacity = '0';
+        this.maskedContainerTimer = setTimeout(() => {
+          this.maskedContainerTimer = null;
+          this.clearTransitionMask();
+        }, 1200);
       }
 
       await rendition.display(displayArg as unknown as string);
@@ -2515,6 +2548,10 @@ class EpubReaderEngine implements BookReaderEngine {
     ) {
       return;
     }
+    if (this.maskedContainerTimer !== null) {
+      clearTimeout(this.maskedContainerTimer);
+      this.maskedContainerTimer = null;
+    }
     this.maskedContainer.style.opacity = '';
     this.maskedContainer = null;
   }
@@ -3181,14 +3218,15 @@ class EpubReaderEngine implements BookReaderEngine {
     }
     this.appliedDocumentThemes.set(contentDocument, this.theme);
     const colors = this.theme === 'dark'
-      ? { background: '#0f172a', color: '#e2e8f0' }
+      ? { background: '#0f172a', color: '#e2e8f0', scheme: 'dark' }
       : this.theme === 'sepia'
-        ? { background: '#f4ecd8', color: '#433b2c' }
-        : { background: '#ffffff', color: '#0f172a' };
+        ? { background: '#f4ecd8', color: '#433b2c', scheme: 'light' }
+        : { background: '#ffffff', color: '#0f172a', scheme: 'light' };
     const docRoot = contentDocument.documentElement;
     const docBody = contentDocument.body;
     for (const element of [docRoot, docBody]) {
       if (!element) continue;
+      element.style.setProperty('color-scheme', colors.scheme, 'important');
       element.style.setProperty('background-color', colors.background, 'important');
       element.style.setProperty('color', colors.color, 'important');
     }
