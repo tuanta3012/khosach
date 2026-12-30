@@ -143,6 +143,7 @@ export interface BookReaderEngine {
   open(source: ArrayBuffer, savedLocator: string | null, options?: BookOpenOptions): Promise<void>;
   destroy(): void;
   resize?(): void;
+  refreshViewport?(): void;
   next(): Promise<void>;
   previous(): Promise<void>;
   goTo(locator: string, options?: { preserveAlignment?: boolean }): Promise<void>;
@@ -457,6 +458,7 @@ interface EpubInternalView {
   };
   expand?: () => void;
   show?: () => void;
+  locationOf?: (target: string) => { left: number; top: number };
   emit?: (event: string, ...args: unknown[]) => void;
   width?: () => number;
   __khosachPatchedView?: boolean;
@@ -943,26 +945,18 @@ class EpubReaderEngine implements BookReaderEngine {
     this.patchContinuousManager();
     this.clearTransitionMask();
     {
-      const manager = this.getViewManager();
-      const views = manager?.views?.all?.() || [];
-      const hasDisplayedView = views.some((view) => Boolean(view.displayed && view.contents?.document));
-      if (savedLocator && !hasDisplayedView) {
+      this.ensureDisplayedViewsVisible();
+      const views = this.getViewManager()?.views?.all?.() || [];
+      const hasVisibleView = views.some((view) => this.isViewVisiblyRendered(view));
+      if (savedLocator && !hasVisibleView) {
         log.warn('[Reader] Vị trí cũ không hiển thị được nội dung; lùi về đầu sách.');
         await rendition.display(undefined);
         if (this.destroyed) return;
         this.patchContinuousManager();
+        this.ensureDisplayedViewsVisible();
       }
-      const activeViews = this.getViewManager()?.views?.all?.() || [];
-      for (const view of activeViews) {
-        if (view.displayed) {
-          if (view.contents?.document) {
-            this.applyThemeToDocument(view.contents.document);
-          }
-          view.show?.();
-        }
-      }
-      if (this.getViewManager()?.container?.style.opacity === '0') {
-        this.getViewManager()!.container!.style.opacity = '';
+      if (!this.getViewManager()?.views?.all?.().some((view) => this.isViewVisiblyRendered(view))) {
+        log.warn('[Reader] Không có khung hình EPUB hợp lệ sau khi mở sách.');
       }
     }
 
@@ -1169,8 +1163,11 @@ class EpubReaderEngine implements BookReaderEngine {
     const style = window.getComputedStyle(this.container);
     const horizontalPadding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
     const verticalPadding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    const nextWidth = Math.max(1, Math.floor(this.container.clientWidth - horizontalPadding));
-    const nextHeight = Math.max(1, Math.floor(this.container.clientHeight - verticalPadding));
+    const rawWidth = Math.floor(this.container.clientWidth - horizontalPadding);
+    const rawHeight = Math.floor(this.container.clientHeight - verticalPadding);
+    if (rawWidth < 10 || rawHeight < 10) return;
+    const nextWidth = rawWidth;
+    const nextHeight = rawHeight;
 
     const manager = this.getViewManager();
     const isScrolledVertical = Boolean(
@@ -1237,8 +1234,11 @@ class EpubReaderEngine implements BookReaderEngine {
       if (!fallback) return;
       try {
         await this.rendition?.display(fallback);
+        this.ensureDisplayedViewsVisible();
       } catch (fallbackError) {
         log.warn('[ReaderEngine] Không thể dùng locator dự phòng:', fallbackError);
+      } finally {
+        this.clearTransitionMask();
       }
     }
   }
@@ -1301,7 +1301,6 @@ class EpubReaderEngine implements BookReaderEngine {
         window.clearTimeout(manager.scrollTimeout);
         manager.scrollTimeout = undefined;
       }
-      manager.q?.clear?.();
     }
 
     if (isScrolledVertical && this.isViewLive(existingView)) {
@@ -1356,7 +1355,7 @@ class EpubReaderEngine implements BookReaderEngine {
     }
 
     const displayArg = isScrolledVertical
-      ? (isCfi ? trimmed : targetSection.index)
+      ? targetSection.index
       : (isCfi
           ? trimmed
           : fragment && targetSection.index > 0
@@ -1402,6 +1401,12 @@ class EpubReaderEngine implements BookReaderEngine {
             generation,
             true,
           );
+        } else {
+          log.warn('[ReaderEngine] Không tìm thấy view đang hiển thị sau rendition.display; buộc hiện lại các view hiện có.', {
+            sectionIndex: targetSection.index,
+            locator: trimmed,
+          });
+          this.ensureDisplayedViewsVisible();
         }
       } else if (fragment && targetSection.index === 0) {
         await this.waitForViewRendered(targetSection.index, generation);
@@ -1416,6 +1421,9 @@ class EpubReaderEngine implements BookReaderEngine {
       }
     } finally {
       this.clearTransitionMask(generation);
+      if (!this.destroyed && generation === this.navigationGeneration) {
+        this.ensureDisplayedViewsVisible();
+      }
       this.navigatingSuppressionDepth = Math.max(0, this.navigatingSuppressionDepth - 1);
       if (this.navigatingSuppressionDepth === 0 && !this.destroyed && generation === this.navigationGeneration) {
         await this.rendition?.reportLocation();
@@ -2556,6 +2564,41 @@ class EpubReaderEngine implements BookReaderEngine {
     this.maskedContainer = null;
   }
 
+  private isViewVisiblyRendered(view: EpubInternalView): boolean {
+    if (!view.displayed || !view.contents?.document) return false;
+    const rect = (view.iframe || view.element)?.getBoundingClientRect?.();
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  }
+
+  private ensureDisplayedViewsVisible(): void {
+    const manager = this.getViewManager();
+    const views = manager?.views?.all?.() || [];
+    for (const view of views) {
+      if (!view.displayed) continue;
+      if (view.contents?.document) {
+        this.applyThemeToDocument(view.contents.document);
+      }
+      view.expand?.();
+      view.show?.();
+    }
+    if (manager?.container?.style.opacity === '0' && !this.maskedContainer) {
+      manager.container.style.opacity = '';
+    }
+  }
+
+  refreshViewport(): void {
+    if (this.destroyed) return;
+    this.ensureDisplayedViewsVisible();
+    const views = this.getViewManager()?.views?.all?.() || [];
+    for (const view of views) {
+      if (view.displayed && view.iframe) {
+        view.iframe.style.transform = 'translateZ(0)';
+        void view.iframe.offsetWidth;
+        view.iframe.style.transform = '';
+      }
+    }
+  }
+
   private patchView(view: EpubInternalView | undefined | null, manager?: EpubInternalManager): void {
     if (!view) return;
     const isScrolledVertical = Boolean(
@@ -2572,9 +2615,27 @@ class EpubReaderEngine implements BookReaderEngine {
           (!view.iframe || view.iframe.style.visibility === 'visible');
         if (alreadyVisible) return;
         if (view.element) view.element.style.visibility = 'visible';
-        if (view.iframe) view.iframe.style.visibility = 'visible';
+        if (view.iframe) {
+          view.iframe.style.visibility = 'visible';
+          // Force WebView/WebKit compositor to repaint iframe when switching from hidden
+          view.iframe.style.transform = 'translateZ(0)';
+          void view.iframe.offsetWidth;
+          view.iframe.style.transform = '';
+        }
         view.emit?.('shown', view);
       };
+
+      if (typeof view.locationOf === 'function') {
+        const originalLocationOf = view.locationOf.bind(view);
+        view.locationOf = (target: string) => {
+          try {
+            return originalLocationOf(target);
+          } catch (err) {
+            log.warn('[ReaderEngine] Ignored error in view.locationOf:', { target, err });
+            return { left: 0, top: 0 };
+          }
+        };
+      }
 
       if ((view as any).destroy) {
         const originalDestroy = (view as any).destroy.bind(view);

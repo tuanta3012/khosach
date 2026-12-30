@@ -2168,6 +2168,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
         setContents(activeEngine.getContents());
         setStatus('ready');
+        window.requestAnimationFrame(() => {
+          if (!cancelled && engineRef.current === activeEngine) {
+            activeEngine.refreshViewport?.();
+          }
+        });
         log.info(`[Reader][${attemptId}] event=ready format=${format}`);
 
         void (activeEngine.getSampleText ? activeEngine.getSampleText() : Promise.resolve(''))
@@ -8815,7 +8820,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           className={`flex min-h-0 flex-1 flex-col ${
-            status === 'ready' ? '' : 'invisible pointer-events-none'
+            status === 'ready' ? '' : 'opacity-0 pointer-events-none'
           }`}
           aria-hidden={status !== 'ready'}
         >
