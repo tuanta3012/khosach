@@ -2118,6 +2118,75 @@ export function getEbookFilesRemovedFromLibrary(
   });
 }
 
+export interface ScopedDeleteTargetPlan {
+  requestedPaperIds: string[];
+  ebookIdsToDelete: string[];
+  paperDeleteCandidates: string[];
+  missingIds: string[];
+}
+
+export function resolveScopedDeleteTargets(params: {
+  idsToDelete: readonly string[];
+  currentPapers: readonly Pick<BookRecord, 'id'>[];
+  currentEbooks: readonly Pick<EbookRecord, 'id' | 'pairedBookId'>[];
+  deletePairedRecords?: boolean;
+}): ScopedDeleteTargetPlan {
+  const deletePairedRecords = params.deletePairedRecords === true;
+  const ebookIds = new Set(params.currentEbooks.map((ebook) => ebook.id));
+  const paperIds = new Set(params.currentPapers.map((book) => book.id));
+  const requestedIds = new Set(params.idsToDelete);
+  const requestedPaperIds = Array.from(requestedIds).filter(
+    (id) => !ebookIds.has(id) && paperIds.has(id),
+  );
+  const requestedPaperIdSet = new Set(requestedPaperIds);
+  const ebookIdsToDelete = params.currentEbooks
+    .filter((ebook) =>
+      requestedIds.has(ebook.id) ||
+      Boolean(
+        deletePairedRecords &&
+        ebook.pairedBookId &&
+        requestedPaperIdSet.has(ebook.pairedBookId),
+      ),
+    )
+    .map((ebook) => ebook.id);
+  const ebookDeleteIdSet = new Set(ebookIdsToDelete);
+  const paperDeleteCandidates = new Set(requestedPaperIds);
+  if (deletePairedRecords) {
+    for (const ebook of params.currentEbooks) {
+      if (!ebookDeleteIdSet.has(ebook.id)) continue;
+      if (ebook.pairedBookId && paperIds.has(ebook.pairedBookId)) {
+        paperDeleteCandidates.add(ebook.pairedBookId);
+      }
+    }
+  }
+  const missingIds = params.idsToDelete.filter((id) => !ebookIds.has(id) && !paperIds.has(id));
+  return {
+    requestedPaperIds,
+    ebookIdsToDelete,
+    paperDeleteCandidates: Array.from(paperDeleteCandidates),
+    missingIds,
+  };
+}
+
+export function unpairEbooksForDeletedPapers(
+  ebooks: readonly EbookRecord[],
+  deletedPaperIds: ReadonlySet<string>,
+  now = Date.now(),
+): { ebooks: EbookRecord[]; changed: boolean } {
+  if (deletedPaperIds.size === 0) {
+    return { ebooks: [...ebooks], changed: false };
+  }
+  let changed = false;
+  const next = ebooks.map((ebook) => {
+    if (ebook.pairedBookId && deletedPaperIds.has(ebook.pairedBookId)) {
+      changed = true;
+      return { ...ebook, pairedBookId: undefined, updated_at: now };
+    }
+    return ebook;
+  });
+  return { ebooks: next, changed };
+}
+
 function createEbookId(): string {
   const randomId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID()

@@ -1053,13 +1053,18 @@ export function shouldArmAutoLightsOutTimer(params: {
   screenDimmed: boolean;
   isOverlayOpen: boolean;
   disableAutoLightsOut?: boolean;
+  isAudioBookDownloading?: boolean;
 }): boolean {
   if (params.disableAutoLightsOut) return false;
   if (params.readerStatus !== 'ready') return false;
   if (params.screenDimmed) return false;
   if (params.isVoicePreviewActive) return false;
   if (params.isOverlayOpen) return false;
-  return params.ttsPlayerStatus === 'playing' || params.ttsPlayerStatus === 'loading';
+  return (
+    params.ttsPlayerStatus === 'playing' ||
+    params.ttsPlayerStatus === 'loading' ||
+    Boolean(params.isAudioBookDownloading)
+  );
 }
 
 export const ONLINE_LOOKAHEAD_TRANSLATION_MIN_ELAPSED_SEC = 1.5;

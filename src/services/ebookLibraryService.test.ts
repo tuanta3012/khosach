@@ -36,8 +36,10 @@ import {
   normalizeSyncedZLibraryQuota,
   pruneTombstonedEbooks,
   reconcileEbookPairs,
+  resolveScopedDeleteTargets,
   saveCachedEbookLibrary,
   saveEbookLibrary,
+  unpairEbooksForDeletedPapers,
 } from './ebookLibraryService';
 import type { EbookLibraryFile } from '../types';
 
@@ -1597,4 +1599,39 @@ test('classifyEpubWritebackError and isRecoverableEpubWritebackError treat dupli
   const ioError = classifyEpubWritebackError(new Error('Temporary storage timeout'));
   assert.equal(ioError.kind, 'io_error');
   assert.equal(isRecoverableEpubWritebackError(`[${ioError.kind}] ${ioError.userMessage}`), true);
+});
+
+test('resolveScopedDeleteTargets defaults to deleting only the active tab record of a paired book', () => {
+  const papers = [paper({ id: 'paper-1' }), paper({ id: 'paper-2', title: 'Số Đỏ' })];
+  const ebooks = [
+    ebook({ id: 'ebook-1', pairedBookId: 'paper-1' }),
+    ebook({ id: 'ebook-2', title: 'Số Đỏ', filePath: 'SoDo.epub', pairedBookId: 'paper-2' }),
+  ];
+
+  // Deleting from Ebook tab -> deletes only ebook-1, keeps paper-1
+  const fromEbookTab = resolveScopedDeleteTargets({
+    idsToDelete: ['ebook-1'],
+    currentPapers: papers,
+    currentEbooks: ebooks,
+  });
+  assert.deepEqual(fromEbookTab.ebookIdsToDelete, ['ebook-1']);
+  assert.deepEqual(fromEbookTab.paperDeleteCandidates, []);
+
+  // Deleting from Kho sách tab -> deletes only paper-1, keeps ebook-1
+  const fromPaperTab = resolveScopedDeleteTargets({
+    idsToDelete: ['paper-1'],
+    currentPapers: papers,
+    currentEbooks: ebooks,
+  });
+  assert.deepEqual(fromPaperTab.requestedPaperIds, ['paper-1']);
+  assert.deepEqual(fromPaperTab.paperDeleteCandidates, ['paper-1']);
+  assert.deepEqual(fromPaperTab.ebookIdsToDelete, []);
+
+  // unpairEbooksForDeletedPapers clears stale pairedBookId while preserving surviving ebooks
+  const unpaired = unpairEbooksForDeletedPapers(ebooks, new Set(['paper-1']), 9999);
+  assert.equal(unpaired.changed, true);
+  assert.equal(unpaired.ebooks[0].id, 'ebook-1');
+  assert.equal(unpaired.ebooks[0].pairedBookId, undefined);
+  assert.equal(unpaired.ebooks[0].updated_at, 9999);
+  assert.equal(unpaired.ebooks[1].pairedBookId, 'paper-2');
 });

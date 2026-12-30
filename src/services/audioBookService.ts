@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { extractEpubFromBuffer } from './epubContentExtractor';
 import {
   chunkEpubChapters,
@@ -19,6 +20,7 @@ import {
 import {
   defaultAudioBookStorage,
   sanitizeAudioBookFolderName,
+  shouldUseAndroidSaf,
   type AudioBookStorageBackend,
 } from './audioBookStorage';
 import type { AudioBookPackageScan } from '@khosach/ebook-folder-picker';
@@ -2944,15 +2946,20 @@ export async function runAudioBookDownload(
         !geminiApiCoordinator.isChannelRpdBlocked(key, FALLBACK_TTS_MODEL),
     ).length;
     const effectiveKeyCount = configuredKeyCount > 0 ? Math.max(1, usableKeyCount) : 0;
+    const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    const defaultModelWorkers = getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount);
+    // Trên Android native, giới hạn tối đa 3 worker tải TTS song song để cân bằng với 2 bộ giải mã MediaCodec Opus
+    // và tránh bão hòa mạng 4G/CPU gây lỗi timeout 408 khi tải đồng thời nhiều file WAV 18MB.
+    const effectiveWorkerCeiling = isAndroidNative ? Math.min(3, defaultModelWorkers) : defaultModelWorkers;
     const requestedConcurrency = params.maxConcurrency !== undefined && Number.isFinite(params.maxConcurrency)
       ? Math.max(1, Math.floor(params.maxConcurrency))
-      : getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount);
+      : effectiveWorkerCeiling;
     const maxAllowedWorkers = Math.max(
       1,
       Math.min(
         requestedConcurrency,
         Math.max(1, effectiveKeyCount),
-        getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount),
+        effectiveWorkerCeiling,
       ),
     );
     const workerLimit = ocrProducerDone
@@ -3014,7 +3021,9 @@ export async function runAudioBookDownload(
     const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 20_000;
     const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 120_000;
     const MANIFEST_CHECKPOINT_BATCH_COUNT = 8;
-    const MAX_IN_FLIGHT_POST_PROCESS = 3;
+    // Trên Android MediaCodec, chỉ cho phép 2 tác vụ nén đồng thời; giới hạn in-flight post-process = 2
+    // để tránh tích tụ hàng đợi nén (queueWaitMs) khi download worker hoàn thành nhanh hơn bộ nén.
+    const MAX_IN_FLIGHT_POST_PROCESS = isAndroidNative ? 2 : 3;
     let postProcessInFlight = 0;
     const postProcessWaiters: Array<() => void> = [];
     const postProcessTasks = new Set<Promise<void>>();
@@ -3623,12 +3632,14 @@ export async function runAudioBookDownload(
                 packaged.mimeType,
               );
               storageWriteMs = Date.now() - storageWriteStartedAt;
-              if (storageWriteMs > 1_000) {
+              const slowWriteThresholdMs = shouldUseAndroidSaf(params.folderUri) ? 3_500 : 1_000;
+              if (storageWriteMs > slowWriteThresholdMs) {
                 log.warn('[AudioBook] Ghi file audio chunk chậm:', {
                   bookId: manifest!.bookId,
                   chunkId: capturedStableEntryId,
                   chunkIndex: entry.index,
                   elapsedMs: storageWriteMs,
+                  thresholdMs: slowWriteThresholdMs,
                   audioBytes: packaged.sizeBytes,
                   fileName,
                 });

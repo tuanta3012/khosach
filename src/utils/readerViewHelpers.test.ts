@@ -654,6 +654,42 @@ test('shouldArmAutoLightsOutTimer activates only for active non-preview listenin
     }),
     false,
   );
+
+  // Armed during offline audiobook download even when TTS playback is idle
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'idle',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+      isAudioBookDownloading: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'idle',
+      isVoicePreviewActive: false,
+      screenDimmed: true,
+      isOverlayOpen: false,
+      isAudioBookDownloading: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldArmAutoLightsOutTimer({
+      readerStatus: 'ready',
+      ttsPlayerStatus: 'idle',
+      isVoicePreviewActive: false,
+      screenDimmed: false,
+      isOverlayOpen: false,
+      disableAutoLightsOut: true,
+      isAudioBookDownloading: true,
+    }),
+    false,
+  );
 });
 
 test('doesOfflineManifestMatchActiveLanguage and isForeignTranslatedVietnamesePlayback handle VI translation and auto switching', () => {

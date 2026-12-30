@@ -619,6 +619,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const lightsOutNativeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoLightsOutTimerRef = useRef<number | null>(null);
   const autoLightsOutArmedRef = useRef(false);
+  const isAudioBookDownloadingRef = useRef(false);
   const lastAutoLightsOutActivityAtRef = useRef(0);
   const notifyAutoLightsOutUserActivityRef = useRef<(force?: boolean) => void>(() => {});
   const [activeOnlineTtsModel, setActiveOnlineTtsModel] = useState('');
@@ -984,13 +985,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     manifest: audioBookManifest,
   });
 
+  const isAudioBookDownloadingForLightsOut =
+    audioBookDownload.state === 'downloading' || audioBookDownload.state === 'preparing';
+  isAudioBookDownloadingRef.current = isAudioBookDownloadingForLightsOut;
+
   const isAutoLightsOutArmed = shouldArmAutoLightsOutTimer({
     readerStatus: status,
     ttsPlayerStatus,
     isVoicePreviewActive: isVoicePreviewing,
     screenDimmed,
-    isOverlayOpen: ttsSettingsOpen || audioBookSheetOpen || contentsOpen || sleepTimerModalOpen,
-    disableAutoLightsOut: ttsSettings.autoLightsOut === false || isTranslatedForeignViPlaybackActive,
+    isOverlayOpen:
+      ttsSettingsOpen ||
+      contentsOpen ||
+      sleepTimerModalOpen ||
+      audioBookDeleteConfirm ||
+      (audioBookSheetOpen && !isAudioBookDownloadingForLightsOut),
+    disableAutoLightsOut:
+      ttsSettings.autoLightsOut === false ||
+      (isTranslatedForeignViPlaybackActive && !isAudioBookDownloadingForLightsOut),
+    isAudioBookDownloading: isAudioBookDownloadingForLightsOut,
   });
   autoLightsOutArmedRef.current = isAutoLightsOutArmed;
 
@@ -1018,7 +1031,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (
           !autoLightsOutArmedRef.current ||
           voicePreviewActiveRef.current ||
-          (ttsPlayerStatusRef.current !== 'playing' && ttsPlayerStatusRef.current !== 'loading')
+          (
+            ttsPlayerStatusRef.current !== 'playing' &&
+            ttsPlayerStatusRef.current !== 'loading' &&
+            !isAudioBookDownloadingRef.current
+          )
         ) {
           return;
         }
@@ -9890,7 +9907,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <p className={`mt-0.5 text-[11px] leading-snug ${palette.muted}`}>
                       {shouldTranslateForeignToVietnamese(detectedBookLanguage, draftLanguageOverride)
                         ? 'Tạm giữ sáng khi dịch sách ngoại ngữ sang tiếng Việt'
-                        : 'Tự giảm tối màn hình sau 15 giây không chạm khi đang nghe'}
+                        : 'Tự giảm tối màn hình sau 15 giây không chạm khi đang nghe hoặc tải AudioBook'}
                     </p>
                   </div>
                   <button
@@ -11204,6 +11221,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           >
             <Lightbulb className="h-6 w-6" />
             <span className="text-xs font-medium">Chạm để bật đèn</span>
+            {isDownloadingAudioBook && (
+              <span className="text-[11px] text-white/15 tabular-nums">
+                Đang tải AudioBook · {displayPercent}%
+              </span>
+            )}
           </div>,
           document.body,
         )}

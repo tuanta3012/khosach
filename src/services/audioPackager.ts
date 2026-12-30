@@ -132,8 +132,8 @@ export const AUDIOBOOK_SPEECH_PROFILE = {
 };
 
 export function getSlowCompressionThresholdMs(audioBytes: number): number {
-  // ~18MB PCM (~6.5 phút) nén Opus mất ~14-18s trên Android; cảnh báo khi chậm hơn ~600KB/s hoặc > 5s
-  return Math.max(5_000, Math.round(Math.max(0, audioBytes) / 600));
+  // ~18MB PCM (~6.5 phút) nén Opus mất ~20-30s trên Android MediaCodec dưới tải đa luồng; cảnh báo khi chậm hơn ~450KB/s hoặc > 8s
+  return Math.max(8_000, Math.round(Math.max(0, audioBytes) / 450));
 }
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {

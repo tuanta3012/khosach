@@ -310,6 +310,17 @@ function resolveEpubTocTarget(
 
   if (section?.href) return `${section.href}${fragment ? `#${fragment}` : ''}`;
 
+  const isCoverOrFrontMatter = /(?:^|\/)(?:cvi|cover|titlepage|title_page|halftitle)[^/]*\.[^/.]+$/i.test(
+    normalizedHrefPath || href,
+  );
+  if (isCoverOrFrontMatter && spine.length > 0 && spine[0]?.href) {
+    log.debug('[Reader] Mục bìa/trang đầu EPUB không có trong spine, ánh xạ tới đầu sách:', {
+      href,
+      fallbackHref: spine[0].href,
+    });
+    return spine[0].href;
+  }
+
   log.warn('[Reader] Không tìm thấy chương EPUB trong spine:', { href, hrefPath });
   return href;
 }

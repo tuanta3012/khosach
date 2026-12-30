@@ -81,7 +81,7 @@ export function sanitizeAudioBookFolderName(bookTitle: string, bookIdentity?: st
   return `${baseName}_${shortHash}`;
 }
 
-function shouldUseAndroidSaf(folderUri?: string): folderUri is string {
+export function shouldUseAndroidSaf(folderUri?: string): folderUri is string {
   return Boolean(
     folderUri &&
     Capacitor.isNativePlatform() &&
