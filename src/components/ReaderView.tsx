@@ -717,6 +717,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [sleepTimerMinutes, setSleepTimerMinutes] = useState(DEFAULT_SLEEP_TIMER_MINUTES);
   const [sleepTimerState, setSleepTimerState] = useState<SleepTimerState>(getSleepTimerState);
   const handleSleepTimerExpireRef = useRef<() => Promise<void>>(async () => undefined);
+  const isClosingReaderRef = useRef(false);
   const [audioBookDeleteConfirm, setAudioBookDeleteConfirm] = useState(false);
   const [remoteAudioBookOverwriteConfirm, setRemoteAudioBookOverwriteConfirm] = useState(false);
   const [isRecheckingRemoteAudioBook, setIsRecheckingRemoteAudioBook] = useState(false);
@@ -7206,9 +7207,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     syncAmbientBed('idle');
 
     try {
-      await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-      await flushPendingLibraryJsonProgressSync(folderUri);
-      await flushPendingFirestoreProgressSync();
+      await withTimeout(
+        Promise.allSettled([
+          flushPendingReaderProgressSave(fileKey, { immediateCloud: true }),
+          flushPendingLibraryJsonProgressSync(folderUri),
+          flushPendingFirestoreProgressSync(),
+        ]),
+        4000,
+        'Quá thời gian chờ lưu tiến độ trước khi thoát app.',
+      );
     } catch (err) {
       log.warn('[SleepTimer] Lỗi khi lưu tiến độ trước khi thoát app:', err);
     }
@@ -8699,12 +8706,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       void (async () => {
-        await persistCurrentProgressImmediate();
-        await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-        await Promise.all([
-          flushPendingLibraryJsonProgressSync(folderUri),
-          flushPendingFirestoreProgressSync(),
-        ]);
+        try {
+          await persistCurrentProgressImmediate();
+          await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+          await Promise.allSettled([
+            flushPendingLibraryJsonProgressSync(folderUri),
+            flushPendingFirestoreProgressSync(),
+          ]);
+        } catch (err) {
+          log.warn('[ReaderProgress] Lỗi lưu vị trí khi đưa app xuống nền:', err);
+        }
       })();
     };
 
@@ -8831,17 +8842,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [isNativeBackgroundAudio]);
 
-  const handleCloseReader = async () => {
+  const handleCloseReader = () => {
+    if (isClosingReaderRef.current) return;
+    isClosingReaderRef.current = true;
     downloadAbortRef.current?.abort();
     cancelTtsSession(false, 'idle', '');
-    try {
-      await persistCurrentProgressImmediate();
-    } catch (err) {
+    // saveReaderProgress ghi nhận cloudSyncHook và đưa dữ liệu vào hàng đợi đồng bộ (sync)
+    // trước await đầu tiên; các tác vụ flush đĩa/SAF/Cloud sẽ chạy nền sau khi đóng UI ngay lập tức.
+    void persistCurrentProgressImmediate().catch((err) => {
       log.warn('[Reader] Lỗi khi lưu vị trí trước khi đóng:', err);
-    }
-    await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-    await flushPendingLibraryJsonProgressSync(folderUri);
-    void flushPendingFirestoreProgressSync();
+    });
     onClose();
   };
 

@@ -248,24 +248,51 @@ jobs:
           grep -Eq "versionCode[[:space:]]+$VERSION_CODE" android/app/build.gradle
           grep -Eq "versionName[[:space:]]+\"$VERSION_NAME\"" android/app/build.gradle
 
-          # Bật R8 thu gọn mã, xóa tài nguyên thừa và chỉ giữ ngôn ngữ vi/en (có ProGuard rules an toàn cho Capacitor/Firebase/GoogleAuth)
+          # Bật R8 thu gọn mã, xóa tài nguyên thừa và chỉ giữ ngôn ngữ vi/en (có ProGuard rules đầy đủ cho toàn bộ plugin Capacitor/Firebase/GoogleAuth)
+          mkdir -p android/app/src/main/res/raw
+          cat << 'EOF' > android/app/src/main/res/raw/keep.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources xmlns:tools="http://schemas.android.com/tools"
+              tools:keep="@mipmap/*,@drawable/*,@raw/*"
+              tools:shrinkMode="safe" />
+          EOF
+
           cat << 'EOF' > android/app/proguard-rules.pro
-          # Giữ lại số dòng để đọc stack trace khi cần debug
+          # Giữ lại số dòng và metadata reflection để tránh lỗi bridge & dễ đọc stack trace
           -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
 
-          # Capacitor core & reflection cho mọi plugin
+          # Capacitor core & rule chính thức từ @capacitor/android
           -keep class com.getcapacitor.** { *; }
-          -keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+          -keep public class * extends com.getcapacitor.Plugin { *; }
+          -keep @com.getcapacitor.annotation.CapacitorPlugin public class * {
+              @com.getcapacitor.annotation.PermissionCallback <methods>;
+              @com.getcapacitor.annotation.ActivityCallback <methods>;
+              @com.getcapacitor.annotation.Permission <methods>;
+              @com.getcapacitor.PluginMethod public <methods>;
+          }
+          -keep @com.getcapacitor.NativePlugin public class * {
+              @com.getcapacitor.PluginMethod public <methods>;
+          }
           -keepclassmembers class * {
               @com.getcapacitor.PluginMethod public *;
               @android.webkit.JavascriptInterface <methods>;
           }
+          -keep public class * extends org.apache.cordova.* {
+              public <methods>;
+              public <fields>;
+          }
+
+          # Toàn bộ plugin Capacitor chính thức & cộng đồng đang dùng
+          -keep class com.capacitorjs.plugins.** { *; }
+          -keep class com.ryltsov.alex.plugins.file.opener.** { *; }
+          -keep class com.codetrixstudio.capacitor.GoogleAuth.** { *; }
 
           # Plugin & Background Service riêng của Kho Sách
           -keep class com.khosach.** { *; }
 
-          # Google Auth & Play Services & Firebase
-          -keep class com.codetrixstudio.capacitor.GoogleAuth.** { *; }
+          # AndroidX FileProvider / DocumentFile & Play Services / Firebase
+          -keep class androidx.core.content.FileProvider { *; }
+          -keep class androidx.documentfile.** { *; }
           -keep class com.google.android.gms.** { *; }
           -keep class com.google.firebase.** { *; }
           -keep class com.google.api.** { *; }
@@ -276,6 +303,7 @@ jobs:
           -dontwarn javax.**
           -dontwarn org.bouncycastle.**
           -dontwarn android.support.**
+          -dontwarn io.ionic.sslpinning.**
 
           # AndroidX / Parcelable / Enum / Serializable an toàn
           -keepclassmembers class * implements android.os.Parcelable {
@@ -310,8 +338,8 @@ jobs:
               "$1minifyEnabled true\n            shrinkResources true"
             );
             content = content.replace(
-              /getDefaultProguardFile\(\s*[\x27"]proguard-android\.txt[\x27"]\s*\)/g,
-              "getDefaultProguardFile(\x27proguard-android-optimize.txt\x27)"
+              /getDefaultProguardFile\(\s*[\x27"]proguard-android-optimize\.txt[\x27"]\s*\)/g,
+              "getDefaultProguardFile(\x27proguard-android.txt\x27)"
             );
             fs.writeFileSync(file, content, "utf8");
           '

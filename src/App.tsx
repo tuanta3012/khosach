@@ -2586,7 +2586,14 @@ export default function App() {
   useEffect(() => {
     if (!readerFile) return;
     return registerBackButtonHandler(() => {
+      const targetFolderUri = readerFile.folderUri;
       setReaderFile(null);
+      window.setTimeout(() => {
+        void flushPendingReaderProgressSave(undefined, { immediateCloud: true }).catch(() => undefined);
+        void flushPendingLibraryJsonProgressSync(targetFolderUri).catch(() => undefined);
+        void flushPendingFirestoreProgressSync().catch(() => undefined);
+        void flushPendingFirestoreStateSync().catch(() => undefined);
+      }, 0);
       return true;
     });
   }, [readerFile]);
@@ -6166,11 +6173,14 @@ export default function App() {
               initialBookmarks={activeEbook?.bookmarks}
               category={readerFile.category}
               onClose={() => {
-                void flushPendingReaderProgressSave(undefined, { immediateCloud: true });
-                void flushPendingLibraryJsonProgressSync(readerFile.folderUri);
-                void flushPendingFirestoreProgressSync();
-                void flushPendingFirestoreStateSync();
+                const targetFolderUri = readerFile.folderUri;
                 setReaderFile(null);
+                window.setTimeout(() => {
+                  void flushPendingReaderProgressSave(undefined, { immediateCloud: true }).catch(() => undefined);
+                  void flushPendingLibraryJsonProgressSync(targetFolderUri).catch(() => undefined);
+                  void flushPendingFirestoreProgressSync().catch(() => undefined);
+                  void flushPendingFirestoreStateSync().catch(() => undefined);
+                }, 0);
               }}
               onReaderOpened={handleReaderOpened}
               onAudioBookStatusChanged={handleAudioBookStatusChanged}
