@@ -242,7 +242,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     let fallbackCoverUrl = '';
 
     try {
-      const data = await enrichBook(cleanTitle, cleanAuthor, cleanPublisher, categories);
+      const cleanCategory = category.trim();
+      const cleanSummary = summary.trim();
+      const data = await enrichBook(cleanTitle, cleanAuthor, cleanPublisher, categories, {
+        summary: cleanSummary && cleanSummary.toUpperCase() !== 'NONE' ? cleanSummary : '',
+        category: cleanCategory && cleanCategory.toUpperCase() !== 'NONE' ? cleanCategory : '',
+      });
       if (reqId !== enrichRequestIdRef.current) return;
 
       const enriched = data?.enriched;
@@ -258,11 +263,20 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       );
 
       if (hasEnrichedData && enriched) {
-        if (enriched.title) setTitle(enriched.title);
-        if (enriched.author) setAuthor(enriched.author);
-        if (enriched.category) setCategory(enriched.category);
-        if (enriched.publisher) setPublisher(enriched.publisher);
-        if (enriched.summary) setSummary(enriched.summary);
+        const isValidVal = (v?: string) => Boolean(v && v.trim() && v.trim().toUpperCase() !== 'NONE');
+        if (isValidVal(enriched.title)) setTitle(enriched.title!);
+        if (isValidVal(enriched.author)) setAuthor(enriched.author!);
+        if (
+          isValidVal(enriched.category) &&
+          (enriched.category!.trim().toLocaleLowerCase() !== 'chung' ||
+            !cleanCategory ||
+            cleanCategory.toLocaleLowerCase() === 'chung' ||
+            cleanCategory.toUpperCase() === 'NONE')
+        ) {
+          setCategory(enriched.category!);
+        }
+        if (isValidVal(enriched.publisher)) setPublisher(enriched.publisher!);
+        if (isValidVal(enriched.summary)) setSummary(enriched.summary!);
         if (enriched.cover_url) fallbackCoverUrl = enriched.cover_url;
         setIsAiNormalized(true);
         showToast('AI đã hiệu chỉnh thông tin & tóm tắt sách!', 'success');

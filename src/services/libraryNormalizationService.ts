@@ -543,7 +543,7 @@ export async function runUnifiedLibraryNormalization(
             normalizeFields: group.fields,
             stopSignal,
             abortSignal,
-            withSources: false,
+            withSources: true,
             onChunkComplete,
             onProgress: (status) => {
               if (!isStopped()) {

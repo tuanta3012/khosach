@@ -331,3 +331,78 @@ test('Auto mode applies Title & Author changes directly without creating Chờ d
   assert.equal(manualPersisted.get('b-dirty')?.title, 'dac nhan tam (ban dich cu)...');
   assert.equal(manualPersisted.get('b-dirty')?.cover_url, 'https://tiki.vn/dac-nhan-tam.jpg');
 });
+
+test('Auto mode enables shared source lookup, re-queues foreign summaries, and skips already-complete Vietnamese books', async () => {
+  const alreadyVietnameseBook = makeBook({
+    id: 'vi-complete',
+    title: 'Sapiens',
+    author: 'Yuval Noah Harari',
+    category: 'Lịch sử',
+    publisher: 'NXB Tri Thức',
+    summary:
+      'Cuốn sách Sapiens khái quát lịch sử phát triển của loài người từ thời tiền sử đến hiện đại với nhiều góc nhìn mới mẻ và sâu sắc.',
+    cover_url: 'https://example.test/sapiens.jpg',
+    is_ai_normalized: true,
+    ai_normalized_fields: [...ALL_SIX_FIELDS],
+  });
+
+  const englishSummaryBook = makeBook({
+    id: 'en-summary',
+    title: 'Chronicles of a village',
+    author: 'Nguyen Thanh Hien',
+    category: 'Văn học Việt Nam',
+    publisher: 'Yale University Press',
+    summary:
+      'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam. The book bursts with characters, poetry, and philosophy.',
+    cover_url: 'https://example.test/chronicles.jpg',
+    is_ai_normalized: true,
+    ai_normalized_fields: [...ALL_SIX_FIELDS],
+  });
+
+  const calledIds: string[] = [];
+  let passedWithSources: boolean | undefined;
+  let passedFields: NormalizeFieldKey[] | undefined;
+  const persisted = new Map<string, BookRecord>();
+
+  const result = await runUnifiedLibraryNormalization({
+    mode: 'auto',
+    target: 'ebook',
+    books: [alreadyVietnameseBook, englishSummaryBook],
+    selectedFields: ALL_SIX_FIELDS,
+    onPersistBooks: async (updates) => {
+      updates.forEach((u) => persisted.set(u.id, u));
+    },
+    deps: {
+      syncStartupCloudRulesOnce: async () => undefined,
+      getActiveLearnedRules: () => [],
+      ensureGeminiAccessAvailable: async () => true,
+      batchNormalize: async (batchBooks, opts) => {
+        passedWithSources = opts?.withSources;
+        passedFields = opts?.normalizeFields;
+        batchBooks.forEach((b) => calledIds.push(b.id));
+        const normalized = batchBooks.map((b) => ({
+          id: b.id,
+          title: b.title,
+          author: b.author,
+          category: b.category || 'Văn học Việt Nam',
+          publisher: b.publisher || 'Yale University Press',
+          summary:
+            'Tiểu thuyết giàu chất thơ đan xen những truyền thuyết, bi kịch và lịch sử của một ngôi làng Việt Nam qua nhiều số phận đầy ám ảnh và hy vọng.',
+          is_ai_normalized: true,
+        }));
+        await opts?.onChunkComplete?.(normalized, 0);
+        return { success: true, normalized, failedChunks: [], stopped: false };
+      },
+      createStreamingCoverQueue: (opts) => makeFakeCoverQueue(opts).queue,
+    },
+  });
+
+  assert.equal(passedWithSources, true);
+  assert.deepEqual(passedFields, ['summary']);
+  assert.deepEqual(calledIds, ['en-summary']);
+  assert.equal(result.candidateCount, 1);
+  assert.equal(result.aiProcessedCount, 1);
+  assert.equal(persisted.has('vi-complete'), false);
+  assert.match(persisted.get('en-summary')?.summary || '', /Tiểu thuyết giàu chất thơ/);
+});
+

@@ -8,6 +8,7 @@ import {
   groupBooksByMissingAiFields,
   isAiNormalizationComplete,
   isAiNormalizationCompleteForPair,
+  isForeignSummary,
   markAiFieldsComplete,
 } from './normalizationProgress';
 
@@ -155,3 +156,66 @@ test('a normalized book remains incomplete while a required field is unresolved'
     false,
   );
 });
+
+test('isForeignSummary flags non-Vietnamese summaries while preserving Vietnamese summaries with foreign names', () => {
+  const chroniclesEnglish =
+    'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam. The book bursts with characters, poetry, philosophy, romance, violence, and struggle.';
+  assert.equal(isForeignSummary(chroniclesEnglish), true);
+
+  const englishWithVietnameseNames =
+    'Written by Nguyễn Thanh Hiện and set in Đà Lạt and Hà Nội, the novel tells a haunting story of love, memory, and transformation across generations.';
+  assert.equal(isForeignSummary(englishWithVietnameseNames), true);
+
+  const frenchSummary =
+    "Un roman poétique qui entrelace les légendes, les tragédies et l'histoire d'un village ancien au cœur des montagnes.";
+  assert.equal(isForeignSummary(frenchSummary), true);
+
+  const cjkSummary = '這是一本關於村莊傳說、悲劇與歷史的詩意小說，描繪了人物之間的情感與命運。';
+  assert.equal(isForeignSummary(cjkSummary), true);
+
+  const vietnameseWithForeignTitle =
+    "Cuốn sách 'Chronicles of a Village' của Nguyễn Thanh Hiện kể về những truyền thuyết, bi kịch và lịch sử của một ngôi làng Việt Nam qua góc nhìn đầy chất thơ và nhân văn.";
+  assert.equal(isForeignSummary(vietnameseWithForeignTitle), false);
+
+  const vietnameseWithForeignBrand =
+    'Tiểu sử về Steve Jobs và hành trình sáng lập Apple từ gara nhỏ đến tập đoàn công nghệ hàng đầu thế giới.';
+  assert.equal(isForeignSummary(vietnameseWithForeignBrand), false);
+
+  assert.equal(isForeignSummary('NONE'), false);
+  assert.equal(isForeignSummary(''), false);
+  assert.equal(isForeignSummary('Short note.'), false);
+});
+
+test('previously normalized books with foreign summaries are re-queued only for summary while Vietnamese books stay complete', () => {
+  const englishBook: BookRecord = {
+    ...completeBook,
+    id: 'chronicles',
+    title: 'Chronicles of a village',
+    author: 'Nguyen Thanh Hien',
+    category: 'Văn học Việt Nam',
+    publisher: 'Yale University Press',
+    summary:
+      'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam.',
+    is_ai_normalized: true,
+    ai_normalized_fields: [...DEFAULT_NORMALIZE_FIELDS],
+  };
+
+  const vietnameseBook: BookRecord = {
+    ...completeBook,
+    id: 'viet-ok',
+    title: 'Sapiens',
+    author: 'Yuval Noah Harari',
+    category: 'Lịch sử',
+    publisher: 'NXB Tri Thức',
+    summary:
+      'Cuốn sách Sapiens đưa người đọc ngược dòng lịch sử loài người từ thời tiền sử đến kỷ nguyên hiện đại với nhiều góc nhìn sâu sắc.',
+    is_ai_normalized: true,
+    ai_normalized_fields: [...DEFAULT_NORMALIZE_FIELDS],
+  };
+
+  assert.deepEqual(getMissingAiFields(englishBook, DEFAULT_NORMALIZE_FIELDS), ['summary']);
+  assert.equal(isAiNormalizationComplete(englishBook, DEFAULT_NORMALIZE_FIELDS), false);
+  assert.deepEqual(getMissingAiFields(vietnameseBook, DEFAULT_NORMALIZE_FIELDS), []);
+  assert.equal(isAiNormalizationComplete(vietnameseBook, DEFAULT_NORMALIZE_FIELDS), true);
+});
+

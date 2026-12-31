@@ -5,7 +5,7 @@ import { saveMasterSyncStateToGoogleSheet, readMasterSyncStateFromGoogleSheet } 
 import { CURRENT_APP_VERSION } from '../version';
 import { createSafeRegex } from '../utils/safeRegex';
 import { isMetadataNotFound } from '../utils/metadataSentinel';
-import { getMissingAiFields, markAiFieldsComplete } from '../utils/normalizationProgress';
+import { getMissingAiFields, isForeignSummary, markAiFieldsComplete } from '../utils/normalizationProgress';
 import * as firebaseDbModule from './firebaseDb';
 
 export const LEARNED_RULES_STORAGE_KEY = 'library_learned_rules_v1';
@@ -1858,14 +1858,15 @@ export function createCommunityRulePrepass(options: CommunityRulePrepassOptions)
       }
     }
 
-    // 6. summary: hoàn tất không tốn AI nếu đã có đoạn tóm tắt tiếng Việt đủ nội dung
+    // 6. summary: hoàn tất không tốn AI nếu đã có đoạn tóm tắt tiếng Việt đủ nội dung (loại trừ ngoại ngữ có xen tên riêng Việt)
     if (missingBefore.includes('summary')) {
       const existingSummary = (book.summary || '').trim();
       if (
         existingSummary &&
         !isMetadataNotFound(existingSummary) &&
         existingSummary.length >= 40 &&
-        VIETNAMESE_DIACRITIC_RE.test(existingSummary)
+        VIETNAMESE_DIACRITIC_RE.test(existingSummary) &&
+        !isForeignSummary(existingSummary)
       ) {
         resolvedFields.push('summary');
       }

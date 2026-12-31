@@ -129,6 +129,7 @@ const GOOGLE_BOOKS_RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 160;
 
 const lookupCache = new Map<string, { savedAt: number; result: BookLookupResult }>();
+const inFlightLookups = new Map<string, Promise<BookLookupResult>>();
 const coverCache = new Map<string, { savedAt: number; candidates: BookCoverCandidate[] }>();
 let cacheLoaded = false;
 let coverCacheLoaded = false;
@@ -499,13 +500,23 @@ function scoreCoverMatch(
   return Math.max(0, titleScore + authorScore + providerBonus);
 }
 
-async function searchGoogleBooks(title: string, author: string): Promise<BookSource[]> {
+export interface FindBookSourcesOptions {
+  timeoutMs?: number;
+  deadlineAt?: number;
+}
+
+async function searchGoogleBooks(
+  title: string,
+  author: string,
+  options?: FindBookSourcesOptions
+): Promise<BookSource[]> {
   if (isGoogleBooksRateLimited()) return [];
   const query = [`intitle:${title}`, author ? `inauthor:${author}` : ''].filter(Boolean).join(' ');
   const params = new URLSearchParams({ q: query, maxResults: '5', printType: 'books' });
   const response = await fetchWithRateLimit(
     `https://www.googleapis.com/books/v1/volumes?${params.toString()}`,
-    'Google Books'
+    'Google Books',
+    options
   );
   if (!response.ok) {
     recordGoogleBooksRateLimit(response.status);
@@ -534,7 +545,11 @@ async function searchGoogleBooks(title: string, author: string): Promise<BookSou
   });
 }
 
-async function searchOpenLibrary(title: string, author: string): Promise<BookSource[]> {
+async function searchOpenLibrary(
+  title: string,
+  author: string,
+  options?: FindBookSourcesOptions
+): Promise<BookSource[]> {
   const params = new URLSearchParams({
     title,
     limit: '5',
@@ -543,7 +558,8 @@ async function searchOpenLibrary(title: string, author: string): Promise<BookSou
   if (author) params.set('author', author);
   const response = await fetchWithRateLimit(
     `https://openlibrary.org/search.json?${params.toString()}`,
-    'Open Library'
+    'Open Library',
+    options
   );
   if (!response.ok) throw new Error(`Open Library returned HTTP ${response.status}.`);
 
@@ -570,7 +586,11 @@ async function searchOpenLibrary(title: string, author: string): Promise<BookSou
   });
 }
 
-export async function findBookSources(title: string, author = ''): Promise<BookLookupResult> {
+export async function findBookSources(
+  title: string,
+  author = '',
+  options?: FindBookSourcesOptions
+): Promise<BookLookupResult> {
   loadCache();
   const cleanTitle = title.trim();
   const cleanAuthor = author.trim();
@@ -580,42 +600,54 @@ export async function findBookSources(title: string, author = ''): Promise<BookL
   const cached = lookupCache.get(cacheKey);
   if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS) return cached.result;
 
-  const warnings: string[] = [];
-  let sources: BookSource[] = [];
-  try {
-    sources = await searchGoogleBooks(cleanTitle, cleanAuthor);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    warnings.push(message);
-    if (!/\bHTTP 429\b/.test(message)) {
-      log.warn(`[Book Lookup] Google Books search failed: ${message}`);
-    }
-  }
+  const existingInFlight = inFlightLookups.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
 
-  if (sources.length === 0) {
+  const lookupPromise = (async (): Promise<BookLookupResult> => {
+    const warnings: string[] = [];
+    let sources: BookSource[] = [];
     try {
-      sources = await searchOpenLibrary(cleanTitle, cleanAuthor);
+      sources = await searchGoogleBooks(cleanTitle, cleanAuthor, options);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       warnings.push(message);
-      log.warn(`[Book Lookup] Open Library search failed: ${message}`);
+      if (!/\bHTTP 429\b/.test(message)) {
+        log.warn(`[Book Lookup] Google Books search failed: ${message}`);
+      }
     }
-  }
 
-  const result: BookLookupResult = {
-    sources,
-    ...(sources.length === 0 && warnings.length > 0
-      ? { warning: `Không thể tra cứu nguồn sách lúc này: ${warnings.join(' ')}` }
-      : {}),
-  };
-  if (!result.warning) lookupCache.set(cacheKey, { savedAt: Date.now(), result });
-  while (lookupCache.size > MAX_CACHE_ENTRIES) {
-    const oldestKey = lookupCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    lookupCache.delete(oldestKey);
+    if (sources.length === 0 && (options?.deadlineAt === undefined || Date.now() < options.deadlineAt)) {
+      try {
+        sources = await searchOpenLibrary(cleanTitle, cleanAuthor, options);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        warnings.push(message);
+        log.warn(`[Book Lookup] Open Library search failed: ${message}`);
+      }
+    }
+
+    const result: BookLookupResult = {
+      sources,
+      ...(sources.length === 0 && warnings.length > 0
+        ? { warning: `Không thể tra cứu nguồn sách lúc này: ${warnings.join(' ')}` }
+        : {}),
+    };
+    if (!result.warning) lookupCache.set(cacheKey, { savedAt: Date.now(), result });
+    while (lookupCache.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = lookupCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      lookupCache.delete(oldestKey);
+    }
+    saveCache();
+    return result;
+  })();
+
+  inFlightLookups.set(cacheKey, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    inFlightLookups.delete(cacheKey);
   }
-  saveCache();
-  return result;
 }
 
 async function searchGoodreadsCoverCandidates(
