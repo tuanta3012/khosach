@@ -5229,6 +5229,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               if (ttsPlayerStatusRef.current !== 'playing') {
                 setActiveOnlineTtsModel('');
                 updateTtsPlayerState('playing', 'Đang phát AudioBook offline.');
+              } else {
+                syncAmbientBed('playing');
               }
               persistCurrentProgressImmediate({
                 chunkIndex: event.chunkIndex,
@@ -5372,7 +5374,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           const initialChunk = (offlineManifestRef.current || manifest).chunks[startIndex];
           if (initialChunk) {
-            syncAmbientBed('loading', {
+            syncAmbientBed(ttsPlayerStatusRef.current === 'playing' ? 'playing' : 'loading', {
               text: offlineScriptsRef.current?.[initialChunk.index] || '',
               subtitle: initialChunk.chapterTitle || formatOfflineChunkLabel(initialChunk, manifest.totalChunks),
               chunkIndex: initialChunk.index,
@@ -5686,6 +5688,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           'playing',
           isOfflineSource ? 'Đang phát AudioBook offline.' : 'Đang phát (đoạn chưa tải dùng TTS trực tuyến).',
         );
+        syncAmbientBed('playing');
 
         await playReaderAudio(audioBlob, controller.signal, {
           subtitle: label,
@@ -5895,6 +5898,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               'playing',
               shortModelLabel ? `Đang phát trực tiếp · ${shortModelLabel}` : 'Đang phát trực tiếp',
             );
+            syncAmbientBed('playing');
             const isTranslatedOnlineSession = shouldTranslateForeignToVietnamese(
               detectedBookLanguageRef.current,
               ttsSettingsRef.current.languageOverride,
@@ -6846,6 +6850,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         clearTtsAudio();
         const controller = new AbortController();
         speechAbortRef.current = controller;
+        updateTtsPlayerState('loading', 'Đang đồng bộ vị trí nghe mới…');
         void runOfflineManifestPlaylist(controller, { skipInitialEpubSync: true }).catch((err) => {
           if (!controller.signal.aborted) {
             log.error('[ReaderView] Lỗi không xử lý trong runOfflineManifestPlaylist:', err);

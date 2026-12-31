@@ -611,7 +611,11 @@ class AmbientAudioController {
       playbackPhase,
       musicSource: effectiveSource,
       localFolderUri: cleanFolderUri,
-    }).catch(() => undefined);
+    }).catch(() => {
+      if (this.lastNativeKey === bridgeKey) {
+        this.lastNativeKey = '';
+      }
+    });
   }
 
   private ensureWebContext(): AudioContext | null {

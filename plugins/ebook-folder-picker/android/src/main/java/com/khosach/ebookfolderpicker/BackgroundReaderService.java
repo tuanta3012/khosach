@@ -1025,7 +1025,7 @@ public class BackgroundReaderService extends Service {
             return "loading";
         }
         if ("playing".equals(currentState)) {
-            return "between".equals(cfg.requestedPhase) ? "between" : "playing";
+            return "playing";
         }
         return "idle";
     }
@@ -1850,6 +1850,10 @@ public class BackgroundReaderService extends Service {
                     synchronized (session.lock) {
                         if (session.pendingSeekBytes >= 0) {
                             preGapBytesRemaining = 0L;
+                            if (session.preGapActive) {
+                                session.preGapActive = false;
+                                mainHandler.post(this::syncAmbientPhaseOnMain);
+                            }
                             long targetBytes = session.pendingSeekBytes & ~1L;
                             if (targetBytes > session.totalReceivedBytes && !session.networkCompleted) {
                                 readCursor = session.totalReceivedBytes;
@@ -3052,9 +3056,11 @@ public class BackgroundReaderService extends Service {
                     }
                     stream.pendingSeekBytes = (clampedMs * 48L) & ~1L;
                     stream.playedCursorBytes = stream.pendingSeekBytes;
+                    stream.preGapActive = false;
                     stream.lock.notifyAll();
                 }
                 lastKnownQueuePosMs = clampedMs;
+                syncAmbientPhaseOnMain();
                 updateMediaSessionMetadataAndState();
                 publishSnapshotOnMain();
                 emitLiveProgress(clampedMs, stream.getDurationMs(), stream.networkCompleted);
@@ -3171,6 +3177,7 @@ public class BackgroundReaderService extends Service {
             int nextIndex = queueCurrentIndex + direction;
             if (nextIndex >= 0 && nextIndex < queueItems.size()) {
                 final long epoch = queueEpoch.incrementAndGet();
+                cancelPendingOfflineGap();
                 releasePlayerAndTempFile();
                 queueCurrentIndex = nextIndex;
                 String nextPlaybackId = UUID.randomUUID().toString();

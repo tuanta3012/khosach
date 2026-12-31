@@ -608,8 +608,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       }
     }
 
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('Tài khoản Xem (Viewer) không có quyền hiệu chỉnh kho sách.', 'warning');
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền hiệu chỉnh kho sách giấy.', 'warning');
       return;
     }
 
@@ -784,7 +784,12 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       setIsNormalizing(false);
       setIsStopRequested(false);
       normalizeAbortControllerRef.current = null;
-      if (hasLocalUpdates && onSyncDriveNow) {
+      if (
+        hasLocalUpdates &&
+        onSyncDriveNow &&
+        maintenanceTarget === 'paper' &&
+        currentUser?.userRole !== 'VIEWER'
+      ) {
         onSyncDriveNow().catch((syncErr) => {
           log.warn('[Normalize] Lỗi đồng bộ Drive sau hiệu chỉnh:', syncErr);
         });
@@ -882,8 +887,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
   const handleApplyApprovedProposals = async () => {
     if (!reviewProposals || !onBatchUpdateBooks) return;
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('Tài khoản Xem (Viewer) không có quyền áp dụng đề xuất.', 'warning');
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền áp dụng đề xuất cho sách giấy.', 'warning');
       return;
     }
     setIsSaving(true);
@@ -983,8 +988,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
   const handleDismissAllProposals = async () => {
     if (!onBatchUpdateBooks) return;
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('Tài khoản Xem (Viewer) không có quyền xác nhận đề xuất.', 'warning');
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền xác nhận đề xuất cho sách giấy.', 'warning');
       return;
     }
     const proposals = loadTargetPendingReviews();
@@ -1028,6 +1033,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   };
 
   const handleResetAiStatus = async () => {
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền đặt lại trạng thái sách giấy.', 'warning');
+      return;
+    }
     if (
       isNormalizing ||
       isAutoNormalizing ||
@@ -1073,6 +1082,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
   };
 
   const handleManualDeduplicate = async () => {
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền dọn trùng lặp kho sách giấy.', 'warning');
+      return;
+    }
     if (!books || books.length === 0) return;
     setIsDeduplicating(true);
     setDedupProgress({ percent: 0, current: 0, total: books.length });
@@ -1339,6 +1352,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({
 
   const handleConfirmKeepDuplicates = async () => {
     if (!duplicateGroups) return;
+    if (maintenanceTarget === 'paper' && currentUser?.userRole === 'VIEWER') {
+      showToast('Tài khoản Xem (Viewer) không có quyền thay đổi kho sách giấy.', 'warning');
+      return;
+    }
 
     const emptyGroup = duplicateGroups.find((g) => (selectedKeepIds[g.id] || []).length === 0);
     if (emptyGroup) {
@@ -1407,7 +1424,11 @@ export const SettingsModal: FC<SettingsModalProps> = ({
       }
 
       const syncPaperDedupMetadata = async () => {
-        if (maintenanceTarget === 'paper' && (keptBooksForLearning.length > 0 || paperIgnoredSignaturesToSync.length > 0)) {
+        if (
+          maintenanceTarget === 'paper' &&
+          currentUser?.userRole !== 'VIEWER' &&
+          (keptBooksForLearning.length > 0 || paperIgnoredSignaturesToSync.length > 0)
+        ) {
           try {
             const token = await getAccessToken();
             if (token) {

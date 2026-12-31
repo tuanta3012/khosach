@@ -996,8 +996,9 @@ export default function App() {
           queueUserSyncStatePatch({ recentEbooks: latestSyncedRecent });
         }
         if (!isEbookLibraryOperationCurrent(generation)) return [];
+        const isViewer = currentUserRef.current?.userRole === 'VIEWER';
         const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
-        if (changedPapers.length > 0) {
+        if (changedPapers.length > 0 && !isViewer) {
           if (!isEbookLibraryOperationCurrent(generation)) return [];
           const savedPapers = batchUpsertLocalBooks(changedPapers);
           setBooks(savedPapers);
@@ -1028,9 +1029,14 @@ export default function App() {
         if (selectionKey) {
           saveCachedEbookLibrary(selectionKey, finalBooks);
         }
-        if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
+        const reusedForToast = isViewer
+          ? (commitResult.ebooksChanged ? reconciled.reusedAiMetadataCount : 0)
+          : reconciled.reusedAiMetadataCount;
+        if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reusedForToast > 0)) {
           showToast(
-            `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
+            reusedForToast > 0
+              ? `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reusedForToast} cặp.`
+              : `Đã ghép ${reconciled.pairedCount} sách giấy–ebook.`,
             'success',
           );
         }
@@ -1383,8 +1389,9 @@ export default function App() {
       const savedLibrary = commitResult.savedLibrary;
       const effectiveDeletedBooks = commitResult.effectiveDeletedBooks;
       fileNames = commitResult.filteredFileNames;
+      const isViewer = currentUserRef.current?.userRole === 'VIEWER';
       const changedPapers = reconciled.books.filter((book, index) => book !== currentPapers[index]);
-      if ((commitResult.ebooksChanged || changedPapers.length > 0) && isQuietAutoCheck) {
+      if ((commitResult.ebooksChanged || (!isViewer && changedPapers.length > 0)) && isQuietAutoCheck) {
         setIsScanningEbooks(true);
       }
       const latestSyncedRecent = savedLibrary.recentEbooks ?? buildSyncedRecentEbooksFromBooks(
@@ -1410,7 +1417,7 @@ export default function App() {
         );
       }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      if (changedPapers.length > 0) {
+      if (changedPapers.length > 0 && !isViewer) {
         if (!isEbookLibraryOperationCurrent(generation)) return [];
         const savedPapers = batchUpsertLocalBooks(changedPapers);
         setBooks(savedPapers);
@@ -1429,9 +1436,14 @@ export default function App() {
         }
       }
       if (!isEbookLibraryOperationCurrent(generation)) return [];
-      if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reconciled.reusedAiMetadataCount > 0)) {
+      const reusedForToast = isViewer
+        ? (commitResult.ebooksChanged ? reconciled.reusedAiMetadataCount : 0)
+        : reconciled.reusedAiMetadataCount;
+      if (!isQuietAutoCheck && (reconciled.pairedCount > 0 || reusedForToast > 0)) {
         showToast(
-          `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciled.reusedAiMetadataCount} cặp.`,
+          reusedForToast > 0
+            ? `Đã ghép ${reconciled.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reusedForToast} cặp.`
+            : `Đã ghép ${reconciled.pairedCount} sách giấy–ebook.`,
           'success',
         );
       }
@@ -1542,18 +1554,24 @@ export default function App() {
       saveCachedEbookLibrary(selectionKey, finalBooks);
     }
 
+    const isViewer = currentUserRef.current?.userRole === 'VIEWER';
     const changedPapers = reconciliation.books.filter((book, index) => book !== paperBooks[index]);
-    const savedPapers = changedPapers.length > 0
+    const savedPapers = !isViewer && changedPapers.length > 0
       ? batchUpsertLocalBooks(changedPapers)
       : paperBooks;
-    if (changedPapers.length > 0) setBooks(savedPapers);
+    if (!isViewer && changedPapers.length > 0) setBooks(savedPapers);
 
+    const reusedForToast = isViewer
+      ? (ebooksChanged ? reconciliation.reusedAiMetadataCount : 0)
+      : reconciliation.reusedAiMetadataCount;
     if (
       !options?.suppressSummaryToast &&
-      (reconciliation.pairedCount > 0 || reconciliation.reusedAiMetadataCount > 0)
+      (reconciliation.pairedCount > 0 || reusedForToast > 0)
     ) {
       showToast(
-        `Đã tự ghép ${reconciliation.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reconciliation.reusedAiMetadataCount} cặp.`,
+        reusedForToast > 0
+          ? `Đã tự ghép ${reconciliation.pairedCount} sách giấy–ebook; tái sử dụng metadata AI cho ${reusedForToast} cặp.`
+          : `Đã tự ghép ${reconciliation.pairedCount} sách giấy–ebook.`,
         'success',
       );
     }
@@ -2626,6 +2644,9 @@ export default function App() {
       if (!Array.isArray(syncedBooks) || syncedBooks.length === 0) return;
       preloadValidCoverUrls(syncedBooks);
 
+      const effectiveRole = roleOverride || currentUserRef.current?.userRole || 'VIEWER';
+      if (effectiveRole === 'VIEWER') return;
+
       if (
         isAutoFetchingCoversRef.current ||
         isBatchTaskActiveRef.current ||
@@ -2646,7 +2667,6 @@ export default function App() {
       setIsAutoFetchingCovers(true);
       isBatchTaskActiveRef.current = true;
       let hasLocalUpdates = false;
-      const effectiveRole = roleOverride || currentUserRef.current?.userRole || 'VIEWER';
 
       try {
         log.info(`[AutoCover] Phát hiện ${missingCoverBooks.length} sách chưa có URL bìa sau đồng bộ. Tự động tìm kiếm ngầm...`);
@@ -2676,7 +2696,7 @@ export default function App() {
         isBatchTaskActiveRef.current = false;
       }
 
-      if (hasLocalUpdates && effectiveRole !== 'VIEWER') {
+      if (hasLocalUpdates) {
         const isOnlineMode = (() => {
           try {
             return localStorage.getItem('app_mode_v2') === 'online';
@@ -4300,8 +4320,7 @@ export default function App() {
       ebookAutoNormalizeRunningRef.current ||
       autoNormalizeRunningRef.current ||
       isAutoNormalizing ||
-      isLoading ||
-      currentUserRef.current?.userRole === 'VIEWER'
+      isLoading
     ) return;
 
     const activeFields = resolveNormalizeFields(settings.normalizeEbookFields);
@@ -4403,23 +4422,25 @@ export default function App() {
             setEbookBooks(ebookBooksRef.current);
             hasUpdatedBooks = true;
 
-            const currentPapers = loadLocalBooks();
-            const paperUpdates = new Map<string, BookRecord>();
-            for (const ebook of ebookBooksRef.current) {
-              const update = updatesById.get(ebook.id);
-              if (!update || !ebook.pairedBookId) continue;
-              const paper = currentPapers.find((book) => book.id === ebook.pairedBookId);
-              if (paper) {
-                paperUpdates.set(paper.id, {
-                  ...paper,
-                  ...copySharedMetadata(ebook),
-                  updated_at: Date.now(),
-                });
+            if (currentUserRef.current?.userRole !== 'VIEWER') {
+              const currentPapers = loadLocalBooks();
+              const paperUpdates = new Map<string, BookRecord>();
+              for (const ebook of ebookBooksRef.current) {
+                const update = updatesById.get(ebook.id);
+                if (!update || !ebook.pairedBookId) continue;
+                const paper = currentPapers.find((book) => book.id === ebook.pairedBookId);
+                if (paper) {
+                  paperUpdates.set(paper.id, {
+                    ...paper,
+                    ...copySharedMetadata(ebook),
+                    updated_at: Date.now(),
+                  });
+                }
               }
-            }
-            if (paperUpdates.size > 0) {
-              batchUpsertLocalBooks(Array.from(paperUpdates.values()));
-              hasUpdatedPapers = true;
+              if (paperUpdates.size > 0) {
+                batchUpsertLocalBooks(Array.from(paperUpdates.values()));
+                hasUpdatedPapers = true;
+              }
             }
           });
         };
@@ -4712,10 +4733,6 @@ export default function App() {
   };
 
   const handleSaveEbook = async (book: BookRecord) => {
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền Thêm/Sửa ebook!', 'warning');
-      return;
-    }
     const existing = ebookBooks.find((ebook) => ebook.id === book.id);
     if (!existing) {
       throw new Error('Hãy quét và chọn tệp ebook trong Cài đặt trước khi thêm metadata.');
@@ -4768,7 +4785,9 @@ export default function App() {
     setEbookBooks(savedNextEbooks);
     recordLibraryTabInteraction('ebook', Date.now());
 
-    if (pairedPaper) {
+    const isViewer =
+      currentUserRef.current?.userRole === 'VIEWER' || currentUser?.userRole === 'VIEWER';
+    if (pairedPaper && !isViewer) {
       const updatedPaper = { ...pairedPaper, ...copySharedMetadata(book), updated_at: Date.now() };
       const updatedPapers = upsertLocalBook(updatedPaper);
       setBooks(updatedPapers);
@@ -4797,14 +4816,14 @@ export default function App() {
 
   // Xóa 1 cuốn sách
   const handleDeleteBook = async (id: string) => {
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền Xóa sách!', 'warning');
-      return;
-    }
     const currentEbooks = ebookBooksRef.current;
     const ebookToDelete = currentEbooks.find((ebook) => ebook.id === id);
     if (ebookToDelete) {
       setDeleteEbookId(ebookToDelete.id);
+      return;
+    }
+    if (currentUser?.userRole === 'VIEWER') {
+      showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền Xóa sách giấy!', 'warning');
       return;
     }
     const selection = loadLocalEbookSelection();
@@ -4933,10 +4952,8 @@ export default function App() {
       autoNormalizeCooldownRef.current.clear();
       ebookAutoNormalizeCooldownRef.current.clear();
     }
-    if (currentUser?.userRole === 'VIEWER') {
-      showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền cập nhật sách!', 'warning');
-      return;
-    }
+    const isViewer =
+      currentUserRef.current?.userRole === 'VIEWER' || currentUser?.userRole === 'VIEWER';
     const folderUri = loadLocalEbookSelection().folderUri || '';
     await enqueueEbookLibraryOperation(folderUri, async () => {
       const existingLibrary = folderUri
@@ -4960,20 +4977,26 @@ export default function App() {
         ? updatedBooksList.filter((book) => ebookIds.has(book.id))
         : [];
       const requestedPaperUpdates = updatedBooksList.filter((book) => !ebookIds.has(book.id));
+      if (isViewer && ebookUpdates.length === 0 && requestedPaperUpdates.length > 0) {
+        showToast('⚠️ Bạn đang ở chế độ CHỈ XEM (Viewer). Không có quyền cập nhật sách giấy!', 'warning');
+        return;
+      }
       const paperUpdateMap = new Map(
-        requestedPaperUpdates.map((book) => [book.id, book]),
+        isViewer ? [] : requestedPaperUpdates.map((book) => [book.id, book]),
       );
       const ebookUpdateMap = new Map(ebookUpdates.map((book) => [book.id, book]));
-      for (const ebook of currentEbooks) {
-        const update = ebookUpdateMap.get(ebook.id);
-        if (update && ebook.pairedBookId) {
-          const pairedPaper = currentPapersById.get(ebook.pairedBookId);
-          if (pairedPaper) {
-            paperUpdateMap.set(pairedPaper.id, {
-              ...pairedPaper,
-              ...copySharedMetadata(update),
-              updated_at: Date.now(),
-            });
+      if (!isViewer) {
+        for (const ebook of currentEbooks) {
+          const update = ebookUpdateMap.get(ebook.id);
+          if (update && ebook.pairedBookId) {
+            const pairedPaper = currentPapersById.get(ebook.pairedBookId);
+            if (pairedPaper) {
+              paperUpdateMap.set(pairedPaper.id, {
+                ...pairedPaper,
+                ...copySharedMetadata(update),
+                updated_at: Date.now(),
+              });
+            }
           }
         }
       }
@@ -5071,9 +5094,8 @@ export default function App() {
       deletePairedRecords?: boolean;
     },
   ): Promise<{ deletedIds: string[]; failures: BookDeleteFailure[]; syncError?: string; pending?: boolean }> => {
-    if (currentUser?.userRole === 'VIEWER') {
-      throw new Error('Bạn đang ở chế độ CHỈ XEM, không có quyền xóa sách hàng loạt.');
-    }
+    const isViewer =
+      currentUserRef.current?.userRole === 'VIEWER' || currentUser?.userRole === 'VIEWER';
     if (
       !canStartDeleteDuringBatchState({
         isBatchTaskActive: isBatchTaskActiveRef.current,
@@ -5089,15 +5111,18 @@ export default function App() {
     }
     const currentEbooks = ebookBooksRef.current;
     const currentPapers = loadLocalBooks();
-    const deletePairedRecords = options?.deletePairedRecords === true;
+    const deletePairedRecords = !isViewer && options?.deletePairedRecords === true;
     const targetPlan = resolveScopedDeleteTargets({
       idsToDelete,
       currentPapers,
       currentEbooks,
       deletePairedRecords,
     });
+    if (isViewer && targetPlan.ebookIdsToDelete.length === 0 && targetPlan.requestedPaperIds.length > 0) {
+      throw new Error('Bạn đang ở chế độ CHỈ XEM (Viewer), không có quyền xóa sách giấy hàng loạt.');
+    }
     const ebookIds = new Set(currentEbooks.map((ebook) => ebook.id));
-    const requestedPaperIds = targetPlan.requestedPaperIds;
+    const requestedPaperIds = isViewer ? [] : targetPlan.requestedPaperIds;
     const ebookIdsToDelete = new Set(targetPlan.ebookIdsToDelete);
     const ebooksToDelete = currentEbooks.filter((ebook) => ebookIdsToDelete.has(ebook.id));
     const failures: BookDeleteFailure[] = targetPlan.missingIds.map((id) => ({
@@ -5108,7 +5133,9 @@ export default function App() {
     const selection = loadLocalEbookSelection();
     const folderUri = selection.folderUri || '';
     const selectionKey = folderUri || selection.folderName;
-    const initialPaperDeleteIds = new Set(targetPlan.paperDeleteCandidates);
+    const initialPaperDeleteIds = isViewer
+      ? new Set<string>()
+      : new Set(targetPlan.paperDeleteCandidates);
     const preflightFailures: BookDeleteFailure[] = [];
     const ebooksEligibleForDeletion: EbookRecord[] = [];
     const ebooksNeedingFileDelete: EbookRecord[] = [];
