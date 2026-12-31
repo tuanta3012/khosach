@@ -467,7 +467,7 @@ const DEFAULT_SETTINGS: ReaderTtsSettings = {
   languageOverride: 'auto',
   foreignGender: DEFAULT_FOREIGN_VOICE_GENDER,
   autoLightsOut: true,
-  ambientBedEnabled: false,
+  ambientBedEnabled: true,
   ambientMusicSource: 'synth',
   ambientVolumePercent: DEFAULT_AMBIENT_VOLUME_PERCENT,
 };
@@ -1377,7 +1377,7 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
           : 'auto',
       foreignGender: stored.foreignGender === 'male' ? 'male' : 'female',
       autoLightsOut: stored.autoLightsOut !== false,
-      ambientBedEnabled: stored.ambientBedEnabled === true,
+      ambientBedEnabled: stored.ambientBedEnabled !== false,
       ambientMusicSource: stored.ambientMusicSource === 'local_folder' ? 'local_folder' : 'synth',
       ambientMusicFolderUri:
         typeof stored.ambientMusicFolderUri === 'string' && stored.ambientMusicFolderUri.trim()
@@ -1424,7 +1424,7 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
           : ('auto' as const),
       foreignGender: settings.foreignGender === 'male' ? ('male' as const) : ('female' as const),
       autoLightsOut: settings.autoLightsOut !== false,
-      ambientBedEnabled: settings.ambientBedEnabled === true,
+      ambientBedEnabled: settings.ambientBedEnabled !== false,
       ambientMusicSource:
         settings.ambientMusicSource === 'local_folder' ? ('local_folder' as const) : ('synth' as const),
       ambientVolumePercent: normalizeAmbientVolumePercent(settings.ambientVolumePercent),

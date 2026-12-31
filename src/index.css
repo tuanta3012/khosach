@@ -143,6 +143,10 @@ body {
   display: none;
 }
 
+.reader-content .epub-container {
+  overflow-anchor: none;
+}
+
 .reader-content foliate-view {
   display: block;
   width: 100%;

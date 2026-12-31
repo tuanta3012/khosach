@@ -887,6 +887,17 @@ public class BackgroundReaderService extends Service {
         }
     }
 
+    public static void notifyDefaultAmbientPackReady() {
+        BackgroundReaderService service = instance;
+        if (service != null) {
+            service.onDefaultAmbientPackReady();
+        }
+    }
+
+    public void onDefaultAmbientPackReady() {
+        mainHandler.post(ambientBedEngine::reloadDefaultPackIfActive);
+    }
+
     public void skipAmbientTrack() {
         mainHandler.post(ambientBedEngine::skipToNextTrack);
     }

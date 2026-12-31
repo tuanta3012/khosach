@@ -310,7 +310,11 @@ final class LocalAmbientLoudnessAnalyzer {
         MediaCodec codec = null;
         try {
             extractor = new MediaExtractor();
-            extractor.setDataSource(context, uri, null);
+            if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+                extractor.setDataSource(uri.getPath());
+            } else {
+                extractor.setDataSource(context, uri, null);
+            }
 
             int audioTrackIndex = -1;
             MediaFormat inputFormat = null;

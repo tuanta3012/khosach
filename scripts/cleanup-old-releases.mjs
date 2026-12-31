@@ -1,6 +1,13 @@
 import { pathToFileURL } from 'node:url';
 
 const SEMVER_TAG_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:[-+].+)?$/;
+const PRESERVED_ASSET_RELEASE_TAG_PREFIXES = ['ambient-pack'];
+
+export function isPreservedAssetReleaseTag(tagName) {
+  if (typeof tagName !== 'string') return false;
+  const normalized = tagName.trim().toLowerCase();
+  return PRESERVED_ASSET_RELEASE_TAG_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
 
 async function githubRequest(fetchImpl, url, token, options = {}) {
   const response = await fetchImpl(url, {
@@ -101,6 +108,10 @@ export async function cleanupOldReleases({
   const tagsToDelete = new Set();
 
   for (const release of releases) {
+    if (isPreservedAssetReleaseTag(release?.tag_name)) {
+      continue;
+    }
+
     if (isKeptRelease(release)) {
       if (keepAssetName && Array.isArray(release.assets)) {
         for (const asset of release.assets) {
@@ -131,14 +142,14 @@ export async function cleanupOldReleases({
       });
     }
 
-    if (release?.tag_name && release.tag_name !== keepTag) {
+    if (release?.tag_name && release.tag_name !== keepTag && !isPreservedAssetReleaseTag(release.tag_name)) {
       tagsToDelete.add(release.tag_name);
     }
   }
 
   const remoteVersionTags = await listVersionTags(fetchImpl, apiBaseUrl, owner, repo, token);
   for (const tag of remoteVersionTags) {
-    if (tag !== keepTag) {
+    if (tag !== keepTag && !isPreservedAssetReleaseTag(tag)) {
       tagsToDelete.add(tag);
     }
   }

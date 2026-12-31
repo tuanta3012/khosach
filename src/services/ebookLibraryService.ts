@@ -269,7 +269,7 @@ export function normalizeSyncedTtsPrefs(raw: unknown): SyncedTtsPrefs | undefine
     foreignGender,
     compressionMode,
     autoLightsOut: raw.autoLightsOut !== false,
-    ambientBedEnabled: raw.ambientBedEnabled === true,
+    ambientBedEnabled: raw.ambientBedEnabled !== false,
     ...(raw.ambientMusicSource === 'local_folder' || raw.ambientMusicSource === 'synth'
       ? { ambientMusicSource: raw.ambientMusicSource }
       : {}),

@@ -7,7 +7,9 @@ import type {
 } from './ambientContextAnalyzer';
 
 import {
-  createLocalTrackQueue,
+  buildWebLocalFileKey,
+  computeWebFolderSignature,
+  createPersistentLocalTrackQueue,
   normalizeAmbientVolumePercent,
   resolveEffectiveAmbientMusicSource,
   stepAmbientVolume,
@@ -681,12 +683,16 @@ class AmbientAudioController {
       audio.preload = 'auto';
       audio.volume = 0;
       this.lastAppliedLocalAudioVolume = 0;
+      audio.onplaying = () => {
+        this.localQueue?.markCurrentPlayed();
+      };
       audio.onended = () => {
         this.localConsecutiveErrors = 0;
         const files = this.lastParams?.localPlaylistFiles || [];
         if (files.length === 0 || !this.lastParams) return;
         const target = computeAmbientPlaybackTargetState(this.lastParams);
         if (!target.shouldPlay) return;
+        this.localQueue?.markCurrentPlayed();
         const nextIdx = this.localQueue ? this.localQueue.next() : 0;
         this.startWebLocalTrack(files, nextIdx, false);
       };
@@ -699,7 +705,7 @@ class AmbientAudioController {
         if (this.localConsecutiveErrors >= Math.min(AmbientAudioController.MAX_LOCAL_CONSECUTIVE_ERRORS, files.length)) {
           return;
         }
-        const nextIdx = this.localQueue ? this.localQueue.next() : 0;
+        const nextIdx = this.localQueue ? this.localQueue.advanceAfterError() : 0;
         window.setTimeout(() => {
           const latest = this.lastParams;
           if (!latest || !computeAmbientPlaybackTargetState(latest).shouldPlay) return;
@@ -938,11 +944,15 @@ class AmbientAudioController {
       const audio = this.ensureLocalAudio();
       if (!audio) return;
 
-      const filesKey = files.map((f) => `${f.name}:${f.size}:${f.lastModified}`).join('|');
+      const fileKeys = files.map((file) => buildWebLocalFileKey(file));
+      const filesKey = fileKeys.join('|');
       if (filesKey !== this.localFilesKey) {
         this.localFilesKey = filesKey;
         this.localConsecutiveErrors = 0;
-        this.localQueue = createLocalTrackQueue(files.length);
+        this.localQueue = createPersistentLocalTrackQueue({
+          trackKeys: fileKeys,
+          folderSignature: computeWebFolderSignature(fileKeys),
+        });
         this.startWebLocalTrack(files, this.localQueue.currentIndex(), true);
       }
 
@@ -1072,6 +1082,35 @@ class AmbientAudioController {
       }
     }, Math.round(fadeSec * 1000) + 120);
   }
+}
+
+export const DEFAULT_AMBIENT_PACK_ZIP_URL =
+  'https://github.com/tuanta3012/khosach/releases/download/ambient-pack/sound.zip';
+
+let defaultPackEnsurePromise: Promise<boolean> | null = null;
+
+export async function ensureDefaultAmbientPackInBackground(): Promise<boolean> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+    return false;
+  }
+  if (defaultPackEnsurePromise) {
+    return defaultPackEnsurePromise;
+  }
+  const runPromise = (async () => {
+    try {
+      const res = await BackgroundReaderAudio.ensureDefaultAmbientPack({
+        downloadUrl: DEFAULT_AMBIENT_PACK_ZIP_URL,
+      });
+      return Boolean(res?.ready);
+    } catch (error) {
+      console.warn('[AmbientAudio] Silent default pack ensure failed:', error);
+      return false;
+    } finally {
+      defaultPackEnsurePromise = null;
+    }
+  })();
+  defaultPackEnsurePromise = runPromise;
+  return runPromise;
 }
 
 export const ambientAudioService = new AmbientAudioController();

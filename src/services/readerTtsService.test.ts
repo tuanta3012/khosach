@@ -27,7 +27,9 @@ import {
   READER_ONLINE_AUDIO_CACHE_TTL_MS,
   READER_TTS_VOICES,
   isReaderTtsAudioCacheExpired,
+  loadReaderTtsSettings,
   prefetchReaderDialogueSegments,
+  saveReaderTtsSettings,
   resolveDialogueGenderRouting,
   resolveReaderTtsDialogue,
   rewriteChunkForTtsCopyrightRetry,
@@ -1443,6 +1445,54 @@ test('ensureCompleteChunkEndingForSpeech closes incomplete final clauses cleanly
   assert.equal(ensureCompleteChunkEndingForSpeech('Cô nói: "Đi thôi"'), 'Cô nói: "Đi thôi."');
   assert.equal(ensureCompleteChunkEndingForSpeech('我们继续前进'), '我们继续前进。');
   assert.equal(ensureCompleteChunkEndingForSpeech('   '), '');
+});
+
+test('loadReaderTtsSettings enables default app ambient music on fresh install while respecting explicit disablement', () => {
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true });
+  try {
+    const fresh = loadReaderTtsSettings();
+    assert.equal(fresh.ambientBedEnabled, true);
+    assert.equal(fresh.ambientMusicSource, 'synth');
+
+    saveReaderTtsSettings({ ...fresh, ambientBedEnabled: false });
+    const afterOptOut = loadReaderTtsSettings();
+    assert.equal(afterOptOut.ambientBedEnabled, false);
+    assert.equal(afterOptOut.ambientMusicSource, 'synth');
+
+    // Legacy partial record omitting ambientBedEnabled also inherits default ON
+    mockStorage.clear();
+    mockStorage.setItem('khosach_reader_tts_settings_v1', JSON.stringify({ mode: 'single' }));
+    const partial = loadReaderTtsSettings();
+    assert.equal(partial.ambientBedEnabled, true);
+  } finally {
+    if (prevStorage) {
+      Object.defineProperty(globalThis, 'localStorage', { value: prevStorage, configurable: true });
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  }
 });
 
 

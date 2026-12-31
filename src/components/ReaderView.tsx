@@ -2093,6 +2093,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         await traceStage(
           'engine.open',
           () => activeEngine.open(source, initialLocator, {
+            theme,
+            ...(format === 'epub' ? { fontSize } : {}),
             cachedLocations: matchedLocationsJson,
             ...(format === 'pdf' ? { preserveSourceBuffer: isAudioBookFormat } : {}),
             onLocationsGenerated: (locationsJson) => {
@@ -2169,9 +2171,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setContents(activeEngine.getContents());
         setStatus('ready');
         window.requestAnimationFrame(() => {
-          if (!cancelled && engineRef.current === activeEngine) {
-            activeEngine.refreshViewport?.();
-          }
+          if (cancelled || engineRef.current !== activeEngine) return;
+          activeEngine.refreshViewport?.();
+          window.requestAnimationFrame(() => {
+            if (!cancelled && engineRef.current === activeEngine) {
+              activeEngine.refreshViewport?.();
+            }
+          });
         });
         log.info(`[Reader][${attemptId}] event=ready format=${format}`);
 
@@ -8820,7 +8826,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           className={`flex min-h-0 flex-1 flex-col ${
-            status === 'ready' ? '' : 'opacity-0 pointer-events-none'
+            status === 'ready' ? '' : 'pointer-events-none'
           }`}
           aria-hidden={status !== 'ready'}
         >
@@ -9911,7 +9917,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
 
         {status === 'loading' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+          <div className={`absolute inset-0 z-[60] flex flex-col items-center justify-center gap-3 px-6 text-center ${
+            theme === 'dark'
+              ? 'bg-[#110f0d] text-[#f0eae1]'
+              : theme === 'sepia'
+                ? 'bg-[#f4ecd8] text-[#433b2c]'
+                : 'bg-canvas text-ink'
+          }`}>
             <LoaderCircle className="h-8 w-8 animate-spin text-accent" />
             <p className="text-sm font-semibold">{loadingMessage}</p>
             <p className="max-w-sm text-xs opacity-70">Tệp được đọc cục bộ trên thiết bị.</p>
@@ -9919,7 +9931,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         )}
 
         {status === 'error' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center">
+          <div className={`absolute inset-0 z-[60] flex flex-col items-center justify-center gap-4 px-6 text-center ${
+            theme === 'dark'
+              ? 'bg-[#110f0d] text-[#f0eae1]'
+              : theme === 'sepia'
+                ? 'bg-[#f4ecd8] text-[#433b2c]'
+                : 'bg-canvas text-ink'
+          }`}>
             <BookOpen className="h-10 w-10 text-rose-500" />
             <p className="max-w-md text-sm opacity-90">{errorMessage}</p>
             <div className="flex items-center gap-2">

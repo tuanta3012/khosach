@@ -103,3 +103,63 @@ test('cleanupOldReleases keeps release by tag when keepReleaseId is omitted', as
     'https://api.github.com/repos/tuanta3012/khosach/git/refs/tags/v1.0.0',
   ]);
 });
+
+test('cleanupOldReleases preserves ambient-pack asset release, sound.zip asset, and tag', async () => {
+  const deletedUrls = [];
+  const fakeFetch = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    if (method === 'GET' && url.includes('/releases?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 500,
+            tag_name: 'v1.2.0',
+            assets: [{ id: 501, name: 'khosach_v1.2.0.apk' }],
+          },
+          {
+            id: 499,
+            tag_name: 'ambient-pack',
+            assets: [{ id: 498, name: 'sound.zip' }],
+          },
+          {
+            id: 450,
+            tag_name: 'v1.1.0',
+            assets: [{ id: 451, name: 'khosach_v1.1.0.apk' }],
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (method === 'GET' && url.includes('/git/matching-refs/tags/v')) {
+      return new Response(
+        JSON.stringify([
+          { ref: 'refs/tags/v1.2.0' },
+          { ref: 'refs/tags/v1.1.0' },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (method === 'DELETE') {
+      deletedUrls.push(url);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const result = await cleanupOldReleases({
+    token: 'test-token',
+    repository: 'tuanta3012/khosach',
+    keepTag: 'v1.2.0',
+    keepReleaseId: '500',
+    keepAssetName: 'khosach_v1.2.0.apk',
+    fetchImpl: fakeFetch,
+  });
+
+  assert.deepEqual(
+    result.deletedReleases.map((entry) => entry.tagName),
+    ['v1.1.0'],
+  );
+  assert.ok(!deletedUrls.some((u) => u.includes('/releases/499')));
+  assert.ok(!deletedUrls.some((u) => u.includes('/assets/498')));
+  assert.ok(!deletedUrls.some((u) => u.includes('ambient-pack')));
+});

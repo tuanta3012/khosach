@@ -31,6 +31,12 @@ import {
   resolvePdfPageScrollPosition,
   type PdfPageViewportAlignment,
 } from '../utils/readerViewHelpers';
+import {
+  hasEpubViewVisibleRect,
+  resolveResizeFallbackLocator,
+  scheduleCompositorRepaintFrame,
+  shouldRecoverAfterResize,
+} from '../utils/epubViewportHelpers';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 import { isTrailingAppendixSection } from '../utils/bookSort';
 import {
@@ -137,6 +143,8 @@ export interface BookOpenOptions {
   onLocationsGenerated?: (locationsJson: string) => void;
   pdfOcrContext?: ReaderPdfOcrContext;
   preserveSourceBuffer?: boolean;
+  theme?: ReaderTheme;
+  fontSize?: number;
 }
 
 export interface BookReaderEngine {
@@ -482,6 +490,7 @@ interface EpubInternalManager {
   q?: { clear?: () => void };
   stage?: { size?: (width?: number, height?: number) => { width: number; height: number } };
   fill?: () => Promise<void>;
+  update?: (offset?: number) => Promise<void> | void;
   visible?: () => EpubInternalView[];
   views?: {
     find?: (section: unknown) => EpubInternalView | undefined;
@@ -565,6 +574,8 @@ class EpubReaderEngine implements BookReaderEngine {
   private cancelActivePin: (() => void) | null = null;
   private maskedContainer: HTMLElement | null = null;
   private maskedContainerTimer: ReturnType<typeof setTimeout> | null = null;
+  private initialLocator: string | null = null;
+  private viewportRecoveryInFlight: Promise<void> | null = null;
   private latestStartLocation: {
     cfi: string;
     index: number;
@@ -605,6 +616,13 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   async open(source: ArrayBuffer, savedLocator: string | null, options?: BookOpenOptions): Promise<void> {
+    if (options?.theme) {
+      this.theme = options.theme;
+    }
+    if (typeof options?.fontSize === 'number' && Number.isFinite(options.fontSize) && options.fontSize > 0) {
+      this.fontSize = options.fontSize;
+    }
+    this.initialLocator = savedLocator?.trim() || null;
     const book = ePub(source);
     this.book = book;
     await book.ready;
@@ -698,6 +716,28 @@ class EpubReaderEngine implements BookReaderEngine {
       spread: 'none',
     });
     this.rendition = rendition;
+    const attachedPromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      rendition.on('attached', () => {
+        this.patchContinuousManager();
+        finish();
+      });
+      const maybeStarted = (rendition as unknown as { started?: Promise<void> }).started;
+      if (maybeStarted && typeof maybeStarted.then === 'function') {
+        void maybeStarted.then(() => {
+          this.patchContinuousManager();
+          if (this.getViewManager()?.container) {
+            finish();
+          }
+        });
+      }
+      window.setTimeout(finish, 400);
+    });
     rendition.themes.default({
       body: {
         'box-sizing': 'border-box !important',
@@ -711,6 +751,36 @@ class EpubReaderEngine implements BookReaderEngine {
     rendition.on('started', () => {
       this.patchContinuousManager();
     });
+    rendition.on('resized', () => {
+      window.requestAnimationFrame(() => {
+        if (this.destroyed) return;
+        const manager = this.getViewManager();
+        const viewCount = manager?.views?.all?.()?.length ?? 0;
+        const hasLocationStart = Boolean(
+          (this.rendition as { location?: { start?: unknown } } | null)?.location?.start,
+        );
+        if (
+          shouldRecoverAfterResize({
+            viewCount,
+            hasRenditionLocationStart: hasLocationStart,
+            hasVisibleViewportView: this.hasVisibleViewportView(),
+          })
+        ) {
+          void this.recoverViewportIfEmpty(
+            resolveResizeFallbackLocator(
+              undefined,
+              this.latestStartLocation?.cfi,
+              (this.rendition as { location?: { start?: { cfi?: string } } } | null)?.location?.start?.cfi,
+              this.initialLocator,
+            ),
+          );
+        } else {
+          this.ensureDisplayedViewsVisible();
+        }
+      });
+    });
+    await attachedPromise;
+    if (this.destroyed) return;
     this.patchContinuousManager();
     rendition.on('relocated', (location: {
       atEnd?: boolean;
@@ -934,29 +1004,38 @@ class EpubReaderEngine implements BookReaderEngine {
       }
     }
 
-    try {
-      await rendition.display(savedLocator || undefined);
-    } catch (error) {
-      if (!savedLocator || this.destroyed) throw error;
-      log.warn('[Reader] Không thể mở thẳng vị trí cũ; lùi về đầu sách:', error);
-      await rendition.display(undefined);
+    const normalizedSavedLocator = this.initialLocator;
+    if (normalizedSavedLocator) {
+      try {
+        await this.goToInternal(normalizedSavedLocator);
+      } catch (error) {
+        if (this.destroyed) throw error;
+        log.warn('[Reader] Không thể mở thẳng vị trí cũ; lùi về đầu sách:', error);
+        await this.displayInitialFallback(rendition);
+      }
+    } else {
+      await this.displayInitialFallback(rendition);
     }
     if (this.destroyed) return;
     this.patchContinuousManager();
     this.clearTransitionMask();
-    {
-      this.ensureDisplayedViewsVisible();
-      const views = this.getViewManager()?.views?.all?.() || [];
-      const hasVisibleView = views.some((view) => this.isViewVisiblyRendered(view));
-      if (savedLocator && !hasVisibleView) {
-        log.warn('[Reader] Vị trí cũ không hiển thị được nội dung; lùi về đầu sách.');
-        await rendition.display(undefined);
+    this.ensureDisplayedViewsVisible();
+    await nextAnimationFrameOrTick();
+    if (this.destroyed) return;
+    this.ensureDisplayedViewsVisible();
+    if (!this.hasVisibleViewportView()) {
+      if (normalizedSavedLocator) {
+        log.warn('[Reader] Vị trí cũ không hiển thị được nội dung trong khung nhìn; lùi về đầu sách.');
+        await this.displayInitialFallback(rendition);
         if (this.destroyed) return;
         this.patchContinuousManager();
         this.ensureDisplayedViewsVisible();
+        await nextAnimationFrameOrTick();
+        if (this.destroyed) return;
       }
-      if (!this.getViewManager()?.views?.all?.().some((view) => this.isViewVisiblyRendered(view))) {
-        log.warn('[Reader] Không có khung hình EPUB hợp lệ sau khi mở sách.');
+      if (!this.hasVisibleViewportView()) {
+        log.warn('[Reader] Không có khung hình EPUB hợp lệ sau khi mở sách; thử khôi phục lần cuối.');
+        await this.recoverViewportIfEmpty(undefined);
       }
     }
 
@@ -1093,6 +1172,8 @@ class EpubReaderEngine implements BookReaderEngine {
   destroy(): void {
     this.destroyed = true;
     this.navigationGeneration += 1;
+    this.initialLocator = null;
+    this.viewportRecoveryInFlight = null;
     if (this.locationsGenerationTimer !== null) {
       clearTimeout(this.locationsGenerationTimer);
       this.locationsGenerationTimer = null;
@@ -1218,11 +1299,17 @@ class EpubReaderEngine implements BookReaderEngine {
 
     this.lastLayoutWidth = nextWidth;
     this.cancelActivePin?.();
+    const fallbackLocator = resolveResizeFallbackLocator(
+      undefined,
+      this.latestStartLocation?.cfi,
+      (this.rendition as { location?: { start?: { cfi?: string } } } | null)?.location?.start?.cfi,
+      this.initialLocator,
+    );
     (
       this.rendition as unknown as {
         resize: (width: number, height: number, epubcfi?: string) => void;
       }
-    ).resize(nextWidth, nextHeight, this.latestStartLocation?.cfi);
+    ).resize(nextWidth, nextHeight, fallbackLocator);
   }
 
   async goTo(locator: string): Promise<void> {
@@ -1532,11 +1619,13 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   setFontSize(size: number): void {
+    if (this.fontSize === size) return;
     this.fontSize = size;
     this.applyFontSize();
   }
 
   setTheme(theme: ReaderTheme): void {
+    if (this.theme === theme) return;
     this.theme = theme;
     for (const contentDocument of this.contentClickListeners.keys()) {
       this.applyThemeToDocument(contentDocument);
@@ -2564,10 +2653,73 @@ class EpubReaderEngine implements BookReaderEngine {
     this.maskedContainer = null;
   }
 
-  private isViewVisiblyRendered(view: EpubInternalView): boolean {
-    if (!view.displayed || !view.contents?.document) return false;
-    const rect = (view.iframe || view.element)?.getBoundingClientRect?.();
-    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  private isViewVisiblyRendered(view: EpubInternalView, containerRect?: DOMRect | null): boolean {
+    return hasEpubViewVisibleRect(view, containerRect);
+  }
+
+  private hasVisibleViewportView(): boolean {
+    const manager = this.getViewManager();
+    const views = manager?.views?.all?.() || [];
+    if (views.length === 0) return false;
+    const containerRect = manager?.container?.getBoundingClientRect?.() ?? null;
+    return views.some((view) => this.isViewVisiblyRendered(view, containerRect));
+  }
+
+  private async displayInitialFallback(rendition: Rendition): Promise<void> {
+    if (this.destroyed) return;
+    const manager = this.getViewManager();
+    if (manager?.container && !manager.settings?.fullsize) {
+      manager.ignore = manager.container.scrollTop !== 0 || manager.container.scrollLeft !== 0;
+      manager.container.scrollTop = 0;
+      manager.container.scrollLeft = 0;
+      manager.scrollTop = 0;
+      manager.scrollLeft = 0;
+    }
+    const generation = this.navigationGeneration;
+    await rendition.display(undefined);
+    if (this.destroyed || generation !== this.navigationGeneration) return;
+    const firstViewIndex = this.getViewManager()?.views?.all?.()?.[0]?.section?.index ?? 0;
+    await this.waitForViewRendered(firstViewIndex, generation);
+    if (this.destroyed || generation !== this.navigationGeneration) return;
+    await this.waitForSurroundingViewsSettled(firstViewIndex, generation);
+    if (this.destroyed || generation !== this.navigationGeneration) return;
+    this.ensureDisplayedViewsVisible();
+    await rendition.reportLocation();
+  }
+
+  private async recoverViewportIfEmpty(preferredLocator?: string): Promise<void> {
+    if (this.destroyed || !this.rendition || !this.book) return;
+    if (this.viewportRecoveryInFlight) {
+      return this.viewportRecoveryInFlight;
+    }
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        await nextAnimationFrameOrTick();
+        if (this.destroyed || !this.rendition || !this.book) return;
+        this.ensureDisplayedViewsVisible();
+        if (this.hasVisibleViewportView()) return;
+
+        const targetLocator = preferredLocator?.trim();
+        if (targetLocator) {
+          try {
+            await this.goToInternal(targetLocator);
+            this.ensureDisplayedViewsVisible();
+            if (this.hasVisibleViewportView()) return;
+          } catch (error) {
+            log.warn('[Reader] Khôi phục viewport tại vị trí đang đọc thất bại:', error);
+          }
+        }
+        if (this.destroyed || !this.rendition) return;
+        await this.displayInitialFallback(this.rendition);
+      } finally {
+        if (this.viewportRecoveryInFlight === task) {
+          this.viewportRecoveryInFlight = null;
+        }
+      }
+    })();
+    this.viewportRecoveryInFlight = task;
+    return task;
   }
 
   private ensureDisplayedViewsVisible(): void {
@@ -2589,12 +2741,21 @@ class EpubReaderEngine implements BookReaderEngine {
   refreshViewport(): void {
     if (this.destroyed) return;
     this.ensureDisplayedViewsVisible();
+    if (!this.hasVisibleViewportView()) {
+      void this.recoverViewportIfEmpty(
+        resolveResizeFallbackLocator(
+          undefined,
+          this.latestStartLocation?.cfi,
+          (this.rendition as { location?: { start?: { cfi?: string } } } | null)?.location?.start?.cfi,
+          this.initialLocator,
+        ),
+      );
+      return;
+    }
     const views = this.getViewManager()?.views?.all?.() || [];
     for (const view of views) {
       if (view.displayed && view.iframe) {
-        view.iframe.style.transform = 'translateZ(0)';
-        void view.iframe.offsetWidth;
-        view.iframe.style.transform = '';
+        scheduleCompositorRepaintFrame(view.iframe);
       }
     }
   }
@@ -2617,10 +2778,7 @@ class EpubReaderEngine implements BookReaderEngine {
         if (view.element) view.element.style.visibility = 'visible';
         if (view.iframe) {
           view.iframe.style.visibility = 'visible';
-          // Force WebView/WebKit compositor to repaint iframe when switching from hidden
-          view.iframe.style.transform = 'translateZ(0)';
-          void view.iframe.offsetWidth;
-          view.iframe.style.transform = '';
+          scheduleCompositorRepaintFrame(view.iframe);
         }
         view.emit?.('shown', view);
       };
@@ -2689,22 +2847,25 @@ class EpubReaderEngine implements BookReaderEngine {
 
   private patchContinuousManager(): void {
     const manager = this.getViewManager();
-    if (!manager || manager.__patchedByKhoSach || manager.isPaginated) return;
+    if (!manager || manager.__patchedByKhoSach) return;
     manager.__patchedByKhoSach = true;
 
-    if (manager.container && !(manager.container as any).__khosachRemoveChildPatched) {
-      const origRemoveChild = manager.container.removeChild.bind(manager.container);
-      manager.container.removeChild = function <T extends Node>(child: T): T {
-        try {
-          if (child && child.parentNode === this) {
-            return origRemoveChild(child);
+    if (manager.container) {
+      manager.container.style.overflowAnchor = 'none';
+      if (!(manager.container as any).__khosachRemoveChildPatched) {
+        const origRemoveChild = manager.container.removeChild.bind(manager.container);
+        manager.container.removeChild = function <T extends Node>(child: T): T {
+          try {
+            if (child && child.parentNode === this) {
+              return origRemoveChild(child);
+            }
+          } catch {
+            // Bỏ qua lỗi NotFoundError nếu node đã bị gỡ hoặc view bị hủy trước đó
           }
-        } catch {
-          // Bỏ qua lỗi NotFoundError nếu node đã bị gỡ hoặc view bị hủy trước đó
-        }
-        return child;
-      };
-      (manager.container as any).__khosachRemoveChildPatched = true;
+          return child;
+        };
+        (manager.container as any).__khosachRemoveChildPatched = true;
+      }
     }
 
     if (manager.views && !(manager.views as any).__khosachPatched) {
@@ -2731,20 +2892,6 @@ class EpubReaderEngine implements BookReaderEngine {
       }
     }
 
-    manager.__khosachSetProgrammaticScroll = (
-      top: number,
-      left: number,
-      durationMs = 140,
-      targetTop?: number,
-    ) => {
-      manager.__khosachProgrammaticGuard = {
-        top,
-        left,
-        expiresAt: Date.now() + durationMs,
-        targetTop: targetTop ?? top,
-      };
-    };
-
     const existingViews = manager.views?.all?.() || [];
     for (const view of existingViews) {
       this.patchView(view, manager);
@@ -2758,6 +2905,77 @@ class EpubReaderEngine implements BookReaderEngine {
         return view;
       };
     }
+
+    const originalResize = manager.resize?.bind(manager);
+    if (originalResize) {
+      manager.resize = (width?: number, height?: number, epubcfi?: string) => {
+        const isScrolledVertical = !manager.isPaginated && manager.settings?.axis !== 'horizontal';
+        const stageSize = manager.stage?.size?.();
+        const currentStageWidth = manager._stageSize?.width ?? stageSize?.width ?? 0;
+        const currentStageHeight = manager._stageSize?.height ?? stageSize?.height ?? 0;
+        const targetWidth = typeof width === 'number' && width > 0
+          ? width
+          : stageSize?.width ?? currentStageWidth;
+        const targetHeight = typeof height === 'number' && height > 0
+          ? height
+          : stageSize?.height ?? currentStageHeight;
+        const activeViewCount = manager.views?.all?.()?.length ?? 0;
+
+        if (isScrolledVertical && activeViewCount > 0) {
+          if (currentStageWidth > 0 && targetWidth > 0 && Math.abs(targetWidth - currentStageWidth) < 4) {
+            if (manager._stageSize) {
+              manager._stageSize.height = targetHeight;
+            }
+            if (manager.container) {
+              manager.container.style.height = `${targetHeight}px`;
+              manager._bounds = manager.bounds?.() ?? manager._bounds;
+            }
+            if (manager.viewSettings) manager.viewSettings.height = targetHeight;
+            if (manager.layout) manager.layout.height = targetHeight;
+            return;
+          }
+        } else if (
+          activeViewCount > 0 &&
+          currentStageWidth > 0 &&
+          currentStageHeight > 0 &&
+          Math.abs(targetWidth - currentStageWidth) < 2 &&
+          Math.abs(targetHeight - currentStageHeight) < 2
+        ) {
+          return;
+        }
+
+        const fallbackCfi = resolveResizeFallbackLocator(
+          epubcfi,
+          this.latestStartLocation?.cfi,
+          (this.rendition as { location?: { start?: { cfi?: string } } } | null)?.location?.start?.cfi,
+          this.initialLocator,
+        );
+        originalResize(width, height, fallbackCfi);
+        const postResizeViewCount = manager.views?.all?.()?.length ?? 0;
+        const hasLocationStart = Boolean(
+          (this.rendition as { location?: { start?: unknown } } | null)?.location?.start,
+        );
+        if (!hasLocationStart && postResizeViewCount === 0) {
+          void this.recoverViewportIfEmpty(fallbackCfi);
+        }
+      };
+    }
+
+    if (manager.isPaginated) return;
+
+    manager.__khosachSetProgrammaticScroll = (
+      top: number,
+      left: number,
+      durationMs = 140,
+      targetTop?: number,
+    ) => {
+      manager.__khosachProgrammaticGuard = {
+        top,
+        left,
+        expiresAt: Date.now() + durationMs,
+        targetTop: targetTop ?? top,
+      };
+    };
 
     const originalOnScroll = manager.onScroll?.bind(manager);
     if (originalOnScroll) {
@@ -2874,6 +3092,17 @@ class EpubReaderEngine implements BookReaderEngine {
       };
     }
 
+    const originalUpdate = manager.update?.bind(manager);
+    if (originalUpdate) {
+      manager.update = async (offset?: number) => {
+        const result = await originalUpdate(offset);
+        if (!this.destroyed && this.navigatingSuppressionDepth === 0) {
+          this.ensureDisplayedViewsVisible();
+        }
+        return result;
+      };
+    }
+
     const originalCurrentLocation = manager.currentLocation?.bind(manager);
     if (originalCurrentLocation && manager.scrolledLocation) {
       manager.currentLocation = () => {
@@ -2904,37 +3133,6 @@ class EpubReaderEngine implements BookReaderEngine {
           return;
         }
         originalMoveTo(offset, width);
-      };
-    }
-
-    const originalResize = manager.resize?.bind(manager);
-    if (originalResize) {
-      manager.resize = (width?: number, height?: number, epubcfi?: string) => {
-        const isScrolledVertical = !manager.isPaginated && manager.settings?.axis !== 'horizontal';
-        if (isScrolledVertical && (manager.views?.all?.()?.length ?? 0) > 0) {
-          const stageSize = manager.stage?.size?.();
-          const currentStageWidth = manager._stageSize?.width ?? stageSize?.width ?? 0;
-          const targetWidth = typeof width === 'number' && width > 0
-            ? width
-            : stageSize?.width ?? currentStageWidth;
-          const targetHeight = typeof height === 'number' && height > 0
-            ? height
-            : stageSize?.height ?? manager._stageSize?.height ?? 0;
-
-          if (currentStageWidth > 0 && targetWidth > 0 && Math.abs(targetWidth - currentStageWidth) < 4) {
-            if (manager._stageSize) {
-              manager._stageSize.height = targetHeight;
-            }
-            if (manager.container) {
-              manager.container.style.height = `${targetHeight}px`;
-              manager._bounds = manager.bounds?.() ?? manager._bounds;
-            }
-            if (manager.viewSettings) manager.viewSettings.height = targetHeight;
-            if (manager.layout) manager.layout.height = targetHeight;
-            return;
-          }
-        }
-        originalResize(width, height, epubcfi);
       };
     }
   }

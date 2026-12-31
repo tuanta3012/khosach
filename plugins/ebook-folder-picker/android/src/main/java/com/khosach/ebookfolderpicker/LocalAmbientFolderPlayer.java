@@ -1,6 +1,7 @@
 package com.khosach.ebookfolderpicker;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -10,18 +11,26 @@ import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.util.Log;
 import androidx.documentfile.provider.DocumentFile;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Plays shuffled audio files (MP3, M4A, WAV, AAC, FLAC, OGG, OPUS, etc.) from a user-selected
@@ -40,17 +49,38 @@ final class LocalAmbientFolderPlayer {
         ))
     );
 
+    private static final String SHUFFLE_PREFS_NAME = "khosach_ambient_shuffle_v1";
+    private static final String SHUFFLE_STATE_KEY = "folders_json";
+    private static final Object SHUFFLE_PREFS_LOCK = new Object();
+    private static final int MAX_PERSISTED_FOLDERS = 6;
+    private static final int MAX_RECENT_HISTORY = 100;
+
     static final class AudioFileEntry {
         final String name;
         final Uri uri;
         final long sizeBytes;
         final long lastModifiedMs;
+        final String trackId;
 
         AudioFileEntry(String name, Uri uri, long sizeBytes, long lastModifiedMs) {
             this.name = name;
             this.uri = uri;
             this.sizeBytes = sizeBytes;
             this.lastModifiedMs = lastModifiedMs;
+            String identity = uri != null ? uri.toString() : ((name != null ? name : "") + "|" + sizeBytes);
+            this.trackId = computeStableHashId(identity, 20);
+        }
+    }
+
+    private static final class PersistedShuffleState {
+        final List<String> remainingIds;
+        final List<String> recentIds;
+        final String lastPlayedId;
+
+        PersistedShuffleState(List<String> remainingIds, List<String> recentIds, String lastPlayedId) {
+            this.remainingIds = remainingIds;
+            this.recentIds = recentIds;
+            this.lastPlayedId = lastPlayedId != null ? lastPlayedId : "";
         }
     }
 
@@ -67,7 +97,7 @@ final class LocalAmbientFolderPlayer {
         return t;
     });
     private final LocalAmbientLoudnessAnalyzer loudnessAnalyzer = new LocalAmbientLoudnessAnalyzer();
-    private final Random random = new Random();
+    private final SecureRandom random = new SecureRandom();
     private AtomicBoolean currentAnalysisCancel = new AtomicBoolean(false);
 
     interface EmptyFolderListener {
@@ -90,8 +120,12 @@ final class LocalAmbientFolderPlayer {
     private boolean scanInFlight = false;
     private int scanGeneration = 0;
     private volatile List<AudioFileEntry> tracks = Collections.emptyList();
-    private List<Integer> shuffledOrder = new ArrayList<>();
-    private int orderPosition = 0;
+    private final Map<String, AudioFileEntry> trackById = new HashMap<>();
+    private final ArrayDeque<String> playQueue = new ArrayDeque<>();
+    private final List<String> recentHistory = new ArrayList<>();
+    private String lastPlayedTrackId = "";
+    private String activeTrackId = "";
+    private boolean activeTrackCommitted = false;
     private int consecutiveErrors = 0;
 
     private MediaPlayer mediaPlayer = null;
@@ -197,8 +231,12 @@ final class LocalAmbientFolderPlayer {
             if (!cleanUri.equals(scannedFolderUri)) {
                 scannedFolderUri = cleanUri;
                 tracks = Collections.emptyList();
-                shuffledOrder.clear();
-                orderPosition = 0;
+                trackById.clear();
+                playQueue.clear();
+                recentHistory.clear();
+                lastPlayedTrackId = "";
+                activeTrackId = "";
+                activeTrackCommitted = false;
                 consecutiveErrors = 0;
                 releasePlayerOnMain();
                 startFolderScan(cleanUri);
@@ -209,6 +247,30 @@ final class LocalAmbientFolderPlayer {
                 ensurePlayingOnMain();
             }
             scheduleRampTick();
+        });
+    }
+
+    void forceRescanUri(String folderUri) {
+        final String cleanUri = folderUri != null ? folderUri.trim() : "";
+        if (cleanUri.isEmpty()) return;
+        mainHandler.post(() -> {
+            if (released) return;
+            if (cleanUri.equals(scannedFolderUri)) {
+                scannedFolderUri = "";
+                tracks = Collections.emptyList();
+                trackById.clear();
+                playQueue.clear();
+                recentHistory.clear();
+                lastPlayedTrackId = "";
+                activeTrackId = "";
+                activeTrackCommitted = false;
+                consecutiveErrors = 0;
+                releasePlayerOnMain();
+            }
+            if (activeMode) {
+                scannedFolderUri = cleanUri;
+                startFolderScan(cleanUri);
+            }
         });
     }
 
@@ -237,7 +299,9 @@ final class LocalAmbientFolderPlayer {
         mainHandler.post(() -> {
             if (released || !activeMode || tracks.isEmpty()) return;
             consecutiveErrors = 0;
-            advanceShuffleIndex();
+            commitActiveTrackOnMain(true);
+            activeTrackId = "";
+            activeTrackCommitted = false;
             startCurrentTrackOnMain(true);
         });
     }
@@ -246,6 +310,8 @@ final class LocalAmbientFolderPlayer {
         mainHandler.post(() -> {
             phase = "idle";
             currentGain = 0.0f;
+            activeTrackId = "";
+            activeTrackCommitted = false;
             if (rampScheduled) {
                 mainHandler.removeCallbacks(rampRunnable);
                 rampScheduled = false;
@@ -317,13 +383,30 @@ final class LocalAmbientFolderPlayer {
         scanExecutor.execute(() -> {
             loudnessAnalyzer.ensureCacheLoaded(ctx);
             List<AudioFileEntry> found = scanAudioFilesInTree(ctx, folderUriString, MAX_TRACKS);
+            PersistedShuffleState savedState = readPersistedFolderState(ctx, folderUriString);
+            PersistedShuffleState reconciled = reconcileShuffleState(found, savedState, random);
+            if (!found.isEmpty()) {
+                writePersistedFolderState(ctx, folderUriString, reconciled);
+            }
             mainHandler.post(() -> {
                 if (released || gen != scanGeneration) return;
                 scanInFlight = false;
                 scanningFolderUri = "";
                 if (!folderUriString.equals(scannedFolderUri)) return;
                 tracks = found;
-                rebuildShuffledOrder(-1);
+                trackById.clear();
+                for (AudioFileEntry entry : found) {
+                    if (!trackById.containsKey(entry.trackId)) {
+                        trackById.put(entry.trackId, entry);
+                    }
+                }
+                playQueue.clear();
+                playQueue.addAll(reconciled.remainingIds);
+                recentHistory.clear();
+                recentHistory.addAll(reconciled.recentIds);
+                lastPlayedTrackId = reconciled.lastPlayedId;
+                activeTrackId = "";
+                activeTrackCommitted = false;
                 if (found.isEmpty()) {
                     Log.w(TAG, "No playable audio files found in folder: " + folderUriString);
                     EmptyFolderListener cb = emptyFolderListener;
@@ -352,6 +435,7 @@ final class LocalAmbientFolderPlayer {
                 try {
                     if (!mediaPlayer.isPlaying()) {
                         mediaPlayer.start();
+                        commitActiveTrackOnMain(true);
                     }
                     applyGainToPlayer(currentGain);
                 } catch (Exception error) {
@@ -368,11 +452,10 @@ final class LocalAmbientFolderPlayer {
         if (released || tracks.isEmpty()) return;
         final Context ctx = appContext;
         if (ctx == null) return;
-        if (shuffledOrder.isEmpty()) {
-            rebuildShuffledOrder(-1);
-        }
-        int trackIndex = shuffledOrder.get(orderPosition % shuffledOrder.size());
-        AudioFileEntry entry = tracks.get(trackIndex);
+        AudioFileEntry entry = dequeueNextPlayableEntryOnMain();
+        if (entry == null) return;
+        activeTrackId = entry.trackId;
+        activeTrackCommitted = false;
         releasePlayerOnMain();
         cancelActiveAnalysis();
         if (restartFade) {
@@ -399,7 +482,11 @@ final class LocalAmbientFolderPlayer {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             );
-            player.setDataSource(ctx, entry.uri);
+            if ("file".equalsIgnoreCase(entry.uri.getScheme()) && entry.uri.getPath() != null) {
+                player.setDataSource(entry.uri.getPath());
+            } else {
+                player.setDataSource(ctx, entry.uri);
+            }
             player.setVolume(0.0f, 0.0f);
             player.setOnPreparedListener(mp -> {
                 if (released || playGen != playbackGeneration || mp != mediaPlayer) {
@@ -414,6 +501,7 @@ final class LocalAmbientFolderPlayer {
                     try {
                         applyGainToPlayer(currentGain);
                         mp.start();
+                        commitActiveTrackOnMain(true);
                     } catch (Exception error) {
                         Log.w(TAG, "Unable to start prepared ambient track: " + entry.name, error);
                         handleTrackFailureOnMain();
@@ -425,8 +513,10 @@ final class LocalAmbientFolderPlayer {
             player.setOnCompletionListener(mp -> {
                 if (released || playGen != playbackGeneration || mp != mediaPlayer) return;
                 consecutiveErrors = 0;
+                commitActiveTrackOnMain(true);
+                activeTrackId = "";
+                activeTrackCommitted = false;
                 if (shouldBeAudible()) {
-                    advanceShuffleIndex();
                     startCurrentTrackOnMain(false);
                 } else {
                     releasePlayerOnMain();
@@ -480,13 +570,15 @@ final class LocalAmbientFolderPlayer {
 
     private void handleTrackFailureOnMain() {
         releasePlayerOnMain();
+        commitActiveTrackOnMain(false);
+        activeTrackId = "";
+        activeTrackCommitted = false;
         consecutiveErrors += 1;
         if (tracks.isEmpty() || consecutiveErrors >= Math.min(MAX_CONSECUTIVE_ERRORS, tracks.size())) {
             Log.w(TAG, "Too many consecutive errors; stopping local ambient loop.");
             return;
         }
         if (shouldBeAudible()) {
-            advanceShuffleIndex();
             mainHandler.postDelayed(() -> {
                 if (!released && shouldBeAudible()) {
                     startCurrentTrackOnMain(false);
@@ -495,28 +587,329 @@ final class LocalAmbientFolderPlayer {
         }
     }
 
-    private void advanceShuffleIndex() {
+    private AudioFileEntry dequeueNextPlayableEntryOnMain() {
+        if (tracks.isEmpty()) return null;
+        int guard = tracks.size() + 4;
+        while (guard-- > 0) {
+            if (playQueue.isEmpty()) {
+                refillPlayQueueOnMain();
+                if (playQueue.isEmpty()) return null;
+            }
+            String headId = playQueue.peekFirst();
+            AudioFileEntry entry = headId != null ? trackById.get(headId) : null;
+            if (entry != null) {
+                return entry;
+            }
+            playQueue.pollFirst();
+        }
+        return tracks.isEmpty() ? null : tracks.get(0);
+    }
+
+    private void commitActiveTrackOnMain(boolean recordInHistory) {
+        if (activeTrackCommitted || tracks.isEmpty()) return;
+        String targetId = !activeTrackId.isEmpty() ? activeTrackId : playQueue.peekFirst();
+        if (targetId != null && !targetId.isEmpty()) {
+            if (targetId.equals(playQueue.peekFirst())) {
+                playQueue.pollFirst();
+            } else {
+                playQueue.remove(targetId);
+            }
+            if (recordInHistory) {
+                appendRecentHistory(recentHistory, targetId, MAX_RECENT_HISTORY);
+                lastPlayedTrackId = targetId;
+            }
+        }
+        activeTrackCommitted = true;
+        if (playQueue.isEmpty()) {
+            refillPlayQueueOnMain();
+        }
+        persistShuffleStateAsync();
+    }
+
+    private void refillPlayQueueOnMain() {
         if (tracks.isEmpty()) return;
-        int prevTrackIdx = shuffledOrder.isEmpty() ? -1 : shuffledOrder.get(orderPosition % shuffledOrder.size());
-        if (orderPosition + 1 < shuffledOrder.size()) {
-            orderPosition += 1;
-        } else {
-            rebuildShuffledOrder(prevTrackIdx);
+        List<String> allIds = new ArrayList<>(tracks.size());
+        for (AudioFileEntry entry : tracks) {
+            allIds.add(entry.trackId);
+        }
+        List<String> nextOrder = buildDeepShuffleOrder(allIds, recentHistory, lastPlayedTrackId, random);
+        playQueue.clear();
+        playQueue.addAll(nextOrder);
+    }
+
+    private void persistShuffleStateAsync() {
+        Context ctx = appContext;
+        String folderUri = scannedFolderUri;
+        if (ctx == null || folderUri == null || folderUri.isEmpty()) return;
+        PersistedShuffleState snapshot = new PersistedShuffleState(
+            new ArrayList<>(playQueue),
+            new ArrayList<>(recentHistory),
+            lastPlayedTrackId
+        );
+        writePersistedFolderState(ctx, folderUri, snapshot);
+    }
+
+    static int computeRecentAvoidCount(int totalTracks) {
+        if (totalTracks <= 1) return 0;
+        if (totalTracks == 2) return 1;
+        return Math.min(Math.max(1, totalTracks / 3), 25);
+    }
+
+    static List<String> buildDeepShuffleOrder(
+        List<String> trackIds,
+        List<String> recentIds,
+        String lastPlayedId,
+        SecureRandom rng
+    ) {
+        List<String> uniqueIds = new ArrayList<>(trackIds.size());
+        Set<String> validSet = new HashSet<>(trackIds.size());
+        for (String id : trackIds) {
+            if (id != null && !id.isEmpty() && validSet.add(id)) {
+                uniqueIds.add(id);
+            }
+        }
+        int count = uniqueIds.size();
+        if (count == 0) return Collections.emptyList();
+        if (count == 1) return uniqueIds;
+
+        List<String> cleanRecent = new ArrayList<>();
+        if (recentIds != null) {
+            for (String id : recentIds) {
+                if (id != null && validSet.contains(id)) {
+                    cleanRecent.add(id);
+                }
+            }
+        }
+        String effectiveLastId = (lastPlayedId != null && validSet.contains(lastPlayedId))
+            ? lastPlayedId
+            : (cleanRecent.isEmpty() ? "" : cleanRecent.get(cleanRecent.size() - 1));
+
+        if (count == 2) {
+            if (!effectiveLastId.isEmpty()) {
+                return uniqueIds.get(0).equals(effectiveLastId)
+                    ? Arrays.asList(uniqueIds.get(1), uniqueIds.get(0))
+                    : Arrays.asList(uniqueIds.get(0), uniqueIds.get(1));
+            }
+            Collections.shuffle(uniqueIds, rng);
+            return uniqueIds;
+        }
+
+        int avoidLimit = computeRecentAvoidCount(count);
+        Set<String> avoidSet = new HashSet<>(avoidLimit);
+        for (int i = cleanRecent.size() - 1; i >= 0 && avoidSet.size() < avoidLimit; i -= 1) {
+            avoidSet.add(cleanRecent.get(i));
+        }
+
+        List<String> freshIds = new ArrayList<>(count);
+        List<String> cooldownIds = new ArrayList<>(avoidSet.size());
+        for (String id : uniqueIds) {
+            if (avoidSet.contains(id)) {
+                cooldownIds.add(id);
+            } else {
+                freshIds.add(id);
+            }
+        }
+
+        if (freshIds.isEmpty()) {
+            List<String> fallback = new ArrayList<>(uniqueIds);
+            Collections.shuffle(fallback, rng);
+            if (!effectiveLastId.isEmpty() && fallback.get(0).equals(effectiveLastId)) {
+                int swapIdx = 1 + rng.nextInt(count - 1);
+                Collections.swap(fallback, 0, swapIdx);
+            }
+            return fallback;
+        }
+
+        Collections.shuffle(freshIds, rng);
+        int frontSafeCount = Math.min(freshIds.size(), Math.max(avoidLimit, (count + 1) / 2));
+        List<String> result = new ArrayList<>(count);
+        result.addAll(freshIds.subList(0, frontSafeCount));
+
+        List<String> backPool = new ArrayList<>(count - frontSafeCount);
+        backPool.addAll(freshIds.subList(frontSafeCount, freshIds.size()));
+        backPool.addAll(cooldownIds);
+        Collections.shuffle(backPool, rng);
+        result.addAll(backPool);
+
+        if (!effectiveLastId.isEmpty() && result.get(0).equals(effectiveLastId) && result.size() >= 2) {
+            int swapIdx = 1 + rng.nextInt(result.size() - 1);
+            Collections.swap(result, 0, swapIdx);
+        }
+        return result;
+    }
+
+    private static PersistedShuffleState reconcileShuffleState(
+        List<AudioFileEntry> found,
+        PersistedShuffleState saved,
+        SecureRandom rng
+    ) {
+        if (found == null || found.isEmpty()) {
+            return new PersistedShuffleState(Collections.emptyList(), Collections.emptyList(), "");
+        }
+        List<String> uniqueTrackIds = new ArrayList<>(found.size());
+        Set<String> validSet = new HashSet<>(found.size());
+        for (AudioFileEntry entry : found) {
+            if (validSet.add(entry.trackId)) {
+                uniqueTrackIds.add(entry.trackId);
+            }
+        }
+
+        List<String> recentIds = new ArrayList<>();
+        Set<String> recentSet = new LinkedHashSet<>();
+        if (saved != null && saved.recentIds != null) {
+            for (String id : saved.recentIds) {
+                if (id != null && validSet.contains(id) && recentSet.add(id)) {
+                    recentIds.add(id);
+                }
+            }
+        }
+        if (recentIds.size() > MAX_RECENT_HISTORY) {
+            recentIds = new ArrayList<>(recentIds.subList(recentIds.size() - MAX_RECENT_HISTORY, recentIds.size()));
+        }
+
+        String lastPlayedId = (saved != null && saved.lastPlayedId != null && validSet.contains(saved.lastPlayedId))
+            ? saved.lastPlayedId
+            : (recentIds.isEmpty() ? "" : recentIds.get(recentIds.size() - 1));
+        if (!lastPlayedId.isEmpty() && (recentIds.isEmpty() || !recentIds.get(recentIds.size() - 1).equals(lastPlayedId))) {
+            appendRecentHistory(recentIds, lastPlayedId, MAX_RECENT_HISTORY);
+        }
+
+        List<String> remainingIds = new ArrayList<>();
+        Set<String> remainingSet = new HashSet<>();
+        if (saved != null && saved.remainingIds != null) {
+            for (String id : saved.remainingIds) {
+                if (id != null && validSet.contains(id) && remainingSet.add(id)) {
+                    remainingIds.add(id);
+                }
+            }
+        }
+
+        if (!remainingIds.isEmpty()) {
+            List<String> newIds = new ArrayList<>();
+            Set<String> recentLookup = new HashSet<>(recentIds);
+            for (String id : uniqueTrackIds) {
+                if (!remainingSet.contains(id) && !recentLookup.contains(id)) {
+                    newIds.add(id);
+                }
+            }
+            Collections.shuffle(newIds, rng);
+            for (String newId : newIds) {
+                int insertAt = rng.nextInt(remainingIds.size() + 1);
+                remainingIds.add(insertAt, newId);
+            }
+            if (!lastPlayedId.isEmpty() && remainingIds.size() >= 2 && remainingIds.get(0).equals(lastPlayedId)) {
+                int swapIdx = 1 + rng.nextInt(remainingIds.size() - 1);
+                Collections.swap(remainingIds, 0, swapIdx);
+            }
+            return new PersistedShuffleState(remainingIds, recentIds, lastPlayedId);
+        }
+
+        List<String> nextDeck = buildDeepShuffleOrder(uniqueTrackIds, recentIds, lastPlayedId, rng);
+        return new PersistedShuffleState(nextDeck, recentIds, lastPlayedId);
+    }
+
+    private static void appendRecentHistory(List<String> history, String trackId, int maxLength) {
+        if (trackId == null || trackId.isEmpty()) return;
+        history.remove(trackId);
+        history.add(trackId);
+        while (history.size() > maxLength) {
+            history.remove(0);
         }
     }
 
-    private void rebuildShuffledOrder(int avoidFirstIndex) {
-        int count = tracks.size();
-        shuffledOrder = new ArrayList<>(count);
-        for (int i = 0; i < count; i += 1) {
-            shuffledOrder.add(i);
+    private static PersistedShuffleState readPersistedFolderState(Context ctx, String folderUri) {
+        if (ctx == null || folderUri == null || folderUri.trim().isEmpty()) return null;
+        synchronized (SHUFFLE_PREFS_LOCK) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(SHUFFLE_PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(SHUFFLE_STATE_KEY, null);
+                if (raw == null || raw.isEmpty()) return null;
+                JSONObject root = new JSONObject(raw);
+                String folderKey = computeStableHashId(folderUri.trim(), 16);
+                JSONObject entry = root.optJSONObject(folderKey);
+                if (entry == null) return null;
+                return new PersistedShuffleState(
+                    readJsonStringList(entry.optJSONArray("remaining")),
+                    readJsonStringList(entry.optJSONArray("recent")),
+                    entry.optString("last", "")
+                );
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to read ambient shuffle state", error);
+                return null;
+            }
         }
-        Collections.shuffle(shuffledOrder, random);
-        if (count >= 2 && avoidFirstIndex >= 0 && shuffledOrder.get(0) == avoidFirstIndex) {
-            int swapIdx = 1 + random.nextInt(count - 1);
-            Collections.swap(shuffledOrder, 0, swapIdx);
+    }
+
+    private static void writePersistedFolderState(Context ctx, String folderUri, PersistedShuffleState state) {
+        if (ctx == null || folderUri == null || folderUri.trim().isEmpty() || state == null) return;
+        synchronized (SHUFFLE_PREFS_LOCK) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(SHUFFLE_PREFS_NAME, Context.MODE_PRIVATE);
+                String raw = prefs.getString(SHUFFLE_STATE_KEY, null);
+                JSONObject root = (raw != null && !raw.isEmpty()) ? new JSONObject(raw) : new JSONObject();
+                String folderKey = computeStableHashId(folderUri.trim(), 16);
+
+                JSONObject entry = new JSONObject();
+                entry.put("remaining", new JSONArray(state.remainingIds));
+                entry.put("recent", new JSONArray(state.recentIds));
+                entry.put("last", state.lastPlayedId != null ? state.lastPlayedId : "");
+                entry.put("updatedAt", System.currentTimeMillis());
+                root.put(folderKey, entry);
+
+                if (root.length() > MAX_PERSISTED_FOLDERS) {
+                    List<Map.Entry<String, Long>> folderAges = new ArrayList<>();
+                    Iterator<String> keys = root.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        JSONObject obj = root.optJSONObject(key);
+                        long ts = obj != null ? obj.optLong("updatedAt", 0L) : 0L;
+                        folderAges.add(new java.util.AbstractMap.SimpleEntry<>(key, ts));
+                    }
+                    Collections.sort(folderAges, (a, b) -> Long.compare(a.getValue(), b.getValue()));
+                    int toRemove = folderAges.size() - MAX_PERSISTED_FOLDERS;
+                    for (int i = 0; i < toRemove; i += 1) {
+                        root.remove(folderAges.get(i).getKey());
+                    }
+                }
+                prefs.edit().putString(SHUFFLE_STATE_KEY, root.toString()).apply();
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to save ambient shuffle state", error);
+            }
         }
-        orderPosition = 0;
+    }
+
+    private static List<String> readJsonStringList(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptyList();
+        List<String> list = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i += 1) {
+            String val = arr.optString(i, "");
+            if (!val.isEmpty()) {
+                list.add(val);
+            }
+        }
+        return list;
+    }
+
+    private static String computeStableHashId(String input, int hexChars) {
+        String safeInput = input != null ? input : "";
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] bytes = digest.digest(safeInput.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(hexChars);
+            for (int i = 0; i < bytes.length && sb.length() < hexChars; i += 1) {
+                int v = bytes[i] & 0xFF;
+                if (v < 0x10) sb.append('0');
+                sb.append(Integer.toHexString(v));
+            }
+            return sb.length() > hexChars ? sb.substring(0, hexChars) : sb.toString();
+        } catch (Exception ignored) {
+            long h = 0xcbf29ce484222325L;
+            for (int i = 0; i < safeInput.length(); i += 1) {
+                h ^= safeInput.charAt(i);
+                h *= 0x100000001b3L;
+            }
+            return Long.toHexString(h);
+        }
     }
 
     /**
@@ -586,6 +979,9 @@ final class LocalAmbientFolderPlayer {
         List<AudioFileEntry> results = new ArrayList<>();
         if (context == null || treeUriString == null || treeUriString.trim().isEmpty()) {
             return results;
+        }
+        if (DefaultAmbientPackManager.isDefaultPackUri(treeUriString)) {
+            return DefaultAmbientPackManager.scanDefaultPackAudioFiles(context, limit);
         }
         try {
             Uri treeUri = Uri.parse(treeUriString.trim());

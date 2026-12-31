@@ -79,6 +79,7 @@ import {
 } from './services/googleAuthService';
 import { setupNetworkRecoveryListener } from './services/networkService';
 import { setupAppLifecycleListener } from './services/appLifecycleService';
+import { ensureDefaultAmbientPackInBackground } from './services/ambientAudioService';
 import {
   createNewLibrarySpreadsheet,
   syncBooksTwoWay,
@@ -449,7 +450,7 @@ export default function App() {
       languageOverride: prefs.languageOverride,
       foreignGender: prefs.foreignGender,
       autoLightsOut: prefs.autoLightsOut !== false,
-      ambientBedEnabled: prefs.ambientBedEnabled === true,
+      ambientBedEnabled: prefs.ambientBedEnabled !== false,
       ambientMusicSource:
         prefs.ambientMusicSource === 'local_folder' && current.ambientMusicFolderUri
           ? 'local_folder'
@@ -2407,6 +2408,43 @@ export default function App() {
     });
     return unbind;
   }, [showToast]);
+
+  // KIỂM TRA & TẢI NGẦM GÓI NHẠC NỀN MẶC ĐỊNH TRÊN ANDROID KHI MỞ APP (CHỈ TẢI KHI CHƯA CÓ FILE)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+      return;
+    }
+    let cancelled = false;
+    let onlineHandler: (() => void) | null = null;
+
+    const triggerEnsure = () => {
+      void ensureDefaultAmbientPackInBackground().then((ready) => {
+        if (cancelled) return;
+        if (ready && onlineHandler && typeof window !== 'undefined') {
+          window.removeEventListener('online', onlineHandler);
+          onlineHandler = null;
+          return;
+        }
+        if (!ready && !onlineHandler && typeof window !== 'undefined') {
+          onlineHandler = () => {
+            if (!cancelled) {
+              triggerEnsure();
+            }
+          };
+          window.addEventListener('online', onlineHandler);
+        }
+      });
+    };
+
+    const timerId = window.setTimeout(triggerEnsure, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      if (onlineHandler && typeof window !== 'undefined') {
+        window.removeEventListener('online', onlineHandler);
+      }
+    };
+  }, []);
 
   // Xử lý phím Back Android cho các Modal và Tab của App (LIFO: Modal mở sau đóng trước)
   useEffect(() => {

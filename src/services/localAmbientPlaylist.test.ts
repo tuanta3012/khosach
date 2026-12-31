@@ -5,7 +5,12 @@ import {
   LOCAL_AUDIO_ACCEPT_ATTR,
   MAX_AMBIENT_VOLUME_PERCENT,
   MIN_AMBIENT_VOLUME_PERCENT,
+  buildDeepShuffleOrder,
+  buildWebLocalFileKey,
+  computeRecentAvoidCount,
+  computeWebFolderSignature,
   createLocalTrackQueue,
+  createPersistentLocalTrackQueue,
   createShuffledIndices,
   extractFolderNameFromWebFiles,
   filterSupportedLocalAudioFiles,
@@ -14,8 +19,10 @@ import {
   isSupportedLocalAudioFileName,
   normalizeAmbientMusicSource,
   normalizeAmbientVolumePercent,
+  reconcilePersistentShuffleState,
   resolveEffectiveAmbientMusicSource,
   stepAmbientVolume,
+  type LocalTrackQueueStorage,
 } from './localAmbientPlaylist';
 
 test('supports common audio extensions and audio/* MIME types while skipping hidden files', () => {
@@ -131,4 +138,102 @@ test('normalizeAmbientVolumePercent defaults cleanly and clamps to supported bou
   assert.equal(normalizeAmbientVolumePercent(2), MIN_AMBIENT_VOLUME_PERCENT);
   assert.equal(normalizeAmbientVolumePercent(500), MAX_AMBIENT_VOLUME_PERCENT);
   assert.equal(normalizeAmbientVolumePercent(145.4), 145);
+});
+
+test('buildDeepShuffleOrder excludes recently played tracks from front half and preserves full permutation', () => {
+  const tracks = Array.from({ length: 18 }, (_, i) => `track-${i}`);
+  const recent = ['track-0', 'track-3', 'track-7', 'track-11', 'track-14', 'track-17'];
+  const avoidCount = computeRecentAvoidCount(tracks.length);
+  assert.equal(avoidCount, 6);
+
+  const deck = buildDeepShuffleOrder(tracks, recent);
+  assert.equal(deck.length, tracks.length);
+  assert.deepEqual([...deck].sort(), [...tracks].sort());
+
+  const frontHalf = new Set(deck.slice(0, Math.ceil(tracks.length / 2)));
+  for (const recentTrack of recent) {
+    assert.equal(
+      frontHalf.has(recentTrack),
+      false,
+      `Recently played ${recentTrack} should not appear in the front half`,
+    );
+  }
+  assert.notEqual(deck[0], recent[recent.length - 1]);
+
+  // 2-track edge case never repeats the immediately prior track first
+  assert.deepEqual(buildDeepShuffleOrder(['a', 'b'], ['a']), ['b', 'a']);
+  assert.deepEqual(buildDeepShuffleOrder(['a', 'b'], ['b']), ['a', 'b']);
+});
+
+test('reconcilePersistentShuffleState keeps unplayed tracks, prunes deleted, and mixes new tracks', () => {
+  const reconciled = reconcilePersistentShuffleState({
+    trackKeys: ['t1', 't2', 't3', 't4', 't5_new'],
+    savedState: {
+      remainingKeys: ['t2', 't_deleted', 't4'],
+      recentKeys: ['t1', 't3'],
+      lastPlayedKey: 't3',
+    },
+    rng: () => 0.42,
+  });
+
+  assert.equal(reconciled.remainingKeys.includes('t_deleted'), false);
+  assert.equal(reconciled.remainingKeys.includes('t2'), true);
+  assert.equal(reconciled.remainingKeys.includes('t4'), true);
+  assert.equal(reconciled.remainingKeys.includes('t5_new'), true);
+  assert.equal(reconciled.remainingKeys.length, 3);
+  assert.deepEqual(reconciled.recentKeys, ['t1', 't3']);
+});
+
+test('createPersistentLocalTrackQueue continues across app restarts without repeating recent tracks', () => {
+  const backing = new Map<string, string>();
+  const storage: LocalTrackQueueStorage = {
+    getItem: (key) => backing.get(key) ?? null,
+    setItem: (key, value) => {
+      backing.set(key, value);
+    },
+  };
+
+  const trackKeys = Array.from({ length: 10 }, (_, i) =>
+    buildWebLocalFileKey({ name: `song-${i}.mp3`, size: 1000 + i, lastModified: 1700000000 + i }),
+  );
+  const folderSignature = computeWebFolderSignature(trackKeys);
+
+  // Session 1: play 3 tracks then close app
+  const session1 = createPersistentLocalTrackQueue({ trackKeys, folderSignature, storage });
+  const playedSession1: number[] = [];
+  playedSession1.push(session1.currentIndex());
+  session1.markCurrentPlayed();
+  playedSession1.push(session1.next());
+  session1.markCurrentPlayed();
+  playedSession1.push(session1.next());
+  session1.markCurrentPlayed();
+
+  assert.equal(new Set(playedSession1).size, 3);
+
+  // Session 2: reopen app with same folder -> must play the remaining 7 unplayed tracks first
+  const session2 = createPersistentLocalTrackQueue({ trackKeys, folderSignature, storage });
+  const playedSession2: number[] = [];
+  for (let i = 0; i < 7; i += 1) {
+    const idx = i === 0 ? session2.currentIndex() : session2.next();
+    session2.markCurrentPlayed();
+    playedSession2.push(idx);
+  }
+
+  const allCombined = [...playedSession1, ...playedSession2];
+  assert.equal(new Set(allCombined).size, 10, 'All 10 tracks must play once across restarts before repeating');
+
+  // Next track starts round 2 and avoids the immediate tail of session 2
+  const round2First = session2.next();
+  const tailCooldown = new Set(playedSession2.slice(-computeRecentAvoidCount(10)));
+  assert.equal(tailCooldown.has(round2First), false);
+});
+
+test('advanceAfterError drops failing track without adding it to recent history', () => {
+  const queue = createPersistentLocalTrackQueue({
+    trackKeys: ['a', 'b', 'c', 'd'],
+    storage: null,
+  });
+  const first = queue.currentIndex();
+  const afterErr = queue.advanceAfterError();
+  assert.notEqual(afterErr, first);
 });

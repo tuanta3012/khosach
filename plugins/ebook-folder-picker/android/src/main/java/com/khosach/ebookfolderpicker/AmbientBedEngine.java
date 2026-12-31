@@ -57,6 +57,7 @@ public final class AmbientBedEngine {
     private String musicSource = "synth"; // synth | local_folder
     private String localFolderUri = "";
     private float externalFocusScale = 1.0f;
+    private volatile Context appContext = null;
     private boolean released = false;
 
     public AmbientBedEngine() {
@@ -64,9 +65,9 @@ public final class AmbientBedEngine {
             boolean startSynth = false;
             synchronized (lock) {
                 if (released) return;
-                if ("local_folder".equals(musicSource)
-                    && emptyUri != null
-                    && emptyUri.equals(localFolderUri)
+                String expectedUri = resolveEffectiveLocalUriLocked();
+                if (emptyUri != null
+                    && (emptyUri.equals(expectedUri) || DefaultAmbientPackManager.isDefaultPackUri(emptyUri))
                     && shouldBeAudibleLocked()
                     && workerThread == null) {
                     startWorkerLocked();
@@ -75,12 +76,15 @@ public final class AmbientBedEngine {
                 lock.notifyAll();
             }
             if (startSynth) {
-                Log.i(TAG, "Falling back to synth ambient bed because local folder has no playable audio.");
+                Log.i(TAG, "Falling back to synth ambient bed because ambient folder has no playable audio.");
             }
         });
     }
 
     public void setContext(Context context) {
+        if (context != null) {
+            this.appContext = context.getApplicationContext();
+        }
         localPlayer.setContext(context);
     }
 
@@ -169,12 +173,12 @@ public final class AmbientBedEngine {
                 : "synth";
             this.localFolderUri = localFolderUri != null ? localFolderUri.trim() : "";
 
-            useLocal = shouldUseLocalFolderLocked();
+            cfgFolderUri = resolveEffectiveLocalUriLocked();
+            useLocal = !cfgFolderUri.isEmpty() && localPlayer.hasPlayableTracks(cfgFolderUri);
             if (!useLocal && shouldBeAudibleLocked() && workerThread == null) {
                 startWorkerLocked();
             }
             cfgEnabled = this.enabled;
-            cfgFolderUri = this.localFolderUri;
             cfgSpeakingVol = this.speakingVolume;
             cfgPauseVol = this.pauseVolume;
             cfgCrossfadeMs = this.crossfadeMs;
@@ -187,6 +191,47 @@ public final class AmbientBedEngine {
             cfgEnabled && useLocal,
             useLocal,
             useLocal ? cfgFolderUri : "",
+            cfgSpeakingVol,
+            cfgPauseVol,
+            cfgCrossfadeMs,
+            useLocal ? cfgPhase : "idle",
+            cfgFocusScale
+        );
+    }
+
+    public void reloadDefaultPackIfActive() {
+        final boolean cfgEnabled;
+        final boolean useLocal;
+        final String cfgTargetUri;
+        final float cfgSpeakingVol;
+        final float cfgPauseVol;
+        final int cfgCrossfadeMs;
+        final String cfgPhase;
+        final float cfgFocusScale;
+
+        synchronized (lock) {
+            if (released || "local_folder".equals(musicSource)) {
+                return;
+            }
+            cfgTargetUri = resolveEffectiveLocalUriLocked();
+            useLocal = !cfgTargetUri.isEmpty() && localPlayer.hasPlayableTracks(cfgTargetUri);
+            if (!useLocal) {
+                return;
+            }
+            cfgEnabled = this.enabled;
+            cfgSpeakingVol = this.speakingVolume;
+            cfgPauseVol = this.pauseVolume;
+            cfgCrossfadeMs = this.crossfadeMs;
+            cfgPhase = this.phase;
+            cfgFocusScale = this.externalFocusScale;
+            lock.notifyAll();
+        }
+
+        localPlayer.forceRescanUri(cfgTargetUri);
+        localPlayer.updateConfig(
+            cfgEnabled && useLocal,
+            useLocal,
+            cfgTargetUri,
             cfgSpeakingVol,
             cfgPauseVol,
             cfgCrossfadeMs,
@@ -279,11 +324,23 @@ public final class AmbientBedEngine {
         }
     }
 
+    private String resolveEffectiveLocalUriLocked() {
+        if ("local_folder".equals(musicSource)) {
+            if (localFolderUri != null && !localFolderUri.isEmpty()) {
+                return localFolderUri;
+            }
+            return "";
+        }
+        Context ctx = appContext;
+        if (ctx != null && DefaultAmbientPackManager.hasDefaultPackTracks(ctx)) {
+            return DefaultAmbientPackManager.DEFAULT_PACK_INTERNAL_URI;
+        }
+        return "";
+    }
+
     private boolean shouldUseLocalFolderLocked() {
-        return "local_folder".equals(musicSource)
-            && localFolderUri != null
-            && !localFolderUri.isEmpty()
-            && localPlayer.hasPlayableTracks(localFolderUri);
+        String targetUri = resolveEffectiveLocalUriLocked();
+        return !targetUri.isEmpty() && localPlayer.hasPlayableTracks(targetUri);
     }
 
     private boolean shouldBeAudibleLocked() {

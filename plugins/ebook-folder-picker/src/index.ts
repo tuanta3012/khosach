@@ -388,6 +388,9 @@ export interface BackgroundReaderAudioPlugin {
     localFolderUri?: string;
   }): Promise<void>;
   skipAmbientTrack(): Promise<void>;
+  ensureDefaultAmbientPack(options?: {
+    downloadUrl?: string;
+  }): Promise<{ ready: boolean; downloaded: boolean; trackCount: number; error?: string }>;
   stopSession(): Promise<void>;
   getLastOfflinePosition(options: {
     folderUri: string;

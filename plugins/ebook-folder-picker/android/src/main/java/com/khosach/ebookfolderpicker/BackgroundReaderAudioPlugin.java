@@ -43,6 +43,7 @@ import org.json.JSONObject;
 public class BackgroundReaderAudioPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService packExecutor = Executors.newSingleThreadExecutor();
     private final AtomicLong playbackGeneration = new AtomicLong(0);
     private volatile boolean notificationPromptAttempted = false;
     private volatile boolean isUiPaused = false;
@@ -773,6 +774,27 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void ensureDefaultAmbientPack(PluginCall call) {
+        final Context appCtx = getContext().getApplicationContext();
+        final String downloadUrl = call.getString("downloadUrl", DefaultAmbientPackManager.DEFAULT_PACK_ZIP_URL);
+        packExecutor.execute(() -> {
+            DefaultAmbientPackManager.PackEnsureOutcome outcome =
+                DefaultAmbientPackManager.ensureDefaultPack(appCtx, downloadUrl);
+            if (outcome.ready && outcome.downloaded) {
+                BackgroundReaderService.notifyDefaultAmbientPackReady();
+            }
+            JSObject res = new JSObject();
+            res.put("ready", outcome.ready);
+            res.put("downloaded", outcome.downloaded);
+            res.put("trackCount", outcome.trackCount);
+            if (!outcome.errorMessage.isEmpty()) {
+                res.put("error", outcome.errorMessage);
+            }
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
     public void stopSession(PluginCall call) {
         playbackGeneration.incrementAndGet();
         BackgroundReaderService.clearPendingSessionMetadata();
@@ -1065,6 +1087,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         }
         executor.shutdownNow();
         streamExecutor.shutdownNow();
+        packExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 }

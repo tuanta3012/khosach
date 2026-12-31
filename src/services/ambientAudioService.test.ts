@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeAmbientPlaybackTargetState,
+  DEFAULT_AMBIENT_PACK_ZIP_URL,
+  ensureDefaultAmbientPackInBackground,
   synthesizeAmbientLoopSamples,
 } from './ambientAudioService';
 import {
@@ -114,4 +116,13 @@ test('computeAmbientPlaybackTargetState handles auto-ducking, pause swell, and o
     volumePercent: 200,
   });
   assert.ok(Math.abs(louder.targetGain - SAMPLE_DECISION.pauseVolume * 2.0) < 0.0002);
+});
+
+test('DEFAULT_AMBIENT_PACK_ZIP_URL points to ambient-pack release and web background ensure resolves cleanly', async () => {
+  assert.equal(
+    DEFAULT_AMBIENT_PACK_ZIP_URL,
+    'https://github.com/tuanta3012/khosach/releases/download/ambient-pack/sound.zip',
+  );
+  const ready = await ensureDefaultAmbientPackInBackground();
+  assert.equal(ready, false);
 });
