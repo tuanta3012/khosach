@@ -248,6 +248,74 @@ jobs:
           grep -Eq "versionCode[[:space:]]+$VERSION_CODE" android/app/build.gradle
           grep -Eq "versionName[[:space:]]+\"$VERSION_NAME\"" android/app/build.gradle
 
+          # Bật R8 thu gọn mã, xóa tài nguyên thừa và chỉ giữ ngôn ngữ vi/en (có ProGuard rules an toàn cho Capacitor/Firebase/GoogleAuth)
+          cat << 'EOF' > android/app/proguard-rules.pro
+          # Giữ lại số dòng để đọc stack trace khi cần debug
+          -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
+
+          # Capacitor core & reflection cho mọi plugin
+          -keep class com.getcapacitor.** { *; }
+          -keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+          -keepclassmembers class * {
+              @com.getcapacitor.PluginMethod public *;
+              @android.webkit.JavascriptInterface <methods>;
+          }
+
+          # Plugin & Background Service riêng của Kho Sách
+          -keep class com.khosach.** { *; }
+
+          # Google Auth & Play Services & Firebase
+          -keep class com.codetrixstudio.capacitor.GoogleAuth.** { *; }
+          -keep class com.google.android.gms.** { *; }
+          -keep class com.google.firebase.** { *; }
+          -keep class com.google.api.** { *; }
+          -dontwarn com.google.errorprone.**
+          -dontwarn com.google.j2objc.**
+          -dontwarn org.checkerframework.**
+          -dontwarn org.apache.**
+          -dontwarn javax.**
+          -dontwarn org.bouncycastle.**
+          -dontwarn android.support.**
+
+          # AndroidX / Parcelable / Enum / Serializable an toàn
+          -keepclassmembers class * implements android.os.Parcelable {
+              public static final ** CREATOR;
+          }
+          -keepclassmembers enum * {
+              public static **[] values();
+              public static ** valueOf(java.lang.String);
+          }
+          -keepclassmembers class * implements java.io.Serializable {
+              static final long serialVersionUID;
+              private static final java.io.ObjectStreamField[] serialPersistentFields;
+              private void writeObject(java.io.ObjectOutputStream);
+              private void readObject(java.io.ObjectInputStream);
+              java.lang.Object writeReplace();
+              java.lang.Object readResolve();
+          }
+          EOF
+
+          node -e '
+            const fs = require("fs");
+            const file = "android/app/build.gradle";
+            let content = fs.readFileSync(file, "utf8");
+            if (!content.includes("resConfigs")) {
+              content = content.replace(
+                /(versionName[ \t]+"[^"]*")/,
+                "$1\n        resConfigs \"vi\", \"en\""
+              );
+            }
+            content = content.replace(
+              /(release\s*\{[\s\S]*?)minifyEnabled\s+false/,
+              "$1minifyEnabled true\n            shrinkResources true"
+            );
+            content = content.replace(
+              /getDefaultProguardFile\(\s*[\x27"]proguard-android\.txt[\x27"]\s*\)/g,
+              "getDefaultProguardFile(\x27proguard-android-optimize.txt\x27)"
+            );
+            fs.writeFileSync(file, content, "utf8");
+          '
+
           # Tạo thư mục res/xml và bộ quy tắc loại trừ sao lưu toàn diện cho Android 6 - Android 14+
           mkdir -p android/app/src/main/res/xml
           cat << 'EOF' > android/app/src/main/res/xml/data_extraction_rules.xml

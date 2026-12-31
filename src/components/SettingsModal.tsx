@@ -1627,7 +1627,7 @@ export const SettingsModal: FC<SettingsModalProps> = ({
               <SettingsIcon className="w-4.5 h-4.5" />
             </div>
             <div>
-              <h3 className={`text-sm font-extrabold text-header-ink leading-tight ${isClassic ? '' : 'font-editorial'}`}>
+              <h3 className={`text-sm text-header-ink leading-tight ${isClassic ? 'font-extrabold' : 'font-editorial font-semibold'}`}>
                 {isReviewView
                   ? 'Duyệt Đề Xuất Đổi Tên & Tác Giả'
                   : isDuplicateView

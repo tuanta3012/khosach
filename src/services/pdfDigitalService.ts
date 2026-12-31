@@ -31,11 +31,6 @@ import {
   isLikelyBlankEncodedPdfBand,
   type PdfOcrRenderedImage,
 } from './pdfOcrHelpers';
-import type {
-  PdfExportCanvasLike,
-  PdfExportDrawable,
-  PdfExportRuntimeAdapter,
-} from './pdfExportCore';
 import type { PdfWorkerRequest, PdfWorkerResponse } from '../workers/pdfDigitalWorker';
 import type {
   PdfExportWorkerRequest,
@@ -1343,64 +1338,6 @@ ${spineRefs}
   }
 }
 
-async function decodeAssetOnMainThread(
-  asset: PdfExtractedAsset
-): Promise<PdfExportDrawable | null> {
-  try {
-    const safeBytes = new Uint8Array(asset.data);
-    const blob = new Blob([safeBytes], { type: asset.mimeType || 'image/jpeg' });
-    if (typeof createImageBitmap === 'function') {
-      const bitmap = await createImageBitmap(blob);
-      return {
-        source: bitmap,
-        width: bitmap.width || asset.width,
-        height: bitmap.height || asset.height,
-        dispose: () => {
-          try {
-            bitmap.close();
-          } catch {}
-        },
-      };
-    }
-
-    const url = URL.createObjectURL(blob);
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('Không tải được ảnh PDF.'));
-        el.src = url;
-      });
-      return {
-        source: img,
-        width: img.naturalWidth || img.width || asset.width,
-        height: img.naturalHeight || img.height || asset.height,
-        dispose: () => {
-          img.src = '';
-        },
-      };
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  } catch {
-    return null;
-  }
-}
-
-const mainThreadExportAdapter: PdfExportRuntimeAdapter = {
-  createCanvas: (width: number, height: number): PdfExportCanvasLike => {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    return canvas as unknown as PdfExportCanvasLike;
-  },
-  canvasToJpegBlob: (canvas: PdfExportCanvasLike, quality: number): Promise<Blob> =>
-    canvasToJpegBlobSafe(canvas as unknown as HTMLCanvasElement, quality),
-  decodeAssetToDrawable: decodeAssetOnMainThread,
-  yieldPage: () => yieldToEventLoopFast(true),
-  isWorker: false,
-};
-
 let cachedPdfFontsPromise: Promise<{ regular: Uint8Array; bold: Uint8Array } | null> | null =
   null;
 
@@ -1596,54 +1533,55 @@ export async function exportTranslatedPdfFile(
       }
     }
 
-    const canUseOffscreenWorker =
-      typeof Worker !== 'undefined' &&
-      (effectiveMode === 'digital' ||
-        (typeof OffscreenCanvas !== 'undefined' &&
-          typeof OffscreenCanvas.prototype.convertToBlob === 'function'));
+    if (typeof Worker === 'undefined') {
+      throw new Error('Thiết bị không hỗ trợ Web Worker để xuất file PDF.');
+    }
 
-    if (canUseOffscreenWorker) {
-      try {
-        return await exportTranslatedPdfInWorker(
-          parsedPdf,
-          translatedPages,
-          translatedTitle,
-          effectiveMode,
-          fonts,
-          onProgress,
-          stopSignal
-        );
-      } catch (err) {
-        if (stopSignal?.current || !(err instanceof WorkerFallbackError)) {
-          throw err;
-        }
-        log.warn('[PdfExport] Worker kết xuất PDF fallback về main thread:', err.message);
+    const canUseWorkerImageMode =
+      typeof OffscreenCanvas !== 'undefined' &&
+      typeof OffscreenCanvas.prototype.convertToBlob === 'function';
+
+    if (effectiveMode === 'image' && !canUseWorkerImageMode) {
+      fonts = fonts ?? (await loadPdfUnicodeFonts());
+      if (fonts) {
+        log.warn('[PdfExport] Thiết bị thiếu OffscreenCanvas; tự chuyển sang xuất PDF dạng digital.');
+        effectiveMode = 'digital';
+      } else {
+        throw new Error('Thiết bị không hỗ trợ kết xuất PDF dạng ảnh (thiếu OffscreenCanvas).');
       }
     }
 
-    if (effectiveMode === 'digital' && fonts) {
-      const { exportTranslatedDigitalPdfCore } = await import('./pdfExportCore');
-      return await exportTranslatedDigitalPdfCore({
+    try {
+      return await exportTranslatedPdfInWorker(
         parsedPdf,
         translatedPages,
         translatedTitle,
-        fontRegularBytes: fonts.regular,
-        fontBoldBytes: fonts.bold,
-        adapter: mainThreadExportAdapter,
+        effectiveMode,
+        fonts,
         onProgress,
-        stopSignal,
-      });
+        stopSignal
+      );
+    } catch (err) {
+      if (stopSignal?.current || !(err instanceof WorkerFallbackError)) {
+        throw err;
+      }
+      if (effectiveMode === 'image') {
+        const fallbackFonts = fonts ?? (await loadPdfUnicodeFonts());
+        if (fallbackFonts) {
+          log.warn('[PdfExport] Worker chế độ ảnh lỗi, tự chuyển sang chế độ digital:', err.message);
+          return await exportTranslatedPdfInWorker(
+            parsedPdf,
+            translatedPages,
+            translatedTitle,
+            'digital',
+            fallbackFonts,
+            onProgress,
+            stopSignal
+          );
+        }
+      }
+      throw new Error(err.message);
     }
-
-    const { exportTranslatedPdfCore } = await import('./pdfExportCore');
-    return await exportTranslatedPdfCore({
-      parsedPdf,
-      translatedPages,
-      translatedTitle,
-      adapter: mainThreadExportAdapter,
-      onProgress,
-      stopSignal,
-    });
   } finally {
     await releaseBackgroundKeepAlive();
   }
