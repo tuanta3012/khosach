@@ -289,6 +289,16 @@ export interface PersistedOfflineAudioPosition {
   updatedAt?: number;
 }
 
+export interface OfflineAudioPositionEntry {
+  folderUri: string;
+  bookDir: string;
+  chunkIndex: number;
+  timeSec: number;
+  durationSec?: number;
+  completed?: boolean;
+  updatedAt: number;
+}
+
 export interface AudioBookDownloadNotificationProgress {
   title: string;
   completedChunks: number;
@@ -396,6 +406,7 @@ export interface BackgroundReaderAudioPlugin {
     folderUri: string;
     bookDir: string;
   }): Promise<PersistedOfflineAudioPosition>;
+  getAllOfflinePositions(): Promise<{ positions: OfflineAudioPositionEntry[] }>;
   clearLastOfflinePosition(options: {
     folderUri: string;
     bookDir: string;

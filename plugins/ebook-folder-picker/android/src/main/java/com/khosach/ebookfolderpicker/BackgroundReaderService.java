@@ -644,6 +644,34 @@ public class BackgroundReaderService extends Service {
         }
     }
 
+    public static final class PersistedOfflinePositionEntry {
+        public final String folderUri;
+        public final String bookDir;
+        public final int chunkIndex;
+        public final double timeSec;
+        public final double durationSec;
+        public final boolean completed;
+        public final long updatedAt;
+
+        public PersistedOfflinePositionEntry(
+            String folderUri,
+            String bookDir,
+            int chunkIndex,
+            double timeSec,
+            double durationSec,
+            boolean completed,
+            long updatedAt
+        ) {
+            this.folderUri = folderUri != null ? folderUri : "";
+            this.bookDir = bookDir != null ? bookDir : "";
+            this.chunkIndex = chunkIndex;
+            this.timeSec = timeSec;
+            this.durationSec = durationSec;
+            this.completed = completed;
+            this.updatedAt = updatedAt;
+        }
+    }
+
     private static String buildOfflinePosKey(String folderUri, String bookDir) {
         return (folderUri != null ? folderUri : "") + "::" + (bookDir != null ? bookDir : "");
     }
@@ -665,6 +693,8 @@ public class BackgroundReaderService extends Service {
         synchronized (OFFLINE_POS_PREFS_LOCK) {
             try {
                 JSONObject json = new JSONObject();
+                json.put("folderUri", folderUri);
+                json.put("bookDir", bookDir);
                 json.put("chunkIndex", Math.max(0, chunkIndex));
                 json.put("timeSec", Math.max(0.0, timeSec));
                 if (durationSec > 0.0) {
@@ -725,6 +755,72 @@ public class BackgroundReaderService extends Service {
                 return new PersistedOfflinePosition(false, 0, 0.0, 0.0, false, 0L);
             }
         }
+    }
+
+    public static List<PersistedOfflinePositionEntry> readAllOfflinePositionsFromPrefs(Context context) {
+        List<PersistedOfflinePositionEntry> result = new ArrayList<>();
+        if (context == null) {
+            return result;
+        }
+        synchronized (OFFLINE_POS_PREFS_LOCK) {
+            try {
+                SharedPreferences prefs = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_OFFLINE_POS, Context.MODE_PRIVATE);
+                Map<String, ?> all = prefs.getAll();
+                if (all == null || all.isEmpty()) {
+                    return result;
+                }
+                for (Map.Entry<String, ?> entry : all.entrySet()) {
+                    Object rawVal = entry.getValue();
+                    if (!(rawVal instanceof String)) {
+                        continue;
+                    }
+                    String raw = (String) rawVal;
+                    if (raw.isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        JSONObject json = new JSONObject(raw);
+                        String folderUri = json.optString("folderUri", "");
+                        String bookDir = json.optString("bookDir", "");
+                        if (folderUri.isEmpty() || bookDir.isEmpty()) {
+                            String key = entry.getKey();
+                            if (key != null && key.contains("::")) {
+                                int delimIdx = key.indexOf("::");
+                                if (folderUri.isEmpty()) {
+                                    folderUri = key.substring(0, delimIdx);
+                                }
+                                if (bookDir.isEmpty()) {
+                                    bookDir = key.substring(delimIdx + 2);
+                                }
+                            }
+                        }
+                        int chunkIndex = json.optInt("chunkIndex", -1);
+                        double timeSec = json.optDouble("timeSec", 0.0);
+                        double durationSec = json.optDouble("durationSec", 0.0);
+                        boolean completed = json.optBoolean("completed", false);
+                        long updatedAt = json.optLong("updatedAt", 0L);
+                        if (!completed && (chunkIndex < 0 || !Double.isFinite(timeSec) || timeSec < 0.0)) {
+                            continue;
+                        }
+                        result.add(new PersistedOfflinePositionEntry(
+                            folderUri,
+                            bookDir,
+                            Math.max(0, chunkIndex),
+                            Double.isFinite(timeSec) && timeSec >= 0.0 ? timeSec : 0.0,
+                            Double.isFinite(durationSec) && durationSec > 0.0 ? durationSec : 0.0,
+                            completed,
+                            Math.max(0L, updatedAt)
+                        ));
+                    } catch (Exception parseErr) {
+                        Log.w(TAG, "Failed parsing position entry: " + entry.getKey(), parseErr);
+                    }
+                }
+            } catch (Exception error) {
+                Log.w(TAG, "Failed to read all persisted offline positions", error);
+            }
+        }
+        return result;
     }
 
     public static void clearOfflinePositionInPrefs(
@@ -1028,12 +1124,8 @@ public class BackgroundReaderService extends Service {
         if (ACTION_PLAY.equals(action)) {
             handleNativePlayAction();
         } else if (ACTION_PAUSE.equals(action)) {
-            if ("playing".equals(currentState)) {
-                pausedByTransientAudioFocus = false;
-                pauseInternal(true, true);
-            } else {
-                notifyMediaAction("pause");
-            }
+            pausedByTransientAudioFocus = false;
+            pauseInternal(true, true);
         } else if (ACTION_PREVIOUS.equals(action)) {
             handleNativeSkipAction(-1);
         } else if (ACTION_NEXT.equals(action)) {
@@ -2898,6 +2990,28 @@ public class BackgroundReaderService extends Service {
         });
     }
 
+    public void pausePlaybackSync() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            pausedByTransientAudioFocus = false;
+            pauseInternal(false, true);
+            return;
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                pausedByTransientAudioFocus = false;
+                pauseInternal(false, true);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(450, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     public void resumePlayback() {
         mainHandler.post(() -> resumeInternal(false));
     }
@@ -3074,6 +3188,7 @@ public class BackgroundReaderService extends Service {
         if (clearTransientFlag) {
             pausedByTransientAudioFocus = false;
         }
+        queueEpoch.incrementAndGet();
         cancelPendingOfflineGap();
         mainHandler.removeCallbacks(progressRunnable);
         long posMs = Math.max(0L, lastKnownQueuePosMs);
@@ -3490,12 +3605,8 @@ public class BackgroundReaderService extends Service {
 
             @Override
             public void onPause() {
-                if ("playing".equals(currentState)) {
-                    pausedByTransientAudioFocus = false;
-                    pauseInternal(true, true);
-                } else {
-                    notifyMediaAction("pause");
-                }
+                pausedByTransientAudioFocus = false;
+                pauseInternal(true, true);
             }
 
             @Override

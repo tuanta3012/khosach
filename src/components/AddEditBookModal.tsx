@@ -49,6 +49,42 @@ function getEbookActionLabel(format: 'epub' | 'pdf' | null): string {
   return 'Mở Ebook';
 }
 
+interface BookDraftState {
+  title: string;
+  author: string;
+  category: string;
+  publisher: string;
+  summary: string;
+  coverUrl: string;
+  isAiNormalized: boolean;
+  isEditMode: boolean;
+}
+
+function buildInitialBookDraft(book?: BookRecord | null): BookDraftState {
+  if (book) {
+    return {
+      title: book.title || '',
+      author: book.author || '',
+      category: isMetadataNotFound(book.category) ? '' : book.category || 'Văn học',
+      publisher: getMetadataDisplayValue(book.publisher),
+      summary: getMetadataDisplayValue(book.summary),
+      coverUrl: getMetadataDisplayValue(book.cover_url),
+      isAiNormalized: Boolean(book.is_ai_normalized),
+      isEditMode: false,
+    };
+  }
+  return {
+    title: '',
+    author: '',
+    category: 'Văn học',
+    publisher: '',
+    summary: '',
+    coverUrl: '',
+    isAiNormalized: false,
+    isEditMode: true,
+  };
+}
+
 export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   isOpen,
   onClose,
@@ -63,19 +99,39 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   onOpenEbook,
 }) => {
   const { showToast } = useToast();
-  const [title, setTitle] = useState('');
-  const [author, setAuthor] = useState('');
-  const [category, setCategory] = useState('Văn học');
-  const [publisher, setPublisher] = useState('');
-  const [summary, setSummary] = useState('');
-  const [coverUrl, setCoverUrl] = useState('');
-  const [isAiNormalized, setIsAiNormalized] = useState(false);
-  const [isEditMode, setIsEditMode] = useState(false);
+  const initialDraft = buildInitialBookDraft(initialBook);
+  const [title, setTitle] = useState(initialDraft.title);
+  const [author, setAuthor] = useState(initialDraft.author);
+  const [category, setCategory] = useState(initialDraft.category);
+  const [publisher, setPublisher] = useState(initialDraft.publisher);
+  const [summary, setSummary] = useState(initialDraft.summary);
+  const [coverUrl, setCoverUrl] = useState(initialDraft.coverUrl);
+  const [isAiNormalized, setIsAiNormalized] = useState(initialDraft.isAiNormalized);
+  const [isEditMode, setIsEditMode] = useState(initialDraft.isEditMode);
   const [isSearchingCovers, setIsSearchingCovers] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isEnriching, setIsEnriching] = useState(false);
   const [showEbookPathsDialog, setShowEbookPathsDialog] = useState(false);
+  const [syncedBook, setSyncedBook] = useState<BookRecord | null | undefined>(initialBook);
+  const [syncedOpen, setSyncedOpen] = useState<boolean>(isOpen);
   const enrichRequestIdRef = useRef(0);
+
+  if (syncedBook !== initialBook || syncedOpen !== isOpen) {
+    setSyncedBook(initialBook);
+    setSyncedOpen(isOpen);
+    const nextDraft = buildInitialBookDraft(initialBook);
+    setTitle(nextDraft.title);
+    setAuthor(nextDraft.author);
+    setCategory(nextDraft.category);
+    setPublisher(nextDraft.publisher);
+    setSummary(nextDraft.summary);
+    setCoverUrl(nextDraft.coverUrl);
+    setIsAiNormalized(nextDraft.isAiNormalized);
+    setIsEditMode(nextDraft.isEditMode);
+    setIsEnriching(false);
+    setIsSearchingCovers(false);
+    setShowEbookPathsDialog(false);
+  }
 
   const duplicateMatch = useMemo(() => {
     if (!isEditMode || !title.trim() || !books || books.length === 0) return null;
@@ -97,29 +153,6 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
   useEffect(() => {
     enrichRequestIdRef.current += 1;
-    setIsEnriching(false);
-    setIsSearchingCovers(false);
-    setShowEbookPathsDialog(false);
-
-    if (initialBook) {
-      setTitle(initialBook.title || '');
-      setAuthor(initialBook.author || '');
-      setCategory(isMetadataNotFound(initialBook.category) ? '' : initialBook.category || 'Văn học');
-      setPublisher(getMetadataDisplayValue(initialBook.publisher));
-      setSummary(getMetadataDisplayValue(initialBook.summary));
-      setCoverUrl(getMetadataDisplayValue(initialBook.cover_url));
-      setIsAiNormalized(Boolean(initialBook.is_ai_normalized));
-      setIsEditMode(false);
-    } else {
-      setTitle('');
-      setAuthor('');
-      setCategory('Văn học');
-      setPublisher('');
-      setSummary('');
-      setCoverUrl('');
-      setIsAiNormalized(false);
-      setIsEditMode(true);
-    }
   }, [initialBook, isOpen]);
 
   useEffect(() => {
@@ -330,13 +363,14 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
   const handleCancelEdit = () => {
     if (initialBook) {
-      setTitle(initialBook.title || '');
-      setAuthor(initialBook.author || '');
-      setCategory(isMetadataNotFound(initialBook.category) ? '' : initialBook.category || 'Văn học');
-      setPublisher(getMetadataDisplayValue(initialBook.publisher));
-      setSummary(getMetadataDisplayValue(initialBook.summary));
-      setCoverUrl(getMetadataDisplayValue(initialBook.cover_url));
-      setIsAiNormalized(Boolean(initialBook.is_ai_normalized));
+      const resetDraft = buildInitialBookDraft(initialBook);
+      setTitle(resetDraft.title);
+      setAuthor(resetDraft.author);
+      setCategory(resetDraft.category);
+      setPublisher(resetDraft.publisher);
+      setSummary(resetDraft.summary);
+      setCoverUrl(resetDraft.coverUrl);
+      setIsAiNormalized(resetDraft.isAiNormalized);
       setIsEditMode(false);
     } else {
       onClose();

@@ -5,6 +5,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.webkit.WebView;
 import androidx.core.content.ContextCompat;
@@ -41,14 +44,18 @@ import org.json.JSONObject;
     }
 )
 public class BackgroundReaderAudioPlugin extends Plugin {
+    private static final long WEBVIEW_PAUSE_GRACE_MS = 3_000L;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
     private final ExecutorService packExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicLong playbackGeneration = new AtomicLong(0);
     private volatile boolean notificationPromptAttempted = false;
     private volatile boolean isUiPaused = false;
     private volatile boolean webViewBackgroundKeepAliveActive = false;
     private volatile long lastBackgroundResumePulseMs = 0L;
+    private volatile long webViewGraceUntilElapsedMs = 0L;
+    private final Runnable releaseWebViewKeepAliveRunnable = () -> syncWebViewBackgroundKeepAlive(false);
 
     @Override
     public void load() {
@@ -111,6 +118,9 @@ public class BackgroundReaderAudioPlugin extends Plugin {
 
             @Override
             public void onMediaAction(String action) {
+                if (isUiPaused || "pause".equals(action) || "stop".equals(action)) {
+                    extendWebViewBackgroundGrace();
+                }
                 JSObject payload = new JSObject();
                 payload.put("action", action);
                 notifyListeners("mediaAction", payload);
@@ -154,7 +164,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
 
             @Override
             public void onQueueFinished(String queueSessionId, int lastChunkIndex) {
-                syncWebViewBackgroundKeepAlive(false);
+                extendWebViewBackgroundGrace();
                 JSObject payload = new JSObject();
                 payload.put("queueSessionId", queueSessionId);
                 payload.put("lastChunkIndex", lastChunkIndex);
@@ -173,7 +183,16 @@ public class BackgroundReaderAudioPlugin extends Plugin {
 
             @Override
             public void onPlaybackStateChanged(String state) {
-                syncWebViewBackgroundKeepAlive("playing".equals(state) || "loading".equals(state));
+                boolean active = "playing".equals(state) || "loading".equals(state);
+                if (active) {
+                    webViewGraceUntilElapsedMs = 0L;
+                    mainHandler.removeCallbacks(releaseWebViewKeepAliveRunnable);
+                    syncWebViewBackgroundKeepAlive(false);
+                } else if ("paused".equals(state) || isUiPaused) {
+                    extendWebViewBackgroundGrace();
+                } else {
+                    syncWebViewBackgroundKeepAlive(false);
+                }
             }
         });
     }
@@ -698,11 +717,13 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     public void pauseAudio(PluginCall call) {
         playbackGeneration.incrementAndGet();
         BackgroundReaderService.clearPendingSessionMetadata();
-        BackgroundReaderService service = BackgroundReaderService.getInstance();
-        if (service != null) {
-            service.pausePlayback();
-        }
-        call.resolve();
+        executor.execute(() -> {
+            BackgroundReaderService service = BackgroundReaderService.getInstance();
+            if (service != null) {
+                service.pausePlaybackSync();
+            }
+            call.resolve();
+        });
     }
 
     @PluginMethod
@@ -826,6 +847,31 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             result.put("updatedAt", saved.updatedAt);
         }
         call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getAllOfflinePositions(PluginCall call) {
+        executor.execute(() -> {
+            List<BackgroundReaderService.PersistedOfflinePositionEntry> entries =
+                BackgroundReaderService.readAllOfflinePositionsFromPrefs(getContext());
+            JSArray positions = new JSArray();
+            for (BackgroundReaderService.PersistedOfflinePositionEntry entry : entries) {
+                JSObject obj = new JSObject();
+                obj.put("folderUri", entry.folderUri);
+                obj.put("bookDir", entry.bookDir);
+                obj.put("chunkIndex", entry.chunkIndex);
+                obj.put("timeSec", entry.timeSec);
+                if (entry.durationSec > 0.0) {
+                    obj.put("durationSec", entry.durationSec);
+                }
+                obj.put("completed", entry.completed);
+                obj.put("updatedAt", entry.updatedAt);
+                positions.put(obj);
+            }
+            JSObject result = new JSObject();
+            result.put("positions", positions);
+            call.resolve(result);
+        });
     }
 
     @PluginMethod
@@ -1004,12 +1050,24 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         return res;
     }
 
+    private boolean isWebViewKeepAliveNeeded() {
+        return BackgroundReaderService.isAnyBackgroundPlaybackActive()
+            || SystemClock.elapsedRealtime() < webViewGraceUntilElapsedMs;
+    }
+
+    private void extendWebViewBackgroundGrace() {
+        webViewGraceUntilElapsedMs = SystemClock.elapsedRealtime() + WEBVIEW_PAUSE_GRACE_MS;
+        mainHandler.removeCallbacks(releaseWebViewKeepAliveRunnable);
+        mainHandler.postDelayed(releaseWebViewKeepAliveRunnable, WEBVIEW_PAUSE_GRACE_MS + 150L);
+        syncWebViewBackgroundKeepAlive(true);
+    }
+
     private void syncWebViewBackgroundKeepAlive(boolean forceResumeIfActive) {
-        boolean active = BackgroundReaderService.isAnyBackgroundPlaybackActive();
-        if (!active && !webViewBackgroundKeepAliveActive) {
+        boolean needed = isWebViewKeepAliveNeeded();
+        if (!needed && !webViewBackgroundKeepAliveActive) {
             return;
         }
-        if (active && webViewBackgroundKeepAliveActive && !forceResumeIfActive) {
+        if (needed && webViewBackgroundKeepAliveActive && !forceResumeIfActive) {
             return;
         }
         Bridge currentBridge = getBridge();
@@ -1021,24 +1079,24 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             return;
         }
         webView.post(() -> {
-            boolean stillActive = BackgroundReaderService.isAnyBackgroundPlaybackActive();
+            boolean keepImportant = isWebViewKeepAliveNeeded();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
                     webView.setRendererPriorityPolicy(
-                        stillActive ? WebView.RENDERER_PRIORITY_IMPORTANT : WebView.RENDERER_PRIORITY_BOUND,
-                        !stillActive
+                        keepImportant ? WebView.RENDERER_PRIORITY_IMPORTANT : WebView.RENDERER_PRIORITY_BOUND,
+                        !keepImportant
                     );
                 } catch (Exception ignored) {
                 }
             }
-            if (stillActive && (isUiPaused || forceResumeIfActive)) {
+            if (keepImportant && (isUiPaused || forceResumeIfActive)) {
                 try {
                     webView.onResume();
                     webView.resumeTimers();
                 } catch (Exception ignored) {
                 }
             }
-            webViewBackgroundKeepAliveActive = stillActive;
+            webViewBackgroundKeepAliveActive = keepImportant;
         });
     }
 
@@ -1060,7 +1118,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     protected void handleOnPause() {
         isUiPaused = true;
         super.handleOnPause();
-        if (BackgroundReaderService.isAnyBackgroundPlaybackActive()) {
+        if (isWebViewKeepAliveNeeded()) {
             lastBackgroundResumePulseMs = System.currentTimeMillis();
             syncWebViewBackgroundKeepAlive(true);
         }
@@ -1070,7 +1128,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     protected void handleOnStop() {
         isUiPaused = true;
         super.handleOnStop();
-        if (BackgroundReaderService.isAnyBackgroundPlaybackActive()) {
+        if (isWebViewKeepAliveNeeded()) {
             lastBackgroundResumePulseMs = System.currentTimeMillis();
             syncWebViewBackgroundKeepAlive(true);
         }
@@ -1079,7 +1137,9 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         isUiPaused = true;
+        webViewGraceUntilElapsedMs = 0L;
         webViewBackgroundKeepAliveActive = false;
+        mainHandler.removeCallbacks(releaseWebViewKeepAliveRunnable);
         BackgroundReaderService.setListener(null);
         BackgroundReaderService service = BackgroundReaderService.getInstance();
         if (service != null) {

@@ -145,8 +145,9 @@ import {
   saveLocalEbookSelection,
 } from './utils/localEbookStorage';
 import type { LocalEbookFilePaths, LocalEbookSelection } from './utils/localEbookStorage';
-import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import { BackgroundReaderAudio, EbookFolderPicker } from '@khosach/ebook-folder-picker';
 import type { EbookFolderContents, EpubMetadata } from '@khosach/ebook-folder-picker';
+import { App as CapApp } from '@capacitor/app';
 import {
   applySyncedRecentEbooksToBooks,
   areEbookBookListsEqual,
@@ -198,9 +199,12 @@ import {
 } from './services/readerTtsService';
 import {
   deleteAudioBookPackageData,
+  readAudioBookDirAlias,
+  readCachedAudioBookManifest,
   reconcileEbookAudioBookStatus,
 } from './services/audioBookService';
 import { sanitizeAudioBookFolderName } from './services/audioBookStorage';
+import { reconcileLibraryOfflinePositions } from './services/offlineAudioQueueHelpers';
 import { saveAudioBookCompressionMode } from './services/audioPackager';
 import {
   AUDIOBOOK_CLEANUP_DELAY_MS,
@@ -213,9 +217,11 @@ import {
   getOrResolveDeviceIdentity,
 } from './utils/deviceIdentity';
 import {
+  buildCanonicalReaderProgressKey,
   flushPendingLibraryJsonProgressSync,
   flushPendingReaderProgressSave,
   notifyReaderRecentUpdated,
+  saveReaderProgress,
   setReaderProgressCloudSyncHook,
 } from './utils/readerProgressStorage';
 import {
@@ -1921,23 +1927,93 @@ export default function App() {
     void flushPendingEbookDeleteQueue();
   }, [isEbookLibraryHydrated, flushPendingEbookDeleteQueue]);
 
+  const reconcileNativeAudioProgress = useCallback(async () => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+    if (ebookBooksRef.current.length === 0) return;
+    const selection = loadLocalEbookSelection();
+    const folderUri = selection.folderUri;
+    try {
+      const { positions } = await BackgroundReaderAudio.getAllOfflinePositions().catch(() => ({ positions: [] }));
+      if (!positions || positions.length === 0) return;
+
+      const { patches, progressUpdates } = reconcileLibraryOfflinePositions({
+        books: ebookBooksRef.current,
+        folderUri,
+        positions,
+        readCachedManifest: (uri, dir) => readCachedAudioBookManifest(uri, dir),
+        readAlias: (uri, dir) => readAudioBookDirAlias(uri, dir),
+        currentReaderBookId: readerFile?.ebookId || null,
+      });
+
+      if (patches.size === 0) return;
+
+      for (const { book, patch } of progressUpdates) {
+        const canonicalKey = buildCanonicalReaderProgressKey(book.filePath, folderUri);
+        await saveReaderProgress({
+          fileKey: canonicalKey,
+          format: book.format,
+          locator: book.lastLocator || '',
+          progress: patch.lastProgress ?? book.lastProgress ?? 0,
+          updatedAt: patch.lastReaderUpdatedAt,
+          audio: patch.lastAudioPosition,
+          ...(patch.isCompleted ? { isCompleted: true, completedAt: patch.completedAt } : {}),
+        }, { immediate: true }).catch(() => undefined);
+      }
+
+      if (folderUri) {
+        const generation = ebookLibraryGenerationRef.current;
+        await persistEbookWritebackPatches(folderUri, generation, patches);
+        await flushPendingLibraryJsonProgressSync(folderUri);
+      } else {
+        const nextBooks = ebookBooksRef.current.map((b) => {
+          const p = patches.get(b.id);
+          return p ? { ...b, ...p } : b;
+        });
+        ebookBooksRef.current = nextBooks;
+        setEbookBooks(nextBooks);
+      }
+      notifyReaderRecentUpdated();
+    } catch (err) {
+      log.warn('[NativeAudioSync] Không thể đồng bộ tiến độ audio ngầm:', err);
+    }
+  }, [persistEbookWritebackPatches, readerFile]);
+
+  useEffect(() => {
+    if (!isLocalBooksReady) return;
+    void reconcileNativeAudioProgress();
+  }, [isLocalBooksReady, reconcileNativeAudioProgress]);
+
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        void reconcileNativeAudioProgress();
         void runCompletedAudioBookCleanupCheck(false);
         pendingDeleteRetryAttemptRef.current = 0;
         void flushPendingEbookDeleteQueue();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
+
+    let appStateHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapApp.addListener('appStateChange', (state) => {
+        if (state.isActive) {
+          void reconcileNativeAudioProgress();
+        }
+      }).then((handle) => {
+        appStateHandle = handle;
+      }).catch(() => undefined);
+    }
+
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      void appStateHandle?.remove().catch(() => undefined);
       if (pendingDeleteRetryTimerRef.current !== null) {
         window.clearTimeout(pendingDeleteRetryTimerRef.current);
         pendingDeleteRetryTimerRef.current = null;
       }
     };
-  }, [runCompletedAudioBookCleanupCheck, flushPendingEbookDeleteQueue]);
+  }, [reconcileNativeAudioProgress, runCompletedAudioBookCleanupCheck, flushPendingEbookDeleteQueue]);
 
   const handleReaderOpened = useCallback(async (openedAt: number) => {
     recordLibraryTabInteraction('ebook', openedAt);
@@ -5770,6 +5846,7 @@ export default function App() {
 
       {/* Modal 1: Thêm/Sửa Sách */}
       {isAddEditModalOpen && <AddEditBookModal
+        key={editingBook?.id || 'new'}
         isOpen={isAddEditModalOpen}
         onClose={() => {
           setIsAddEditModalOpen(false);

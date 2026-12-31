@@ -4,10 +4,13 @@ import type { AudioBookManifest } from './audioBookService';
 import {
   buildOfflineQueueItems,
   computeChunkSyncPosition,
+  estimateAudioBookProgressFromChunk,
   formatOfflineChunkLabel,
+  reconcileLibraryOfflinePositions,
   resolveOfflineChunkPauseMs,
   resolveOfflineQueueResumeState,
   selectLatestAudioResumePosition,
+  selectStartupReconciledOfflinePosition,
 } from './offlineAudioQueueHelpers';
 
 function makeManifest(): AudioBookManifest {
@@ -309,3 +312,152 @@ test('selectLatestAudioResumePosition keeps newer IndexedDB scrub/skip over olde
   assert.equal(finished.source, 'none');
   assert.equal(finished.resume, null);
 });
+
+test('estimateAudioBookProgressFromChunk and selectStartupReconciledOfflinePosition reconcile paused progress while preserving native CFI resolution', () => {
+  const manifest = makeManifest();
+  // Chunks weights: 1000, 1000, 1500 => total 3500. Chunk 2 at 7.5s/15s => 2000 + 750 = 2750 / 3500 = 0.7857
+  const progress = estimateAudioBookProgressFromChunk(manifest, 2, 7.5, 15);
+  assert.equal(progress, 0.7857);
+
+  const patch = selectStartupReconciledOfflinePosition({
+    nativePosition: {
+      chunkIndex: 2,
+      timeSec: 7.5,
+      durationSec: 15,
+      completed: false,
+      updatedAt: 5000,
+    },
+    existingReaderUpdatedAt: 1000,
+    existingAudioUpdatedAt: 1000,
+    existingProgress: 0.25,
+    manifest,
+  });
+  assert.ok(patch);
+  assert.equal(patch.lastProgress, 0.7857);
+  assert.equal(patch.lastReaderUpdatedAt, 4999);
+  assert.deepEqual(patch.lastAudioPosition, {
+    chunkIndex: 2,
+    timeSec: 7.5,
+    durationSec: 15,
+    updatedAt: 4999,
+  });
+
+  // Verify ReaderView still treats native (updatedAt=5000) as newer than reconciled IDB (updatedAt=4999)
+  const readerChoice = selectLatestAudioResumePosition({
+    indexedDbAudio: patch.lastAudioPosition,
+    nativePosition: {
+      exists: true,
+      chunkIndex: 2,
+      timeSec: 7.5,
+      durationSec: 15,
+      completed: false,
+      updatedAt: 5000,
+    },
+  });
+  assert.equal(readerChoice.source, 'native');
+
+  // Re-running startup reconciliation before opening the book skips redundant write
+  const secondRun = selectStartupReconciledOfflinePosition({
+    nativePosition: {
+      chunkIndex: 2,
+      timeSec: 7.5,
+      durationSec: 15,
+      completed: false,
+      updatedAt: 5000,
+    },
+    existingReaderUpdatedAt: patch.lastReaderUpdatedAt,
+    existingAudioUpdatedAt: patch.lastAudioPosition?.updatedAt,
+    existingProgress: patch.lastProgress,
+    manifest,
+  });
+  assert.equal(secondRun, null);
+
+  // Completed audiobook updates to 100%
+  const completedPatch = selectStartupReconciledOfflinePosition({
+    nativePosition: {
+      chunkIndex: 2,
+      timeSec: 0,
+      completed: true,
+      updatedAt: 8000,
+    },
+    existingReaderUpdatedAt: 4999,
+    existingProgress: 0.7857,
+    manifest,
+  });
+  assert.deepEqual(completedPatch, {
+    lastProgress: 1,
+    lastReaderUpdatedAt: 8000,
+    isCompleted: true,
+    completedAt: 8000,
+  });
+});
+
+test('reconcileLibraryOfflinePositions identifies books with newer native positions and creates progress patches', () => {
+  const manifest = makeManifest();
+  const testBooks = [
+    {
+      id: 'book-1',
+      title: 'Sách thử nghiệm',
+      author: 'Tác giả',
+      filePath: 'sach.epub',
+      format: 'epub' as const,
+      fileAvailable: true,
+      lastProgress: 0.1,
+      lastReaderUpdatedAt: 1000,
+    },
+    {
+      id: 'book-2',
+      title: 'Sách thứ hai',
+      author: 'Tác giả 2',
+      filePath: 'sach2.epub',
+      format: 'epub' as const,
+      fileAvailable: true,
+      lastProgress: 0.5,
+      lastReaderUpdatedAt: 9000,
+    },
+  ];
+
+  const positions = [
+    {
+      folderUri: 'content://tree/primary:Books',
+      bookDir: 'sach-thu-nghiem-book-1',
+      chunkIndex: 2,
+      timeSec: 7.5,
+      durationSec: 15,
+      completed: false,
+      updatedAt: 5000,
+    },
+  ];
+
+  // If book-1 is currently being read, it should be skipped
+  const readerActiveResult = reconcileLibraryOfflinePositions({
+    books: testBooks,
+    folderUri: 'content://tree/primary:Books',
+    positions,
+    currentReaderBookId: 'book-1',
+    readCachedManifest: () => manifest,
+  });
+  assert.equal(readerActiveResult.patches.size, 0);
+
+  // When not in reader, book-1 should be reconciled with newer native position
+  const result = reconcileLibraryOfflinePositions({
+    books: testBooks,
+    folderUri: 'content://tree/primary:Books',
+    positions,
+    readCachedManifest: () => manifest,
+  });
+
+  assert.equal(result.patches.size, 1);
+  assert.ok(result.patches.has('book-1'));
+  const patch1 = result.patches.get('book-1')!;
+  assert.equal(patch1.lastProgress, 0.7857);
+  assert.equal(patch1.lastReaderUpdatedAt, 4999);
+  assert.equal(patch1.lastAudioChunkIndex, 2);
+  assert.equal(patch1.lastAudioTimeSec, 7.5);
+  assert.equal(patch1.lastAudioDurationSec, 15);
+
+  assert.equal(result.progressUpdates.length, 1);
+  assert.equal(result.progressUpdates[0].book.id, 'book-1');
+});
+
+

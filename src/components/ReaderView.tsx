@@ -523,6 +523,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const onlinePlaybackMsPerCharacterRef = useRef(75);
   const onlinePlaybackMsPerCharacterMapRef = useRef<Record<string, number>>(loadLearnedOnlineMsPerCharMap());
   const ttsNavigationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const activeOnlinePlaybackContextRef = useRef<{
+    playbackId: string;
+    chunk: PreparedReaderChunk;
+    unit: PreparedReaderUnit;
+    estimatedDurationSec: number;
+    isCopyrightRewrite?: boolean;
+    sentenceCheckpoints?: {
+      sourceSpans: SentenceSpan[];
+      spokenSpans?: SentenceSpan[];
+    };
+    completedPrefixDurationSec: number;
+  } | null>(null);
   const offlineManifestRef = useRef<AudioBookManifest | null>(null);
   const offlineScriptsRef = useRef<string[] | null>(null);
   const offlineScriptsLoadingRef = useRef<Promise<string[]> | null>(null);
@@ -535,6 +547,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const allowSavedAudioResumeRef = useRef(false);
   const savedAudioResumeFromNativeRef = useRef(false);
   const syncedNativeResumeToEpubRef = useRef(false);
+  const initialOpenScrollGuardUntilRef = useRef(0);
   const positionRestoreSettledRef = useRef(false);
   const ebookCompletedRef = useRef(false);
   const ebookCompletedAtRef = useRef<number | undefined>(undefined);
@@ -1334,6 +1347,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (isNativeBackgroundAudio && activePlaybackId) {
       void BackgroundReaderAudio.cancelTtsStream({ playbackId: activePlaybackId }).catch(() => undefined);
     }
+    activeOnlinePlaybackContextRef.current = null;
     nativePlaybackIdRef.current = null;
     activeNativePlaybackRef.current = null;
     activeOfflineQueueRef.current = null;
@@ -1454,10 +1468,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   };
 
-  const persistCurrentProgressImmediate = (
+  const persistCurrentProgressImmediate = async (
     audioOverride?: ReaderAudioResumePosition | null,
     locationOverride?: ReaderLocation | null,
-  ) => {
+  ): Promise<void> => {
     const targetLocation = locationOverride ?? latestLocationRef.current;
     if (!targetLocation || !positionRestoreSettledRef.current) return;
     const audio = audioOverride !== undefined ? audioOverride : buildCurrentAudioResumePosition();
@@ -1465,7 +1479,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const now = Date.now();
     lastProgressSaveAtRef.current = now;
     recordLibraryTabInteraction('ebook', now);
-    void saveReaderProgress({
+    await saveReaderProgress({
       fileKey,
       format,
       locator: targetLocation.locator,
@@ -1487,7 +1501,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ebookCompletedRef.current = true;
     ebookCompletedAtRef.current = completedAt;
     if (latestLocationRef.current && positionRestoreSettledRef.current) {
-      persistCurrentProgressImmediate(undefined, latestLocationRef.current);
+      void persistCurrentProgressImmediate(undefined, latestLocationRef.current);
     }
     void onEbookCompletedRef.current?.(resolvedBookId, true, completedAt).catch((error: unknown) => {
       log.warn('[ReaderProgress] Không thể lưu trạng thái Hoàn thành vào JSON ebook:', error);
@@ -1532,26 +1546,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       engineRef.current
     ) {
       syncedNativeResumeToEpubRef.current = true;
-      const frac = chunkDurSec > 0 ? Math.min(0.96, Math.max(0, clampedSec / chunkDurSec)) : 0;
-      const scriptText = offlineScriptsRef.current?.[chunk.index] || '';
-      const sourcePosition = mapAudioBookChunkFractionToSource(
-        chunk,
-        frac,
-        scriptText.length || undefined,
+      initialOpenScrollGuardUntilRef.current = Math.max(
+        initialOpenScrollGuardUntilRef.current,
+        Date.now() + 2500,
       );
-      const textHint = getSafeOfflineScriptTextHint(chunk, scriptText, frac);
-      void syncOfflineChunkToEpub(chunk, sourcePosition.charOffset, false, {
-        textHint,
-        onlyIfOutOfView: false,
-        sourcePosition,
-      }).then(() => {
-        persistCurrentProgressImmediate({
-          chunkIndex: chunk.index,
-          timeSec: clampedSec,
-          ...(chunkDurSec > 0 ? { durationSec: chunkDurSec } : {}),
-          updatedAt: saved.updatedAt || Date.now(),
-        });
-      }).catch(() => undefined);
+      void (async () => {
+        try {
+          await Promise.race([
+            ensureOfflineScriptsLoaded(manifest),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+          ]).catch(() => null);
+          const frac = chunkDurSec > 0 ? Math.min(0.96, Math.max(0, clampedSec / chunkDurSec)) : 0;
+          const scriptText = offlineScriptsRef.current?.[chunk.index] || '';
+          const sourcePosition = mapAudioBookChunkFractionToSource(
+            chunk,
+            frac,
+            scriptText.length || undefined,
+          );
+          const textHint = getSafeOfflineScriptTextHint(chunk, scriptText, frac);
+          await syncOfflineChunkToEpub(chunk, sourcePosition.charOffset, false, {
+            textHint,
+            onlyIfOutOfView: false,
+            sourcePosition,
+          });
+          await persistCurrentProgressImmediate({
+            chunkIndex: chunk.index,
+            timeSec: clampedSec,
+            ...(chunkDurSec > 0 ? { durationSec: chunkDurSec } : {}),
+            updatedAt: Date.now(),
+          });
+          await Promise.all([
+            flushPendingLibraryJsonProgressSync(folderUri),
+            flushPendingFirestoreProgressSync(),
+          ]);
+        } catch {
+          // Bỏ qua lỗi đồng bộ vị trí native khi mở lại
+        }
+      })();
     }
     return true;
   };
@@ -1674,6 +1705,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       const now = Date.now();
+      if (source === 'scroll' && now < initialOpenScrollGuardUntilRef.current) {
+        return;
+      }
       if (now < controlsTransitionUntilRef.current) {
         return;
       }
@@ -1682,6 +1716,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           return;
         }
         uiTransitionSuppressSyncUntilRef.current = 0;
+        initialOpenScrollGuardUntilRef.current = 0;
       } else if (isUiTransitionSyncSuppressed()) {
         return;
       }
@@ -1745,6 +1780,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
     const loadReader = async () => {
       positionRestoreSettledRef.current = false;
+      initialOpenScrollGuardUntilRef.current = Date.now() + 8000;
       userInteractedRef.current = false;
       clearSavedAudioResume();
       syncedNativeResumeToEpubRef.current = false;
@@ -1897,7 +1933,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             ? fetchSingleEbookProgress(canonicalRelativePath).catch(() => null)
             : Promise.resolve(null);
 
-        const initialNativeBookDir = earlyCachedManifest?.bookDir || resolvedAudioBookDirRef.current || audioBookDir;
+        const initialNativeBookDir =
+          readAudioBookDirAlias(folderUri, audioBookDir) ||
+          earlyCachedManifest?.bookDir ||
+          resolvedAudioBookDirRef.current ||
+          audioBookDir;
         const nativeAudioPromise =
           isNativeBackgroundAudio && isAudioBookFormat && folderUri && initialNativeBookDir
             ? BackgroundReaderAudio.getLastOfflinePosition({
@@ -2169,6 +2209,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         setContents(activeEngine.getContents());
+        initialOpenScrollGuardUntilRef.current = Date.now() + 2500;
         setStatus('ready');
         window.requestAnimationFrame(() => {
           if (cancelled || engineRef.current !== activeEngine) return;
@@ -2222,10 +2263,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         if (isAudioBookFormat && audioBookDir) {
-          const cachedManifest =
+          let cachedManifest =
             offlineManifestRef.current ||
             earlyCachedManifest;
-          if (cachedManifest) {
+          if (!cachedManifest && savedAudioResumeFromNativeRef.current && earlyFastLookupPromise) {
+            const quickLookup = await Promise.race<AudioBookInspectionResult | null>([
+              earlyFastLookupPromise.catch(() => null),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+            ]);
+            if (!cancelled && quickLookup?.manifest) {
+              cachedManifest = quickLookup.manifest;
+              offlineManifestRef.current = quickLookup.manifest;
+              resolvedAudioBookDirRef.current = quickLookup.bookDir;
+            }
+          }
+          if (!cancelled && cachedManifest) {
             hydrateSavedAudioResume(cachedManifest);
           }
           const lookupTarget = earlyLookupTarget || {
@@ -3958,10 +4010,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const subtitle = context?.subtitle || 'Đang phát đọc sách';
       const listeners: Array<{ remove: () => Promise<void> }> = [];
       let cleanedUp = false;
+      if (context?.chunk && context?.unit) {
+        activeOnlinePlaybackContextRef.current = {
+          playbackId: activePlaybackId,
+          chunk: context.chunk,
+          unit: context.unit,
+          estimatedDurationSec: Math.max(1, (context.chunk.text.length * 75) / 1000),
+          isCopyrightRewrite: context.isCopyrightRewrite,
+          completedPrefixDurationSec: 0,
+        };
+      }
 
       const cleanupListeners = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+        if (activeOnlinePlaybackContextRef.current?.playbackId === activePlaybackId) {
+          activeOnlinePlaybackContextRef.current = null;
+        }
         if (nativePlaybackIdRef.current === activePlaybackId) {
           nativePlaybackIdRef.current = null;
         }
@@ -4450,6 +4515,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
         activePlaybackId = nextPlaybackId;
         nativePlaybackIdRef.current = activePlaybackId;
+        activeOnlinePlaybackContextRef.current = {
+          playbackId: activePlaybackId,
+          chunk: context.chunk,
+          unit: context.unit,
+          estimatedDurationSec: context.estimatedDurationSec,
+          isCopyrightRewrite: streamResult.isCopyrightRewrite,
+          sentenceCheckpoints,
+          completedPrefixDurationSec,
+        };
         context.onPlaybackIdAssigned?.(activePlaybackId);
         if (activeNativePlaybackRef.current) {
           activeNativePlaybackRef.current.playbackId = activePlaybackId;
@@ -4459,6 +4533,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const totalObservedDuration = () =>
         Array.from(observedDurationByPlaybackId.values()).reduce((total, value) => total + value, 0);
       nativePlaybackIdRef.current = activePlaybackId;
+      activeOnlinePlaybackContextRef.current = {
+        playbackId: activePlaybackId,
+        chunk: context.chunk,
+        unit: context.unit,
+        estimatedDurationSec: context.estimatedDurationSec,
+        isCopyrightRewrite: streamResult.isCopyrightRewrite,
+        sentenceCheckpoints,
+        completedPrefixDurationSec,
+      };
       context.onPlaybackIdAssigned?.(activePlaybackId);
 
       const listeners: Array<{ remove: () => Promise<void> }> = [];
@@ -4466,6 +4549,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const cleanupListeners = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+        if (activeOnlinePlaybackContextRef.current?.playbackId === activePlaybackId) {
+          activeOnlinePlaybackContextRef.current = null;
+        }
         if (nativePlaybackIdRef.current === activePlaybackId) {
           nativePlaybackIdRef.current = null;
         }
@@ -5192,6 +5278,50 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ? event.chunkIndex
                   : offlineChunkIndexRef.current;
               const currentChunk = liveManifest.chunks[resolvedChunkIndex];
+              if (matchesSession && event.state === 'paused') {
+                const dur = event.duration > 0
+                  ? event.duration
+                  : (currentChunk && currentChunk.durationMs > 0 ? currentChunk.durationMs / 1000 : 0);
+                const safeTime = dur > 0
+                  ? Math.min(dur, Math.max(0, event.currentTime))
+                  : Math.max(0, event.currentTime);
+                offlineChunkIndexRef.current = resolvedChunkIndex;
+                pendingStartTimeSecRef.current = safeTime;
+                pendingStartFractionRef.current = dur > 0 ? Math.min(0.96, safeTime / dur) : 0;
+                if (dur > 0 && !isScrubbingAudioPointerRef.current) {
+                  const pausedUi = { currentTime: safeTime, duration: dur, chunkIndex: resolvedChunkIndex };
+                  playbackProgressRef.current = pausedUi;
+                  setPlaybackProgress(pausedUi);
+                }
+                void (async () => {
+                  if (currentChunk) {
+                    const frac = dur > 0 ? Math.min(0.98, Math.max(0, safeTime / dur)) : 0;
+                    const scriptText = offlineScriptsRef.current?.[resolvedChunkIndex] || '';
+                    const sourcePosition = mapAudioBookChunkFractionToSource(
+                      currentChunk,
+                      frac,
+                      scriptText.length || undefined,
+                    );
+                    const textHint = getSafeOfflineScriptTextHint(currentChunk, scriptText, frac);
+                    await syncOfflineChunkToEpub(currentChunk, sourcePosition.charOffset, false, {
+                      textHint,
+                      onlyIfOutOfView: true,
+                      sourcePosition,
+                    }).catch(() => undefined);
+                  }
+                  await persistCurrentProgressImmediate({
+                    chunkIndex: resolvedChunkIndex,
+                    timeSec: safeTime,
+                    ...(dur > 0 ? { durationSec: dur } : {}),
+                    updatedAt: Date.now(),
+                  });
+                  await Promise.all([
+                    flushPendingLibraryJsonProgressSync(folderUri),
+                    flushPendingFirestoreProgressSync(),
+                  ]);
+                })();
+                return;
+              }
               void syncLivePlaybackPosition(
                 event.currentTime,
                 event.duration,
@@ -5200,33 +5330,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 currentChunk,
                 currentChunk?.isCopyrightRewrite,
               );
-              if (matchesSession && (chunkChanged || event.state === 'paused')) {
+              if (matchesSession && chunkChanged) {
                 const dur = event.duration > 0
                   ? event.duration
                   : (currentChunk && currentChunk.durationMs > 0 ? currentChunk.durationMs / 1000 : 0);
                 const safeTime = dur > 0
                   ? Math.min(dur, Math.max(0, event.currentTime))
                   : Math.max(0, event.currentTime);
-                if (event.state === 'paused') {
-                  offlineChunkIndexRef.current = resolvedChunkIndex;
-                  pendingStartTimeSecRef.current = safeTime;
-                  pendingStartFractionRef.current = dur > 0 ? Math.min(0.96, safeTime / dur) : 0;
-                  if (dur > 0 && !isScrubbingAudioPointerRef.current) {
-                    const pausedUi = { currentTime: safeTime, duration: dur, chunkIndex: resolvedChunkIndex };
-                    playbackProgressRef.current = pausedUi;
-                    setPlaybackProgress(pausedUi);
-                  }
-                }
-                persistCurrentProgressImmediate({
+                void persistCurrentProgressImmediate({
                   chunkIndex: resolvedChunkIndex,
                   timeSec: safeTime,
                   ...(dur > 0 ? { durationSec: dur } : {}),
                   updatedAt: Date.now(),
                 });
-                if (event.state === 'paused') {
-                  void flushPendingLibraryJsonProgressSync(folderUri);
-                  void flushPendingFirestoreProgressSync();
-                }
               }
             }),
             await BackgroundReaderAudio.addListener('queueNeedChunk', (event) => {
@@ -6839,6 +6955,64 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   syncAudioToReaderRef.current = syncAudioToReaderPosition;
 
+  const syncOnlineSnapshotPosition = async (snap: BackgroundReaderPlaybackState | null) => {
+    const onlineCtx = activeOnlinePlaybackContextRef.current;
+    if (!snap || !onlineCtx) return;
+    if (onlineCtx.playbackId && snap.playbackId && snap.playbackId !== onlineCtx.playbackId) {
+      return;
+    }
+    const elapsedSec =
+      onlineCtx.completedPrefixDurationSec + Math.max(0, Number.isFinite(snap.currentTime) ? snap.currentTime : 0);
+    const durSec = Math.max(
+      onlineCtx.estimatedDurationSec,
+      onlineCtx.completedPrefixDurationSec + (Number.isFinite(snap.duration) && snap.duration > 0 ? snap.duration : 0),
+    );
+    if (!Number.isFinite(durSec) || durSec <= 0) return;
+    const clampedElapsed = Math.min(durSec, Math.max(0, elapsedSec));
+    if (!isScrubbingAudioPointerRef.current) {
+      const nextUi = {
+        currentTime: clampedElapsed,
+        duration: durSec,
+        chunkIndex: playbackProgressRef.current?.chunkIndex,
+      };
+      playbackProgressRef.current = nextUi;
+      setPlaybackProgress(nextUi);
+    }
+    const fraction = estimateOnlinePlaybackFraction(clampedElapsed, durSec);
+    const positionKey = `${onlineCtx.chunk.unitId}:${onlineCtx.chunk.startOffset}:${onlineCtx.chunk.endOffset}`;
+    const onlineMonotonic = resolveMonotonicOnlinePlaybackState({
+      previousLock: onlineChunkProgressLockRef.current,
+      positionKey,
+      currentTimeSec: clampedElapsed,
+      durationSec: durSec,
+      estimatedDurationSec: onlineCtx.estimatedDurationSec,
+      chunkStartOffset: onlineCtx.chunk.startOffset,
+      chunkEndOffset: onlineCtx.chunk.endOffset,
+      streamCompleted: false,
+      isDurationConfirmed: Boolean(snap.durationFinal),
+      sentenceCheckpoints: onlineCtx.sentenceCheckpoints,
+    });
+    if (onlineMonotonic) {
+      onlineChunkProgressLockRef.current = onlineMonotonic.nextLock;
+    }
+    const spokenOffset = onlineMonotonic
+      ? onlineMonotonic.spokenOffset
+      : Math.round(
+          onlineCtx.chunk.startOffset +
+            (onlineCtx.chunk.endOffset - onlineCtx.chunk.startOffset) * fraction,
+        );
+    try {
+      const pos = await onlineCtx.unit.source.positionAtOffset(spokenOffset);
+      const nextTts = { locator: pos.locator, offset: pos.resumeOffset ?? spokenOffset };
+      ttsPositionRef.current = nextTts;
+      latestLocationRef.current = pos;
+      lastSyncedOffsetRef.current = spokenOffset;
+      setLocation(pos);
+    } catch {
+      // Giữ nguyên vị trí gần nhất nếu không phân giải được offset online
+    }
+  };
+
   const applyNativeSnapshotOnPause = async (snap: BackgroundReaderPlaybackState | null) => {
     const manifest = offlineManifestRef.current;
     if (snap && snap.chunkIndex >= 0 && manifest && manifest.chunks[snap.chunkIndex]) {
@@ -6874,14 +7048,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         playbackProgressRef.current = nextUi;
         setPlaybackProgress(nextUi);
       }
-      if (chunkChanged || Math.abs(clampedTime - (prevProgress?.currentTime ?? 0)) >= 1) {
-        const frac = duration > 0 ? Math.min(0.98, Math.max(0, clampedTime / duration)) : 0;
-        const scriptText = offlineScriptsRef.current?.[resolvedChunkIndex] || '';
-        const sourcePosition = mapAudioBookChunkFractionToSource(
-          chunk,
-          frac,
-          scriptText.length || undefined,
-        );
+
+      const frac = duration > 0 ? Math.min(0.98, Math.max(0, clampedTime / duration)) : 0;
+      const scriptText = offlineScriptsRef.current?.[resolvedChunkIndex] || '';
+      const sourcePosition = mapAudioBookChunkFractionToSource(
+        chunk,
+        frac,
+        scriptText.length || undefined,
+      );
+      if (
+        chunkChanged ||
+        !ttsPositionRef.current ||
+        Math.abs(sourcePosition.charOffset - lastSyncedOffsetRef.current) >= 15 ||
+        Math.abs(clampedTime - (prevProgress?.currentTime ?? 0)) >= 0.5
+      ) {
         const textHint = getSafeOfflineScriptTextHint(chunk, scriptText, frac);
         await syncOfflineChunkToEpub(chunk, sourcePosition.charOffset, false, {
           textHint,
@@ -6889,18 +7069,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           sourcePosition,
         }).catch(() => undefined);
       }
-      persistCurrentProgressImmediate({
+      await persistCurrentProgressImmediate({
         chunkIndex: resolvedChunkIndex,
         timeSec: clampedTime,
         ...(duration > 0 ? { durationSec: duration } : {}),
         updatedAt: Date.now(),
       });
-      void flushPendingLibraryJsonProgressSync(folderUri);
-      void flushPendingFirestoreProgressSync();
+      await Promise.all([
+        flushPendingLibraryJsonProgressSync(folderUri),
+        flushPendingFirestoreProgressSync(),
+      ]);
       return;
     }
 
-    if (snap && snap.duration > 0 && Number.isFinite(snap.currentTime) && playbackProgressRef.current) {
+    if (activeOnlinePlaybackContextRef.current && snap) {
+      await syncOnlineSnapshotPosition(snap);
+    } else if (snap && snap.duration > 0 && Number.isFinite(snap.currentTime) && playbackProgressRef.current) {
       const clampedTime = Math.min(snap.duration, Math.max(0, snap.currentTime));
       const resolvedChunkIndex =
         typeof snap.chunkIndex === 'number' && Number.isFinite(snap.chunkIndex) && snap.chunkIndex >= 0
@@ -6917,9 +7101,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       playbackProgressRef.current = nextUi;
       setPlaybackProgress(nextUi);
     }
-    persistCurrentProgressImmediate();
-    void flushPendingLibraryJsonProgressSync(folderUri);
-    void flushPendingFirestoreProgressSync();
+    await persistCurrentProgressImmediate();
+    await Promise.all([
+      flushPendingLibraryJsonProgressSync(folderUri),
+      flushPendingFirestoreProgressSync(),
+    ]);
   };
   applyNativeSnapshotOnPauseRef.current = applyNativeSnapshotOnPause;
 
@@ -6963,25 +7149,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     } else {
       speechStreamRef.current?.pause();
       speechAudioRef.current?.pause();
-      persistCurrentProgressImmediate();
-      void flushPendingLibraryJsonProgressSync(folderUri);
-      void flushPendingFirestoreProgressSync();
+      await persistCurrentProgressImmediate();
+      await Promise.all([
+        flushPendingLibraryJsonProgressSync(folderUri),
+        flushPendingFirestoreProgressSync(),
+      ]);
     }
     updateTtsPlayerState('paused', pausedMessage);
   };
 
   const pauseLoadingPlaybackSafely = async (pausedMessage = 'Đã tạm dừng.') => {
-    speechAbortRef.current?.abort();
-    speechAbortRef.current = null;
     pauseAfterCurrentChunkDownloadRef.current = false;
     allowTtsPrefetchRef.current = false;
     clearPrefetchedStream();
     pausedAudioStaleRef.current = true;
-    persistCurrentProgressImmediate();
-    clearTtsAudio();
     if (isNativeBackgroundAudio) {
       await BackgroundReaderAudio.pauseAudio().catch(() => undefined);
+      const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
+      await applyNativeSnapshotOnPause(snap);
+    } else {
+      await persistCurrentProgressImmediate();
+      await Promise.all([
+        flushPendingLibraryJsonProgressSync(folderUri),
+        flushPendingFirestoreProgressSync(),
+      ]);
     }
+    speechAbortRef.current?.abort();
+    speechAbortRef.current = null;
+    clearTtsAudio();
     updateTtsPlayerState('paused', pausedMessage);
   };
 
@@ -8373,23 +8568,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               resolution.status === 'paused' ? 'Đã tạm dừng.' : 'Đang phát AudioBook offline.',
             );
           }
-          persistCurrentProgressImmediate({
-            chunkIndex: resolution.chunkIndex,
-            timeSec: resolution.currentTime,
-            ...(resolution.duration > 0 ? { durationSec: resolution.duration } : {}),
-            updatedAt: Date.now(),
-          });
           const manifest = offlineManifestRef.current;
           const chunk = manifest?.chunks[resolution.chunkIndex];
           if (manifest && chunk && !isScrubbingBookPointerRef.current && !manualActionInFlightRef.current) {
-            const scripts = await ensureOfflineScriptsLoaded(manifest).catch(() => null);
+            const scripts = await Promise.race([
+              ensureOfflineScriptsLoaded(manifest),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+            ]).catch(() => null);
             const scriptText = scripts?.[chunk.index] || '';
             const textHint = getSafeOfflineScriptTextHint(chunk, scriptText, resolution.fraction);
             await syncOfflineChunkToEpub(chunk, resolution.charOffset, false, {
               textHint,
               onlyIfOutOfView: false,
-            });
+            }).catch(() => undefined);
           }
+          await persistCurrentProgressImmediate({
+            chunkIndex: resolution.chunkIndex,
+            timeSec: resolution.currentTime,
+            ...(resolution.duration > 0 ? { durationSec: resolution.duration } : {}),
+            updatedAt: Date.now(),
+          });
+          await Promise.all([
+            flushPendingLibraryJsonProgressSync(folderUri),
+            flushPendingFirestoreProgressSync(),
+          ]);
           return;
         }
       }
@@ -8421,14 +8623,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 snapshot.state === 'paused' ? 'Đã tạm dừng.' : 'Đang phát.',
               );
             }
-            if (snapshot.duration > 0 && !isScrubbingAudioPointerRef.current) {
-              const syncedUi = {
-                currentTime: Math.min(snapshot.duration, Math.max(0, snapshot.currentTime)),
-                duration: snapshot.duration,
-                chunkIndex: playbackProgressRef.current?.chunkIndex,
-              };
-              playbackProgressRef.current = syncedUi;
-              setPlaybackProgress(syncedUi);
+            await syncOnlineSnapshotPosition(snapshot);
+            if (snapshot.state === 'paused') {
+              await persistCurrentProgressImmediate();
+              await Promise.all([
+                flushPendingLibraryJsonProgressSync(folderUri),
+                flushPendingFirestoreProgressSync(),
+              ]);
             }
           }
         }
@@ -8469,10 +8670,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
 
     const persistLatestBeforeBackground = () => {
-      persistCurrentProgressImmediate();
-      void flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-      void flushPendingLibraryJsonProgressSync(folderUri);
-      void flushPendingFirestoreProgressSync();
       if (
         isNativeBackgroundAudio &&
         !pausedAudioStaleRef.current &&
@@ -8481,9 +8678,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ttsPlayerStatusRef.current === 'paused')
       ) {
         void BackgroundReaderAudio.getPlaybackState()
-          .then((snap) => (snap && !pausedAudioStaleRef.current ? applyNativeSnapshotOnPauseRef.current(snap) : undefined))
+          .then(async (snap) => {
+            if (snap && !pausedAudioStaleRef.current) {
+              await applyNativeSnapshotOnPauseRef.current(snap);
+            } else {
+              await persistCurrentProgressImmediate();
+            }
+            await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+            await Promise.all([
+              flushPendingLibraryJsonProgressSync(folderUri),
+              flushPendingFirestoreProgressSync(),
+            ]);
+          })
           .catch(() => undefined);
+        return;
       }
+      void (async () => {
+        await persistCurrentProgressImmediate();
+        await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+        await Promise.all([
+          flushPendingLibraryJsonProgressSync(folderUri),
+          flushPendingFirestoreProgressSync(),
+        ]);
+      })();
     };
 
     const handleVisibilityChange = () => {
@@ -8559,11 +8776,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       } else if (action === 'previous') {
         void moveTtsChunkRef.current(-1);
       } else if (action === 'stop') {
-        persistCurrentProgressImmediate();
-        void flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-        void flushPendingLibraryJsonProgressSync(folderUri);
-        void flushPendingFirestoreProgressSync();
-        cancelTtsSessionRef.current(false, 'paused', 'Đã dừng phát đọc sách.');
+        void (async () => {
+          const snap = await BackgroundReaderAudio.getPlaybackState().catch(() => null);
+          await applyNativeSnapshotOnPauseRef.current(snap);
+          await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+          await Promise.all([
+            flushPendingLibraryJsonProgressSync(folderUri),
+            flushPendingFirestoreProgressSync(),
+          ]);
+          cancelTtsSessionRef.current(false, 'paused', 'Đã dừng phát đọc sách.');
+        })();
       }
     }).then((handle) => {
       if (disposed) {
@@ -8604,13 +8826,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [isNativeBackgroundAudio]);
 
-  const handleCloseReader = () => {
-    persistCurrentProgressImmediate();
-    void flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
-    void flushPendingLibraryJsonProgressSync(folderUri);
-    void flushPendingFirestoreProgressSync();
+  const handleCloseReader = async () => {
     downloadAbortRef.current?.abort();
     cancelTtsSession(false, 'idle', '');
+    try {
+      await persistCurrentProgressImmediate();
+    } catch (err) {
+      log.warn('[Reader] Lỗi khi lưu vị trí trước khi đóng:', err);
+    }
+    await flushPendingReaderProgressSave(fileKey, { immediateCloud: true });
+    await flushPendingLibraryJsonProgressSync(folderUri);
+    void flushPendingFirestoreProgressSync();
     onClose();
   };
 

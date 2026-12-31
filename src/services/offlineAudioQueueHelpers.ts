@@ -1,9 +1,12 @@
 import type {
   BackgroundReaderPlaybackState,
+  OfflineAudioPositionEntry,
   OfflineAudioQueueItem,
   PersistedOfflineAudioPosition,
 } from '@khosach/ebook-folder-picker';
+import type { EbookRecord } from '../types';
 import type { ReaderAudioResumePosition } from '../utils/readerProgressStorage';
+import { sanitizeAudioBookFolderName } from './audioBookStorage';
 import type { AudioBookChunkEntry, AudioBookManifest } from './audioBookService';
 import {
   CHAPTER_TRANSITION_PAUSE_MS,
@@ -235,3 +238,288 @@ export function selectLatestAudioResumePosition(params: {
   }
   return { resume: null, source: 'none' };
 }
+
+export function estimateAudioBookProgressFromChunk(
+  manifest: Pick<AudioBookManifest, 'chunks' | 'totalChunks'> | null | undefined,
+  chunkIndex: number,
+  timeSec: number,
+  durationSec?: number,
+  completed?: boolean,
+): number | null {
+  if (completed) {
+    return 1;
+  }
+  if (!manifest || !Array.isArray(manifest.chunks) || manifest.chunks.length === 0) {
+    return null;
+  }
+  const safeIdx = Math.max(0, Math.min(manifest.chunks.length - 1, Math.floor(chunkIndex)));
+  const weights = manifest.chunks.map((chunk) => {
+    const charLen =
+      Number.isFinite(chunk.charEnd) && Number.isFinite(chunk.charStart)
+        ? Math.max(0, chunk.charEnd - chunk.charStart)
+        : 0;
+    if (charLen > 0) return charLen;
+    if (Number.isFinite(chunk.durationMs) && chunk.durationMs > 0) return chunk.durationMs;
+    return 1;
+  });
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+  if (totalWeight <= 0) {
+    const safeTotal = Math.max(1, manifest.totalChunks || manifest.chunks.length);
+    return Math.min(1, Math.max(0, safeIdx / safeTotal));
+  }
+  let completedWeight = 0;
+  for (let i = 0; i < safeIdx; i += 1) {
+    completedWeight += weights[i] ?? 0;
+  }
+  const currentChunk = manifest.chunks[safeIdx];
+  const { fraction } = computeChunkSyncPosition(currentChunk, timeSec, durationSec);
+  completedWeight += (weights[safeIdx] ?? 0) * fraction;
+  const ratio = Math.min(1, Math.max(0, completedWeight / totalWeight));
+  return Number(ratio.toFixed(4));
+}
+
+export interface StartupOfflinePositionInput {
+  chunkIndex: number;
+  timeSec: number;
+  durationSec?: number;
+  completed?: boolean;
+  updatedAt: number;
+}
+
+export interface StartupReconciledBookProgressPatch {
+  lastProgress?: number;
+  lastReaderUpdatedAt: number;
+  lastAudioPosition?: ReaderAudioResumePosition;
+  isCompleted?: boolean;
+  completedAt?: number;
+}
+
+export function selectStartupReconciledOfflinePosition(params: {
+  nativePosition: StartupOfflinePositionInput;
+  existingReaderUpdatedAt?: number;
+  existingAudioUpdatedAt?: number;
+  existingProgress?: number;
+  existingCompletedAt?: number;
+  isExistingCompleted?: boolean;
+  manifest?: Pick<AudioBookManifest, 'chunks' | 'totalChunks'> | null;
+}): StartupReconciledBookProgressPatch | null {
+  const {
+    nativePosition,
+    existingReaderUpdatedAt = 0,
+    existingAudioUpdatedAt = 0,
+    existingProgress = 0,
+    existingCompletedAt = 0,
+    isExistingCompleted = false,
+    manifest,
+  } = params;
+
+  const nativeUpdatedAt =
+    Number.isFinite(nativePosition.updatedAt) && nativePosition.updatedAt > 0
+      ? Math.floor(nativePosition.updatedAt)
+      : 0;
+  if (nativeUpdatedAt <= 0) {
+    return null;
+  }
+
+  const completed = Boolean(nativePosition.completed);
+  if (
+    !completed &&
+    (!Number.isFinite(nativePosition.chunkIndex) ||
+      nativePosition.chunkIndex < 0 ||
+      !Number.isFinite(nativePosition.timeSec) ||
+      nativePosition.timeSec < 0 ||
+      (nativePosition.chunkIndex === 0 && nativePosition.timeSec <= 0.5))
+  ) {
+    return null;
+  }
+
+  if (isExistingCompleted && existingCompletedAt >= nativeUpdatedAt) {
+    return null;
+  }
+
+  // Keep reconciled lastReaderUpdatedAt strictly < nativeUpdatedAt for in-progress books
+  // so ReaderView still recognizes nativePosition as unresolved for exact CFI navigation on next open.
+  const targetUpdatedAt = completed ? nativeUpdatedAt : Math.max(1, nativeUpdatedAt - 1);
+  if (targetUpdatedAt <= existingReaderUpdatedAt && targetUpdatedAt <= existingAudioUpdatedAt) {
+    return null;
+  }
+
+  const estimatedProgress = estimateAudioBookProgressFromChunk(
+    manifest,
+    nativePosition.chunkIndex,
+    nativePosition.timeSec,
+    nativePosition.durationSec,
+    completed,
+  );
+
+  if (completed) {
+    return {
+      lastProgress: 1,
+      lastReaderUpdatedAt: nativeUpdatedAt,
+      isCompleted: true,
+      completedAt: nativeUpdatedAt,
+    };
+  }
+
+  const safeChunkIndex = Math.max(0, Math.floor(nativePosition.chunkIndex));
+  const safeTimeSec = Math.max(0, nativePosition.timeSec);
+  const lastAudioPosition: ReaderAudioResumePosition = {
+    chunkIndex: safeChunkIndex,
+    timeSec: safeTimeSec,
+    ...(typeof nativePosition.durationSec === 'number' &&
+    Number.isFinite(nativePosition.durationSec) &&
+    nativePosition.durationSec > 0
+      ? { durationSec: nativePosition.durationSec }
+      : {}),
+    updatedAt: targetUpdatedAt,
+  };
+
+  return {
+    ...(estimatedProgress !== null
+      ? { lastProgress: estimatedProgress }
+      : Number.isFinite(existingProgress)
+        ? { lastProgress: existingProgress }
+        : {}),
+    lastReaderUpdatedAt: targetUpdatedAt,
+    lastAudioPosition,
+  };
+}
+
+export interface ReconcileLibraryOfflinePositionsParams {
+  books: EbookRecord[];
+  folderUri?: string;
+  positions: OfflineAudioPositionEntry[];
+  readCachedManifest?: (folderUri: string | undefined, bookDir: string) => AudioBookManifest | null;
+  readAlias?: (folderUri: string | undefined, expectedBookDir: string) => string | null;
+  currentReaderBookId?: string | null;
+}
+
+export interface ReconciledLibraryResult {
+  patches: Map<string, Partial<EbookRecord>>;
+  progressUpdates: Array<{
+    book: EbookRecord;
+    patch: StartupReconciledBookProgressPatch;
+  }>;
+}
+
+export function reconcileLibraryOfflinePositions(
+  params: ReconcileLibraryOfflinePositionsParams,
+): ReconciledLibraryResult {
+  const {
+    books,
+    folderUri,
+    positions,
+    readCachedManifest,
+    readAlias,
+    currentReaderBookId,
+  } = params;
+
+  const patches = new Map<string, Partial<EbookRecord>>();
+  const progressUpdates: Array<{
+    book: EbookRecord;
+    patch: StartupReconciledBookProgressPatch;
+  }> = [];
+
+  if (!positions || positions.length === 0 || !books || books.length === 0) {
+    return { patches, progressUpdates };
+  }
+
+  const positionsByDir = new Map<string, OfflineAudioPositionEntry>();
+  for (const pos of positions) {
+    if (!pos || !pos.bookDir) continue;
+    if (folderUri && pos.folderUri && pos.folderUri !== folderUri) {
+      continue;
+    }
+    const key = pos.bookDir.toLowerCase().trim();
+    const existing = positionsByDir.get(key);
+    if (!existing || (pos.updatedAt || 0) > (existing.updatedAt || 0)) {
+      positionsByDir.set(key, pos);
+    }
+  }
+
+  if (positionsByDir.size === 0) {
+    return { patches, progressUpdates };
+  }
+
+  for (const book of books) {
+    if (currentReaderBookId && (book.id === currentReaderBookId || book.filePath === currentReaderBookId)) {
+      continue;
+    }
+    const defaultBookDir = sanitizeAudioBookFolderName(book.title, book.id);
+    const fallbackPathBookDir = sanitizeAudioBookFolderName(book.title, book.filePath);
+    const aliasedDir = readAlias ? readAlias(folderUri, defaultBookDir) : null;
+
+    const candidateKeys = [
+      defaultBookDir.toLowerCase().trim(),
+      fallbackPathBookDir.toLowerCase().trim(),
+      ...(aliasedDir ? [aliasedDir.toLowerCase().trim()] : []),
+    ];
+
+    let matchedPos: OfflineAudioPositionEntry | null = null;
+    let matchedManifest: AudioBookManifest | null = null;
+
+    for (const key of candidateKeys) {
+      const found = positionsByDir.get(key);
+      if (found) {
+        if (!matchedPos || (found.updatedAt || 0) > (matchedPos.updatedAt || 0)) {
+          matchedPos = found;
+        }
+      }
+    }
+
+    if (!matchedPos && readCachedManifest) {
+      for (const pos of positionsByDir.values()) {
+        const cached = readCachedManifest(pos.folderUri || folderUri, pos.bookDir);
+        if (
+          cached &&
+          (cached.bookId === book.id ||
+            (cached.sourceFilePath &&
+              cached.sourceFilePath.toLowerCase() === book.filePath.toLowerCase()))
+        ) {
+          if (!matchedPos || (pos.updatedAt || 0) > (matchedPos.updatedAt || 0)) {
+            matchedPos = pos;
+            matchedManifest = cached;
+          }
+        }
+      }
+    }
+
+    if (!matchedPos) continue;
+
+    const manifest = matchedManifest || (readCachedManifest ? readCachedManifest(folderUri, matchedPos.bookDir) : null);
+    const patch = selectStartupReconciledOfflinePosition({
+      nativePosition: matchedPos,
+      existingReaderUpdatedAt: book.lastReaderUpdatedAt,
+      existingAudioUpdatedAt: book.lastAudioTimeSec !== undefined ? book.lastReaderUpdatedAt : undefined,
+      existingProgress: book.lastProgress,
+      existingCompletedAt: book.completedAt,
+      isExistingCompleted: book.isCompleted,
+      manifest,
+    });
+
+    if (!patch) continue;
+
+    const ebookPatch: Partial<EbookRecord> = {
+      ...(patch.lastProgress !== undefined ? { lastProgress: patch.lastProgress } : {}),
+      lastReaderUpdatedAt: patch.lastReaderUpdatedAt,
+      ...(patch.lastAudioPosition ? {
+        lastAudioChunkIndex: patch.lastAudioPosition.chunkIndex,
+        lastAudioTimeSec: patch.lastAudioPosition.timeSec,
+        ...(patch.lastAudioPosition.durationSec !== undefined
+          ? { lastAudioDurationSec: patch.lastAudioPosition.durationSec }
+          : {}),
+      } : {}),
+      ...(patch.isCompleted ? {
+        isCompleted: true,
+        completedAt: patch.completedAt,
+      } : {}),
+    };
+
+    patches.set(book.id, ebookPatch);
+    progressUpdates.push({ book, patch });
+  }
+
+  return { patches, progressUpdates };
+}
+
+
