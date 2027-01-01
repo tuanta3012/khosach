@@ -80,31 +80,37 @@ export function escapeSsmlText(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
+export function toEdgeCanonicalVoiceName(voiceId: string): string {
+  const trimmed = String(voiceId || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('Microsoft Server Speech Text to Speech Voice (')) {
+    return trimmed;
+  }
+  const match = trimmed.match(/^([a-z]{2,3}-[A-Z]{2})-(.+)$/);
+  if (!match) return trimmed;
+  return `Microsoft Server Speech Text to Speech Voice (${match[1]}, ${match[2]})`;
+}
+
+function normalizeSignedProsodyValue(value: string, unit: '%' | 'Hz'): string {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return `+0${unit}`;
+  if (trimmed.startsWith('+') || trimmed.startsWith('-')) return trimmed;
+  return `+${trimmed}`;
+}
+
 export function formatSsmlParagraphWithBreaks(
   rawText: string,
-  profile: Pick<EdgePresetVoiceProfile, 'sentenceBreakMs' | 'paragraphBreakMs'>,
+  _profile?: Pick<EdgePresetVoiceProfile, 'sentenceBreakMs' | 'paragraphBreakMs'>,
 ): string {
+  // Edge ReadAloud rejects <break time="..."/> with WS close 1007 "SSML is invalid".
+  // Preserve paragraph newlines and natural punctuation so neural prosody pauses cleanly.
   const normalized = String(rawText || '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) return '';
   const paragraphs = normalized
     .split(/\n+/)
     .map((p) => p.trim())
     .filter(Boolean);
-  const paragraphPauseTag = profile.paragraphBreakMs > 0
-    ? ` <break time="${Math.min(1200, Math.max(120, Math.round(profile.paragraphBreakMs)))}ms"/> `
-    : ' ';
-  const sentencePauseMs = Math.min(800, Math.max(80, Math.round(profile.sentenceBreakMs)));
-
-  const formattedParagraphs = paragraphs.map((paragraph) => {
-    const escaped = escapeSsmlText(paragraph);
-    if (sentencePauseMs <= 0) return escaped;
-    // Inject gentle pause after explicit ellipses or long-sentence terminators inside a paragraph
-    return escaped
-      .replace(/(\u2026|\.\.\.)(?=\s+\S)/g, `$1<break time="${sentencePauseMs}ms"/>`)
-      .replace(/([.!?])(?=\s+[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯĂẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴÝỶỸ“"«(])/g, `$1<break time="${sentencePauseMs}ms"/>`);
-  });
-
-  return formattedParagraphs.join(paragraphPauseTag);
+  return paragraphs.map((paragraph) => escapeSsmlText(paragraph)).join('\n');
 }
 
 function buildSingleVoiceSsmlDocument(params: {
@@ -114,13 +120,16 @@ function buildSingleVoiceSsmlDocument(params: {
   pitch: string;
   innerMarkup: string;
 }): string {
-  return [
-    `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${params.xmlLang}">`,
-    `<voice name="${params.voice}">`,
-    `<prosody rate="${params.rate}" pitch="${params.pitch}">${params.innerMarkup}</prosody>`,
-    '</voice>',
-    '</speak>',
-  ].join('');
+  const canonicalVoice = toEdgeCanonicalVoiceName(params.voice);
+  const rate = normalizeSignedProsodyValue(params.rate, '%');
+  const pitch = normalizeSignedProsodyValue(params.pitch, 'Hz');
+  return (
+    `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${params.xmlLang}'>` +
+    `<voice name='${canonicalVoice}'>` +
+    `<prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${params.innerMarkup}</prosody>` +
+    `</voice>` +
+    `</speak>`
+  );
 }
 
 const MALE_SPEAKER_CUE_REGEX =
@@ -402,23 +411,10 @@ export function buildEdgeTtsSynthesisPlan(params: {
     };
   });
 
-  const combinedVoices = turns.map((turn, index) => {
-    const inner = formatSsmlParagraphWithBreaks(turn.text, profile);
-    const pauseTail =
-      index < turns.length - 1 && turn.pauseAfterMs > 0
-        ? `<break time="${turn.pauseAfterMs}ms"/>`
-        : '';
-    return `<voice name="${turn.voice}"><prosody rate="${turn.rate}" pitch="${turn.pitch}">${inner}${pauseTail}</prosody></voice>`;
-  });
-
-  const ssml = [
-    '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="vi-VN">',
-    ...combinedVoices,
-    '</speak>',
-  ].join('');
-
+  // Edge ReadAloud rejects multi-<voice> SSML documents with WS close 1007 "SSML is invalid".
+  // Keep `ssml` as a single valid voice document while `turns` drives sequential synthesis.
   return {
-    ssml,
+    ssml: turns[0].ssml,
     turns,
     xmlLang: 'vi-VN',
     singleVoice: narratorVoice,

@@ -15,6 +15,17 @@ import {
   stripMp3Tags,
 } from './src/services/edgeTtsSsml';
 import {
+  EDGE_ACCEPT_ENCODING,
+  EDGE_ACCEPT_LANGUAGE,
+  EDGE_SEC_MS_GEC_VERSION,
+  EDGE_TRUSTED_CLIENT_TOKEN,
+  EDGE_USER_AGENT,
+  EDGE_WSS_ORIGIN,
+  adjustEdgeClockSkewFromDateHeader,
+  formatEdgeRequestTimestamp,
+  generateEdgeSecMsGecV2,
+} from './src/services/edgeTtsDrm';
+import {
   DIALOGUE_MODEL,
   FALLBACK_TTS_MODEL,
   PRIMARY_TTS_MODEL,
@@ -860,28 +871,40 @@ async function startServer() {
     }
   });
 
-  // 2c. Edge TTS WebSocket Proxy (48 kbps MP3 mono 24 kHz)
-  const EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-  const EDGE_SEC_MS_GEC_VERSION = '1-130.0.2849.68';
-  const EDGE_WSS_ORIGIN = 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold';
-  const EDGE_USER_AGENT =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0';
-
-  const generateEdgeSecMsGec = (): string => {
-    const winEpochSeconds = BigInt(Math.floor(Date.now() / 1000)) + 11644473600n;
-    const roundedSeconds = winEpochSeconds - (winEpochSeconds % 300n);
-    const ticks = roundedSeconds * 10_000_000n;
-    return crypto
-      .createHash('sha256')
-      .update(`${ticks.toString()}${EDGE_TRUSTED_CLIENT_TOKEN}`, 'ascii')
-      .digest('hex')
-      .toUpperCase();
-  };
-
+  // 2c. Edge TTS WebSocket Proxy (48 kbps MP3 mono 24 kHz, Sec-MS-GEC v2)
   interface EdgeTurnPayload {
     ssml: string;
     pauseAfterMs?: number;
   }
+
+  class EdgeHttpError extends Error {
+    readonly statusCode: number;
+    readonly dateHeader: string | string[] | undefined;
+
+    constructor(statusCode: number, dateHeader: string | string[] | undefined) {
+      super(`Edge TTS HTTP ${statusCode}`);
+      this.name = 'EdgeHttpError';
+      this.statusCode = statusCode;
+      this.dateHeader = dateHeader;
+    }
+  }
+
+  const sleepAbortable = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error('CLIENT_ABORTED'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error('CLIENT_ABORTED'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
 
   const normalizeEdgeTurns = (rawTurns: unknown): EdgeTurnPayload[] => {
     if (!Array.isArray(rawTurns)) return [];
@@ -911,13 +934,13 @@ async function startServer() {
 
       const connectionId = crypto.randomUUID().replace(/-/g, '');
       const requestId = crypto.randomUUID().replace(/-/g, '');
-      const secMsGec = generateEdgeSecMsGec();
+      const secMsGec = generateEdgeSecMsGecV2();
       const wsUrl =
         `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1` +
         `?TrustedClientToken=${EDGE_TRUSTED_CLIENT_TOKEN}` +
+        `&ConnectionId=${connectionId}` +
         `&Sec-MS-GEC=${secMsGec}` +
-        `&Sec-MS-GEC-Version=${EDGE_SEC_MS_GEC_VERSION}` +
-        `&ConnectionId=${connectionId}`;
+        `&Sec-MS-GEC-Version=${EDGE_SEC_MS_GEC_VERSION}`;
 
       const ws = new WebSocket(wsUrl, {
         headers: {
@@ -925,6 +948,8 @@ async function startServer() {
           'Cache-Control': 'no-cache',
           Origin: EDGE_WSS_ORIGIN,
           'User-Agent': EDGE_USER_AGENT,
+          'Accept-Language': EDGE_ACCEPT_LANGUAGE,
+          'Accept-Encoding': EDGE_ACCEPT_ENCODING,
           Cookie: `muid=${crypto.randomBytes(16).toString('hex').toUpperCase()};`,
         },
         handshakeTimeout: 15_000,
@@ -974,12 +999,12 @@ async function startServer() {
 
       ws.on('unexpected-response', (_req, incoming) => {
         const statusCode = incoming.statusCode || 502;
-        finishError(new Error(`Edge TTS HTTP ${statusCode}`));
+        finishError(new EdgeHttpError(statusCode, incoming.headers?.date));
       });
 
       ws.on('open', () => {
         if (settled || params.signal.aborted) return;
-        const timestamp = new Date().toISOString();
+        const timestamp = formatEdgeRequestTimestamp();
         const configFrame =
           `X-Timestamp:${timestamp}\r\n` +
           `Content-Type:application/json; charset=utf-8\r\n` +
@@ -996,7 +1021,8 @@ async function startServer() {
                 },
               },
             },
-          });
+          }) +
+          `\r\n`;
         const ssmlFrame =
           `X-RequestId:${requestId}\r\n` +
           `Content-Type:application/ssml+xml\r\n` +
@@ -1038,13 +1064,18 @@ async function startServer() {
         finishError(err instanceof Error ? err : new Error(String(err)));
       });
 
-      ws.on('close', (code) => {
+      ws.on('close', (code, reasonBuf) => {
         if (settled) return;
         if (turnEnded || (code === 1000 && chunks.length > 0)) {
           finishSuccess();
           return;
         }
-        finishError(new Error(`Edge TTS WebSocket closed (${code}) before turn.end`));
+        const reason = reasonBuf ? reasonBuf.toString('utf8').trim() : '';
+        finishError(
+          new Error(
+            `Edge TTS WebSocket closed (${code}${reason ? `: ${reason}` : ''}) before turn.end`,
+          ),
+        );
       });
     });
   };
@@ -1055,10 +1086,13 @@ async function startServer() {
     signal: AbortSignal;
     onChunk?: (chunk: Uint8Array) => void;
   }): Promise<Uint8Array> => {
-    let emittedLiveChunks = 0;
     const attemptSingle = async (ssmlText: string, forwardLive: boolean): Promise<Uint8Array> => {
       let lastErr: unknown;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      let drmRetried = false;
+      let transientAttempts = 0;
+      const maxTransientAttempts = 3;
+
+      while (transientAttempts < maxTransientAttempts) {
         if (params.signal.aborted) throw new Error('CLIENT_ABORTED');
         let attemptEmitted = 0;
         try {
@@ -1068,7 +1102,6 @@ async function startServer() {
             onChunk: forwardLive
               ? (chunk) => {
                   attemptEmitted += 1;
-                  emittedLiveChunks += 1;
                   params.onChunk?.(chunk);
                 }
               : undefined,
@@ -1082,40 +1115,54 @@ async function startServer() {
           if (params.signal.aborted || attemptEmitted > 0) {
             throw err;
           }
+          if (err instanceof EdgeHttpError && err.statusCode === 403) {
+            if (!drmRetried && adjustEdgeClockSkewFromDateHeader(err.dateHeader)) {
+              drmRetried = true;
+              continue;
+            }
+            throw err;
+          }
+          if (err instanceof Error && err.message.includes('closed (1007')) {
+            throw err;
+          }
+          transientAttempts += 1;
+          if (transientAttempts < maxTransientAttempts) {
+            const backoffMs = transientAttempts === 1 ? 350 : 800;
+            await sleepAbortable(backoffMs, params.signal);
+          }
         }
       }
       throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || 'Edge TTS failed'));
     };
 
-    try {
-      return await attemptSingle(params.ssml, true);
-    } catch (primaryErr) {
-      if (params.signal.aborted || emittedLiveChunks > 0 || params.turns.length <= 1) {
-        throw primaryErr;
-      }
-      const turnBuffers: Uint8Array[] = [];
-      for (let i = 0; i < params.turns.length; i += 1) {
-        const turn = params.turns[i];
-        const rawTurnBytes = await attemptSingle(turn.ssml, false);
-        const stripped = i === 0 ? rawTurnBytes : stripMp3Tags(rawTurnBytes);
-        if (stripped.byteLength > 0) {
-          turnBuffers.push(stripped);
-          params.onChunk?.(stripped);
-        }
-        if (i < params.turns.length - 1 && (turn.pauseAfterMs ?? 0) > 0) {
-          const pauseFrames = createSilentMpeg24k48kFrames(turn.pauseAfterMs || EDGE_TTS_INTER_TURN_PAUSE_MS);
-          if (pauseFrames.byteLength > 0) {
-            turnBuffers.push(pauseFrames);
-            params.onChunk?.(pauseFrames);
-          }
-        }
-      }
-      const merged = concatenateMp3BuffersWithoutTags(turnBuffers, 0);
-      if (merged.byteLength === 0) {
-        throw primaryErr;
-      }
-      return merged;
+    if (params.turns.length <= 1) {
+      const targetSsml = params.turns.length === 1 ? params.turns[0].ssml : params.ssml;
+      return attemptSingle(targetSsml, true);
     }
+
+    // Edge ReadAloud rejects multi-<voice> SSML; synthesize each single-voice turn sequentially.
+    const turnBuffers: Uint8Array[] = [];
+    for (let i = 0; i < params.turns.length; i += 1) {
+      const turn = params.turns[i];
+      const rawTurnBytes = await attemptSingle(turn.ssml, false);
+      const stripped = i === 0 ? rawTurnBytes : stripMp3Tags(rawTurnBytes);
+      if (stripped.byteLength > 0) {
+        turnBuffers.push(stripped);
+        params.onChunk?.(stripped);
+      }
+      if (i < params.turns.length - 1 && (turn.pauseAfterMs ?? 0) > 0) {
+        const pauseFrames = createSilentMpeg24k48kFrames(turn.pauseAfterMs || EDGE_TTS_INTER_TURN_PAUSE_MS);
+        if (pauseFrames.byteLength > 0) {
+          turnBuffers.push(pauseFrames);
+          params.onChunk?.(pauseFrames);
+        }
+      }
+    }
+    const merged = concatenateMp3BuffersWithoutTags(turnBuffers, 0);
+    if (merged.byteLength === 0) {
+      throw new Error('Edge TTS returned empty audio');
+    }
+    return merged;
   };
 
   app.post('/api/tts/edge', async (req: Request, res: Response) => {

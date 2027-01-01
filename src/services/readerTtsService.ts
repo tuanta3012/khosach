@@ -2446,21 +2446,6 @@ export async function generateReaderTtsAudio(
   const requestId = createRequestId();
   const resolveLiveChunkIndex = () => options.getChunkIndex?.() ?? options.chunkIndex;
   const resolveTotalChunks = () => options.getTotalChunks?.();
-  log.tts('audio.request.start', {
-    requestId,
-    textCharacters: text.length,
-    mode: settings.mode,
-    narratorVoice: settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice,
-    characterVoices: settings.mode === 'dialogue'
-      ? [settings.character1Voice, settings.character2Voice].filter(Boolean)
-      : undefined,
-    ...(options.entryId ? { entryId: options.entryId } : {}),
-    ...(options.unitId ? { unitId: options.unitId } : {}),
-    ...(resolveLiveChunkIndex() !== undefined ? { chunkIndex: resolveLiveChunkIndex() } : {}),
-    ...(options.parentChunkIndex !== undefined ? { parentChunkIndex: options.parentChunkIndex } : {}),
-    ...(resolveTotalChunks() !== undefined ? { totalChunks: resolveTotalChunks() } : {}),
-    ...(options.splitDepth ? { splitDepth: options.splitDepth, subIndex: options.subIndex } : {}),
-  });
   if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
   if (!hasSpeakableCharacters(text)) {
     log.tts('audio.request.skipped', {
@@ -2472,6 +2457,42 @@ export async function generateReaderTtsAudio(
     });
     throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
   }
+
+  const connectionType = options.deps?.getConnectionType
+    ? options.deps.getConnectionType()
+    : (await getNetworkStatus()).connectionType;
+  const requestedEngine = options.engine ?? settings.onlineEngine ?? 'auto';
+  const effectiveEngine = resolveTtsEngineForNetwork(requestedEngine, connectionType);
+  const allowEdgeFallback = options.allowEdgeFallback !== false;
+
+  const isForeignRequest = Boolean(settings.languageCode && settings.languageCode !== 'vi');
+  const loggedNarratorVoice = effectiveEngine === 'edge'
+    ? (isForeignRequest
+        ? getForeignEdgeVoice(settings.languageCode, settings.foreignGender)
+        : (settings.mode === 'single'
+            ? (settings.edgeSingleVoice || DEFAULT_TTS_VOICE_PRESET.edgeProfile.singleVoice)
+            : (settings.edgeNarratorVoice || DEFAULT_TTS_VOICE_PRESET.edgeProfile.narratorVoice)))
+    : (settings.mode === 'single' ? settings.singleVoice : settings.narratorVoice);
+  const loggedCharacterVoices = settings.mode === 'dialogue'
+    ? (effectiveEngine === 'edge'
+        ? (isForeignRequest ? undefined : [settings.edgeCharacter1Voice || DEFAULT_TTS_VOICE_PRESET.edgeProfile.characterVoices[0]])
+        : [settings.character1Voice, settings.character2Voice].filter(Boolean))
+    : undefined;
+
+  log.tts('audio.request.start', {
+    requestId,
+    engine: effectiveEngine,
+    textCharacters: text.length,
+    mode: settings.mode,
+    narratorVoice: loggedNarratorVoice,
+    ...(loggedCharacterVoices ? { characterVoices: loggedCharacterVoices } : {}),
+    ...(options.entryId ? { entryId: options.entryId } : {}),
+    ...(options.unitId ? { unitId: options.unitId } : {}),
+    ...(resolveLiveChunkIndex() !== undefined ? { chunkIndex: resolveLiveChunkIndex() } : {}),
+    ...(options.parentChunkIndex !== undefined ? { parentChunkIndex: options.parentChunkIndex } : {}),
+    ...(resolveTotalChunks() !== undefined ? { totalChunks: resolveTotalChunks() } : {}),
+    ...(options.splitDepth ? { splitDepth: options.splitDepth, subIndex: options.subIndex } : {}),
+  });
 
   const cacheIdentity: ReaderTtsCacheIdentityScope = {
     bookId: options.bookId,
@@ -2487,13 +2508,6 @@ export async function generateReaderTtsAudio(
       ? { languageCode: settings.languageCode }
       : {}),
   };
-
-  const connectionType = options.deps?.getConnectionType
-    ? options.deps.getConnectionType()
-    : (await getNetworkStatus()).connectionType;
-  const requestedEngine = options.engine ?? settings.onlineEngine ?? 'auto';
-  const effectiveEngine = resolveTtsEngineForNetwork(requestedEngine, connectionType);
-  const allowEdgeFallback = options.allowEdgeFallback !== false;
 
   if (effectiveEngine === 'edge') {
     const edgeModel = EDGE_TTS_MODEL_ID;
