@@ -26,7 +26,10 @@ import {
 } from './epubContentExtractor';
 import { findNormalizedExcerptMatchOffset } from './audioBookService';
 import {
+  READER_TAP_JITTER_THRESHOLD_PX,
   capturePdfPageViewportAlignment,
+  classifyReaderTapSegment,
+  computeEpubScrolledPageTurn,
   hasExceededDragThreshold,
   resolvePdfPageScrollPosition,
   type PdfPageViewportAlignment,
@@ -218,18 +221,32 @@ export function createBookReaderEngine(
   throw new Error('Định dạng ebook này chưa được hỗ trợ.');
 }
 
-function getReaderTapAction(contentDocument: Document, event: MouseEvent): ReaderTapAction | null {
+function hasNonCollapsedSelection(contentDocument: Document): boolean {
+  try {
+    const selection = contentDocument.defaultView?.getSelection?.() ?? contentDocument.getSelection?.();
+    return Boolean(selection && !selection.isCollapsed && String(selection).trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function isInteractiveTapTarget(contentDocument: Document, target: EventTarget | null): boolean {
   const ElementConstructor = contentDocument.defaultView?.Element;
-  if (
-    event.defaultPrevented ||
-    !ElementConstructor ||
-    !(event.target instanceof ElementConstructor)
-  ) return null;
-  if (event.target.closest('a, button, input, select, textarea, [contenteditable="true"]')) return null;
-  const segment = Math.floor(
-    (event.clientX / Math.max(contentDocument.documentElement.clientWidth, 1)) * 3,
+  if (!ElementConstructor || !(target instanceof ElementConstructor)) return true;
+  return Boolean(
+    target.closest('a, button, input, select, textarea, [contenteditable="true"]'),
   );
-  return segment === 0 ? 'previous' : segment === 1 ? 'toggle-controls' : 'next';
+}
+
+function getReaderTapAction(contentDocument: Document, event: MouseEvent): ReaderTapAction | null {
+  if (event.defaultPrevented) return null;
+  if (isInteractiveTapTarget(contentDocument, event.target)) return null;
+  if (hasNonCollapsedSelection(contentDocument)) return null;
+  return classifyReaderTapSegment(
+    event.clientX,
+    0,
+    contentDocument.documentElement.clientWidth,
+  );
 }
 
 function normalizeEpubPath(path: string): string {
@@ -895,9 +912,13 @@ class EpubReaderEngine implements BookReaderEngine {
           }
         }
         this.applyThemeToDocument(contentDocument);
+        let lastIframeTouchTapAt = 0;
         if (!this.contentClickListeners.has(contentDocument)) {
           this.contentSectionIndexes.set(contentDocument, sectionIndex);
           const handleClick = (event: MouseEvent) => {
+            if (lastIframeTouchTapAt > 0 && Date.now() - lastIframeTouchTapAt < 650) {
+              return;
+            }
             const action = getReaderTapAction(contentDocument, event);
             if (action) this.onTapNavigation(action);
           };
@@ -906,6 +927,13 @@ class EpubReaderEngine implements BookReaderEngine {
         }
         if (!this.contentActivityCleanups.has(contentDocument)) {
           let touchStart: { x: number; y: number } | null = null;
+          let tapStart: {
+            x: number;
+            y: number;
+            at: number;
+            target: EventTarget | null;
+            moved: boolean;
+          } | null = null;
           let pointerStart: { x: number; y: number; pointerId: number } | null = null;
 
           const markGestureActivity = () => {
@@ -918,21 +946,81 @@ class EpubReaderEngine implements BookReaderEngine {
           };
 
           const onTouchStart = (event: TouchEvent) => {
-            const touch = event.touches[0];
-            touchStart = touch ? { x: touch.clientX, y: touch.clientY } : null;
+            if (event.touches.length === 1) {
+              const touch = event.touches[0];
+              touchStart = touch ? { x: touch.clientX, y: touch.clientY } : null;
+              tapStart = touch
+                ? {
+                    x: touch.clientX,
+                    y: touch.clientY,
+                    at: Date.now(),
+                    target: event.target,
+                    moved: false,
+                  }
+                : null;
+            } else {
+              touchStart = null;
+              tapStart = null;
+            }
             this.onUserActivity?.('touch');
           };
           const onTouchMove = (event: TouchEvent) => {
+            if (event.touches.length >= 2) {
+              touchStart = null;
+              tapStart = null;
+              return;
+            }
             const touch = event.touches[0];
-            if (!touch || !touchStart) return;
+            if (!touch) return;
             const current = { x: touch.clientX, y: touch.clientY };
-            if (hasExceededDragThreshold(touchStart, current)) {
+            if (
+              tapStart &&
+              hasExceededDragThreshold(tapStart, current, READER_TAP_JITTER_THRESHOLD_PX)
+            ) {
+              tapStart.moved = true;
+            }
+            if (touchStart && hasExceededDragThreshold(touchStart, current)) {
               touchStart = current;
               markGestureActivity();
             }
           };
           const onTouchEnd = (event: TouchEvent) => {
-            if (event.touches.length === 0) touchStart = null;
+            const pendingTap = tapStart;
+            if (event.touches.length === 0) {
+              touchStart = null;
+              tapStart = null;
+            }
+            if (
+              pendingTap &&
+              !pendingTap.moved &&
+              event.touches.length === 0 &&
+              event.changedTouches.length === 1 &&
+              Date.now() - pendingTap.at <= 450
+            ) {
+              const changed = event.changedTouches[0];
+              if (
+                changed &&
+                !hasExceededDragThreshold(
+                  pendingTap,
+                  { x: changed.clientX, y: changed.clientY },
+                  READER_TAP_JITTER_THRESHOLD_PX,
+                ) &&
+                !isInteractiveTapTarget(contentDocument, pendingTap.target ?? event.target) &&
+                !hasNonCollapsedSelection(contentDocument)
+              ) {
+                lastIframeTouchTapAt = Date.now();
+                const action = classifyReaderTapSegment(
+                  changed.clientX,
+                  0,
+                  contentDocument.documentElement.clientWidth,
+                );
+                this.onTapNavigation(action);
+              }
+            }
+          };
+          const onTouchCancel = () => {
+            touchStart = null;
+            tapStart = null;
           };
           const onPointerDown = (event: PointerEvent) => {
             pointerStart = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
@@ -961,7 +1049,7 @@ class EpubReaderEngine implements BookReaderEngine {
           contentDocument.addEventListener('touchstart', onTouchStart, { passive: true });
           contentDocument.addEventListener('touchmove', onTouchMove, { passive: true });
           contentDocument.addEventListener('touchend', onTouchEnd, { passive: true });
-          contentDocument.addEventListener('touchcancel', onTouchEnd, { passive: true });
+          contentDocument.addEventListener('touchcancel', onTouchCancel, { passive: true });
           contentDocument.addEventListener('pointerdown', onPointerDown, { passive: true });
           contentDocument.addEventListener('pointermove', onPointerMove, { passive: true });
           contentDocument.addEventListener('pointerup', onPointerEnd, { passive: true });
@@ -973,7 +1061,7 @@ class EpubReaderEngine implements BookReaderEngine {
             contentDocument.removeEventListener('touchstart', onTouchStart);
             contentDocument.removeEventListener('touchmove', onTouchMove);
             contentDocument.removeEventListener('touchend', onTouchEnd);
-            contentDocument.removeEventListener('touchcancel', onTouchEnd);
+            contentDocument.removeEventListener('touchcancel', onTouchCancel);
             contentDocument.removeEventListener('pointerdown', onPointerDown);
             contentDocument.removeEventListener('pointermove', onPointerMove);
             contentDocument.removeEventListener('pointerup', onPointerEnd);
@@ -1226,17 +1314,123 @@ class EpubReaderEngine implements BookReaderEngine {
   }
 
   async next(): Promise<void> {
-    this.cancelActivePin?.();
-    this.navigationGeneration += 1;
-    this.clearTransitionMask();
-    await this.rendition?.next();
+    await this.turnScrolledOrPaginatedPage('next');
   }
 
   async previous(): Promise<void> {
+    await this.turnScrolledOrPaginatedPage('previous');
+  }
+
+  private async turnScrolledOrPaginatedPage(direction: 'next' | 'previous'): Promise<void> {
+    if (this.destroyed || !this.rendition) return;
     this.cancelActivePin?.();
-    this.navigationGeneration += 1;
+    const generation = ++this.navigationGeneration;
     this.clearTransitionMask();
-    await this.rendition?.prev();
+
+    const manager = this.getViewManager();
+    const container = manager?.container;
+    const isScrolledVertical = Boolean(
+      manager &&
+      !manager.isPaginated &&
+      manager.settings?.axis !== 'horizontal' &&
+      container,
+    );
+
+    if (!isScrolledVertical || !manager || !container) {
+      await (direction === 'next' ? this.rendition.next() : this.rendition.prev());
+      return;
+    }
+
+    // Hủy cuộn mượt đang chạy (nếu TTS follow-scroll đang chạy) trước khi nhảy trang
+    container.scrollTo({
+      top: container.scrollTop,
+      left: container.scrollLeft,
+      behavior: 'auto',
+    });
+
+    if (
+      typeof manager.fill === 'function' &&
+      (container.scrollTop <= 16 ||
+        container.scrollTop + container.clientHeight >= container.scrollHeight - 16)
+    ) {
+      await manager.fill();
+      if (this.destroyed || generation !== this.navigationGeneration) return;
+    }
+
+    const turn = computeEpubScrolledPageTurn({
+      direction,
+      scrollTop: container.scrollTop,
+      clientHeight: container.clientHeight,
+      scrollHeight: container.scrollHeight,
+    });
+
+    if (turn.moved) {
+      if (typeof manager.trimTimeout === 'number') {
+        window.clearTimeout(manager.trimTimeout);
+        manager.trimTimeout = undefined;
+      }
+      manager.ignore = true;
+      container.scrollTop = turn.targetTop;
+      manager.scrollTop = container.scrollTop;
+      manager.__khosachSetProgrammaticScroll?.(
+        container.scrollTop,
+        container.scrollLeft,
+        280,
+        container.scrollTop,
+      );
+      void manager.fill?.();
+      await this.rendition.reportLocation();
+      return;
+    }
+
+    if (turn.boundaryReached && this.book && this.spineCount > 0) {
+      const views = (manager.views?.all?.() || manager.views?.displayed?.() || [])
+        .filter((view) => typeof view?.section?.index === 'number');
+      if (direction === 'next') {
+        const currentMaxIndex = views.reduce(
+          (max, view) => Math.max(max, view.section?.index ?? 0),
+          this.latestStartLocation?.endIndex ?? this.latestStartLocation?.index ?? 0,
+        );
+        const nextIndex = currentMaxIndex + 1;
+        if (nextIndex < this.spineCount) {
+          const nextSection = this.book.spine.get(nextIndex);
+          if (nextSection) {
+            await this.goToInternal(nextSection.href || String(nextIndex));
+          }
+        }
+      } else {
+        const currentMinIndex = views.reduce(
+          (min, view) => Math.min(min, view.section?.index ?? min),
+          this.latestStartLocation?.index ?? 0,
+        );
+        const prevIndex = currentMinIndex - 1;
+        if (prevIndex >= 0) {
+          const prevSection = this.book.spine.get(prevIndex);
+          if (prevSection) {
+            await this.goToInternal(prevSection.href || String(prevIndex));
+            if (this.destroyed || generation + 1 < this.navigationGeneration) return;
+            const prevView = this.getViewManager()?.views?.find?.(prevSection);
+            const mgr = this.getViewManager();
+            if (mgr?.container && prevView?.element) {
+              const viewTop = getViewTopInContainer(mgr.container, prevView);
+              const viewHeight =
+                prevView.element.getBoundingClientRect().height || prevView.element.offsetHeight || 0;
+              const targetBottomTop = Math.max(
+                0,
+                Math.round(viewTop + viewHeight - mgr.container.clientHeight * 0.9),
+              );
+              const maxScroll = Math.max(0, mgr.container.scrollHeight - mgr.container.clientHeight);
+              const clampedBottom = maxScroll > 0 ? Math.min(maxScroll, targetBottomTop) : targetBottomTop;
+              mgr.ignore = true;
+              mgr.container.scrollTop = clampedBottom;
+              mgr.scrollTop = mgr.container.scrollTop;
+              mgr.__khosachSetProgrammaticScroll?.(mgr.container.scrollTop, mgr.container.scrollLeft, 280);
+              await this.rendition?.reportLocation();
+            }
+          }
+        }
+      }
+    }
   }
 
   resize(): void {
@@ -1527,6 +1721,7 @@ class EpubReaderEngine implements BookReaderEngine {
     if (typeof document !== 'undefined' && document.hidden) return false;
     const trimmed = locator.trim();
     if (!trimmed) return false;
+    const callGeneration = this.navigationGeneration;
 
     const targetSection = this.book.spine.get(trimmed);
     if (!targetSection) return false;
@@ -1542,11 +1737,13 @@ class EpubReaderEngine implements BookReaderEngine {
     const doc = view?.contents?.document;
 
     if (!isScrolledVertical || !view?.displayed || !doc || !container) {
+      if (callGeneration !== this.navigationGeneration) return false;
       await this.goTo(trimmed);
       return true;
     }
 
     const offset = this.findTargetOffsetInDocument(doc, trimmed, '', view.contents);
+    if (this.destroyed || callGeneration !== this.navigationGeneration) return false;
     const targetY = Math.round(getViewTopInContainer(container, view) + offset.top);
     const viewTop = container.scrollTop;
     const viewHeight = Math.max(container.clientHeight, 1);
@@ -2443,13 +2640,16 @@ class EpubReaderEngine implements BookReaderEngine {
       onlyIfOutOfView?: boolean;
     },
   ): Promise<{ location: ReaderLocation; scrolled: boolean } | null> {
+    const callGeneration = this.navigationGeneration;
     const resolved = await this.resolveSectionOffsetLocation(
       spineIndex,
       charOffset,
       options?.textHint,
       options?.chapterLengthHint,
     );
-    if (!resolved || !resolved.locator) return null;
+    if (!resolved || !resolved.locator || this.destroyed || callGeneration !== this.navigationGeneration) {
+      return null;
+    }
     if (smooth) {
       const scrolled = await this.syncTtsPositionInternal(resolved.locator);
       return { location: resolved, scrolled };
@@ -3622,6 +3822,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private theme: ReaderTheme = 'light';
   private destroyed = false;
   private renderGeneration = 0;
+  private navigationGeneration = 0;
   private lastRenderedWidth = 0;
   private contents: ReaderContentsItem[] = [];
   private readonly rawPageTextCache = new Map<number, string>();
@@ -3771,6 +3972,7 @@ class PdfReaderEngine implements BookReaderEngine {
   destroy(): void {
     this.destroyed = true;
     this.renderGeneration += 1;
+    this.navigationGeneration += 1;
     if (this.scrollRafId !== null) {
       window.cancelAnimationFrame(this.scrollRafId);
       this.scrollRafId = null;
@@ -3797,6 +3999,7 @@ class PdfReaderEngine implements BookReaderEngine {
   }
 
   async next(): Promise<void> {
+    this.navigationGeneration += 1;
     if (this.document && this.currentPage < this.document.numPages) {
       const alignment = this.captureCurrentPageAlignment(this.currentPage);
       await this.goToPageWithAlignment(this.currentPage + 1, alignment);
@@ -3804,6 +4007,7 @@ class PdfReaderEngine implements BookReaderEngine {
   }
 
   async previous(): Promise<void> {
+    this.navigationGeneration += 1;
     if (this.currentPage > 1) {
       const alignment = this.captureCurrentPageAlignment(this.currentPage);
       await this.goToPageWithAlignment(this.currentPage - 1, alignment);
@@ -3811,6 +4015,7 @@ class PdfReaderEngine implements BookReaderEngine {
   }
 
   async goTo(locator: string, options?: { preserveAlignment?: boolean }): Promise<void> {
+    this.navigationGeneration += 1;
     const page = Number(locator);
     if (!this.document || !Number.isFinite(page)) return;
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
@@ -3844,9 +4049,11 @@ class PdfReaderEngine implements BookReaderEngine {
   async syncTtsPosition(locator: string, unitFraction = 0): Promise<void> {
     if (this.destroyed || !this.document) return;
     if (typeof document !== 'undefined' && document.hidden) return;
+    const callGeneration = this.navigationGeneration;
     const page = Number(locator);
     if (!Number.isFinite(page)) return;
     const targetPage = Math.min(this.document.numPages, Math.max(1, Math.floor(page)));
+    if (this.destroyed || callGeneration !== this.navigationGeneration) return;
 
     const clampedFraction = Math.min(1, Math.max(0, unitFraction));
     const isZoomed = this.zoom > 1.005;
@@ -3892,6 +4099,7 @@ class PdfReaderEngine implements BookReaderEngine {
 
   async goToProgress(progress: number): Promise<void> {
     if (!this.document) return;
+    this.navigationGeneration += 1;
     const targetPage = Math.min(
       this.document.numPages,
       Math.max(1, Math.round(Math.min(1, Math.max(0, progress)) * (this.document.numPages - 1)) + 1),
@@ -4371,13 +4579,14 @@ class PdfReaderEngine implements BookReaderEngine {
       onlyIfOutOfView?: boolean;
     },
   ): Promise<{ location: ReaderLocation; scrolled: boolean } | null> {
+    const callGeneration = this.navigationGeneration;
     const resolved = await this.resolveSectionOffsetLocation(
       spineIndex,
       charOffset,
       options?.textHint,
       options?.chapterLengthHint,
     );
-    if (!resolved) return null;
+    if (!resolved || this.destroyed || callGeneration !== this.navigationGeneration) return null;
     const targetPage = resolved.current || this.currentPage;
     let scrolled = false;
     const targetFraction = Math.min(1, Math.max(0, resolved.locatorProgress ?? 0));
@@ -5093,11 +5302,16 @@ class PdfReaderEngine implements BookReaderEngine {
       appliedTop: top,
     };
     this.suppressScrollTrackingUntil = Date.now() + (behavior === 'smooth' ? 500 : 250);
-    this.container.scrollTo({
-      top,
-      left,
-      behavior,
-    });
+    if (behavior === 'auto') {
+      this.container.scrollTop = top;
+      this.container.scrollLeft = left;
+    } else {
+      this.container.scrollTo({
+        top,
+        left,
+        behavior,
+      });
+    }
   }
 
   private scrollToPageSlot(
@@ -5115,11 +5329,16 @@ class PdfReaderEngine implements BookReaderEngine {
     );
     const targetLeft = preserveHorizontal ? this.container.scrollLeft : 0;
     this.suppressScrollTrackingUntil = Date.now() + 200;
-    this.container.scrollTo({
-      top: targetTop,
-      left: targetLeft,
-      behavior,
-    });
+    if (behavior === 'auto') {
+      this.container.scrollTop = targetTop;
+      this.container.scrollLeft = targetLeft;
+    } else {
+      this.container.scrollTo({
+        top: targetTop,
+        left: targetLeft,
+        behavior,
+      });
+    }
   }
 
   private findClosestSlotIndex(contentY: number): number {

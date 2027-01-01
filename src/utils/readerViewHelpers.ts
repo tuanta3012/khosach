@@ -1349,3 +1349,138 @@ export function formatRemoteAudioBookSyncNotice(audioBookUpdatedBy?: string): st
     : 'Đã tạo trên máy khác. Chờ đồng bộ tệp trước khi tải lại.';
 }
 
+export function classifyReaderTapSegment(
+  clientX: number,
+  containerLeft: number,
+  containerWidth: number,
+): 'previous' | 'toggle-controls' | 'next' {
+  const safeWidth = Math.max(1, containerWidth);
+  const ratio = (clientX - containerLeft) / safeWidth;
+  const clampedRatio = Number.isFinite(ratio) ? Math.min(0.9999, Math.max(0, ratio)) : 0.5;
+  const segment = Math.floor(clampedRatio * 3);
+  if (segment <= 0) return 'previous';
+  if (segment === 1) return 'toggle-controls';
+  return 'next';
+}
+
+export function shouldAcceptReaderTap(params: {
+  now: number;
+  suppressUntil: number;
+  lastTapAt: number;
+  lastTouchTapAt: number;
+  isSyntheticClick?: boolean;
+  minRepeatIntervalMs?: number;
+  syntheticClickDedupeMs?: number;
+}): boolean {
+  if (params.now < params.suppressUntil) {
+    return false;
+  }
+  const syntheticWindow = Math.max(0, params.syntheticClickDedupeMs ?? 650);
+  if (
+    params.isSyntheticClick &&
+    params.lastTouchTapAt > 0 &&
+    params.now - params.lastTouchTapAt < syntheticWindow
+  ) {
+    return false;
+  }
+  const minRepeat = Math.max(0, params.minRepeatIntervalMs ?? 65);
+  if (params.lastTapAt > 0 && params.now - params.lastTapAt < minRepeat) {
+    return false;
+  }
+  return true;
+}
+
+export function computeEpubScrolledPageTurn(params: {
+  direction: 'next' | 'previous';
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+  minStepPx?: number;
+  stepRatio?: number;
+}): {
+  moved: boolean;
+  targetTop: number;
+  boundaryReached: boolean;
+} {
+  const safeClientHeight = Math.max(120, Math.round(params.clientHeight));
+  const step = Math.max(
+    params.minStepPx ?? 120,
+    Math.round(safeClientHeight * (params.stepRatio ?? 0.9)),
+  );
+  const maxScroll = Math.max(0, Math.round(params.scrollHeight - params.clientHeight));
+  const currentTop = Math.max(0, Math.round(params.scrollTop));
+
+  if (params.direction === 'next') {
+    if (currentTop >= maxScroll - 4) {
+      return { moved: false, targetTop: maxScroll, boundaryReached: true };
+    }
+    const targetTop = Math.min(maxScroll, currentTop + step);
+    return {
+      moved: targetTop - currentTop >= 2,
+      targetTop,
+      boundaryReached: false,
+    };
+  }
+
+  if (currentTop <= 4) {
+    return { moved: false, targetTop: 0, boundaryReached: true };
+  }
+  const targetTop = Math.max(0, currentTop - step);
+  return {
+    moved: currentTop - targetTop >= 2,
+    targetTop,
+    boundaryReached: false,
+  };
+}
+
+export function shouldSyncOfflineAudioOnManualNavigation(params: {
+  explicitManualNav: boolean;
+  targetChunkIndex: number;
+  currentChunkIndex: number;
+  targetStartSec: number;
+  activePlaySec: number;
+  chunkDurationSec: number;
+  anchorCharOffset: number;
+  lastSyncedOffset: number;
+}): boolean {
+  if (params.targetChunkIndex !== params.currentChunkIndex) {
+    return true;
+  }
+  const timeThresholdSec = params.explicitManualNav ? 0.8 : 2.2;
+  const charThreshold = params.explicitManualNav ? 80 : 200;
+  if (
+    params.chunkDurationSec > 0 &&
+    Math.abs(params.targetStartSec - params.activePlaySec) >= timeThresholdSec
+  ) {
+    return true;
+  }
+  if (
+    params.lastSyncedOffset < 0 ||
+    Math.abs(params.anchorCharOffset - params.lastSyncedOffset) >= charThreshold
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldReanchorOnlineInSameChunk(params: {
+  explicitManualNav: boolean;
+  anchorSpineIndex: number;
+  lastSyncedSpineIndex: number;
+  anchorCharOffset: number;
+  lastSyncedOffset: number;
+  activeChunkStartOffset: number;
+  minManualDeltaChars?: number;
+}): boolean {
+  if (
+    params.explicitManualNav &&
+    params.lastSyncedSpineIndex >= 0 &&
+    params.anchorSpineIndex !== params.lastSyncedSpineIndex
+  ) {
+    return true;
+  }
+  const referenceOffset =
+    params.lastSyncedOffset >= 0 ? params.lastSyncedOffset : params.activeChunkStartOffset;
+  const threshold = params.explicitManualNav ? (params.minManualDeltaChars ?? 90) : 420;
+  return Math.abs(params.anchorCharOffset - referenceOffset) >= threshold;
+}

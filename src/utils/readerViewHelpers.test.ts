@@ -5,6 +5,8 @@ import {
   buildOnlinePrefetchAudioKey,
   capturePdfPageViewportAlignment,
   CHUNK_NAV_DEBOUNCE_MS,
+  classifyReaderTapSegment,
+  computeEpubScrolledPageTurn,
   createChunkNavigationCoordinator,
   doesOfflineManifestMatchActiveLanguage,
   estimateOnlinePlaybackDurationSec,
@@ -35,10 +37,13 @@ import {
   resolveOnlinePaceProfileKey,
   resolveOnlineSyncAction,
   resolvePdfPageScrollPosition,
+  shouldAcceptReaderTap,
   shouldArmAutoLightsOutTimer,
   shouldPreservePrefetchedAudioOnPause,
+  shouldReanchorOnlineInSameChunk,
   shouldRetryOnlinePrefetch,
   shouldSwitchOnlineTtsFallbackModel,
+  shouldSyncOfflineAudioOnManualNavigation,
   formatRemoteAudioBookSyncNotice,
   isRemoteAudioBookSyncing,
   sliceOnlineChunkForContinuation,
@@ -1514,4 +1519,187 @@ test('formatRemoteAudioBookSyncNotice produces concise Vietnamese messages', () 
   );
 });
 
+test('classifyReaderTapSegment divides container into left previous, center toggle, and right next thirds', () => {
+  assert.equal(classifyReaderTapSegment(40, 0, 360), 'previous');
+  assert.equal(classifyReaderTapSegment(119, 0, 360), 'previous');
+  assert.equal(classifyReaderTapSegment(180, 0, 360), 'toggle-controls');
+  assert.equal(classifyReaderTapSegment(250, 0, 360), 'next');
+  assert.equal(classifyReaderTapSegment(359, 0, 360), 'next');
+  // Respects non-zero container left offset
+  assert.equal(classifyReaderTapSegment(130, 100, 300), 'previous');
+  assert.equal(classifyReaderTapSegment(250, 100, 300), 'toggle-controls');
+  assert.equal(classifyReaderTapSegment(380, 100, 300), 'next');
+});
 
+test('shouldAcceptReaderTap supports rapid consecutive edge taps while suppressing delayed synthetic clicks', () => {
+  // Accept clean touch tap
+  assert.equal(
+    shouldAcceptReaderTap({
+      now: 1000,
+      suppressUntil: 0,
+      lastTapAt: 0,
+      lastTouchTapAt: 0,
+      isSyntheticClick: false,
+    }),
+    true,
+  );
+  // Suppress synthetic click that fires 350ms after touchend
+  assert.equal(
+    shouldAcceptReaderTap({
+      now: 1350,
+      suppressUntil: 0,
+      lastTapAt: 1000,
+      lastTouchTapAt: 1000,
+      isSyntheticClick: true,
+    }),
+    false,
+  );
+  // Accept rapid intentional second touch tap 150ms later
+  assert.equal(
+    shouldAcceptReaderTap({
+      now: 1150,
+      suppressUntil: 0,
+      lastTapAt: 1000,
+      lastTouchTapAt: 1000,
+      isSyntheticClick: false,
+    }),
+    true,
+  );
+  // Suppress bounce within 65ms
+  assert.equal(
+    shouldAcceptReaderTap({
+      now: 1030,
+      suppressUntil: 0,
+      lastTapAt: 1000,
+      lastTouchTapAt: 1000,
+      isSyntheticClick: false,
+    }),
+    false,
+  );
+  // Respect pinch zoom suppression window
+  assert.equal(
+    shouldAcceptReaderTap({
+      now: 1400,
+      suppressUntil: 1500,
+      lastTapAt: 0,
+      lastTouchTapAt: 0,
+      isSyntheticClick: false,
+    }),
+    false,
+  );
+});
+
+test('computeEpubScrolledPageTurn steps smoothly and signals boundaryReached at chapter ends', () => {
+  const stepForward = computeEpubScrolledPageTurn({
+    direction: 'next',
+    scrollTop: 200,
+    clientHeight: 800,
+    scrollHeight: 3000,
+  });
+  assert.deepEqual(stepForward, { moved: true, targetTop: 920, boundaryReached: false });
+
+  const atBottom = computeEpubScrolledPageTurn({
+    direction: 'next',
+    scrollTop: 2198,
+    clientHeight: 800,
+    scrollHeight: 3000,
+  });
+  assert.deepEqual(atBottom, { moved: false, targetTop: 2200, boundaryReached: true });
+
+  const stepBack = computeEpubScrolledPageTurn({
+    direction: 'previous',
+    scrollTop: 920,
+    clientHeight: 800,
+    scrollHeight: 3000,
+  });
+  assert.deepEqual(stepBack, { moved: true, targetTop: 200, boundaryReached: false });
+
+  const atTop = computeEpubScrolledPageTurn({
+    direction: 'previous',
+    scrollTop: 2,
+    clientHeight: 800,
+    scrollHeight: 3000,
+  });
+  assert.deepEqual(atTop, { moved: false, targetTop: 0, boundaryReached: true });
+});
+
+test('shouldSyncOfflineAudioOnManualNavigation syncs manual page turns even inside same offline chunk', () => {
+  assert.equal(
+    shouldSyncOfflineAudioOnManualNavigation({
+      explicitManualNav: true,
+      targetChunkIndex: 3,
+      currentChunkIndex: 3,
+      targetStartSec: 12.5,
+      activePlaySec: 11.2,
+      chunkDurationSec: 45,
+      anchorCharOffset: 420,
+      lastSyncedOffset: 300,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSyncOfflineAudioOnManualNavigation({
+      explicitManualNav: true,
+      targetChunkIndex: 3,
+      currentChunkIndex: 3,
+      targetStartSec: 11.4,
+      activePlaySec: 11.2,
+      chunkDurationSec: 45,
+      anchorCharOffset: 320,
+      lastSyncedOffset: 300,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSyncOfflineAudioOnManualNavigation({
+      explicitManualNav: false,
+      targetChunkIndex: 4,
+      currentChunkIndex: 3,
+      targetStartSec: 0,
+      activePlaySec: 44,
+      chunkDurationSec: 45,
+      anchorCharOffset: 0,
+      lastSyncedOffset: 1200,
+    }),
+    true,
+  );
+});
+
+test('shouldReanchorOnlineInSameChunk detects material manual jumps inside a long active chunk', () => {
+  // User tapped Right to turn one phone screen (~450 chars forward inside a 3000-char chunk)
+  assert.equal(
+    shouldReanchorOnlineInSameChunk({
+      explicitManualNav: true,
+      anchorSpineIndex: 5,
+      lastSyncedSpineIndex: 5,
+      anchorCharOffset: 650,
+      lastSyncedOffset: 200,
+      activeChunkStartOffset: 0,
+    }),
+    true,
+  );
+  // Multi-page PDF unit where user turned from page 1 to page 2
+  assert.equal(
+    shouldReanchorOnlineInSameChunk({
+      explicitManualNav: true,
+      anchorSpineIndex: 2,
+      lastSyncedSpineIndex: 1,
+      anchorCharOffset: 0,
+      lastSyncedOffset: 0,
+      activeChunkStartOffset: 0,
+    }),
+    true,
+  );
+  // Tiny movement stays uninterrupted
+  assert.equal(
+    shouldReanchorOnlineInSameChunk({
+      explicitManualNav: true,
+      anchorSpineIndex: 5,
+      lastSyncedSpineIndex: 5,
+      anchorCharOffset: 230,
+      lastSyncedOffset: 200,
+      activeChunkStartOffset: 0,
+    }),
+    false,
+  );
+});

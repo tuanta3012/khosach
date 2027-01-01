@@ -165,6 +165,7 @@ import {
   READER_SCROLL_DRAG_THRESHOLD_PX,
   READER_TAP_JITTER_THRESHOLD_PX,
   buildOnlinePrefetchAudioKey,
+  classifyReaderTapSegment,
   createChunkNavigationCoordinator,
   doesOfflineManifestMatchActiveLanguage,
   estimateOnlinePlaybackDurationSec,
@@ -191,10 +192,13 @@ import {
   resolveOnlinePaceProfileKey,
   resolveOnlineSyncAction,
   saveLearnedOnlineMsPerCharMap,
+  shouldAcceptReaderTap,
   shouldArmAutoLightsOutTimer,
   shouldPreservePrefetchedAudioOnPause,
+  shouldReanchorOnlineInSameChunk,
   shouldRetryOnlinePrefetch,
   shouldSwitchOnlineTtsFallbackModel,
+  shouldSyncOfflineAudioOnManualNavigation,
   sliceOnlineChunkForContinuation,
   updateOnlinePlaybackMsPerCharacter,
   type OnlineChunkProgressLock,
@@ -472,8 +476,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   } | null>(null);
   const pdfZoomRef = useRef(1);
   const suppressReaderClickUntilRef = useRef(0);
-  const pdfTapStartRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+  const surfaceTapStartRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+  const lastTouchTapAtRef = useRef(0);
   const lastHandledReaderTapAtRef = useRef(0);
+  const manualNavigationEpochRef = useRef(0);
+  const pendingExplicitManualSyncEpochRef = useRef(-1);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
   const userInteractedRef = useRef(false);
   const progressRestoreRef = useRef<Promise<void> | null>(null);
@@ -508,7 +515,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const toggleTtsPlaybackRef = useRef<() => Promise<void>>(async () => undefined);
   const moveTtsChunkRef = useRef<(direction: -1 | 1) => Promise<void>>(async () => undefined);
   const cancelTtsSessionRef = useRef<(clearCursor: boolean, status: TtsPlayerStatus, message: string) => void>(() => undefined);
-  const syncAudioToReaderRef = useRef<() => Promise<void>>(async () => undefined);
+  const syncAudioToReaderRef = useRef<
+    (options?: { explicitManualNav?: boolean; epoch?: number }) => Promise<void>
+  >(async () => undefined);
   const syncAudioRequestIdRef = useRef(0);
   const reconcileNativePlaybackOnResumeRef = useRef<() => Promise<void>>(async () => undefined);
   const applyNativeSnapshotOnPauseRef = useRef<
@@ -553,6 +562,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const ebookCompletedAtRef = useRef<number | undefined>(undefined);
   const onEbookCompletedRef = useRef(onEbookCompleted);
   onEbookCompletedRef.current = onEbookCompleted;
+  const onReaderOpenedRef = useRef(onReaderOpened);
+  onReaderOpenedRef.current = onReaderOpened;
   const pausedAudioStaleRef = useRef(false);
   const lastAudioResumeAtRef = useRef(0);
   const manualActionInFlightRef = useRef(false);
@@ -1681,20 +1692,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         !isUiTransitionSyncSuppressed() &&
         !manualActionInFlightRef.current &&
         !voicePreviewActiveRef.current &&
+        (pendingExplicitManualSyncEpochRef.current !== manualNavigationEpochRef.current ||
+          userSyncTimerRef.current === null) &&
         (ttsPlayerStatusRef.current === 'playing' ||
           ttsPlayerStatusRef.current === 'loading' ||
           ttsPlayerStatusRef.current === 'paused' ||
           isUsingOfflinePlayback(offlineManifestRef.current))
       ) {
         if (userSyncTimerRef.current !== null) window.clearTimeout(userSyncTimerRef.current);
+        const scheduledEpoch = manualNavigationEpochRef.current;
         userSyncTimerRef.current = window.setTimeout(() => {
           userSyncTimerRef.current = null;
           if (
+            scheduledEpoch === manualNavigationEpochRef.current &&
             !isProgrammaticNavigationActive() &&
             !isUiTransitionSyncSuppressed() &&
             !manualActionInFlightRef.current
           ) {
-            void syncAudioToReaderRef.current();
+            void syncAudioToReaderRef.current({ epoch: scheduledEpoch });
           }
         }, 320);
       }
@@ -1726,8 +1741,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (ttsPlayerStatusRef.current !== 'playing' && ttsPlayerStatusRef.current !== 'loading') {
         clearPersistedNativeAudioPosition();
       }
+      const gestureEpoch = ++manualNavigationEpochRef.current;
+      pendingExplicitManualSyncEpochRef.current = -1;
       programmaticNavUntilRef.current = 0;
-      userScrollSuppressFollowUntilRef.current = Date.now() + 900;
+      userScrollSuppressFollowUntilRef.current = Date.now() + 1400;
       if (
         positionRestoreSettled &&
         !manualActionInFlightRef.current &&
@@ -1741,11 +1758,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         userSyncTimerRef.current = window.setTimeout(() => {
           userSyncTimerRef.current = null;
           if (
+            gestureEpoch === manualNavigationEpochRef.current &&
             !isProgrammaticNavigationActive() &&
             !isUiTransitionSyncSuppressed() &&
             !manualActionInFlightRef.current
           ) {
-            void syncAudioToReaderRef.current();
+            void syncAudioToReaderRef.current({ epoch: gestureEpoch });
           }
         }, 320);
       }
@@ -2256,8 +2274,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           log.error('[ReaderProgress] Không thể cập nhật thời gian mở sách:', error);
           if (!cancelled) setSaveError('Không lưu được thời gian mở sách.');
         });
-        if (isAudioBookFormat && onReaderOpened) {
-          void onReaderOpened(openedAt).catch((error: unknown) => {
+        if (isAudioBookFormat && onReaderOpenedRef.current) {
+          void onReaderOpenedRef.current(openedAt).catch((error: unknown) => {
             log.error('[ReaderProgress] Không thể lưu thời gian mở ebook vào JSON:', error);
             if (!cancelled) setSaveError('Không lưu được nhật ký mở ebook vào file JSON.');
           });
@@ -2544,7 +2562,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           });
       }
     };
-  }, [audioBookDir, fileKey, filePath, folderUri, format, onReaderOpened, retryIndex]);
+  }, [audioBookDir, fileKey, filePath, folderUri, format, retryIndex]);
 
   useEffect(() => {
     if (status !== 'ready') return;
@@ -2735,6 +2753,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     action: (engine: BookReaderEngine) => Promise<void>,
     options?: { skipAudioSync?: () => boolean },
   ): Promise<void> => {
+    const navEpoch = ++manualNavigationEpochRef.current;
+    pendingExplicitManualSyncEpochRef.current = -1;
+    if (userSyncTimerRef.current !== null) {
+      window.clearTimeout(userSyncTimerRef.current);
+      userSyncTimerRef.current = null;
+    }
+    userScrollSuppressFollowUntilRef.current = Math.max(
+      userScrollSuppressFollowUntilRef.current,
+      Date.now() + 2600,
+    );
     const task = engineActionQueueRef.current.catch(() => undefined).then(async () => {
       const engine = engineRef.current;
       if (!engine) return;
@@ -2749,37 +2777,59 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       uiTransitionSuppressSyncUntilRef.current = 0;
       const statusNow = ttsPlayerStatusRef.current;
       const hasOfflineEpub = isUsingOfflinePlayback(offlineManifestRef.current);
-      if (!hasOfflineEpub && statusNow !== 'playing' && statusNow !== 'loading') {
+      if (
+        !hasOfflineEpub &&
+        statusNow !== 'playing' &&
+        statusNow !== 'loading' &&
+        statusNow !== 'paused'
+      ) {
         cancelTtsSession(true, 'idle', '');
       }
       userInteractedRef.current = true;
       clearSavedAudioResume();
-      userScrollSuppressFollowUntilRef.current = Date.now() + 900;
+      userScrollSuppressFollowUntilRef.current = Math.max(
+        userScrollSuppressFollowUntilRef.current,
+        Date.now() + 2600,
+      );
       manualActionDepthRef.current += 1;
       manualActionInFlightRef.current = true;
+      let actionSucceeded = false;
       try {
         await progressRestoreRef.current?.catch(() => undefined);
         await runProgrammaticNavigation(() => action(engine));
         // Kết thúc điều hướng chủ động của người dùng: không để cooldown 3s nuốt mất sự kiện relocated trễ.
         programmaticNavUntilRef.current = 0;
-        if (!options?.skipAudioSync?.()) {
-          await syncAudioToReaderRef.current();
-          if (userSyncTimerRef.current !== null) {
-            window.clearTimeout(userSyncTimerRef.current);
-          }
-          userSyncTimerRef.current = window.setTimeout(() => {
-            userSyncTimerRef.current = null;
-            if (!options?.skipAudioSync?.() && !manualActionInFlightRef.current) {
-              void syncAudioToReaderRef.current();
-            }
-          }, 280);
-        }
+        actionSucceeded = true;
       } catch (error) {
         log.error('[Reader] Thao tác đọc sách thất bại:', error);
         setSaveError('Không thể chuyển đến vị trí này.');
       } finally {
         manualActionDepthRef.current = Math.max(0, manualActionDepthRef.current - 1);
         manualActionInFlightRef.current = manualActionDepthRef.current > 0;
+        if (
+          actionSucceeded &&
+          navEpoch === manualNavigationEpochRef.current &&
+          !manualActionInFlightRef.current &&
+          !options?.skipAudioSync?.()
+        ) {
+          pendingExplicitManualSyncEpochRef.current = navEpoch;
+          if (userSyncTimerRef.current !== null) {
+            window.clearTimeout(userSyncTimerRef.current);
+          }
+          userSyncTimerRef.current = window.setTimeout(() => {
+            userSyncTimerRef.current = null;
+            if (pendingExplicitManualSyncEpochRef.current === navEpoch) {
+              pendingExplicitManualSyncEpochRef.current = -1;
+            }
+            if (
+              !options?.skipAudioSync?.() &&
+              navEpoch === manualNavigationEpochRef.current &&
+              !manualActionInFlightRef.current
+            ) {
+              void syncAudioToReaderRef.current({ explicitManualNav: true, epoch: navEpoch });
+            }
+          }, 200);
+        }
       }
     });
     engineActionQueueRef.current = task;
@@ -3704,24 +3754,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   ) => {
     const engine = engineRef.current;
     if (!engine) return;
+    const followMode = Boolean(options?.onlyIfOutOfView);
+    const navEpoch = manualNavigationEpochRef.current;
     const isHidden = typeof document !== 'undefined' && document.hidden;
     const resolvedResult = !isHidden && engine.goToSectionOffset
-      ? await runProgrammaticNavigation(() => engine.goToSectionOffset!(
-          options?.sourcePosition?.spineIndex ?? chunk.spineIndex,
-          charOffset,
-          smooth,
-          {
-            textHint: options?.textHint,
-            chapterLengthHint: options?.sourcePosition?.chapterTextLength ?? chunk.chapterTextLength,
-            onlyIfOutOfView: options?.onlyIfOutOfView,
-          },
-        ))
+      ? await runProgrammaticNavigation(async () => {
+          if (
+            followMode &&
+            (navEpoch !== manualNavigationEpochRef.current ||
+              manualActionInFlightRef.current ||
+              isScrubbingBookPointerRef.current ||
+              Date.now() < userScrollSuppressFollowUntilRef.current)
+          ) {
+            return null;
+          }
+          return engine.goToSectionOffset!(
+            options?.sourcePosition?.spineIndex ?? chunk.spineIndex,
+            charOffset,
+            smooth,
+            {
+              textHint: options?.textHint,
+              chapterLengthHint: options?.sourcePosition?.chapterTextLength ?? chunk.chapterTextLength,
+              onlyIfOutOfView: options?.onlyIfOutOfView,
+            },
+          );
+        })
       : await engine.resolveSectionOffsetLocation?.(
           options?.sourcePosition?.spineIndex ?? chunk.spineIndex,
           charOffset,
           options?.textHint,
           options?.sourcePosition?.chapterTextLength ?? chunk.chapterTextLength,
         ).then((loc) => (loc ? { location: loc, scrolled: false } : null));
+    if (
+      followMode &&
+      (navEpoch !== manualNavigationEpochRef.current ||
+        manualActionInFlightRef.current ||
+        isScrubbingBookPointerRef.current ||
+        Date.now() < userScrollSuppressFollowUntilRef.current)
+    ) {
+      return;
+    }
     const resolved = resolvedResult?.location;
     if (!resolved) return;
 
@@ -3833,6 +3905,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       manualActionInFlightRef.current ||
       now < userScrollSuppressFollowUntilRef.current
     ) return;
+    const followNavEpoch = manualNavigationEpochRef.current;
     if (!streamCompleted && now - playbackProgressSyncAtRef.current < 500) return;
 
     const measuredFraction = streamDurationEstimateSec !== undefined
@@ -3879,6 +3952,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ) {
         return;
       }
+      if (
+        followNavEpoch !== manualNavigationEpochRef.current ||
+        manualActionInFlightRef.current ||
+        Date.now() < userScrollSuppressFollowUntilRef.current
+      ) {
+        return;
+      }
       playbackProgressSyncAtRef.current = now;
       lastSyncedOffsetRef.current = spokenOffset;
       lastSyncedSpineRef.current = sourcePosition.spineIndex;
@@ -3918,6 +3998,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const pos = await unit.source.positionAtOffset(spokenOffset);
       if (
         positionSyncRevision !== onlinePositionSyncRevisionRef.current ||
+        followNavEpoch !== manualNavigationEpochRef.current ||
         activeOnlinePositionKeyRef.current !== positionKey ||
         isScrubbingBookPointerRef.current ||
         manualActionInFlightRef.current ||
@@ -3952,7 +4033,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (!isChapterStartFallback && (typeof document === 'undefined' || !document.hidden)) {
         const unitFraction = pos.locatorProgress ?? (spokenOffset / Math.max(1, unit.source.text.length));
         void runProgrammaticNavigation(async () => {
-          if (positionSyncRevision !== onlinePositionSyncRevisionRef.current) return;
+          if (
+            positionSyncRevision !== onlinePositionSyncRevisionRef.current ||
+            followNavEpoch !== manualNavigationEpochRef.current ||
+            manualActionInFlightRef.current ||
+            isScrubbingBookPointerRef.current ||
+            Date.now() < userScrollSuppressFollowUntilRef.current
+          ) {
+            return;
+          }
           await engineRef.current?.syncTtsPosition?.(pos.locator, unitFraction);
         });
       }
@@ -4994,7 +5083,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (
       !skipInitialSync &&
       !isScrubbingBookPointerRef.current &&
-      !manualActionInFlightRef.current
+      !manualActionInFlightRef.current &&
+      Date.now() >= userScrollSuppressFollowUntilRef.current
     ) {
       const chunkScript = offlineScriptsRef.current?.[initialChunk.index] || '';
       const syncHint = getSafeOfflineScriptTextHint(initialChunk, chunkScript, effectiveFraction);
@@ -5634,7 +5724,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         if (
           !shouldSkipSync &&
           !isScrubbingBookPointerRef.current &&
-          !manualActionInFlightRef.current
+          !manualActionInFlightRef.current &&
+          Date.now() >= userScrollSuppressFollowUntilRef.current
         ) {
           const loadedScripts = offlineScriptsRef.current;
           const chunkScript = loadedScripts?.[chunk.index] || '';
@@ -6705,10 +6796,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
-  const syncAudioToReaderPosition = async () => {
+  const syncAudioToReaderPosition = async (options?: {
+    explicitManualNav?: boolean;
+    epoch?: number;
+  }) => {
     const requestId = ++syncAudioRequestIdRef.current;
+    const explicitManualNav = Boolean(options?.explicitManualNav);
+    const navEpoch = options?.epoch;
+    const isStaleSync = () =>
+      requestId !== syncAudioRequestIdRef.current ||
+      (navEpoch !== undefined && navEpoch !== manualNavigationEpochRef.current);
+
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || isStaleSync()) return;
     const statusNow = ttsPlayerStatusRef.current;
     const wasPlaying = statusNow === 'playing' || statusNow === 'loading';
     const isPaused = statusNow === 'paused';
@@ -6716,11 +6816,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const recentUiLayoutTransition = Date.now() - lastUiLayoutTransitionAtRef.current < 3500;
 
     if (isUsingOfflinePlayback(manifest) && manifest) {
-      if (allowSavedAudioResumeRef.current && !manualActionInFlightRef.current && !userInteractedRef.current) {
+      if (
+        allowSavedAudioResumeRef.current &&
+        !manualActionInFlightRef.current &&
+        !userInteractedRef.current &&
+        !explicitManualNav
+      ) {
         return;
       }
+      if (explicitManualNav) {
+        allowSavedAudioResumeRef.current = false;
+      }
       const anchor = await engine.getCurrentAnchorPosition?.().catch(() => null);
-      if (requestId !== syncAudioRequestIdRef.current) return;
+      if (isStaleSync()) return;
       if (!anchor) return;
       const mapped = mapViewportAnchorToManifestChunk(manifest, anchor, offlineScriptsRef.current);
       if (!mapped) return;
@@ -6742,18 +6850,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ? playbackProgressRef.current.currentTime
           : pendingStartTimeSecRef.current;
 
-      if (recentUiLayoutTransition && !manualActionInFlightRef.current && (wasPlaying || isPaused)) {
+      if (
+        !explicitManualNav &&
+        recentUiLayoutTransition &&
+        !manualActionInFlightRef.current &&
+        (wasPlaying || isPaused)
+      ) {
         return;
       }
 
       if (
         wasPlaying &&
-        mapped.chunk.index === currentIdx &&
-        (
-          (chunkDurSec > 0 && Math.abs(targetStartSec - activePlaySec) < 3.5) ||
-          (lastSyncedOffsetRef.current >= 0 && Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 320)
-        )
+        !shouldSyncOfflineAudioOnManualNavigation({
+          explicitManualNav,
+          targetChunkIndex: mapped.chunk.index,
+          currentChunkIndex: currentIdx,
+          targetStartSec,
+          activePlaySec,
+          chunkDurationSec: chunkDurSec,
+          anchorCharOffset: anchor.charOffset,
+          lastSyncedOffset: lastSyncedOffsetRef.current,
+        })
       ) {
+        lastSyncedOffsetRef.current = anchor.charOffset;
+        lastSyncedSpineRef.current = mapped.chunk.spineIndex;
+        ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
         return;
       }
 
@@ -6769,7 +6890,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         hasLivePlayback
       ) {
         lastSyncedOffsetRef.current = anchor.charOffset;
+        lastSyncedSpineRef.current = mapped.chunk.spineIndex;
         ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
+        userScrollSuppressFollowUntilRef.current = Math.max(
+          userScrollSuppressFollowUntilRef.current,
+          Date.now() + 1200,
+        );
         await seekActiveAudioInPlace(targetStartSec);
         return;
       }
@@ -6785,7 +6911,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           (isFrontMatterSnap && Math.abs(playbackProgressRef.current?.currentTime ?? 0) < 1) ||
           (!isFrontMatterSnap &&
             lastSyncedOffsetRef.current >= 0 &&
-            Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < 280)
+            Math.abs(anchor.charOffset - lastSyncedOffsetRef.current) < (explicitManualNav ? 80 : 280))
         )
       ) {
         return;
@@ -6801,6 +6927,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         pendingStartFractionRef.current = mapped.intraChunkFraction;
         ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
         lastSyncedOffsetRef.current = isFrontMatterSnap ? -1 : anchor.charOffset;
+        lastSyncedSpineRef.current = mapped.chunk.spineIndex;
         if (chunkDurSec > 0) {
           await seekActiveAudioInPlace(targetStartSec);
         }
@@ -6812,6 +6939,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       pendingStartFractionRef.current = mapped.intraChunkFraction;
       ttsPositionRef.current = { locator: anchor.locator, offset: anchor.charOffset };
       lastSyncedOffsetRef.current = isFrontMatterSnap ? -1 : anchor.charOffset;
+      lastSyncedSpineRef.current = mapped.chunk.spineIndex;
       const nextLabel = `Đoạn ${mapped.chunk.index + 1}/${manifest.totalChunks}${mapped.chunk.chapterTitle ? ` · ${mapped.chunk.chapterTitle}` : ''}`;
       setTtsChunkLabel(nextLabel);
 
@@ -6849,6 +6977,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         speechAbortRef.current?.abort();
         speechAbortRef.current = null;
         clearTtsAudio();
+        userScrollSuppressFollowUntilRef.current = Math.max(
+          userScrollSuppressFollowUntilRef.current,
+          Date.now() + 1200,
+        );
         const controller = new AbortController();
         speechAbortRef.current = controller;
         updateTtsPlayerState('loading', 'Đang đồng bộ vị trí nghe mới…');
@@ -6864,16 +6996,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     if (!wasPlaying && !isPaused) return;
-    if (recentUiLayoutTransition && !manualActionInFlightRef.current) return;
+    if (!explicitManualNav && recentUiLayoutTransition && !manualActionInFlightRef.current) return;
 
     const anchor = isAudioBookFormat
       ? await engine.getCurrentAnchorPosition?.().catch(() => null)
       : null;
-    if (requestId !== syncAudioRequestIdRef.current) return;
+    if (isStaleSync()) return;
     const currentUnit = anchor
       ? null
       : await engine.getCurrentTextUnit().catch(() => null);
-    if (requestId !== syncAudioRequestIdRef.current) return;
+    if (isStaleSync()) return;
 
     const syncOutcome = resolveOnlineSyncAction({
       units: ttsUnitsRef.current,
@@ -6897,7 +7029,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     });
 
     if (syncOutcome.action === 'keep') {
-      return;
+      const activeChunk = ttsUnitsRef.current[ttsCursorRef.current.unitIndex]?.chunks[ttsCursorRef.current.chunkIndex];
+      const shouldReanchorInsideChunk =
+        anchor != null &&
+        shouldReanchorOnlineInSameChunk({
+          explicitManualNav,
+          anchorSpineIndex: anchor.spineIndex,
+          lastSyncedSpineIndex: lastSyncedSpineRef.current,
+          anchorCharOffset: anchor.charOffset,
+          lastSyncedOffset: lastSyncedOffsetRef.current,
+          activeChunkStartOffset: activeChunk?.startOffset ?? 0,
+        });
+      if (!shouldReanchorInsideChunk) {
+        if (anchor) {
+          lastSyncedOffsetRef.current = anchor.charOffset;
+          lastSyncedSpineRef.current = anchor.spineIndex;
+        }
+        return;
+      }
     }
 
     if (syncOutcome.action === 'jump-chunk') {
@@ -6907,16 +7056,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         ttsCursorRef.current = syncOutcome.cursor;
         ttsPositionRef.current = { locator: targetChunk.locator, offset: targetChunk.resumeOffset };
         lastSyncedOffsetRef.current = targetChunk.startOffset;
-        setTtsChunkLabel(`Đoạn ${syncOutcome.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
+        if (anchor) {
+          lastSyncedSpineRef.current = anchor.spineIndex;
+        }
+        onlineChunkProgressLockRef.current = null;
         speechAbortRef.current?.abort();
         speechAbortRef.current = null;
         clearTtsAudio();
         clearPrefetchedStream();
+        setTtsChunkLabel(`Đoạn ${syncOutcome.cursor.chunkIndex + 1}/${targetUnit.chunks.length}`);
         if (!wasPlaying) {
           pausedAudioStaleRef.current = true;
           updateTtsPlayerState('paused', 'Đã đồng bộ theo trang mới — bấm Phát để nghe.');
           return;
         }
+        userScrollSuppressFollowUntilRef.current = Math.max(
+          userScrollSuppressFollowUntilRef.current,
+          Date.now() + 1200,
+        );
         const controller = new AbortController();
         speechAbortRef.current = controller;
         updateTtsPlayerState('loading', 'Đang chuyển tới đoạn đang đọc…');
@@ -6936,11 +7093,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       clearPrefetchedStream();
       pausedAudioStaleRef.current = true;
       ttsUnitsRef.current = [];
+      onlineChunkProgressLockRef.current = null;
       ttsPositionRef.current = anchor
         ? { locator: anchor.locator, offset: anchor.charOffset }
         : currentUnit
           ? { locator: currentUnit.locator, offset: currentUnit.startOffset }
           : null;
+      lastSyncedOffsetRef.current = anchor
+        ? anchor.charOffset
+        : currentUnit
+          ? currentUnit.startOffset
+          : -1;
+      lastSyncedSpineRef.current = anchor ? anchor.spineIndex : -1;
       return;
     }
 
@@ -6949,13 +7113,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     clearTtsAudio();
     clearPrefetchedStream();
     ttsUnitsRef.current = [];
+    onlineChunkProgressLockRef.current = null;
     ttsPositionRef.current = anchor
       ? { locator: anchor.locator, offset: anchor.charOffset }
       : currentUnit
         ? { locator: currentUnit.locator, offset: currentUnit.startOffset }
         : null;
+    lastSyncedOffsetRef.current = anchor
+      ? anchor.charOffset
+      : currentUnit
+        ? currentUnit.startOffset
+        : -1;
+    lastSyncedSpineRef.current = anchor ? anchor.spineIndex : -1;
     ttsCursorRef.current = { unitIndex: 0, chunkIndex: 0 };
+    userScrollSuppressFollowUntilRef.current = Math.max(
+      userScrollSuppressFollowUntilRef.current,
+      Date.now() + 1400,
+    );
     updateTtsPlayerState('idle', 'Đang đồng bộ vị trí nghe mới…');
+    if (isStaleSync()) return;
     await startReadingAloud();
   };
 
@@ -8945,10 +9121,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     clientX: number,
     target: EventTarget | null,
     bounds: DOMRect,
+    tapSource: 'touch' | 'click' = 'click',
   ) => {
     const now = Date.now();
-    if (now < suppressReaderClickUntilRef.current) return;
-    if (now - lastHandledReaderTapAtRef.current < 320) return;
+    if (
+      !shouldAcceptReaderTap({
+        now,
+        suppressUntil: suppressReaderClickUntilRef.current,
+        lastTapAt: lastHandledReaderTapAtRef.current,
+        lastTouchTapAt: lastTouchTapAtRef.current,
+        isSyntheticClick: tapSource === 'click',
+      })
+    ) {
+      return;
+    }
     if (
       target instanceof Element &&
       target.closest('a, button, input, select, textarea, [contenteditable="true"]')
@@ -8956,12 +9142,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
     lastHandledReaderTapAtRef.current = now;
-    const segment = Math.floor(
-      ((clientX - bounds.left) / Math.max(bounds.width, 1)) * 3,
-    );
-    if (segment === 0) {
+    if (tapSource === 'touch') {
+      lastTouchTapAtRef.current = now;
+    }
+    const action = classifyReaderTapSegment(clientX, bounds.left, bounds.width);
+    if (action === 'previous') {
       void runEngineAction((engine) => engine.previous());
-    } else if (segment === 1) {
+    } else if (action === 'toggle-controls') {
       toggleOrSetControlsVisible((visible) => !visible);
     } else {
       void runEngineAction((engine) => engine.next());
@@ -9356,30 +9543,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               const point = touch ? { x: touch.clientX, y: touch.clientY } : null;
               contentGestureStartRef.current = point;
               contentTapOriginRef.current = point;
-              if (format === 'pdf' && event.touches.length === 1 && touch && !pdfPinchStateRef.current) {
-                pdfTapStartRef.current = {
+              if (event.touches.length === 1 && touch && !pdfPinchStateRef.current) {
+                surfaceTapStartRef.current = {
                   x: touch.clientX,
                   y: touch.clientY,
                   at: Date.now(),
                   moved: false,
                 };
               } else {
-                pdfTapStartRef.current = null;
+                surfaceTapStartRef.current = null;
               }
             }}
             onTouchMove={(event) => {
               if (pdfPinchStateRef.current || event.touches.length >= 2) {
-                pdfTapStartRef.current = null;
+                surfaceTapStartRef.current = null;
                 return;
               }
               const touch = event.touches[0];
               if (!touch) return;
               const current = { x: touch.clientX, y: touch.clientY };
               if (
-                pdfTapStartRef.current &&
-                hasExceededDragThreshold(pdfTapStartRef.current, current, READER_TAP_JITTER_THRESHOLD_PX)
+                surfaceTapStartRef.current &&
+                hasExceededDragThreshold(surfaceTapStartRef.current, current, READER_TAP_JITTER_THRESHOLD_PX)
               ) {
-                pdfTapStartRef.current.moved = true;
+                surfaceTapStartRef.current.moved = true;
               }
               const threshold = Date.now() < controlsTransitionUntilRef.current
                 ? READER_TAP_JITTER_THRESHOLD_PX
@@ -9394,28 +9581,32 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 if (clearSuppress && Date.now() >= controlsTransitionUntilRef.current) {
                   uiTransitionSuppressSyncUntilRef.current = 0;
                 }
+                manualNavigationEpochRef.current += 1;
+                pendingExplicitManualSyncEpochRef.current = -1;
                 programmaticNavUntilRef.current = 0;
-                userScrollSuppressFollowUntilRef.current = Date.now() + 900;
+                userScrollSuppressFollowUntilRef.current = Math.max(
+                  userScrollSuppressFollowUntilRef.current,
+                  Date.now() + 1200,
+                );
               }
             }}
             onTouchEnd={(event) => {
               contentGestureStartRef.current = null;
-              const pendingPdfTap = pdfTapStartRef.current;
-              pdfTapStartRef.current = null;
+              const pendingTap = surfaceTapStartRef.current;
+              surfaceTapStartRef.current = null;
               if (
-                format === 'pdf' &&
-                pendingPdfTap &&
-                !pendingPdfTap.moved &&
+                pendingTap &&
+                !pendingTap.moved &&
                 !pdfPinchStateRef.current &&
                 event.touches.length === 0 &&
                 event.changedTouches.length === 1 &&
-                Date.now() - pendingPdfTap.at <= 450
+                Date.now() - pendingTap.at <= 450
               ) {
                 const changed = event.changedTouches[0];
                 if (
                   changed &&
                   !hasExceededDragThreshold(
-                    pendingPdfTap,
+                    pendingTap,
                     { x: changed.clientX, y: changed.clientY },
                     READER_TAP_JITTER_THRESHOLD_PX,
                   )
@@ -9425,6 +9616,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     changed.clientX,
                     event.target,
                     event.currentTarget.getBoundingClientRect(),
+                    'touch',
                   );
                 }
               }
@@ -9432,17 +9624,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             onTouchCancel={() => {
               contentGestureStartRef.current = null;
               contentTapOriginRef.current = null;
-              pdfTapStartRef.current = null;
+              surfaceTapStartRef.current = null;
             }}
             onWheel={() => {
               userInteractedRef.current = true;
               uiTransitionSuppressSyncUntilRef.current = 0;
+              manualNavigationEpochRef.current += 1;
+              pendingExplicitManualSyncEpochRef.current = -1;
               programmaticNavUntilRef.current = 0;
-              userScrollSuppressFollowUntilRef.current = Date.now() + 900;
+              userScrollSuppressFollowUntilRef.current = Date.now() + 1200;
             }}
             onScroll={() => {
               if (!isUiTransitionSyncSuppressed() && !isProgrammaticNavigationActive()) {
-                userScrollSuppressFollowUntilRef.current = Date.now() + 900;
+                userScrollSuppressFollowUntilRef.current = Date.now() + 1200;
               }
             }}
             onClick={(event) => {
@@ -9461,6 +9655,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 event.clientX,
                 event.target,
                 event.currentTarget.getBoundingClientRect(),
+                'click',
               );
             }}
           >
