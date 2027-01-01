@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { shapeMonoPcm16SpeechBoundaries } from './audioPackager';
+import {
+  AudioPackager,
+  computeBase64DecodedByteLength,
+  resolveDefaultAndroidCompressionConcurrency,
+  shapeMonoPcm16SpeechBoundaries,
+  uint8ArrayToBase64,
+} from './audioPackager';
 
 test('shapeMonoPcm16SpeechBoundaries trims only excessive leading dead air, preserves 100% of natural trailing audio, and appends 160ms silent cushion', () => {
   const sampleRate = 24_000;
@@ -62,4 +68,52 @@ test('shapeMonoPcm16SpeechBoundaries leaves final original samples unattenuated 
   assert.equal(outView.getInt16((totalSamples + declickSamples - 1) * 2, true), 0);
   // Trailing 160ms silent cushion ends cleanly at zero
   assert.equal(outView.getInt16((totalSamples + declickSamples + padSamples - 1) * 2, true), 0);
+});
+
+test('resolveDefaultAndroidCompressionConcurrency enables 3 MediaCodec slots only on 6+ core and 6GB+ devices', () => {
+  assert.equal(resolveDefaultAndroidCompressionConcurrency({ hardwareConcurrency: 8, deviceMemoryGb: 8 }), 3);
+  assert.equal(resolveDefaultAndroidCompressionConcurrency({ hardwareConcurrency: 8, deviceMemoryGb: undefined }), 3);
+  assert.equal(resolveDefaultAndroidCompressionConcurrency({ hardwareConcurrency: 8, deviceMemoryGb: 4 }), 2);
+  assert.equal(resolveDefaultAndroidCompressionConcurrency({ hardwareConcurrency: 4, deviceMemoryGb: 8 }), 2);
+});
+
+test('computeBase64DecodedByteLength computes exact byte sizes with and without padding', () => {
+  for (const len of [0, 1, 2, 3, 27, 28, 29, 1024]) {
+    const sample = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) sample[i] = i & 0xff;
+    const encoded = uint8ArrayToBase64(sample);
+    assert.equal(computeBase64DecodedByteLength(encoded), len);
+  }
+});
+
+test('AudioPackager.packageBlob with includeBlob: false skips Blob materialization while preserving sizeBytes and base64', async () => {
+  const sampleRate = 24_000;
+  const numSamples = 2_400;
+  const wav = new Uint8Array(44 + numSamples * 2);
+  const view = new DataView(wav.buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) wav[offset + i] = str.charCodeAt(i);
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, wav.byteLength - 8, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  const packager = new AudioPackager(null);
+  const packaged = await packager.packageBlob(new Blob([wav], { type: 'audio/wav' }), {
+    includeBlob: false,
+  });
+  assert.equal(packaged.extension, 'wav');
+  assert.equal(packaged.blob.size, 0);
+  assert.ok(packaged.base64.length > 0);
+  assert.equal(packaged.sizeBytes, computeBase64DecodedByteLength(packaged.base64));
 });

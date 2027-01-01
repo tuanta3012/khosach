@@ -70,10 +70,10 @@ test('does not enforce any local RPD counter across 15+ requests when RPM/TPM ar
   assert.equal(coordinator.isChannelRpdBlocked('key-alpha', PRIMARY_TTS_MODEL, now), false);
 });
 
-test('scales request workers for N=1, N=3, and N=8 key pools', () => {
+test('scales request workers for N=1, N=3, N=6, N=8, N=9, and N=12 key pools', () => {
   assert.deepEqual(
-    [1, 2, 3, 6, 8].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
-    [1, 2, 3, 5, 5],
+    [1, 2, 3, 6, 8, 9, 12].map((count) => getModelWorkerCount(PRIMARY_TTS_MODEL, count)),
+    [1, 2, 3, 6, 7, 8, 10],
   );
   assert.deepEqual(
     [1, 3, 8].map((count) => getModelWorkerCount(DIALOGUE_MODEL, count)),

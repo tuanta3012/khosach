@@ -35,7 +35,7 @@ import {
   type TtsQuotaKind,
 } from './readerTtsCoordinator';
 import { hasSpeakableCharacters, normalizeForSpeech, type SpeechNormalizeOptions } from './textSanitizer';
-import { defaultAudioPackager } from './audioPackager';
+import { decodeBase64ToBytesAsync, defaultAudioPackager } from './audioPackager';
 import {
   beginNetworkTransfer,
   endNetworkTransfer,
@@ -3617,7 +3617,7 @@ async function generateAudioForSegments(
             content: payload.content,
             speechConfig: payload.speechConfig,
           }, key, signal);
-          const audio = responseToAudioBlob(response.data);
+          const audio = await responseToAudioBlobAsync(response.data, signal);
           log.tts('api.request.success', {
             requestId,
             model: selectedModel,
@@ -3742,7 +3742,7 @@ async function generateAudioForSegments(
               content: payload.content,
               speechConfig: payload.speechConfig,
             }, key, signal);
-            const audio = responseToAudioBlob(response.data);
+            const audio = await responseToAudioBlobAsync(response.data, signal);
             log.tts('api.request.success', {
               requestId,
               model: selectedModel,
@@ -4216,7 +4216,7 @@ function extractDialogueSegments(data: unknown): ReaderDialogueSegment[] {
   });
 }
 
-function responseToAudioBlob(data: unknown): Blob {
+async function responseToAudioBlobAsync(data: unknown, signal?: AbortSignal): Promise<Blob> {
   if (!data || typeof data !== 'object') {
     throw new Error('Gemini TTS không trả về dữ liệu âm thanh hợp lệ (phản hồi rỗng).');
   }
@@ -4229,15 +4229,21 @@ function responseToAudioBlob(data: unknown): Blob {
     steps?: Array<{ content?: Array<{ type?: string; data?: unknown; mime_type?: unknown }> }>;
   };
   if (typeof response?.audioData === 'string') {
-    return base64ToBlob(response.audioData, typeof response.audioMimeType === 'string'
-      ? response.audioMimeType
-      : 'audio/wav');
+    return base64ToBlobAsync(
+      response.audioData,
+      typeof response.audioMimeType === 'string' ? response.audioMimeType : 'audio/wav',
+      signal,
+    );
   }
   const parts = response?.candidates?.[0]?.content?.parts || [];
   const inlineData = parts.map((part) => part.inlineData || part.inline_data)
     .find((item) => item && typeof item === 'object') as { data?: unknown; mimeType?: unknown; mime_type?: unknown } | undefined;
   if (typeof inlineData?.data === 'string') {
-    return base64ToBlob(inlineData.data, String(inlineData.mimeType || inlineData.mime_type || 'audio/wav'));
+    return base64ToBlobAsync(
+      inlineData.data,
+      String(inlineData.mimeType || inlineData.mime_type || 'audio/wav'),
+      signal,
+    );
   }
   const outputAudio = response?.outputs
     ?.find((item) => item?.type === 'audio' && typeof item.data === 'string');
@@ -4247,16 +4253,14 @@ function responseToAudioBlob(data: unknown): Blob {
   const audioData = response?.output_audio?.data || outputAudio?.data || stepAudio?.data;
   const audioMimeType = response?.output_audio?.mime_type || outputAudio?.mime_type || stepAudio?.mime_type || 'audio/wav';
   if (typeof audioData === 'string') {
-    return base64ToBlob(audioData, String(audioMimeType));
+    return base64ToBlobAsync(audioData, String(audioMimeType), signal);
   }
   throw new Error('Gemini TTS không trả về dữ liệu âm thanh.');
 }
 
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return new Blob([bytes], { type: mimeType });
+async function base64ToBlobAsync(base64: string, mimeType: string, signal?: AbortSignal): Promise<Blob> {
+  const bytes = await decodeBase64ToBytesAsync(base64, signal);
+  return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType });
 }
 
 function resolveServerKeySlot(key: string): number {
@@ -4278,7 +4282,7 @@ export async function postReaderApi(
   const isSegmentPath = path.endsWith('/segment');
   const isGeneratePath = path.endsWith('/generate');
   const isTextGenerationPath = isSegmentPath || isGeneratePath;
-  const requestTimeoutMs = isTextGenerationPath ? 60_000 : 75_000;
+  const requestTimeoutMs = isTextGenerationPath ? 60_000 : 120_000;
   beginNetworkTransfer();
   recordNetworkActivity();
   try {

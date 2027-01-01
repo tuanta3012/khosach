@@ -123,6 +123,62 @@ function getErrorDiagnostics(error: unknown): { status?: number; message?: strin
   };
 }
 
+export interface AudioBookWorkerLimits {
+  effectiveWorkerCeiling: number;
+  maxInFlightPostProcess: number;
+}
+
+export function resolveAudioBookWorkerLimits(params: {
+  defaultModelWorkers: number;
+  isAndroidNative: boolean;
+  deviceMemoryGb?: number;
+  effectiveNetworkType?: string;
+}): AudioBookWorkerLimits {
+  const defaultModelWorkers = Math.max(1, Math.floor(params.defaultModelWorkers || 1));
+  if (!params.isAndroidNative) {
+    return {
+      effectiveWorkerCeiling: defaultModelWorkers,
+      maxInFlightPostProcess: Math.max(4, Math.min(8, defaultModelWorkers + 1)),
+    };
+  }
+  const memGb =
+    typeof params.deviceMemoryGb === 'number' &&
+    Number.isFinite(params.deviceMemoryGb) &&
+    params.deviceMemoryGb > 0
+      ? params.deviceMemoryGb
+      : undefined;
+  let ramCeiling =
+    memGb === undefined
+      ? Math.min(6, defaultModelWorkers)
+      : memGb <= 2
+        ? 3
+        : memGb <= 4
+          ? 5
+          : memGb < 6
+            ? 6
+            : defaultModelWorkers;
+
+  const netType = (params.effectiveNetworkType || '').toLowerCase();
+  if (netType === 'slow-2g' || netType === '2g') {
+    ramCeiling = Math.min(ramCeiling, 2);
+  } else if (netType === '3g') {
+    ramCeiling = Math.min(ramCeiling, 4);
+  }
+
+  const effectiveWorkerCeiling = Math.max(1, Math.min(defaultModelWorkers, ramCeiling));
+  const maxInFlightPostProcess =
+    memGb !== undefined && memGb <= 3
+      ? 3
+      : memGb !== undefined && memGb <= 4
+        ? 4
+        : 6;
+
+  return {
+    effectiveWorkerCeiling,
+    maxInFlightPostProcess,
+  };
+}
+
 export const AUDIOBOOK_DIR_ALIAS_PREFIX = 'khosach_audiobook_dir_alias_v1';
 
 function getManifestCacheKey(folderUri: string | undefined, bookDir: string): string {
@@ -2981,11 +3037,19 @@ export async function runAudioBookDownload(
     const effectiveKeyCount = configuredKeyCount > 0 ? Math.max(1, usableKeyCount) : 0;
     const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
     const defaultModelWorkers = getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount);
-    // Trên Android native, giới hạn tối đa 3 worker tải TTS song song để cân bằng với 2 bộ giải mã MediaCodec Opus
-    // và tránh bão hòa mạng 4G/CPU gây lỗi timeout 408 khi tải đồng thời nhiều file WAV 18MB.
-    const effectiveWorkerCeiling = isAndroidNative
-      ? Math.min(3, defaultModelWorkers)
-      : defaultModelWorkers;
+    const navEnv =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & {
+            deviceMemory?: number;
+            connection?: { effectiveType?: string };
+          })
+        : undefined;
+    const { effectiveWorkerCeiling, maxInFlightPostProcess } = resolveAudioBookWorkerLimits({
+      defaultModelWorkers,
+      isAndroidNative,
+      deviceMemoryGb: navEnv?.deviceMemory,
+      effectiveNetworkType: navEnv?.connection?.effectiveType,
+    });
     const requestedConcurrency = params.maxConcurrency !== undefined && Number.isFinite(params.maxConcurrency)
       ? Math.max(1, Math.floor(params.maxConcurrency))
       : effectiveWorkerCeiling;
@@ -3012,6 +3076,7 @@ export async function runAudioBookDownload(
         fallbackModel: FALLBACK_TTS_MODEL,
         fallbackReadyKeys,
         workerLimit,
+        maxInFlightPostProcess,
       });
       if (usableKeyCount === 0) {
         log.warn('[AudioBook] Cảnh báo RPD sớm: toàn bộ API key đều đã cạn hạn mức ngày (RPD) trên cả primary và fallback.', {
@@ -3056,9 +3121,8 @@ export async function runAudioBookDownload(
     const MANIFEST_CHECKPOINT_DEBOUNCE_MS = 20_000;
     const MANIFEST_CHECKPOINT_MAX_INTERVAL_MS = 120_000;
     const MANIFEST_CHECKPOINT_BATCH_COUNT = 8;
-    // Trên Android MediaCodec, chỉ cho phép 2 tác vụ nén đồng thời; giới hạn in-flight post-process = 2
-    // để tránh tích tụ hàng đợi nén (queueWaitMs) khi download worker hoàn thành nhanh hơn bộ nén.
-    const MAX_IN_FLIGHT_POST_PROCESS = isAndroidNative ? 2 : 3;
+    // Giữ buffer tối đa ~6 blob WAV trong RAM để worker tải tiếp ngay chunk mới thay vì đứng chờ nén xong.
+    const MAX_IN_FLIGHT_POST_PROCESS = maxInFlightPostProcess;
     let postProcessInFlight = 0;
     const postProcessWaiters: Array<() => void> = [];
     const postProcessTasks = new Set<Promise<void>>();
@@ -3590,7 +3654,10 @@ export async function runAudioBookDownload(
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          const capturedSynthResult = synthResult;
+          let pendingSourceBlob: Blob | null = synthResult.blob;
+          const capturedSourceBytes = pendingSourceBlob.size;
+          const capturedModelUsed = synthResult.model;
+          const capturedIsCopyrightRewrite = Boolean(synthResult.isCopyrightRewrite);
           const capturedCacheHit = cacheHit;
           const capturedCacheLookupMs = cacheLookupMs;
           const capturedTtsMs = ttsMs;
@@ -3607,17 +3674,20 @@ export async function runAudioBookDownload(
           const postProcessTask = (async () => {
             try {
               const packageStart = Date.now();
-              const packaged = await packager.packageBlob(capturedSynthResult.blob, {
+              const sourceBlob = pendingSourceBlob;
+              pendingSourceBlob = null;
+              const packaged = await packager.packageBlob(sourceBlob!, {
                 targetCodec: compressionPreset.codec,
                 targetBitrateKbps: compressionPreset.opusBitrateKbps,
                 fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
+                includeBlob: false,
                 signal: workersController.signal,
               });
               const packageDurationMs = Date.now() - packageStart;
               const encodeDurationMs = packaged.encodeDurationMs ?? packageDurationMs;
               const queueWaitMs = packaged.queueWaitMs ?? Math.max(0, packageDurationMs - encodeDurationMs);
               compressionMs = encodeDurationMs;
-              const slowThresholdMs = getSlowCompressionThresholdMs(capturedSynthResult.blob.size);
+              const slowThresholdMs = getSlowCompressionThresholdMs(capturedSourceBytes);
               if (encodeDurationMs > slowThresholdMs) {
                 const liveSlowIdx = findEntryArrayIndex(entry);
                 log.warn(`[AudioBook] Nén audio chunk kéo dài vượt ${Math.round(slowThresholdMs / 1000)} giây:`, {
@@ -3631,7 +3701,7 @@ export async function runAudioBookDownload(
                   packageDurationMs,
                   thresholdMs: slowThresholdMs,
                   codec: packaged.audioFormat.codec,
-                  audioBytes: capturedSynthResult.blob.size,
+                  audioBytes: capturedSourceBytes,
                 });
                 log.tts('audiobook.compress.slow', {
                   bookId: manifest!.bookId,
@@ -3642,7 +3712,7 @@ export async function runAudioBookDownload(
                   elapsedMs: encodeDurationMs,
                   queueWaitMs,
                   packageDurationMs,
-                  audioBytes: capturedSynthResult.blob.size,
+                  audioBytes: capturedSourceBytes,
                 });
               }
               if (params.signal.aborted || workersController.signal.aborted) {
@@ -3684,11 +3754,11 @@ export async function runAudioBookDownload(
               entry.status = 'done';
               entry.filePath = fileName;
               entry.durationMs = packaged.durationMs;
-              entry.modelUsed = capturedSynthResult.model;
+              entry.modelUsed = capturedModelUsed;
               entry.primaryCacheKey = capturedPrimaryCacheKey;
               entry.textHash = capturedCacheScope.textHash;
               delete entry.lastError;
-              if (capturedSynthResult.isCopyrightRewrite || capturedResolvedSplitDepth > 0) {
+              if (capturedIsCopyrightRewrite || capturedResolvedSplitDepth > 0) {
                 entry.isCopyrightRewrite = true;
                 entry.rewriteSourceCharStart = entry.sourceStartOffset ?? entry.charStart;
                 entry.rewriteSourceCharEnd = entry.sourceEndOffset ?? entry.charEnd;
@@ -3709,7 +3779,7 @@ export async function runAudioBookDownload(
                   parentChunkIndex: capturedCacheScope.parentChunkIndex,
                   splitDepth: capturedResolvedSplitDepth,
                   totalChunks: manifest!.totalChunks,
-                  model: capturedSynthResult.model,
+                  model: capturedModelUsed,
                   totalKeys: getEffectiveGeminiKeys().length,
                   activeConcurrency: Math.min(activeEntries.size, workerCount),
                 });
@@ -3740,9 +3810,9 @@ export async function runAudioBookDownload(
                 compressionMs,
                 storageWriteMs,
                 elapsedMs: Date.now() - capturedChunkStartedAt,
-                sourceBytes: capturedSynthResult.blob.size,
+                sourceBytes: capturedSourceBytes,
                 packagedBytes: packaged.sizeBytes,
-                model: capturedSynthResult.model,
+                model: capturedModelUsed,
               });
               if (!params.signal.aborted) {
                 emitSnapshot(
@@ -3918,6 +3988,7 @@ export async function runAudioBookDownload(
                   targetCodec: compressionPreset.codec,
                   targetBitrateKbps: compressionPreset.opusBitrateKbps,
                   fallbackBitrateKbps: compressionPreset.aacFallbackBitrateKbps,
+                  includeBlob: false,
                   signal: workersController.signal,
                 });
                 const fallbackIdxNow = findEntryArrayIndex(entry);

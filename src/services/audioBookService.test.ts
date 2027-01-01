@@ -6,6 +6,7 @@ import {
   getAudioBookRangeSummary,
   mapAudioBookChunkFractionToSource,
   reconcileEbookAudioBookStatus,
+  resolveAudioBookWorkerLimits,
   type AudioBookChunkEntry,
   type AudioBookManifest,
 } from './audioBookService';
@@ -338,5 +339,47 @@ test('mapAudioBookChunkFractionToSource stays proportional when short dialogue m
   const at50 = mapAudioBookChunkFractionToSource(chunk, 0.5, scriptText.length, scriptText);
   const expected50 = Math.round(100 + scriptText.length * 0.5);
   assert.ok(Math.abs(at50.charOffset - expected50) <= 2, `expected ~${expected50}, got ${at50.charOffset}`);
+});
+
+test('resolveAudioBookWorkerLimits scales workers with device RAM and network without starving 9-key pools', () => {
+  assert.deepEqual(
+    resolveAudioBookWorkerLimits({
+      defaultModelWorkers: 8,
+      isAndroidNative: true,
+      deviceMemoryGb: 8,
+      effectiveNetworkType: '4g',
+    }),
+    { effectiveWorkerCeiling: 8, maxInFlightPostProcess: 6 },
+  );
+
+  assert.deepEqual(
+    resolveAudioBookWorkerLimits({
+      defaultModelWorkers: 8,
+      isAndroidNative: true,
+      deviceMemoryGb: 4,
+      effectiveNetworkType: '4g',
+    }),
+    { effectiveWorkerCeiling: 5, maxInFlightPostProcess: 4 },
+  );
+
+  assert.deepEqual(
+    resolveAudioBookWorkerLimits({
+      defaultModelWorkers: 8,
+      isAndroidNative: true,
+      deviceMemoryGb: 8,
+      effectiveNetworkType: '3g',
+    }),
+    { effectiveWorkerCeiling: 4, maxInFlightPostProcess: 6 },
+  );
+
+  assert.deepEqual(
+    resolveAudioBookWorkerLimits({
+      defaultModelWorkers: 8,
+      isAndroidNative: true,
+      deviceMemoryGb: 8,
+      effectiveNetworkType: '2g',
+    }),
+    { effectiveWorkerCeiling: 2, maxInFlightPostProcess: 6 },
+  );
 });
 

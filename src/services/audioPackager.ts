@@ -119,6 +119,7 @@ export interface AudioCompressor {
     targetBitrateKbps: number;
     targetCodec?: 'opus' | 'aac';
     fallbackBitrateKbps?: number;
+    includeBlob?: boolean;
     signal?: AbortSignal;
   }): Promise<PackagedAudioChunk | null>;
 }
@@ -645,6 +646,32 @@ export function normalizeWavBytesToCompactMono(
 
 const DEFAULT_ANDROID_COMPRESSION_CONCURRENCY = 2;
 
+export function resolveDefaultAndroidCompressionConcurrency(options?: {
+  hardwareConcurrency?: number;
+  deviceMemoryGb?: number;
+}): number {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : undefined;
+  const hw = options?.hardwareConcurrency ?? nav?.hardwareConcurrency;
+  const mem = options?.deviceMemoryGb ?? nav?.deviceMemory;
+  const hasEnoughCores = typeof hw === 'number' && Number.isFinite(hw) && hw >= 6;
+  const hasEnoughRam = mem === undefined || !Number.isFinite(mem) || mem >= 6;
+  return hasEnoughCores && hasEnoughRam ? 3 : DEFAULT_ANDROID_COMPRESSION_CONCURRENCY;
+}
+
+export function computeBase64DecodedByteLength(base64: string): number {
+  if (!base64) return 0;
+  const hasWhitespace = /[\s\r\n]/.test(base64);
+  const compact = hasWhitespace ? base64.replace(/\s+/g, '') : base64;
+  if (!compact) return 0;
+  let padding = 0;
+  if (compact.endsWith('==')) padding = 2;
+  else if (compact.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
+}
+
 function yieldToUi(): Promise<void> {
   return new Promise<void>((resolve) => {
     if (typeof window !== 'undefined') {
@@ -661,8 +688,8 @@ class AndroidAudioCompressor implements AudioCompressor {
   private activeCount = 0;
   private readonly waiters: Array<() => void> = [];
 
-  constructor(maxConcurrent = DEFAULT_ANDROID_COMPRESSION_CONCURRENCY) {
-    this.maxConcurrent = Math.max(1, Math.min(2, Math.floor(maxConcurrent)));
+  constructor(maxConcurrent = resolveDefaultAndroidCompressionConcurrency()) {
+    this.maxConcurrent = Math.max(1, Math.min(3, Math.floor(maxConcurrent)));
   }
 
   private async runBounded<T>(
@@ -717,7 +744,7 @@ class AndroidAudioCompressor implements AudioCompressor {
     fallbackSampleRate: number,
     fallbackBitrateKbps: number,
     fallbackDurationMs: number,
-    timing?: { queueWaitMs?: number; encodeDurationMs?: number; signal?: AbortSignal },
+    timing?: { queueWaitMs?: number; encodeDurationMs?: number; includeBlob?: boolean; signal?: AbortSignal },
   ): Promise<PackagedAudioChunk> {
     if (!res.compressed || !res.base64) {
       throw new Error(res.reason || `Android MediaCodec không trả về dữ liệu ${codec.toUpperCase()}.`);
@@ -726,27 +753,49 @@ class AndroidAudioCompressor implements AudioCompressor {
     if ((res.extension || '').toLowerCase() !== expectedExt) {
       throw new Error(`Định dạng đầu ra ${codec.toUpperCase()} không hợp lệ: ${res.extension || 'không xác định'}.`);
     }
-    const bytes = await decodeBase64ToBytesAsync(res.base64, timing?.signal);
-    if (codec === 'opus') {
-      if (bytes.byteLength < 28 || readAscii(bytes, 0, 4) !== 'OggS') {
-        throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp Ogg Opus hợp lệ.');
+    const includeBlob = timing?.includeBlob !== false;
+    const mimeType = res.mimeType || (codec === 'opus' ? 'audio/ogg' : 'audio/mp4');
+    let sizeBytes = 0;
+    let blob: Blob;
+    if (includeBlob) {
+      const bytes = await decodeBase64ToBytesAsync(res.base64, timing?.signal);
+      if (codec === 'opus') {
+        if (bytes.byteLength < 28 || readAscii(bytes, 0, 4) !== 'OggS') {
+          throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp Ogg Opus hợp lệ.');
+        }
+      } else if (bytes.byteLength < 16 || readAscii(bytes, 4, 4) !== 'ftyp') {
+        throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp MP4/M4A hợp lệ.');
       }
-    } else if (bytes.byteLength < 16 || readAscii(bytes, 4, 4) !== 'ftyp') {
-      throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp MP4/M4A hợp lệ.');
+      sizeBytes = bytes.byteLength;
+      blob = new Blob(
+        [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+        { type: mimeType },
+      );
+    } else {
+      sizeBytes = computeBase64DecodedByteLength(res.base64);
+      const headerSample = res.base64.slice(0, 40).replace(/\s+/g, '').slice(0, 24);
+      const headerBytes = base64ToUint8Array(headerSample);
+      if (codec === 'opus') {
+        if (sizeBytes < 28 || readAscii(headerBytes, 0, 4) !== 'OggS') {
+          throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp Ogg Opus hợp lệ.');
+        }
+      } else if (sizeBytes < 16 || readAscii(headerBytes, 4, 4) !== 'ftyp') {
+        throw new Error('Đầu ra MediaMuxer rỗng hoặc không phải tệp MP4/M4A hợp lệ.');
+      }
+      blob = new Blob([], { type: mimeType });
     }
 
-    const mimeType = res.mimeType || (codec === 'opus' ? 'audio/ogg' : 'audio/mp4');
     const sampleRate = res.sampleRate || fallbackSampleRate;
     const bitrateKbps = res.bitrateKbps || fallbackBitrateKbps;
     const durationMs = res.durationMs && res.durationMs > 0 ? res.durationMs : fallbackDurationMs;
 
     return {
-      blob: new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mimeType }),
+      blob,
       base64: res.base64,
       mimeType,
       extension: expectedExt,
       durationMs,
-      sizeBytes: bytes.byteLength,
+      sizeBytes,
       ...(timing?.queueWaitMs !== undefined ? { queueWaitMs: timing.queueWaitMs } : {}),
       ...(timing?.encodeDurationMs !== undefined ? { encodeDurationMs: timing.encodeDurationMs } : {}),
       audioFormat: {
@@ -767,6 +816,7 @@ class AndroidAudioCompressor implements AudioCompressor {
     targetBitrateKbps: number;
     targetCodec?: 'opus' | 'aac';
     fallbackBitrateKbps?: number;
+    includeBlob?: boolean;
     signal?: AbortSignal;
   }): Promise<PackagedAudioChunk | null> {
     if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
@@ -820,7 +870,12 @@ class AndroidAudioCompressor implements AudioCompressor {
             input.sampleRate,
             input.targetBitrateKbps,
             input.durationMs,
-            { queueWaitMs, encodeDurationMs: Date.now() - compressionStartedAt, signal: input.signal },
+            {
+              queueWaitMs,
+              encodeDurationMs: Date.now() - compressionStartedAt,
+              includeBlob: input.includeBlob,
+              signal: input.signal,
+            },
           );
           if (opusElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
             log.tts('audiobook.compress.native.slow', {
@@ -876,7 +931,12 @@ class AndroidAudioCompressor implements AudioCompressor {
           input.sampleRate,
           aacBitrateKbps,
           input.durationMs,
-          { queueWaitMs, encodeDurationMs: Date.now() - compressionStartedAt, signal: input.signal },
+          {
+            queueWaitMs,
+            encodeDurationMs: Date.now() - compressionStartedAt,
+            includeBlob: input.includeBlob,
+            signal: input.signal,
+          },
         );
         if (aacElapsedMs > getSlowCompressionThresholdMs(input.wavBytes.byteLength)) {
           log.tts('audiobook.compress.native.slow', {
@@ -916,12 +976,14 @@ export class AudioPackager {
       targetBitrateKbps?: number;
       targetCodec?: 'opus' | 'aac';
       fallbackBitrateKbps?: number;
+      includeBlob?: boolean;
       signal?: AbortSignal;
     },
   ): Promise<PackagedAudioChunk> {
     if (options?.signal?.aborted) {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
+    const includeBlob = options?.includeBlob !== false;
     const targetCodec = options?.targetCodec ?? 'opus';
     const bitrateKbps = options?.targetBitrateKbps ?? AUDIOBOOK_SPEECH_PROFILE.bitrateKbps;
     const fallbackBitrateKbps = options?.fallbackBitrateKbps ?? bitrateKbps;
@@ -933,12 +995,14 @@ export class AudioPackager {
     if (isDefaultOrNoCompressor) {
       const cachedMap = packagedBlobCache.get(sourceBlob);
       const cachedPackaged = cachedMap?.get(cacheKey);
-      if (cachedPackaged) {
+      if (cachedPackaged && (!includeBlob || cachedPackaged.blob.size > 0)) {
         return cachedPackaged;
       }
       // If blob was already packaged into matching OGG/Opus or M4A/AAC container, return without re-compressing
       if (sourceBlob.type.toLowerCase().includes('ogg') && targetCodec === 'opus' && cachedMap?.size) {
-        const existingOgg = Array.from(cachedMap.values()).find((item) => item.extension === 'ogg');
+        const existingOgg = Array.from(cachedMap.values()).find(
+          (item) => item.extension === 'ogg' && (!includeBlob || item.blob.size > 0),
+        );
         if (existingOgg) return existingOgg;
       }
     }
@@ -977,12 +1041,15 @@ export class AudioPackager {
           targetBitrateKbps: bitrateKbps,
           targetCodec,
           fallbackBitrateKbps,
+          includeBlob,
           signal: options?.signal,
         });
         if (compressed) {
-          const cacheMap = packagedBlobCache.get(compressed.blob) || new Map<string, PackagedAudioChunk>();
-          cacheMap.set(cacheKey, compressed);
-          packagedBlobCache.set(compressed.blob, cacheMap);
+          if (includeBlob && compressed.blob.size > 0) {
+            const cacheMap = packagedBlobCache.get(compressed.blob) || new Map<string, PackagedAudioChunk>();
+            cacheMap.set(cacheKey, compressed);
+            packagedBlobCache.set(compressed.blob, cacheMap);
+          }
           return compressed;
         }
         throw new Error('Bộ nén âm thanh không trả về dữ liệu đầu ra.');
@@ -1018,10 +1085,12 @@ export class AudioPackager {
       const wavBase64 = await encodeBytesToBase64Async(normalized.wavBytes, options?.signal);
       const effectiveBitrateKbps = Math.round((normalized.sampleRate * 16) / 1000);
       return {
-        blob: new Blob(
-          [normalized.wavBytes.buffer.slice(normalized.wavBytes.byteOffset, normalized.wavBytes.byteOffset + normalized.wavBytes.byteLength) as ArrayBuffer],
-          { type: 'audio/wav' },
-        ),
+        blob: includeBlob
+          ? new Blob(
+              [normalized.wavBytes.buffer.slice(normalized.wavBytes.byteOffset, normalized.wavBytes.byteOffset + normalized.wavBytes.byteLength) as ArrayBuffer],
+              { type: 'audio/wav' },
+            )
+          : new Blob([], { type: 'audio/wav' }),
         base64: wavBase64,
         mimeType: 'audio/wav',
         extension: 'wav',

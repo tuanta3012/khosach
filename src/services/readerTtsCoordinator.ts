@@ -222,8 +222,9 @@ export function getModelWorkerCount(model: string, configuredKeysCount: number):
     return Math.min(keyCount, Math.max(3, Math.ceil(keyCount * 0.6)));
   }
   if (model === PRIMARY_TTS_MODEL || model === FALLBACK_TTS_MODEL) {
-    if (keyCount <= 2) return keyCount;
-    return Math.min(5, keyCount);
+    if (keyCount <= 6) return keyCount;
+    // Giữ lại tối thiểu 1 key dự phòng cho nghe trực tiếp hoặc đảo key ngay khi gặp 503/429.
+    return Math.min(10, keyCount - 1);
   }
   return keyCount;
 }
