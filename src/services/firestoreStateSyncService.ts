@@ -186,15 +186,10 @@ export function buildSyncedTtsPrefsFromLocal(updatedAt = Date.now()): SyncedTtsP
   const compressionMode = loadAudioBookCompressionMode();
   return {
     mode: settings.mode === 'dialogue' ? 'dialogue' : 'single',
-    onlineEngine: settings.onlineEngine ?? 'auto',
-    audioBookEngine: settings.audioBookEngine ?? 'auto',
     singleVoice: settings.singleVoice,
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
     character2Voice: settings.character2Voice,
-    edgeSingleVoice: settings.edgeSingleVoice,
-    edgeNarratorVoice: settings.edgeNarratorVoice,
-    edgeCharacter1Voice: settings.edgeCharacter1Voice,
     stylePreset: settings.stylePreset,
     presetId: settings.presetId,
     presetManuallySelected: settings.presetManuallySelected === true,

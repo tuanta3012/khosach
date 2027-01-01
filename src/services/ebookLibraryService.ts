@@ -254,25 +254,13 @@ export function normalizeSyncedTtsPrefs(raw: unknown): SyncedTtsPrefs | undefine
   const languageOverride = raw.languageOverride === 'vi' || raw.languageOverride === 'foreign' ? raw.languageOverride : 'auto';
   const foreignGender = raw.foreignGender === 'male' ? 'male' : 'female';
   const compressionMode = raw.compressionMode === 'light' || raw.compressionMode === 'max' ? raw.compressionMode : 'medium';
-  const normalizeEngine = (v: unknown): 'auto' | 'gemini' | 'edge' | undefined =>
-    v === 'auto' || v === 'gemini' || v === 'edge' ? v : undefined;
-  const onlineEngine = normalizeEngine(raw.onlineEngine);
-  const audioBookEngine = normalizeEngine(raw.audioBookEngine);
   const str = (v: unknown, max = 128) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-  const edgeSingleVoice = str(raw.edgeSingleVoice, 64);
-  const edgeNarratorVoice = str(raw.edgeNarratorVoice, 64);
-  const edgeCharacter1Voice = str(raw.edgeCharacter1Voice, 64);
   return {
     mode,
-    ...(onlineEngine ? { onlineEngine } : {}),
-    ...(audioBookEngine ? { audioBookEngine } : {}),
     singleVoice: str(raw.singleVoice, 64),
     narratorVoice: str(raw.narratorVoice, 64),
     character1Voice: str(raw.character1Voice, 64),
     character2Voice: str(raw.character2Voice, 64),
-    ...(edgeSingleVoice ? { edgeSingleVoice } : {}),
-    ...(edgeNarratorVoice ? { edgeNarratorVoice } : {}),
-    ...(edgeCharacter1Voice ? { edgeCharacter1Voice } : {}),
     stylePreset: str(raw.stylePreset, 64),
     presetId: str(raw.presetId, 64),
     presetManuallySelected: raw.presetManuallySelected === true,

@@ -98,16 +98,10 @@ public class EbookFolderPickerPlugin extends Plugin {
         thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
         return thread;
     });
-    private final ExecutorService edgeTtsExecutor = Executors.newFixedThreadPool(2, runnable -> {
-        Thread thread = new Thread(runnable, "khosach-edge-tts");
-        thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
-        return thread;
-    });
     private final Map<String, Object> folderMutationLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> backupMetadataLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> epubFileLocks = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> audioCompressionCancellations = new ConcurrentHashMap<>();
-    private final Map<String, EdgeTtsClient.CancelHandle> edgeTtsCancellations = new ConcurrentHashMap<>();
     private final Map<String, AtomicBoolean> downloadCancellations = new ConcurrentHashMap<>();
     private final Map<String, HttpURLConnection> activeDownloadConnections = new ConcurrentHashMap<>();
     private final Map<String, Uri> resolvedEbookUrisByKey = new ConcurrentHashMap<>();
@@ -1761,45 +1755,6 @@ public class EbookFolderPickerPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void synthesizeEdgeTts(PluginCall call) {
-        String rawSsml = call.getString("ssml");
-        if (rawSsml == null || rawSsml.trim().isEmpty()) {
-            call.reject("Thiếu nội dung SSML cho Edge TTS.");
-            return;
-        }
-        String reqId = call.getString("requestId");
-        if (reqId == null || reqId.trim().isEmpty()) {
-            reqId = "edge-" + Long.toHexString(System.nanoTime());
-        }
-        final String synthesisId = reqId.trim();
-        final String ssml = rawSsml.trim();
-        JSArray rawTurns = call.getArray("turns");
-        final List<EdgeTtsClient.TurnSpec> turns = EdgeTtsClient.parseTurnsJson(rawTurns != null ? rawTurns.toString() : null);
-        final EdgeTtsClient.CancelHandle cancelHandle = new EdgeTtsClient.CancelHandle();
-        edgeTtsCancellations.put(synthesisId, cancelHandle);
-
-        edgeTtsExecutor.execute(() -> {
-            try {
-                byte[] mp3Bytes = EdgeTtsClient.synthesizeOrStream(ssml, turns, cancelHandle, null);
-                int durationMs = EdgeTtsClient.readMp3DurationMs(mp3Bytes);
-                JSObject result = new JSObject();
-                result.put("base64", Base64.encodeToString(mp3Bytes, Base64.NO_WRAP));
-                result.put("mimeType", EdgeTtsClient.MIME_TYPE);
-                result.put("durationMs", durationMs);
-                result.put("compressed", false);
-                call.resolve(result);
-            } catch (Exception error) {
-                call.reject(
-                    error.getMessage() != null ? error.getMessage() : "Không thể tạo giọng đọc Edge TTS.",
-                    error
-                );
-            } finally {
-                edgeTtsCancellations.remove(synthesisId, cancelHandle);
-            }
-        });
-    }
-
-    @PluginMethod
     public void cancelAudioCompression(PluginCall call) {
         String requestId = call.getString("requestId");
         if (requestId == null || requestId.trim().isEmpty()) {
@@ -1808,8 +1763,6 @@ public class EbookFolderPickerPlugin extends Plugin {
         }
         AtomicBoolean cancellation = audioCompressionCancellations.get(requestId);
         if (cancellation != null) cancellation.set(true);
-        EdgeTtsClient.CancelHandle edgeCancel = edgeTtsCancellations.get(requestId);
-        if (edgeCancel != null) edgeCancel.cancel();
         call.resolve();
     }
 
@@ -3866,7 +3819,6 @@ public class EbookFolderPickerPlugin extends Plugin {
         metadataWritebackExecutor.shutdownNow();
         audioBookIoExecutor.shutdownNow();
         audioCompressionExecutor.shutdownNow();
-        edgeTtsExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 

@@ -437,12 +437,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     @PluginMethod
     public void startTtsStream(PluginCall call) {
         String requestedPlaybackId = call.getString("playbackId");
-        String engine = "edge".equals(call.getString("engine", "gemini")) ? "edge" : "gemini";
         String url = call.getString("url", "");
         String body = call.getString("body", "");
-        String edgeSsml = call.getString("edgeSsml", "");
-        JSArray edgeTurnsArr = call.getArray("edgeTurns");
-        String edgeTurnsJson = edgeTurnsArr != null ? edgeTurnsArr.toString() : "";
         JSObject rawHeaders = call.getObject("headers");
         String title = call.getString("title", "Kho sách");
         String subtitle = call.getString("subtitle", "Đang phát");
@@ -455,9 +451,7 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             ? Math.max(0, Math.min(10000, transitionPauseObj))
             : 0;
 
-        boolean validEdge = "edge".equals(engine) && edgeSsml != null && !edgeSsml.trim().isEmpty();
-        boolean validGemini = "gemini".equals(engine) && url != null && !url.trim().isEmpty() && body != null && !body.isEmpty();
-        if (!validEdge && !validGemini) {
+        if (url == null || url.trim().isEmpty() || body == null || body.isEmpty()) {
             call.reject("Thiếu thông tin kết nối luồng âm thanh.");
             return;
         }
@@ -469,9 +463,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
             ? requestedPlaybackId.trim()
             : UUID.randomUUID().toString();
         final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
-        final String cleanUrl = url != null ? url.trim() : "";
-        final String cleanBody = body != null ? body : "";
-        final String cleanEdgeSsml = edgeSsml != null ? edgeSsml : "";
+        final String cleanUrl = url.trim();
+        final String cleanBody = body;
 
         streamExecutor.execute(() -> {
             try {
@@ -493,9 +486,6 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                     cleanUrl,
                     headersMap,
                     cleanBody,
-                    engine,
-                    cleanEdgeSsml,
-                    edgeTurnsJson,
                     title,
                     subtitle,
                     startTimeMs,
@@ -520,24 +510,21 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     public void queueNextTtsStream(PluginCall call) {
         String playbackId = call.getString("playbackId");
         String afterPlaybackId = call.getString("afterPlaybackId");
-        String engine = "edge".equals(call.getString("engine", "gemini")) ? "edge" : "gemini";
         String url = call.getString("url", "");
         String body = call.getString("body", "");
-        String edgeSsml = call.getString("edgeSsml", "");
-        JSArray edgeTurnsArr = call.getArray("edgeTurns");
-        String edgeTurnsJson = edgeTurnsArr != null ? edgeTurnsArr.toString() : "";
         JSObject rawHeaders = call.getObject("headers");
         String title = call.getString("title", "Kho sách");
         String subtitle = call.getString("subtitle", "Đang phát");
 
-        boolean validEdge = "edge".equals(engine) && edgeSsml != null && !edgeSsml.trim().isEmpty();
-        boolean validGemini = "gemini".equals(engine) && url != null && !url.trim().isEmpty() && body != null && !body.isEmpty();
         if (
             playbackId == null ||
             playbackId.trim().isEmpty() ||
             afterPlaybackId == null ||
             afterPlaybackId.trim().isEmpty() ||
-            (!validEdge && !validGemini)
+            url == null ||
+            url.trim().isEmpty() ||
+            body == null ||
+            body.isEmpty()
         ) {
             JSObject res = buildStreamOutcomeResult(
                 playbackId != null ? playbackId.trim() : "",
@@ -556,9 +543,8 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         final long expectedGen = playbackGeneration.get();
         final String cleanPlaybackId = playbackId.trim();
         final String cleanAfterId = afterPlaybackId.trim();
-        final String cleanUrl = url != null ? url.trim() : "";
-        final String cleanBody = body != null ? body : "";
-        final String cleanEdgeSsml = edgeSsml != null ? edgeSsml : "";
+        final String cleanUrl = url.trim();
+        final String cleanBody = body;
         final Map<String, String> headersMap = parseStringHeaders(rawHeaders);
         Integer transitionPauseObj = call.getInt("transitionPauseMs", 0);
         final int transitionPauseMs = transitionPauseObj != null
@@ -586,9 +572,6 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                     cleanUrl,
                     headersMap,
                     cleanBody,
-                    engine,
-                    cleanEdgeSsml,
-                    edgeTurnsJson,
                     title,
                     subtitle,
                     transitionPauseMs

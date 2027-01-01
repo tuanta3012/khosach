@@ -36,7 +36,7 @@ export function getOrderedTtsModels(preferredModels?: string[]): string[] {
       new Set(
         preferredModels
           .map((m) => (typeof m === 'string' ? m.trim() : ''))
-          .filter((m) => m.length > 0 && !m.startsWith('edge-tts')),
+          .filter((m) => m.length > 0),
       ),
     );
     if (valid.length > 0) return valid;
@@ -49,8 +49,6 @@ export function getOrderedTtsModels(preferredModels?: string[]): string[] {
 export function formatTtsModelName(model?: string): string {
   if (!model) return '';
   const clean = model.replace(/^models\//, '').trim();
-  if (clean === 'edge-tts') return 'Edge TTS (MP3 48 kbps)';
-  if (clean === 'edge-tts-fallback') return 'Edge TTS dự phòng (MP3 48 kbps)';
   if (clean === PRIMARY_TTS_MODEL || clean === 'gemini-3.8-flash-tts') return '3.8 Flash TTS';
   if (clean === FALLBACK_TTS_MODEL || clean === 'gemini-3.8-flash-lite-tts') return '3.8 Flash Lite TTS';
   return clean;
@@ -60,8 +58,6 @@ export function formatTtsModelShortName(model?: string): string {
   if (!model) return '';
   const clean = model.replace(/^models\//, '').trim();
   const lower = clean.toLowerCase();
-  if (clean === 'edge-tts') return 'Edge TTS';
-  if (clean === 'edge-tts-fallback') return 'Edge (dự phòng)';
   if (clean === FALLBACK_TTS_MODEL || lower.includes('flash-lite') || lower.includes('lite-tts')) {
     return 'Lite TTS';
   }
