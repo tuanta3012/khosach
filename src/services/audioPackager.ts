@@ -1,6 +1,12 @@
 import { log } from '../utils/logger';
 import { Capacitor } from '@capacitor/core';
 import { EbookFolderPicker } from '@khosach/ebook-folder-picker';
+import {
+  EDGE_TTS_BITRATE_KBPS,
+  EDGE_TTS_MIME_TYPE,
+  EDGE_TTS_SAMPLE_RATE,
+  readMp3DurationMs,
+} from './edgeTtsSsml';
 
 export type AudioBookCompressionMode = 'light' | 'medium' | 'max';
 
@@ -89,7 +95,7 @@ export function saveAudioBookCompressionMode(mode: AudioBookCompressionMode): Au
 }
 
 export interface AudioBookAudioFormat {
-  container: 'ogg' | 'm4a' | 'wav' | string;
+  container: 'ogg' | 'm4a' | 'mp3' | 'wav' | string;
   mimeType: string;
   codec: string;
   channels: number;
@@ -942,12 +948,52 @@ export class AudioPackager {
         if (existingOgg) return existingOgg;
       }
     }
+    const sourceExt = extensionFromMimeType(sourceBlob.type);
+    if (isDefaultOrNoCompressor && sourceExt === 'mp3') {
+      const existingMp3 = packagedBlobCache.get(sourceBlob)?.get('mp3');
+      if (existingMp3) {
+        return existingMp3;
+      }
+    }
     const isAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
     const rawBuffer = await sourceBlob.arrayBuffer();
     if (options?.signal?.aborted) {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
     const rawBytes = new Uint8Array(rawBuffer);
+
+    // Edge TTS (48 kbps mono 24 kHz MP3): skip Opus/AAC compression and keep native MP3 directly
+    if (sourceExt === 'mp3') {
+      const mp3Base64 = await encodeBytesToBase64Async(rawBytes, options?.signal);
+      const mp3DurationMs = readMp3DurationMs(rawBytes, EDGE_TTS_BITRATE_KBPS);
+      const packagedMp3: PackagedAudioChunk = {
+        blob: sourceBlob.type === EDGE_TTS_MIME_TYPE
+          ? sourceBlob
+          : new Blob([rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength) as ArrayBuffer], {
+              type: EDGE_TTS_MIME_TYPE,
+            }),
+        base64: mp3Base64,
+        mimeType: EDGE_TTS_MIME_TYPE,
+        extension: 'mp3',
+        durationMs: mp3DurationMs,
+        sizeBytes: rawBytes.byteLength,
+        audioFormat: {
+          container: 'mp3',
+          mimeType: EDGE_TTS_MIME_TYPE,
+          codec: 'mp3',
+          channels: 1,
+          sampleRate: EDGE_TTS_SAMPLE_RATE,
+          bitrateKbps: EDGE_TTS_BITRATE_KBPS,
+        },
+      };
+      if (isDefaultOrNoCompressor) {
+        const cacheMap = packagedBlobCache.get(sourceBlob) || new Map<string, PackagedAudioChunk>();
+        cacheMap.set('mp3', packagedMp3);
+        packagedBlobCache.set(sourceBlob, cacheMap);
+      }
+      return packagedMp3;
+    }
+
     const normalized = normalizeWavBytesToCompactMono(rawBytes, sourceBlob.type || 'audio/wav');
     if (normalized.isPcmWav && normalized.durationMs <= 0) {
       throw new Error('Dữ liệu PCM không chứa mẫu audio hợp lệ.');
@@ -996,10 +1042,16 @@ export class AudioPackager {
       }
     }
 
-    const sourceExt = extensionFromMimeType(sourceBlob.type);
-    if (isAndroid && !normalized.isPcmWav && !normalized.isWavContainer && sourceExt !== 'm4a' && sourceExt !== 'ogg') {
+    if (
+      isAndroid &&
+      !normalized.isPcmWav &&
+      !normalized.isWavContainer &&
+      sourceExt !== 'm4a' &&
+      sourceExt !== 'ogg' &&
+      sourceExt !== 'mp3'
+    ) {
       throw new Error(
-        'Định dạng audio hiện tại không phải PCM/WAV, OGG hoặc M4A; không thể tạo tệp dự phòng an toàn.',
+        'Định dạng audio hiện tại không phải PCM/WAV, OGG, MP3 hoặc M4A; không thể tạo tệp dự phòng an toàn.',
       );
     }
 
@@ -1033,16 +1085,18 @@ export class AudioPackager {
     }
 
     const extension = sourceExt;
-    const mimeType = sourceBlob.type || (extension === 'ogg' ? 'audio/ogg' : 'audio/wav');
+    const mimeType = sourceBlob.type || (extension === 'ogg' ? 'audio/ogg' : extension === 'mp3' ? EDGE_TTS_MIME_TYPE : 'audio/wav');
     const base64 = await encodeBytesToBase64Async(rawBytes, options?.signal);
     const effectiveDurationMs =
       normalized.durationMs > 0
         ? normalized.durationMs
-        : extension === 'ogg'
-          ? readOggOpusDurationMs(rawBytes, bitrateKbps)
-          : extension === 'm4a'
-            ? readMp4DurationMs(rawBytes, bitrateKbps)
-            : 0;
+        : extension === 'mp3'
+          ? readMp3DurationMs(rawBytes, EDGE_TTS_BITRATE_KBPS)
+          : extension === 'ogg'
+            ? readOggOpusDurationMs(rawBytes, bitrateKbps)
+            : extension === 'm4a'
+              ? readMp4DurationMs(rawBytes, bitrateKbps)
+              : 0;
     const packagedResult: PackagedAudioChunk = {
       blob: sourceBlob,
       base64,
@@ -1054,10 +1108,10 @@ export class AudioPackager {
       audioFormat: {
         container: extension,
         mimeType,
-        codec: extension === 'ogg' ? 'opus' : extension === 'm4a' ? 'aac-lc' : 'source',
+        codec: extension === 'mp3' ? 'mp3' : extension === 'ogg' ? 'opus' : extension === 'm4a' ? 'aac-lc' : 'source',
         channels: normalized.channels,
         sampleRate: normalized.sampleRate,
-        bitrateKbps,
+        bitrateKbps: extension === 'mp3' ? EDGE_TTS_BITRATE_KBPS : bitrateKbps,
       },
     };
     if (isDefaultOrNoCompressor) {

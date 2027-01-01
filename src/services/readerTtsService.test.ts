@@ -1263,7 +1263,7 @@ test('streamOnlineReaderTts skips cache/compression, rotates keys on 429, and re
         throw new Error(`Unexpected postApi path ${path}`);
       },
       startNativeStream: async (opts) => {
-        const body = JSON.parse(opts.body) as { model: string; input: Array<{ content: Array<{ text: string }> }> };
+        const body = JSON.parse(opts.body || '{}') as { model: string; input?: Array<{ content?: Array<{ text: string }> }> };
         const sentText = body.input?.[0]?.content?.[0]?.text || '';
         const apiKey = opts.headers?.['x-goog-api-key'] || '';
         const playbackId = opts.playbackId || 'stream-1';

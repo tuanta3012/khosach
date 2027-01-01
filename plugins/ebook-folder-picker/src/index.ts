@@ -160,6 +160,11 @@ export interface EbookFolderPickerPlugin {
     channels?: number;
     bitrateKbps?: number;
   }): Promise<AudioBookCompressionResult>;
+  synthesizeEdgeTts(options: {
+    requestId?: string;
+    ssml: string;
+    turns?: EdgeTtsTurnPayload[];
+  }): Promise<EdgeTtsSynthesizeResult>;
   deleteEbook(options: { uri: string; relativePath: string }): Promise<void>;
   deleteEbooks(options: { uri: string; relativePaths: string[] }): Promise<EbookDeleteResult>;
   cacheEbook(options: { uri: string; relativePath: string }): Promise<CachedEbookFile>;
@@ -308,11 +313,26 @@ export interface AudioBookDownloadNotificationProgress {
   currentChunkPercent: number;
 }
 
+export interface EdgeTtsTurnPayload {
+  ssml: string;
+  pauseAfterMs?: number;
+}
+
+export interface EdgeTtsSynthesizeResult {
+  base64: string;
+  mimeType: string;
+  durationMs: number;
+  compressed?: boolean;
+}
+
 export interface BackgroundReaderTtsStreamOptions {
   playbackId?: string;
-  url: string;
+  engine?: 'gemini' | 'edge';
+  url?: string;
   headers?: Record<string, string>;
-  body: string;
+  body?: string;
+  edgeSsml?: string;
+  edgeTurns?: EdgeTtsTurnPayload[];
   title: string;
   subtitle: string;
   startTimeSec?: number;
@@ -322,9 +342,12 @@ export interface BackgroundReaderTtsStreamOptions {
 export interface BackgroundReaderTtsQueueStreamOptions {
   playbackId: string;
   afterPlaybackId: string;
-  url: string;
+  engine?: 'gemini' | 'edge';
+  url?: string;
   headers?: Record<string, string>;
-  body: string;
+  body?: string;
+  edgeSsml?: string;
+  edgeTurns?: EdgeTtsTurnPayload[];
   title: string;
   subtitle: string;
   transitionPauseMs?: number;

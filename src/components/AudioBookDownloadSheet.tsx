@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { ReaderTheme } from '../services/bookReaderEngine';
 import {
+  getManifestAudioFormatBreakdown,
   toAudioBookVoiceConfig,
   type AudioBookAvailabilityStatus,
   type AudioBookDownloadProgressSnapshot,
@@ -32,6 +33,9 @@ import {
 } from '../services/readerTtsCoordinator';
 import { getLanguageDisplayLabel } from '../utils/languageDetection';
 import { formatRemoteAudioBookSyncNotice } from '../utils/readerViewHelpers';
+import { resolveTtsEngineForNetwork } from '../services/edgeTtsSsml';
+import { getNetworkStatus } from '../services/networkService';
+import { EDGE_TTS_VOICES } from '../config/ttsVoicePresets';
 
 export interface AudioBookDownloadSheetProps {
   theme: ReaderTheme;
@@ -193,6 +197,17 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
           previewMarker: 'border-line-strong bg-line dark:border-[#4a4138] dark:bg-[#2f2923]',
         };
 
+  const [connectionType, setConnectionType] = React.useState<string>('wifi');
+  React.useEffect(() => {
+    let mounted = true;
+    void getNetworkStatus().then((s) => {
+      if (mounted) setConnectionType(s.connectionType);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const activeManifest = audioBookManifest;
   const effectiveVoiceSettings = getEffectiveTtsSettings(ttsSettings);
   const commonVoiceConfig = toAudioBookVoiceConfig(effectiveVoiceSettings);
@@ -212,16 +227,52 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
     (isComplete || hasManifestLanguageMismatch) && activeManifest?.voiceConfig && !isDownloadingAudioBook
       ? activeManifest.voiceConfig
       : commonVoiceConfig;
+  const effectiveAudioBookEngine = resolveTtsEngineForNetwork(
+    displayVoiceConfig.engine || effectiveVoiceSettings.audioBookEngine,
+    connectionType,
+  );
+  const targetAudioBookEngine = resolveTtsEngineForNetwork(
+    commonVoiceConfig.engine || effectiveVoiceSettings.audioBookEngine,
+    connectionType,
+  );
+  const isEdgeActive = effectiveAudioBookEngine === 'edge';
+  const manifestFormatBreakdown = getManifestAudioFormatBreakdown(activeManifest);
+  const hasManifestEngineMismatch = Boolean(
+    activeManifest &&
+    activeManifest.completedChunks > 0 &&
+    !hasManifestLanguageMismatch &&
+    !isDownloadingAudioBook &&
+    (
+      (targetAudioBookEngine === 'edge' && manifestFormatBreakdown.hasGeminiChunks && !manifestFormatBreakdown.hasEdgeChunks) ||
+      (targetAudioBookEngine === 'gemini' && manifestFormatBreakdown.hasEdgeChunks && !manifestFormatBreakdown.hasGeminiChunks)
+    ),
+  );
+  const mixedFormatLabel = manifestFormatBreakdown.extensions
+    .map((ext) => (ext === 'mp3' ? 'MP3 48 kbps' : ext === 'ogg' ? 'Opus' : ext.toUpperCase()))
+    .join(' + ');
   const narratorObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.narratorVoice);
   const char1VoiceId = displayVoiceConfig.character1Voice || displayVoiceConfig.characterVoice;
   const char1Obj = READER_TTS_VOICES.find((v) => v.id === char1VoiceId);
   const singleObj = READER_TTS_VOICES.find((v) => v.id === displayVoiceConfig.singleVoice);
+  const edgeSingleObj = EDGE_TTS_VOICES.find(
+    (v) => v.id === (displayVoiceConfig.edgeSingleVoice || displayVoiceConfig.singleVoice),
+  );
+  const edgeNarratorObj = EDGE_TTS_VOICES.find(
+    (v) => v.id === (displayVoiceConfig.edgeNarratorVoice || displayVoiceConfig.narratorVoice),
+  );
+  const edgeChar1Obj = EDGE_TTS_VOICES.find(
+    (v) => v.id === (displayVoiceConfig.edgeCharacter1Voice || char1VoiceId),
+  );
   const displayVoiceLanguage = displayVoiceConfig.languageCode || 'vi';
   const voiceSummary = displayVoiceLanguage !== 'vi'
     ? `${getLanguageDisplayLabel(displayVoiceLanguage)} · Giọng ${(displayVoiceConfig.foreignGender || 'female') === 'male' ? 'Nam' : 'Nữ'} (${displayVoiceConfig.singleVoice})`
-    : displayVoiceConfig.mode === 'dialogue'
-      ? `Hội thoại · ${narratorObj?.name || displayVoiceConfig.narratorVoice} & ${char1Obj?.name || char1VoiceId}`
-      : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
+    : isEdgeActive
+      ? displayVoiceConfig.mode === 'dialogue'
+        ? `Edge TTS Hội thoại · ${edgeNarratorObj?.name || 'Hoài My'} & ${edgeChar1Obj?.name || 'Nam Minh'}`
+        : `Edge TTS · ${edgeSingleObj?.name || 'Hoài My'} (${edgeSingleObj?.gender === 'male' ? 'Nam' : 'Nữ'})`
+      : displayVoiceConfig.mode === 'dialogue'
+        ? `Hội thoại · ${narratorObj?.name || displayVoiceConfig.narratorVoice} & ${char1Obj?.name || char1VoiceId}`
+        : `Độc thoại · ${singleObj?.name || displayVoiceConfig.singleVoice}`;
   const activePreset = getAudioBookCompressionPreset(audioBookCompressionMode);
   const compressionModes: AudioBookCompressionMode[] = ['light', 'medium', 'max'];
   const displayedRawModel =
@@ -408,48 +459,74 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                     Bản offline hiện có dùng <strong>{getLanguageDisplayLabel(storedVoiceLanguage)}</strong>, khác với cấu hình đang chọn (<strong>{getLanguageDisplayLabel(targetVoiceLanguage)}</strong>). App sẽ đọc trực tuyến theo cấu hình mới hoặc bạn có thể tải lại.
                   </div>
                 )}
+                {hasManifestEngineMismatch && (
+                  <div className={`mb-2 rounded-xl border px-3 py-1.5 text-[11px] leading-relaxed ${sheetPalette.muted}`}>
+                    Bản offline hiện tại dùng{' '}
+                    <strong>{manifestFormatBreakdown.hasEdgeChunks ? 'Edge TTS (MP3 48 kbps)' : 'Gemini TTS'}</strong>, khác với bộ máy đang chọn (<strong>{targetAudioBookEngine === 'edge' ? 'Edge TTS' : 'Gemini TTS'}</strong>).
+                  </div>
+                )}
               </div>
 
-              <div className="py-2.5">
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <span className={`text-xs font-bold ${sheetPalette.text}`}>Nén AudioBook</span>
-                  <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
-                    Opus .ogg · {activePreset.estimatedMbPerHour}
-                  </span>
+              {manifestFormatBreakdown.isMixed && !isDownloadingAudioBook ? (
+                <div className="py-2.5">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className={sheetPalette.text}>Định dạng AudioBook</span>
+                    <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
+                      {mixedFormatLabel}
+                    </span>
+                  </div>
                 </div>
-                <div
-                  role="radiogroup"
-                  aria-label="Chế độ nén AudioBook Opus"
-                  className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${sheetPalette.segmentBg}`}
-                >
-                  {compressionModes.map((modeKey) => {
-                    const preset = AUDIOBOOK_COMPRESSION_PRESETS[modeKey];
-                    const selected = audioBookCompressionMode === modeKey;
-                    return (
-                      <button
-                        key={modeKey}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        disabled={isDownloadingAudioBook}
-                        onClick={() => {
-                          const saved = saveAudioBookCompressionMode(modeKey);
-                          setAudioBookCompressionMode(saved);
-                          onTtsPrefsChanged?.();
-                        }}
-                        className={`flex min-h-[42px] flex-col items-center justify-center rounded-lg px-2 py-1 text-center transition disabled:opacity-60 ${
-                          selected ? sheetPalette.segmentActive : sheetPalette.segmentIdle
-                        }`}
-                      >
-                        <span className="text-xs font-bold leading-tight">{preset.label}</span>
-                        <span className="mt-0.5 text-[10px] tabular-nums leading-tight opacity-85">
-                          {preset.opusBitrateKbps} kbps
-                        </span>
-                      </button>
-                    );
-                  })}
+              ) : isEdgeActive ? (
+                <div className="py-2.5">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className={sheetPalette.text}>Định dạng AudioBook</span>
+                    <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
+                      MP3 48 kbps (~21 MB/giờ · bỏ qua nén Opus)
+                    </span>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="py-2.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className={`text-xs font-bold ${sheetPalette.text}`}>Nén AudioBook</span>
+                    <span className={`text-[11px] tabular-nums ${sheetPalette.muted}`}>
+                      Opus .ogg · {activePreset.estimatedMbPerHour}
+                    </span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="Chế độ nén AudioBook Opus"
+                    className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${sheetPalette.segmentBg}`}
+                  >
+                    {compressionModes.map((modeKey) => {
+                      const preset = AUDIOBOOK_COMPRESSION_PRESETS[modeKey];
+                      const selected = audioBookCompressionMode === modeKey;
+                      return (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          disabled={isDownloadingAudioBook}
+                          onClick={() => {
+                            const saved = saveAudioBookCompressionMode(modeKey);
+                            setAudioBookCompressionMode(saved);
+                            onTtsPrefsChanged?.();
+                          }}
+                          className={`flex min-h-[42px] flex-col items-center justify-center rounded-lg px-2 py-1 text-center transition disabled:opacity-60 ${
+                            selected ? sheetPalette.segmentActive : sheetPalette.segmentIdle
+                          }`}
+                        >
+                          <span className="text-xs font-bold leading-tight">{preset.label}</span>
+                          <span className="mt-0.5 text-[10px] tabular-nums leading-tight opacity-85">
+                            {preset.opusBitrateKbps} kbps
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {audioBookAvailability !== 'complete' && (!isRemoteAudioBookPendingSync || remoteAudioBookOverwriteConfirm) && (
                 <label className="flex min-h-[44px] cursor-pointer touch-manipulation items-start gap-2.5 py-2">

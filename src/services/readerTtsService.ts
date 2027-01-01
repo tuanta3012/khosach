@@ -1,12 +1,15 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import {
   BackgroundReaderAudio,
+  EbookFolderPicker,
   type BackgroundReaderTtsQueueStreamOptions,
   type BackgroundReaderTtsStreamOptions,
   type BackgroundReaderTtsStreamResult,
+  type EdgeTtsTurnPayload,
 } from '@khosach/ebook-folder-picker';
 import { getEffectiveGeminiKeys, getGeminiApiBaseUrl, isServerKeyToken } from './geminiService';
 import {
+  openWebMp3Stream,
   openWebPcmStream,
   type OpenWebPcmStreamOptions,
   type WebPcmStreamHandle,
@@ -29,6 +32,7 @@ import {
   geminiApiCoordinator,
   getOrderedTtsModels,
   fingerprintKey,
+  isAbortLikeError,
   isCopyrightRecitationError,
   type GeminiRequestPriority,
   type TtsClassifiedApiError,
@@ -36,14 +40,34 @@ import {
 } from './readerTtsCoordinator';
 import { hasSpeakableCharacters, normalizeForSpeech, type SpeechNormalizeOptions } from './textSanitizer';
 import { defaultAudioPackager } from './audioPackager';
-import { beginNetworkTransfer, endNetworkTransfer, recordNetworkActivity } from './networkService';
+import {
+  beginNetworkTransfer,
+  endNetworkTransfer,
+  getNetworkStatus,
+  recordNetworkActivity,
+} from './networkService';
+import {
+  EDGE_TTS_BITRATE_KBPS,
+  EDGE_TTS_MIME_TYPE,
+  EDGE_TTS_MODEL_ID,
+  buildEdgeTtsSynthesisPlan,
+  normalizeTtsEnginePreference,
+  resolveTtsEngineForNetwork,
+  type ResolvedTtsEngine,
+  type TtsEnginePreference,
+} from './edgeTtsSsml';
 import { log } from '../utils/logger';
 import {
+  DEFAULT_EDGE_CHARACTER_VOICE,
+  DEFAULT_EDGE_NARRATOR_VOICE,
+  DEFAULT_EDGE_SINGLE_VOICE,
   DEFAULT_FOREIGN_VOICE_GENDER,
   DEFAULT_TTS_VOICE_PRESET,
   type ForeignVoiceGender,
+  getForeignEdgeVoice,
   getForeignVoiceForGender,
   getTtsVoicePreset,
+  isEdgeTtsVoiceId,
   TTS_VOICE_PRESETS,
 } from '../config/ttsVoicePresets';
 import {
@@ -100,12 +124,17 @@ export function isReaderTtsAudioCacheExpired(
 
 export interface ReaderTtsSettings {
   mode: 'single' | 'dialogue';
+  onlineEngine?: TtsEnginePreference;
+  audioBookEngine?: TtsEnginePreference;
   region: ReaderTtsRegion;
   presetId: string;
   presetManuallySelected: boolean;
   stylePrompt: string;
   singleVoice: string;
   characterVoice: string;
+  edgeSingleVoice?: string;
+  edgeNarratorVoice?: string;
+  edgeCharacter1Voice?: string;
   stylePreset: string;
   narratorVoice: string;
   character1Voice: string;
@@ -452,12 +481,17 @@ export const READER_TTS_DEFAULT_STYLE = READER_TTS_STYLE_PRESETS[0].style;
 
 const DEFAULT_SETTINGS: ReaderTtsSettings = {
   mode: 'single',
+  onlineEngine: 'auto',
+  audioBookEngine: 'auto',
   region: 'north',
   presetId: DEFAULT_TTS_VOICE_PRESET.id,
   presetManuallySelected: false,
   stylePrompt: DEFAULT_TTS_VOICE_PRESET.stylePrompt,
   singleVoice: DEFAULT_TTS_VOICE_PRESET.singleVoice,
   characterVoice: DEFAULT_TTS_VOICE_PRESET.characterVoices[0],
+  edgeSingleVoice: DEFAULT_TTS_VOICE_PRESET.edgeProfile.singleVoice,
+  edgeNarratorVoice: DEFAULT_TTS_VOICE_PRESET.edgeProfile.narratorVoice,
+  edgeCharacter1Voice: DEFAULT_TTS_VOICE_PRESET.edgeProfile.characterVoices[0],
   stylePreset: 'night-vov',
   narratorVoice: DEFAULT_TTS_VOICE_PRESET.narratorVoice,
   character1Voice: DEFAULT_TTS_VOICE_PRESET.characterVoices[0],
@@ -483,11 +517,14 @@ export function resolveEffectiveTtsSettings(
     };
   }
   const foreignVoice = getForeignVoiceForGender(settings.foreignGender);
+  const foreignEdgeVoice = getForeignEdgeVoice(languageCode, settings.foreignGender);
   return {
     ...settings,
     languageCode,
     mode: 'single',
     singleVoice: foreignVoice,
+    edgeSingleVoice: foreignEdgeVoice,
+    edgeNarratorVoice: foreignEdgeVoice,
   };
 }
 
@@ -850,7 +887,10 @@ export class CopyrightRetryFailedError extends Error implements TtsClassifiedApi
     model?: string,
     options?: { cause?: unknown },
   ) {
-    super(message, options);
+    super(message);
+    if (options?.cause) {
+      (this as Error & { cause?: unknown }).cause = options.cause;
+    }
     this.name = 'CopyrightRetryFailedError';
     this.reason = reason;
     this.model = model;
@@ -928,6 +968,14 @@ export interface ReaderTtsRuntimeDeps {
   queueNextNativeStream?: (options: BackgroundReaderTtsQueueStreamOptions) => Promise<BackgroundReaderTtsStreamResult>;
   cancelNativeStream?: (options: { playbackId?: string }) => Promise<void>;
   openWebStream?: (options: OpenWebPcmStreamOptions) => WebPcmStreamHandle;
+  openWebMp3Stream?: (options: OpenWebPcmStreamOptions) => WebPcmStreamHandle;
+  synthesizeEdge?: (options: {
+    ssml: string;
+    turns?: EdgeTtsTurnPayload[];
+    requestId?: string;
+    signal?: AbortSignal;
+  }) => Promise<Blob>;
+  getConnectionType?: () => string;
 }
 
 export interface RewriteGuardrailResult {
@@ -1341,6 +1389,17 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
     );
     const character2Voice = readVoice(stored.character2Voice, voicePreset.characterVoices[1]);
     const characterVoice = character1Voice;
+    const onlineEngine = normalizeTtsEnginePreference(stored.onlineEngine);
+    const audioBookEngine = normalizeTtsEnginePreference(stored.audioBookEngine);
+    const edgeSingleVoice = isEdgeTtsVoiceId(stored.edgeSingleVoice)
+      ? stored.edgeSingleVoice
+      : voicePreset.edgeProfile.singleVoice;
+    const edgeNarratorVoice = isEdgeTtsVoiceId(stored.edgeNarratorVoice)
+      ? stored.edgeNarratorVoice
+      : voicePreset.edgeProfile.narratorVoice;
+    const edgeCharacter1Voice = isEdgeTtsVoiceId(stored.edgeCharacter1Voice)
+      ? stored.edgeCharacter1Voice
+      : voicePreset.edgeProfile.characterVoices[0];
     const selectedPreset = READER_TTS_STYLE_PRESETS.find((preset) => preset.id === stored.stylePreset) ||
       READER_TTS_STYLE_PRESETS.find((preset) => preset.style === stored.style) ||
       READER_TTS_STYLE_PRESETS.find((preset) => {
@@ -1357,6 +1416,8 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       ...DEFAULT_SETTINGS,
       ...stored,
       mode: stored.mode === 'dialogue' ? 'dialogue' : 'single',
+      onlineEngine,
+      audioBookEngine,
       region: 'north',
       presetId: storedPresetId,
       presetManuallySelected: stored.presetManuallySelected === true,
@@ -1368,6 +1429,9 @@ export function loadReaderTtsSettings(): ReaderTtsSettings {
       characterVoice,
       character1Voice,
       character2Voice,
+      edgeSingleVoice,
+      edgeNarratorVoice,
+      edgeCharacter1Voice,
       stylePreset: selectedPreset.id,
       style: selectedPreset.style,
       languageCode: 'vi',
@@ -1407,11 +1471,16 @@ export function saveReaderTtsSettings(settings: ReaderTtsSettings): void {
         : undefined;
     const savedSettings = {
       mode: settings.mode,
+      onlineEngine: settings.onlineEngine || 'auto',
+      audioBookEngine: settings.audioBookEngine || 'auto',
       singleVoice: settings.singleVoice,
       narratorVoice: settings.narratorVoice,
       characterVoice: settings.characterVoice,
       character1Voice: settings.character1Voice,
       character2Voice: settings.character2Voice,
+      edgeSingleVoice: settings.edgeSingleVoice || DEFAULT_EDGE_SINGLE_VOICE,
+      edgeNarratorVoice: settings.edgeNarratorVoice || DEFAULT_EDGE_NARRATOR_VOICE,
+      edgeCharacter1Voice: settings.edgeCharacter1Voice || DEFAULT_EDGE_CHARACTER_VOICE,
       stylePreset: settings.stylePreset,
       presetId: settings.presetId,
       presetManuallySelected: settings.presetManuallySelected,
@@ -2245,6 +2314,8 @@ async function rewriteAndSegmentDialogueWithDepthEscalation(
 }
 
 export interface GenerateReaderTtsAudioOptions {
+  engine?: TtsEnginePreference | ResolvedTtsEngine;
+  allowEdgeFallback?: boolean;
   priority?: GeminiRequestPriority;
   bookId?: string;
   unitId?: string;
@@ -2270,6 +2341,97 @@ export interface GenerateReaderTtsAudioOptions {
   speechOptions?: SpeechNormalizeOptions;
   preferredModels?: string[];
   deps?: ReaderTtsRuntimeDeps;
+}
+
+export async function synthesizeEdgeTtsAudio(
+  text: string,
+  settings: ReaderTtsSettings,
+  signal?: AbortSignal,
+  options: {
+    requestId?: string;
+    segments?: ReaderDialogueSegment[];
+    deps?: ReaderTtsRuntimeDeps;
+  } = {},
+): Promise<Blob> {
+  const plan = buildEdgeTtsSynthesisPlan({
+    text,
+    segments: options.segments,
+    mode: settings.mode,
+    presetId: settings.presetId,
+    edgeSingleVoice: settings.edgeSingleVoice,
+    edgeNarratorVoice: settings.edgeNarratorVoice,
+    edgeCharacter1Voice: settings.edgeCharacter1Voice,
+    languageCode: settings.languageCode,
+    foreignGender: settings.foreignGender,
+  });
+
+  const requestId = options.requestId || createRequestId();
+  if (options.deps?.synthesizeEdge) {
+    return options.deps.synthesizeEdge({
+      ssml: plan.ssml,
+      turns: plan.turns,
+      requestId,
+      signal,
+    });
+  }
+
+  if (options.deps?.postApi) {
+    const res = await options.deps.postApi(
+      '/api/tts/edge',
+      {
+        ssml: plan.ssml,
+        turns: plan.turns,
+      },
+      '',
+      signal,
+    );
+    const data = res?.data as { audioData?: string; audioMimeType?: string } | undefined;
+    if (!data?.audioData) {
+      throw new Error('Edge TTS không trả về dữ liệu âm thanh.');
+    }
+    return base64ToBlob(data.audioData, data.audioMimeType || EDGE_TTS_MIME_TYPE);
+  }
+
+  const isNative = options.deps?.isNativePlatform ?? Capacitor.isNativePlatform();
+  if (isNative) {
+    const res = await EbookFolderPicker.synthesizeEdgeTts({
+      requestId,
+      ssml: plan.ssml,
+      turns: plan.turns,
+    });
+    if (!res || !res.base64) {
+      throw new Error('Edge TTS native không trả về dữ liệu âm thanh.');
+    }
+    return base64ToBlob(res.base64, res.mimeType || EDGE_TTS_MIME_TYPE);
+  }
+
+  beginNetworkTransfer();
+  recordNetworkActivity();
+  try {
+    const rawApiBase = getGeminiApiBaseUrl();
+    const apiBase = rawApiBase || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost:3000');
+    const response = await fetch(`${apiBase}/api/tts/edge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ssml: plan.ssml,
+        turns: plan.turns,
+      }),
+      signal,
+    });
+    if (response.status > 0) recordNetworkActivity();
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new Error(data?.error || `Lỗi kết nối Edge TTS (${response.status})`);
+    }
+    const data = await response.json();
+    if (!data?.audioData) {
+      throw new Error('Edge TTS không trả về dữ liệu âm thanh.');
+    }
+    return base64ToBlob(data.audioData, data.audioMimeType || EDGE_TTS_MIME_TYPE);
+  } finally {
+    endNetworkTransfer();
+  }
 }
 
 export async function generateReaderTtsAudio(
@@ -2325,6 +2487,85 @@ export async function generateReaderTtsAudio(
       ? { languageCode: settings.languageCode }
       : {}),
   };
+
+  const connectionType = options.deps?.getConnectionType
+    ? options.deps.getConnectionType()
+    : (await getNetworkStatus()).connectionType;
+  const requestedEngine = options.engine ?? settings.onlineEngine ?? 'auto';
+  const effectiveEngine = resolveTtsEngineForNetwork(requestedEngine, connectionType);
+  const allowEdgeFallback = options.allowEdgeFallback !== false;
+
+  if (effectiveEngine === 'edge') {
+    const edgeModel = EDGE_TTS_MODEL_ID;
+    const cacheScopeWithModel: ReaderTtsCacheIdentityScope = {
+      ...cacheIdentity,
+      model: edgeModel,
+    };
+    const edgeCacheKey = await createReaderTtsAudioCacheKey(
+      text,
+      settings,
+      edgeModel,
+      options.cachePurpose || 'online',
+      cacheScopeWithModel,
+    );
+    const readCache = options.deps?.readCache || readCachedAudio;
+    const hitBlob = await readCache(
+      edgeCacheKey,
+      requestId,
+      edgeModel,
+      signal,
+      options.bookId,
+    ).catch(() => null);
+    if (hitBlob && hitBlob.size > 0) {
+      options.onModelSelected?.(edgeModel);
+      return {
+        blob: hitBlob,
+        model: edgeModel,
+        cached: true,
+      };
+    }
+
+    options.onModelSelected?.(edgeModel);
+    let edgeSegments: ReaderDialogueSegment[] | undefined;
+    if (settings.mode === 'dialogue') {
+      const dialogueKey = buildDialogueSegmentCacheKey(text, settings);
+      const cachedSegments = dialogueSegmentCache.get(dialogueKey);
+      if (cachedSegments && cachedSegments.length > 0) {
+        edgeSegments = cachedSegments;
+      }
+    }
+
+    const synthesizedBlob = await synthesizeEdgeTtsAudio(text, settings, signal, {
+      requestId,
+      segments: edgeSegments,
+      deps: options.deps,
+    });
+
+    const writeCache = options.deps?.writeCache || writeCachedAudio;
+    const cacheWritePromise = writeCache(
+      edgeCacheKey,
+      synthesizedBlob,
+      Date.now(),
+      { compressionAttempted: true },
+      options.bookId,
+      options.cachePurpose || 'online',
+    );
+    if (options.awaitCacheWrite) await cacheWritePromise;
+    else void cacheWritePromise.catch(() => undefined);
+
+    return {
+      blob: synthesizedBlob,
+      model: edgeModel,
+      cached: false,
+    };
+  }
+
+  const executeGeminiPipeline = async (): Promise<ReaderAudioResult> => {
+    const resolveKeys = options.deps?.getKeys || getEffectiveGeminiKeys;
+    const keys = resolveKeys();
+    if (!keys.length) {
+      throw new Error('Chưa cấu hình Gemini API Key.');
+    }
 
   const shouldManageOnlinePolicy =
     Boolean(options.bookId) &&
@@ -2686,6 +2927,89 @@ export async function generateReaderTtsAudio(
       ...(avgRatio ? { rewriteTextLengthRatio: avgRatio } : {}),
     };
   }
+};
+
+try {
+  return await executeGeminiPipeline();
+} catch (geminiError) {
+  if (
+    signal?.aborted ||
+    isAbortLikeError(geminiError) ||
+    !allowEdgeFallback ||
+    geminiError instanceof CopyrightRetryFailedError ||
+    options.skipWholeChunkRewriteOn400 ||
+    (options.splitDepth ?? 0) > 0
+  ) {
+    throw geminiError;
+  }
+  const errorMessage = geminiError instanceof Error ? geminiError.message : String(geminiError);
+  log.warn('[Reader TTS] Gemini TTS gặp lỗi, tự động chuyển dự phòng sang Edge TTS:', geminiError);
+  log.tts('tts.engine.fallback_to_edge', {
+    requestId,
+    chunkIndex: options.chunkIndex,
+    reason: errorMessage,
+  });
+  const fallbackModel = 'edge-tts-fallback';
+  const edgeCacheModel = EDGE_TTS_MODEL_ID;
+  const edgeCacheKey = await createReaderTtsAudioCacheKey(
+    text,
+    settings,
+    edgeCacheModel,
+    options.cachePurpose || 'online',
+    {
+      ...cacheIdentity,
+      model: edgeCacheModel,
+    },
+  );
+  const readCache = options.deps?.readCache || readCachedAudio;
+  const fallbackHit = await readCache(
+    edgeCacheKey,
+    requestId,
+    edgeCacheModel,
+    signal,
+    options.bookId,
+  ).catch(() => null);
+  if (fallbackHit && fallbackHit.size > 0) {
+    options.onModelSelected?.(fallbackModel);
+    return {
+      blob: fallbackHit,
+      model: fallbackModel,
+      cached: true,
+    };
+  }
+
+  options.onModelSelected?.(fallbackModel);
+  let edgeSegments: ReaderDialogueSegment[] | undefined;
+  if (settings.mode === 'dialogue') {
+    const dialogueKey = buildDialogueSegmentCacheKey(text, settings);
+    const cachedSegments = dialogueSegmentCache.get(dialogueKey);
+    if (cachedSegments && cachedSegments.length > 0) {
+      edgeSegments = cachedSegments;
+    }
+  }
+  const fallbackBlob = await synthesizeEdgeTtsAudio(text, settings, signal, {
+    requestId,
+    segments: edgeSegments,
+    deps: options.deps,
+  });
+  const writeCache = options.deps?.writeCache || writeCachedAudio;
+  const fallbackCacheWrite = writeCache(
+    edgeCacheKey,
+    fallbackBlob,
+    Date.now(),
+    { compressionAttempted: true },
+    options.bookId,
+    options.cachePurpose || 'online',
+  );
+  if (options.awaitCacheWrite) await fallbackCacheWrite;
+  else void fallbackCacheWrite.catch(() => undefined);
+
+  return {
+    blob: fallbackBlob,
+    model: fallbackModel,
+    cached: false,
+  };
+}
 }
 
 export interface TtsStreamRequestSpec {
@@ -2779,6 +3103,9 @@ export type OnlineTtsStreamResult =
     };
 
 export interface StreamOnlineReaderTtsOptions {
+  engineOverride?: TtsEnginePreference | ResolvedTtsEngine;
+  allowEdgeFallback?: boolean;
+  getConnectionType?: () => string;
   priority?: GeminiRequestPriority;
   bookId?: string;
   playbackId?: string;
@@ -2833,24 +3160,145 @@ export async function streamOnlineReaderTts(
     throw new Error('Không có nội dung chứa chữ hoặc số để đọc.');
   }
 
-  const keys = resolveKeys();
-  if (!keys.length) {
-    throw new Error('Chưa cấu hình Gemini API Key.');
-  }
-
-  const models = getOrderedTtsModels(options.preferredModels);
   const title = options.title || 'Kho sách';
   const subtitle = options.subtitle || 'Đang phát đọc sách';
   const liveChunkIdx = options.getChunkIndex?.() ?? options.chunkIndex;
 
-  log.tts('stream.request.start', {
-    requestId,
-    textCharacters: text.length,
-    mode: settings.mode,
-    native: isNative,
-    queued: Boolean(options.afterPlaybackId),
-    ...(liveChunkIdx !== undefined ? { chunkIndex: liveChunkIdx } : {}),
-  });
+  const connectionType = options.getConnectionType
+    ? options.getConnectionType()
+    : options.deps?.getConnectionType
+      ? options.deps.getConnectionType()
+      : (await getNetworkStatus()).connectionType;
+  const requestedEngine = options.engineOverride ?? settings.onlineEngine ?? 'auto';
+  const effectiveEngine = resolveTtsEngineForNetwork(requestedEngine, connectionType);
+  const allowEdgeFallback = options.allowEdgeFallback !== false;
+
+  const streamEdgeOnlineReaderTts = async (
+    modelId: string = EDGE_TTS_MODEL_ID,
+  ): Promise<OnlineTtsStreamResult> => {
+    options.onModelSelected?.(modelId);
+    let planSegments: ReaderDialogueSegment[] | undefined;
+    if (settings.mode === 'dialogue') {
+      const cacheKey = buildDialogueSegmentCacheKey(text, settings);
+      const cached = dialogueSegmentCache.get(cacheKey);
+      if (cached && cached.length > 0) {
+        planSegments = cached;
+      }
+    }
+    const plan = buildEdgeTtsSynthesisPlan({
+      text,
+      segments: planSegments,
+      mode: settings.mode,
+      presetId: settings.presetId,
+      edgeSingleVoice: settings.edgeSingleVoice,
+      edgeNarratorVoice: settings.edgeNarratorVoice,
+      edgeCharacter1Voice: settings.edgeCharacter1Voice,
+      languageCode: settings.languageCode,
+      foreignGender: settings.foreignGender,
+    });
+    const targetPlaybackId = options.playbackId || createOnlineStreamId();
+
+    if (isNative) {
+      const onAbortNative = () => {
+        void cancelNativeStream({ playbackId: targetPlaybackId }).catch(() => undefined);
+      };
+      signal?.addEventListener('abort', onAbortNative, { once: true });
+      try {
+        const res = options.afterPlaybackId
+          ? await queueNextNativeStream({
+              playbackId: targetPlaybackId,
+              afterPlaybackId: options.afterPlaybackId,
+              engine: 'edge',
+              edgeSsml: plan.ssml,
+              edgeTurns: plan.turns,
+              title,
+              subtitle,
+              ...(options.transitionPauseMs !== undefined ? { transitionPauseMs: options.transitionPauseMs } : {}),
+            })
+          : await startNativeStream({
+              playbackId: targetPlaybackId,
+              engine: 'edge',
+              edgeSsml: plan.ssml,
+              edgeTurns: plan.turns,
+              title,
+              subtitle,
+              ...(options.startTimeSec && options.startTimeSec > 0.05 ? { startTimeSec: options.startTimeSec } : {}),
+              ...(options.transitionPauseMs && options.transitionPauseMs > 0 ? { transitionPauseMs: options.transitionPauseMs } : {}),
+            });
+        if (signal?.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+        if (!res.started && res.aborted && options.afterPlaybackId && !res.status) {
+          return {
+            kind: 'native-stream',
+            playbackId: targetPlaybackId,
+            queued: false,
+            targetNotActive: true,
+            model: modelId,
+          };
+        }
+        if (res.aborted) throw new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+        if (!res.started) {
+          throw new Error(res.errorMessage || 'Không thể mở luồng âm thanh Edge TTS.');
+        }
+        return {
+          kind: 'native-stream',
+          playbackId: res.playbackId || targetPlaybackId,
+          queued: Boolean(options.afterPlaybackId && (res.queued ?? true)),
+          model: modelId,
+        };
+      } finally {
+        signal?.removeEventListener('abort', onAbortNative);
+      }
+    }
+
+    const openWebMp3 = options.deps?.openWebMp3Stream || openWebMp3Stream;
+    const rawApiBase = getGeminiApiBaseUrl();
+    const apiBase = rawApiBase || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost:3000');
+    const handle = openWebMp3({
+      url: `${apiBase}/api/tts/edge/stream`,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ssml: plan.ssml,
+        turns: plan.turns,
+      }),
+      signal,
+    });
+    try {
+      await handle.waitForFirstAudio();
+      return {
+        kind: 'web-stream',
+        handle,
+        model: modelId,
+      };
+    } catch (error) {
+      handle.abort();
+      throw error;
+    }
+  };
+
+  if (effectiveEngine === 'edge') {
+    return streamEdgeOnlineReaderTts(EDGE_TTS_MODEL_ID);
+  }
+
+  const keys = resolveKeys();
+  if (!keys.length) {
+    if (allowEdgeFallback) {
+      log.warn('[Reader TTS] Không có Gemini API key, tự động chuyển nghe online sang Edge TTS.');
+      return streamEdgeOnlineReaderTts('edge-tts-fallback');
+    }
+    throw new Error('Chưa cấu hình Gemini API Key.');
+  }
+
+  const runGeminiStreamPipeline = async (): Promise<OnlineTtsStreamResult> => {
+    const models = getOrderedTtsModels(options.preferredModels);
+
+    log.tts('stream.request.start', {
+      requestId,
+      textCharacters: text.length,
+      mode: settings.mode,
+      native: isNative,
+      queued: Boolean(options.afterPlaybackId),
+      ...(liveChunkIdx !== undefined ? { chunkIndex: liveChunkIdx } : {}),
+    });
 
   const rewriteTextOrDialogue = async (
     partText: string,
@@ -3292,6 +3740,28 @@ export async function streamOnlineReaderTts(
       };
     }
   }
+};
+
+try {
+  return await runGeminiStreamPipeline();
+} catch (geminiStreamError) {
+  if (
+    signal?.aborted ||
+    isAbortLikeError(geminiStreamError) ||
+    !allowEdgeFallback ||
+    geminiStreamError instanceof CopyrightRetryFailedError
+  ) {
+    throw geminiStreamError;
+  }
+  const streamErrorMsg = geminiStreamError instanceof Error ? geminiStreamError.message : String(geminiStreamError);
+  log.warn('[Reader TTS] Gemini TTS stream gặp lỗi, tự động chuyển dự phòng sang Edge TTS:', geminiStreamError);
+  log.tts('tts.stream.fallback_to_edge', {
+    requestId,
+    chunkIndex: liveChunkIdx,
+    reason: streamErrorMsg,
+  });
+  return streamEdgeOnlineReaderTts('edge-tts-fallback');
+}
 }
 
 export function resolveReaderTtsDialogue(
@@ -4475,11 +4945,12 @@ export async function createReaderTtsAudioCacheKey(
   const stylePromptHash = await computeTtsStylePromptHash(settings);
   const stableChunkIndex = scope?.parentChunkIndex ?? scope?.chunkIndex;
   const languageCode = scope?.languageCode || settings.languageCode;
+  const isEdgeModel = model.startsWith('edge-tts');
   const source = JSON.stringify({
-    cacheVersion: 6,
+    cacheVersion: 7,
     cachePurpose,
-    cacheCodec: READER_AUDIO_CACHE_CODEC,
-    cacheBitrateKbps: READER_AUDIO_CACHE_BITRATE_KBPS,
+    cacheCodec: isEdgeModel ? 'mp3' : READER_AUDIO_CACHE_CODEC,
+    cacheBitrateKbps: isEdgeModel ? EDGE_TTS_BITRATE_KBPS : READER_AUDIO_CACHE_BITRATE_KBPS,
     dialogueModel: DIALOGUE_MODEL,
     dialoguePromptVersion: 4,
     text: text.replace(/\s+/g, ' ').trim(),
@@ -4493,11 +4964,13 @@ export async function createReaderTtsAudioCacheKey(
     ...(scope?.textHash ? { textHash: scope.textHash } : {}),
     ...(languageCode && languageCode !== 'vi' ? { languageCode } : {}),
     presetId: settings.presetId || DEFAULT_TTS_VOICE_PRESET.id,
-    voiceName: settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice,
+    voiceName: isEdgeModel
+      ? (settings.mode === 'dialogue' ? settings.edgeNarratorVoice : settings.edgeSingleVoice)
+      : (settings.mode === 'dialogue' ? settings.narratorVoice : settings.singleVoice),
     voiceNames: {
-      narrator: settings.narratorVoice,
-      character1: settings.character1Voice,
-      character2: settings.character2Voice,
+      narrator: isEdgeModel ? settings.edgeNarratorVoice : settings.narratorVoice,
+      character1: isEdgeModel ? settings.edgeCharacter1Voice : settings.character1Voice,
+      character2: isEdgeModel ? settings.edgeCharacter1Voice : settings.character2Voice,
     },
     mode: settings.mode,
     region: settings.region,
@@ -4505,6 +4978,11 @@ export async function createReaderTtsAudioCacheKey(
     narratorVoice: settings.narratorVoice,
     character1Voice: settings.character1Voice,
     character2Voice: settings.character2Voice,
+    ...(isEdgeModel ? {
+      edgeSingleVoice: settings.edgeSingleVoice,
+      edgeNarratorVoice: settings.edgeNarratorVoice,
+      edgeCharacter1Voice: settings.edgeCharacter1Voice,
+    } : {}),
     stylePromptHash,
     model,
   });
@@ -4660,7 +5138,7 @@ async function readCachedAudio(
         });
         void (async () => {
           if (bookId) await addCachedAudioBookOwner(database, key, bookId);
-          if (record.compressionAttempted || /audio\/(mp4|aac)/i.test(record.blob.type)) {
+          if (record.compressionAttempted || /audio\/(ogg|opus|mp4|aac|mpeg|mp3)/i.test(record.blob.type)) {
             return record.blob;
           }
           const migrated = await compressAudioCacheBlob(record.blob, requestId, model, signal);
@@ -4928,7 +5406,7 @@ async function compressAudioCacheBlob(
   if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
     return { blob, compressionAttempted: false };
   }
-  if (/audio\/(ogg|opus|mp4|aac)/i.test(blob.type)) {
+  if (/audio\/(ogg|opus|mp4|aac|mpeg|mp3)/i.test(blob.type)) {
     return { blob, compressionAttempted: true };
   }
 

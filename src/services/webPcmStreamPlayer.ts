@@ -211,7 +211,47 @@ export interface OpenWebPcmStreamOptions {
   sampleRate?: number;
 }
 
-export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStreamHandle {
+function decodeBase64ToUint8Array(base64: string): Uint8Array {
+  const clean = base64.replace(/\s+/g, '');
+  if (!clean) return new Uint8Array(0);
+  const binary = atob(clean);
+  const rawBytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    rawBytes[i] = binary.charCodeAt(i);
+  }
+  return rawBytes;
+}
+
+function resampleMonoFloat32(samples: Float32Array, srcRate: number, dstRate: number): Float32Array {
+  if (srcRate === dstRate || samples.length <= 1 || srcRate <= 0 || dstRate <= 0) {
+    return samples;
+  }
+  const dstLength = Math.max(1, Math.round((samples.length * dstRate) / srcRate));
+  const out = new Float32Array(dstLength);
+  const ratio = srcRate / dstRate;
+  for (let i = 0; i < dstLength; i += 1) {
+    const pos = i * ratio;
+    const idx0 = Math.min(samples.length - 1, Math.floor(pos));
+    const idx1 = Math.min(samples.length - 1, idx0 + 1);
+    const frac = pos - idx0;
+    out[i] = samples[idx0] + (samples[idx1] - samples[idx0]) * frac;
+  }
+  return out;
+}
+
+function createWebStreamSessionCore(
+  options: { signal?: AbortSignal; sampleRate?: number },
+  startFeeder: (core: {
+    sampleRate: number;
+    signal: AbortSignal;
+    isAborted: () => boolean;
+    speechLeveler: SpeechPcmLeveler;
+    pushFloatSamples: (samples: Float32Array, isDonePacket?: boolean) => void;
+    markDone: () => void;
+    markError: (error: unknown) => void;
+    ensureDecodeAudioContext: () => AudioContext;
+  }) => Promise<void>,
+): WebPcmStreamHandle {
   const sampleRate = options.sampleRate || PCM_STREAM_SAMPLE_RATE;
   const internalAbortController = new AbortController();
   const forwardAbort = () => internalAbortController.abort();
@@ -244,6 +284,8 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
   let activeCallbacks: WebPcmStreamPlaybackCallbacks = {};
   let scheduleLoopScheduled = false;
   let endedDispatched = false;
+  let tailCushionAppended = false;
+  let settledFirstAudio = false;
 
   let resolveFirstAudio!: () => void;
   let rejectFirstAudio!: (error: unknown) => void;
@@ -428,192 +470,119 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
     queueMicrotask(scheduleAvailableAudio);
   };
 
-  // Start HTTP SSE stream immediately
-  void (async () => {
-    beginNetworkTransfer();
-    recordNetworkActivity();
-    let settledFirstAudio = false;
-    try {
-      const response = await fetch(options.url, {
-        method: 'POST',
-        headers: {
-          Accept: 'text/event-stream',
-          'Content-Type': 'application/json',
-          ...options.headers,
-        },
-        body: options.body,
-        signal: internalAbortController.signal,
-      });
-      if (response.status > 0) recordNetworkActivity();
+  const ensureAudioContext = (): AudioContext => {
+    const AudioCtxCtor =
+      typeof window !== 'undefined'
+        ? window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!AudioCtxCtor) {
+      throw new Error('Trình duyệt không hỗ trợ Web Audio API.');
+    }
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new AudioCtxCtor({ sampleRate });
+      outputGainNode = audioCtx.createGain();
+      outputGainNode.gain.value = 0.9;
+      outputGainNode.connect(audioCtx.destination);
+    }
+    return audioCtx;
+  };
 
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        throw classifyTtsApiError(
-          response.status,
-          data,
-          Object.fromEntries(response.headers.entries()),
-        );
+  const applyFadeIn = (samples: Float32Array) => {
+    const fadeCount = Math.min(samples.length, Math.round(sampleRate * 0.008));
+    for (let i = 0; i < fadeCount; i += 1) {
+      samples[i] *= (i + 1) / Math.max(1, fadeCount);
+    }
+  };
+
+  const appendSilentTailCushion = () => {
+    if (tailCushionAppended || pcmChunks.length === 0) return;
+    tailCushionAppended = true;
+    let lastSample = 0;
+    for (let idx = pcmChunks.length - 1; idx >= 0; idx -= 1) {
+      const ch = pcmChunks[idx];
+      if (ch.length > 0) {
+        lastSample = ch[ch.length - 1];
+        break;
       }
+    }
+    const declickSamples = Math.abs(lastSample) > 1e-4 ? Math.max(1, Math.round(sampleRate * 0.004)) : 0;
+    const padSamples = Math.round(sampleRate * 0.14);
+    const tailBuffer = new Float32Array(declickSamples + padSamples);
+    for (let i = 0; i < declickSamples; i += 1) {
+      tailBuffer[i] = lastSample * Math.max(0, 1 - (i + 1) / declickSamples);
+    }
+    chunkOffsets.push(totalSamples);
+    pcmChunks.push(tailBuffer);
+    totalSamples += tailBuffer.length;
+  };
 
-      if (!response.body) {
-        throw new Error('Máy chủ không hỗ trợ đọc luồng âm thanh.');
-      }
+  const pushFloatSamples = (decoded: Float32Array, isDonePacket = false) => {
+    if (decoded.length === 0 || aborted || internalAbortController.signal.aborted) return;
+    const isInitialPacket = !firstAudioReceived;
+    speechLeveler.processFloat32InPlace(decoded);
+    if (isInitialPacket) {
+      applyFadeIn(decoded);
+    }
+    chunkOffsets.push(totalSamples);
+    pcmChunks.push(decoded);
+    totalSamples += decoded.length;
+    if (isInitialPacket) {
+      firstAudioReceived = true;
+      settledFirstAudio = true;
+      resolveFirstAudio();
+    }
+    notifySamplesUpdated();
+    if (!isDonePacket) {
+      triggerSchedule();
+    }
+  };
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let currentEventData: string[] = [];
+  const markDone = () => {
+    if (internalAbortController.signal.aborted || aborted) return;
+    appendSilentTailCushion();
+    networkComplete = true;
+    resolveNetworkComplete();
+    notifySamplesUpdated();
+    triggerSchedule();
+  };
 
-      const applyFadeIn = (samples: Float32Array) => {
-        const fadeCount = Math.min(samples.length, Math.round(sampleRate * 0.008));
-        for (let i = 0; i < fadeCount; i += 1) {
-          samples[i] *= (i + 1) / Math.max(1, fadeCount);
-        }
-      };
-
-      let tailCushionAppended = false;
-      const appendSilentTailCushion = () => {
-        if (tailCushionAppended || pcmChunks.length === 0) return;
-        tailCushionAppended = true;
-        let lastSample = 0;
-        for (let idx = pcmChunks.length - 1; idx >= 0; idx -= 1) {
-          const ch = pcmChunks[idx];
-          if (ch.length > 0) {
-            lastSample = ch[ch.length - 1];
-            break;
-          }
-        }
-        const declickSamples = Math.abs(lastSample) > 1e-4 ? Math.max(1, Math.round(sampleRate * 0.004)) : 0;
-        const padSamples = Math.round(sampleRate * 0.14);
-        const tailBuffer = new Float32Array(declickSamples + padSamples);
-        for (let i = 0; i < declickSamples; i += 1) {
-          tailBuffer[i] = lastSample * Math.max(0, 1 - (i + 1) / declickSamples);
-        }
-        chunkOffsets.push(totalSamples);
-        pcmChunks.push(tailBuffer);
-        totalSamples += tailBuffer.length;
-      };
-
-      const handlePayload = (payloadText: string): boolean => {
-        const parsed = extractSseAudioBase64AndError(payloadText);
-        if (parsed.error) {
-          throw classifyTtsApiError(parsed.error.status, parsed.error.data, undefined);
-        }
-        if (parsed.audioBase64) {
-          const decoded = decodePcm16LeBase64ToFloat32(parsed.audioBase64, {
-            stripWavHeader: !firstAudioReceived,
-          });
-          if (decoded.length > 0) {
-            const isInitialPacket = !firstAudioReceived;
-            speechLeveler.processFloat32InPlace(decoded);
-            if (isInitialPacket) {
-              applyFadeIn(decoded);
-            }
-            chunkOffsets.push(totalSamples);
-            pcmChunks.push(decoded);
-            totalSamples += decoded.length;
-            if (isInitialPacket) {
-              firstAudioReceived = true;
-              settledFirstAudio = true;
-              resolveFirstAudio();
-            }
-            notifySamplesUpdated();
-            if (!parsed.done) {
-              triggerSchedule();
-            }
-          }
-        }
-        if (parsed.done) {
-          appendSilentTailCushion();
-          triggerSchedule();
-          return true;
-        }
-        return false;
-      };
-
-      const processBufferedLines = (): boolean => {
-        let newlineIdx: number;
-        while ((newlineIdx = sseBuffer.indexOf('\n')) >= 0) {
-          const rawLine = sseBuffer.slice(0, newlineIdx).replace(/\r$/, '');
-          sseBuffer = sseBuffer.slice(newlineIdx + 1);
-          if (rawLine === '') {
-            if (currentEventData.length > 0) {
-              const payloadText = currentEventData.join('\n').trim();
-              currentEventData = [];
-              if (handlePayload(payloadText)) {
-                return true;
-              }
-            }
-            continue;
-          }
-          if (rawLine.startsWith(':')) continue;
-          if (rawLine.startsWith('data:')) {
-            currentEventData.push(rawLine.slice(5).trim());
-          }
-        }
-        return false;
-      };
-
-      let reachedDone = false;
-      while (!internalAbortController.signal.aborted && !reachedDone) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.length > 0) {
-          recordNetworkActivity();
-          sseBuffer += decoder.decode(value, { stream: true });
-          reachedDone = processBufferedLines();
-        }
-      }
-
-      if (!internalAbortController.signal.aborted && !reachedDone) {
-        sseBuffer += decoder.decode();
-        if (sseBuffer.length > 0) {
-          sseBuffer += '\n';
-          reachedDone = processBufferedLines();
-        }
-        if (!reachedDone && currentEventData.length > 0) {
-          handlePayload(currentEventData.join('\n').trim());
-        }
-      }
-
-      if (!internalAbortController.signal.aborted) {
-        if (!firstAudioReceived) {
-          throw new Error('Gemini TTS stream kết thúc nhưng không trả về âm thanh.');
-        }
-        appendSilentTailCushion();
-        networkComplete = true;
-        resolveNetworkComplete();
-        notifySamplesUpdated();
-        triggerSchedule();
-      }
-    } catch (error) {
-      if (aborted || internalAbortController.signal.aborted || (error as Error)?.name === 'AbortError') {
-        const abortErr = new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
-        if (!settledFirstAudio) {
-          settledFirstAudio = true;
-          rejectFirstAudio(abortErr);
-        }
-        rejectNetworkComplete(abortErr);
-        return;
-      }
-      const errObj = error instanceof Error ? error : new Error(String(error || 'Lỗi luồng âm thanh.'));
-      streamError = errObj;
+  const markError = (error: unknown) => {
+    if (aborted || internalAbortController.signal.aborted || (error as Error)?.name === 'AbortError') {
+      const abortErr = new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
       if (!settledFirstAudio) {
         settledFirstAudio = true;
-        rejectFirstAudio(errObj);
+        rejectFirstAudio(abortErr);
       }
-      rejectNetworkComplete(errObj);
-      const currentPlaybackStatus: string = status;
-      if (currentPlaybackStatus === 'playing' && scheduledThroughSample >= totalSamples) {
-        status = 'error';
-        closeAudioContext();
-        activeCallbacks.onError?.(errObj);
-      }
-    } finally {
-      options.signal?.removeEventListener('abort', forwardAbort);
-      endNetworkTransfer();
+      rejectNetworkComplete(abortErr);
+      return;
     }
-  })();
+    const errObj = error instanceof Error ? error : new Error(String(error || 'Lỗi luồng âm thanh.'));
+    streamError = errObj;
+    if (!settledFirstAudio) {
+      settledFirstAudio = true;
+      rejectFirstAudio(errObj);
+    }
+    rejectNetworkComplete(errObj);
+    const currentPlaybackStatus: string = status;
+    if (currentPlaybackStatus === 'playing' && scheduledThroughSample >= totalSamples) {
+      status = 'error';
+      closeAudioContext();
+      activeCallbacks.onError?.(errObj);
+    }
+  };
+
+  void startFeeder({
+    sampleRate,
+    signal: internalAbortController.signal,
+    isAborted: () => aborted || internalAbortController.signal.aborted,
+    speechLeveler,
+    pushFloatSamples,
+    markDone,
+    markError,
+    ensureDecodeAudioContext: ensureAudioContext,
+  }).finally(() => {
+    options.signal?.removeEventListener('abort', forwardAbort);
+  });
 
   const startPlaybackLoop = async (callbacks?: WebPcmStreamPlaybackCallbacks) => {
     if (callbacks) {
@@ -627,22 +596,9 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
       throw new DOMException('Đã dừng đọc sách.', 'AbortError');
     }
 
-    const AudioCtxCtor =
-      typeof window !== 'undefined'
-        ? window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        : undefined;
-    if (!AudioCtxCtor) {
-      throw new Error('Trình duyệt không hỗ trợ Web Audio API.');
-    }
-
-    if (!audioCtx || audioCtx.state === 'closed') {
-      audioCtx = new AudioCtxCtor({ sampleRate });
-      outputGainNode = audioCtx.createGain();
-      outputGainNode.gain.value = 0.9;
-      outputGainNode.connect(audioCtx.destination);
-    }
-    if (audioCtx.state === 'suspended') {
-      await audioCtx.resume();
+    const ctx = ensureAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
     }
 
     if (callbacks?.startTimeSec && callbacks.startTimeSec > 0.05) {
@@ -671,7 +627,7 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
     status = 'playing';
     playOriginSample = pausedAtSample;
     scheduledThroughSample = pausedAtSample;
-    playOriginCtxTimeSec = audioCtx.currentTime + 0.025;
+    playOriginCtxTimeSec = ctx.currentTime + 0.025;
     nextScheduleTimeSec = playOriginCtxTimeSec;
 
     const sampleWaiter = () => triggerSchedule();
@@ -752,4 +708,661 @@ export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStream
     isNetworkComplete: () => networkComplete,
     getStatus: () => status,
   };
+}
+
+export function openWebPcmStream(options: OpenWebPcmStreamOptions): WebPcmStreamHandle {
+  return createWebStreamSessionCore(options, async (core) => {
+    let sawFirstAudio = false;
+    beginNetworkTransfer();
+    recordNetworkActivity();
+    try {
+      const response = await fetch(options.url, {
+        method: 'POST',
+        headers: {
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+        body: options.body,
+        signal: core.signal,
+      });
+      if (response.status > 0) recordNetworkActivity();
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw classifyTtsApiError(
+          response.status,
+          data,
+          Object.fromEntries(response.headers.entries()),
+        );
+      }
+      if (!response.body) {
+        throw new Error('Máy chủ không hỗ trợ đọc luồng âm thanh.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      let currentEventData: string[] = [];
+
+      const handlePayload = (payloadText: string): boolean => {
+        const parsed = extractSseAudioBase64AndError(payloadText);
+        if (parsed.error) {
+          throw classifyTtsApiError(parsed.error.status, parsed.error.data, undefined);
+        }
+        if (parsed.audioBase64) {
+          const decoded = decodePcm16LeBase64ToFloat32(parsed.audioBase64, {
+            stripWavHeader: !sawFirstAudio,
+          });
+          if (decoded.length > 0) {
+            sawFirstAudio = true;
+            core.pushFloatSamples(decoded, Boolean(parsed.done));
+          }
+        }
+        if (parsed.done) {
+          return true;
+        }
+        return false;
+      };
+
+      const processBufferedLines = (): boolean => {
+        let newlineIdx: number;
+        while ((newlineIdx = sseBuffer.indexOf('\n')) >= 0) {
+          const rawLine = sseBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+          sseBuffer = sseBuffer.slice(newlineIdx + 1);
+          if (rawLine === '') {
+            if (currentEventData.length > 0) {
+              const payloadText = currentEventData.join('\n').trim();
+              currentEventData = [];
+              if (handlePayload(payloadText)) {
+                return true;
+              }
+            }
+            continue;
+          }
+          if (rawLine.startsWith(':')) continue;
+          if (rawLine.startsWith('data:')) {
+            currentEventData.push(rawLine.slice(5).trim());
+          }
+        }
+        return false;
+      };
+
+      let reachedDone = false;
+      while (!core.isAborted() && !reachedDone) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          recordNetworkActivity();
+          sseBuffer += decoder.decode(value, { stream: true });
+          reachedDone = processBufferedLines();
+        }
+      }
+
+      if (!core.isAborted() && !reachedDone) {
+        sseBuffer += decoder.decode();
+        if (sseBuffer.length > 0) {
+          sseBuffer += '\n';
+          reachedDone = processBufferedLines();
+        }
+        if (!reachedDone && currentEventData.length > 0) {
+          handlePayload(currentEventData.join('\n').trim());
+        }
+      }
+
+      if (!core.isAborted()) {
+        if (!sawFirstAudio) {
+          throw new Error('Gemini TTS stream kết thúc nhưng không trả về âm thanh.');
+        }
+        core.markDone();
+      }
+    } catch (error) {
+      core.markError(error);
+    } finally {
+      endNetworkTransfer();
+    }
+  });
+}
+
+function canUseMpegMediaSource(): boolean {
+  if (typeof window === 'undefined' || typeof MediaSource === 'undefined') return false;
+  try {
+    return typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported('audio/mpeg');
+  } catch {
+    return false;
+  }
+}
+
+function attachBinaryFlagToJsonBody(rawBody: string): string {
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return JSON.stringify({ ...parsed, responseFormat: 'binary' });
+    }
+  } catch {
+    // Keep original body if not JSON
+  }
+  return rawBody;
+}
+
+function openWebMseMp3Stream(options: OpenWebPcmStreamOptions): WebPcmStreamHandle {
+  const internalAbortController = new AbortController();
+  const forwardAbort = () => internalAbortController.abort();
+  if (options.signal?.aborted) {
+    internalAbortController.abort();
+  } else {
+    options.signal?.addEventListener('abort', forwardAbort, { once: true });
+  }
+
+  let aborted = Boolean(options.signal?.aborted);
+  let status: 'loading' | 'playing' | 'paused' | 'ended' | 'error' = 'loading';
+  let networkComplete = false;
+  let firstAudioReceived = false;
+  let settledFirstAudio = false;
+  let streamError: Error | null = null;
+  let activeCallbacks: WebPcmStreamPlaybackCallbacks = {};
+  let progressTimer: number | null = null;
+  let pendingSeekSec: number | null = null;
+  let pendingStartFraction: number | null = null;
+  let endedDispatched = false;
+
+  const audioEl = new Audio();
+  audioEl.preload = 'auto';
+  const mediaSource = new MediaSource();
+  const objectUrl = URL.createObjectURL(mediaSource);
+  audioEl.src = objectUrl;
+
+  let sourceBuffer: SourceBuffer | null = null;
+  const appendQueue: Uint8Array[] = [];
+  let sourceOpenSettled = false;
+
+  let resolveFirstAudio!: () => void;
+  let rejectFirstAudio!: (error: unknown) => void;
+  const firstAudioPromise = new Promise<void>((resolve, reject) => {
+    resolveFirstAudio = resolve;
+    rejectFirstAudio = reject;
+  });
+  void firstAudioPromise.catch(() => undefined);
+
+  let resolveNetworkComplete!: () => void;
+  let rejectNetworkComplete!: (error: unknown) => void;
+  const networkCompletePromise = new Promise<void>((resolve, reject) => {
+    resolveNetworkComplete = resolve;
+    rejectNetworkComplete = reject;
+  });
+  void networkCompletePromise.catch(() => undefined);
+
+  const clearProgressTimer = () => {
+    if (progressTimer !== null) {
+      window.clearInterval(progressTimer);
+      progressTimer = null;
+    }
+  };
+
+  const cleanupMedia = () => {
+    clearProgressTimer();
+    audioEl.onended = null;
+    audioEl.onerror = null;
+    try {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+    } catch {
+      // Ignore cleanup errors
+    }
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // Ignore revoke errors
+    }
+  };
+
+  const getSafeDurationSec = (): number => {
+    const d = audioEl.duration;
+    if (Number.isFinite(d) && d > 0) return d;
+    if (audioEl.buffered.length > 0) {
+      return Math.max(audioEl.currentTime || 0, audioEl.buffered.end(audioEl.buffered.length - 1));
+    }
+    return audioEl.currentTime || 0;
+  };
+
+  const tryEndOfStream = () => {
+    if (!networkComplete || appendQueue.length > 0 || !sourceBuffer || sourceBuffer.updating) return;
+    if (mediaSource.readyState === 'open') {
+      try {
+        mediaSource.endOfStream();
+      } catch {
+        // Ignore endOfStream race
+      }
+    }
+  };
+
+  const flushAppendQueue = () => {
+    if (aborted || !sourceBuffer || sourceBuffer.updating || appendQueue.length === 0) {
+      tryEndOfStream();
+      return;
+    }
+    const next = appendQueue.shift();
+    if (!next || next.byteLength === 0) {
+      tryEndOfStream();
+      return;
+    }
+    try {
+      sourceBuffer.appendBuffer(
+        next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength) as ArrayBuffer,
+      );
+    } catch (err) {
+      markError(err);
+    }
+  };
+
+  const markError = (error: unknown) => {
+    if (aborted || internalAbortController.signal.aborted || (error as Error)?.name === 'AbortError') {
+      const abortErr = new DOMException('Đã hủy yêu cầu đọc sách.', 'AbortError');
+      if (!settledFirstAudio) {
+        settledFirstAudio = true;
+        rejectFirstAudio(abortErr);
+      }
+      rejectNetworkComplete(abortErr);
+      return;
+    }
+    const errObj = error instanceof Error ? error : new Error(String(error || 'Lỗi luồng Edge TTS.'));
+    streamError = errObj;
+    if (!settledFirstAudio) {
+      settledFirstAudio = true;
+      rejectFirstAudio(errObj);
+    }
+    rejectNetworkComplete(errObj);
+    if (status === 'playing') {
+      status = 'error';
+      cleanupMedia();
+      activeCallbacks.onError?.(errObj);
+    }
+  };
+
+  const sourceOpenPromise = new Promise<void>((resolve, reject) => {
+    const onOpen = () => {
+      if (aborted) {
+        resolve();
+        return;
+      }
+      try {
+        sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
+        sourceBuffer.mode = 'sequence';
+        sourceBuffer.addEventListener('updateend', flushAppendQueue);
+        sourceOpenSettled = true;
+        resolve();
+        flushAppendQueue();
+      } catch (err) {
+        reject(err);
+      }
+    };
+    mediaSource.addEventListener('sourceopen', onOpen, { once: true });
+    window.setTimeout(() => {
+      if (!sourceOpenSettled && !aborted) {
+        reject(new Error('Không thể khởi tạo MediaSource cho audio/mpeg.'));
+      }
+    }, 5_000);
+  });
+
+  audioEl.onended = () => {
+    if (endedDispatched || aborted) return;
+    endedDispatched = true;
+    status = 'ended';
+    clearProgressTimer();
+    const dur = getSafeDurationSec();
+    activeCallbacks.onProgress?.(dur, dur);
+    cleanupMedia();
+    activeCallbacks.onEnded?.();
+  };
+
+  audioEl.onerror = () => {
+    if (aborted || endedDispatched) return;
+    markError(streamError || new Error('Lỗi phát luồng MP3 trên trình duyệt.'));
+  };
+
+  void (async () => {
+    beginNetworkTransfer();
+    recordNetworkActivity();
+    try {
+      const response = await fetch(options.url, {
+        method: 'POST',
+        headers: {
+          Accept: 'audio/mpeg',
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+        body: attachBinaryFlagToJsonBody(options.body),
+        signal: internalAbortController.signal,
+      });
+      if (response.status > 0) recordNetworkActivity();
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw classifyTtsApiError(
+          response.status,
+          data,
+          Object.fromEntries(response.headers.entries()),
+        );
+      }
+      if (!response.body) {
+        throw new Error('Máy chủ không hỗ trợ đọc luồng Edge TTS.');
+      }
+
+      await sourceOpenPromise;
+      if (aborted) return;
+
+      const reader = response.body.getReader();
+      let receivedBytes = 0;
+      while (!aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          recordNetworkActivity();
+          receivedBytes += value.byteLength;
+          appendQueue.push(value);
+          flushAppendQueue();
+          if (!firstAudioReceived && receivedBytes >= 2_048) {
+            firstAudioReceived = true;
+            settledFirstAudio = true;
+            resolveFirstAudio();
+          }
+        }
+      }
+
+      if (!aborted) {
+        if (receivedBytes === 0) {
+          throw new Error('Edge TTS stream kết thúc nhưng không trả về âm thanh.');
+        }
+        networkComplete = true;
+        if (!firstAudioReceived) {
+          firstAudioReceived = true;
+          settledFirstAudio = true;
+          resolveFirstAudio();
+        }
+        resolveNetworkComplete();
+        tryEndOfStream();
+      }
+    } catch (err) {
+      markError(err);
+    } finally {
+      endNetworkTransfer();
+      options.signal?.removeEventListener('abort', forwardAbort);
+    }
+  })();
+
+  const applyPendingSeek = () => {
+    if (pendingSeekSec !== null) {
+      const dur = getSafeDurationSec();
+      if (networkComplete || pendingSeekSec <= dur) {
+        const target = Math.max(0, Math.min(Math.max(dur, pendingSeekSec), pendingSeekSec));
+        pendingSeekSec = null;
+        try {
+          audioEl.currentTime = target;
+        } catch {
+          // Ignore seek error before metadata ready
+        }
+      }
+    }
+  };
+
+  const startPlaybackLoop = async (callbacks?: WebPcmStreamPlaybackCallbacks) => {
+    if (callbacks) activeCallbacks = callbacks;
+    if (aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+    await firstAudioPromise;
+    if (aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+
+    if (callbacks?.startTimeSec && callbacks.startTimeSec > 0.05) {
+      pendingSeekSec = callbacks.startTimeSec;
+      pendingStartFraction = null;
+    } else if (callbacks?.startFraction && callbacks.startFraction > 0.03) {
+      pendingStartFraction = callbacks.startFraction;
+      await networkCompletePromise.catch(() => undefined);
+      if (aborted) throw new DOMException('Đã dừng đọc sách.', 'AbortError');
+      const dur = getSafeDurationSec();
+      pendingSeekSec = dur > 0 ? dur * (pendingStartFraction || 0) : null;
+      pendingStartFraction = null;
+    }
+
+    endedDispatched = false;
+    status = 'playing';
+    applyPendingSeek();
+    await audioEl.play();
+
+    clearProgressTimer();
+    progressTimer = window.setInterval(() => {
+      if (status !== 'playing') return;
+      applyPendingSeek();
+      const cur = audioEl.currentTime || 0;
+      const dur = Math.max(cur, getSafeDurationSec());
+      activeCallbacks.onProgress?.(cur, dur);
+    }, 250);
+  };
+
+  return {
+    waitForFirstAudio: () => firstAudioPromise,
+    waitForNetworkComplete: () => networkCompletePromise,
+    play: (callbacks) => startPlaybackLoop(callbacks),
+    pause: () => {
+      if (status !== 'playing') return;
+      status = 'paused';
+      clearProgressTimer();
+      try {
+        audioEl.pause();
+      } catch {
+        // Ignore pause error
+      }
+    },
+    resume: async () => {
+      if (status !== 'paused' || aborted) return;
+      await startPlaybackLoop();
+    },
+    seek: (targetSec: number) => {
+      const clamped = Math.max(0, targetSec);
+      const dur = getSafeDurationSec();
+      if (networkComplete || clamped <= dur) {
+        pendingSeekSec = null;
+        try {
+          audioEl.currentTime = networkComplete && dur > 0 ? Math.min(dur, clamped) : clamped;
+        } catch {
+          pendingSeekSec = clamped;
+        }
+      } else {
+        pendingSeekSec = clamped;
+      }
+    },
+    abort: () => {
+      if (aborted) return;
+      aborted = true;
+      status = 'paused';
+      options.signal?.removeEventListener('abort', forwardAbort);
+      internalAbortController.abort();
+      appendQueue.length = 0;
+      cleanupMedia();
+    },
+    getCurrentTimeSec: () => audioEl.currentTime || 0,
+    getDurationSec: () => getSafeDurationSec(),
+    isNetworkComplete: () => networkComplete,
+    getStatus: () => status,
+  };
+}
+
+/**
+ * Streams 48 kbps mono MP3 chunks from `/api/tts/edge/stream`:
+ * - Prefers raw binary `audio/mpeg` + MediaSource Extensions (zero Base64, O(N) streaming).
+ * - Falls back to binary/SSE WebAudio decode with geometric growth thresholds (amortized O(N)).
+ */
+export function openWebMp3Stream(options: OpenWebPcmStreamOptions): WebPcmStreamHandle {
+  if (canUseMpegMediaSource()) {
+    return openWebMseMp3Stream(options);
+  }
+
+  return createWebStreamSessionCore(options, async (core) => {
+    const mp3Chunks: Uint8Array[] = [];
+    let totalMp3Bytes = 0;
+    let lastDecodedByteCount = 0;
+    let emittedDecodedSamples = 0;
+    let sawFirstAudio = false;
+
+    const decodeCumulativeMp3 = async (forceFinal: boolean) => {
+      if (core.isAborted() || totalMp3Bytes === 0) return;
+      const pendingBytes = totalMp3Bytes - lastDecodedByteCount;
+      // Geometric growth threshold keeps cumulative decodeAudioData O(N) amortized on non-MSE browsers
+      const minThreshold =
+        emittedDecodedSamples === 0
+          ? 3_072
+          : Math.max(24_576, Math.round(totalMp3Bytes * 0.25));
+      if (!forceFinal && pendingBytes < minThreshold) {
+        return;
+      }
+
+      const combined = new Uint8Array(totalMp3Bytes);
+      let writeOffset = 0;
+      for (const part of mp3Chunks) {
+        combined.set(part, writeOffset);
+        writeOffset += part.length;
+      }
+
+      try {
+        const ctx = core.ensureDecodeAudioContext();
+        const arrayBuf = combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength);
+        const decodedAudio = await ctx.decodeAudioData(arrayBuf);
+        if (core.isAborted()) return;
+        lastDecodedByteCount = combined.byteLength;
+        const ch0 = decodedAudio.getChannelData(0);
+        const normalized =
+          decodedAudio.sampleRate === core.sampleRate
+            ? ch0
+            : resampleMonoFloat32(ch0, decodedAudio.sampleRate, core.sampleRate);
+        if (normalized.length > emittedDecodedSamples) {
+          const delta = new Float32Array(normalized.subarray(emittedDecodedSamples));
+          emittedDecodedSamples = normalized.length;
+          sawFirstAudio = true;
+          core.pushFloatSamples(delta, forceFinal);
+        }
+      } catch (err) {
+        if (forceFinal) {
+          throw err;
+        }
+      }
+    };
+
+    beginNetworkTransfer();
+    recordNetworkActivity();
+    try {
+      const response = await fetch(options.url, {
+        method: 'POST',
+        headers: {
+          Accept: 'audio/mpeg',
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+        body: attachBinaryFlagToJsonBody(options.body),
+        signal: core.signal,
+      });
+      if (response.status > 0) recordNetworkActivity();
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw classifyTtsApiError(
+          response.status,
+          data,
+          Object.fromEntries(response.headers.entries()),
+        );
+      }
+      if (!response.body) {
+        throw new Error('Máy chủ không hỗ trợ đọc luồng Edge TTS.');
+      }
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const reader = response.body.getReader();
+
+      if (contentType.includes('text/event-stream')) {
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        let currentEventData: string[] = [];
+
+        const handlePayload = async (payloadText: string): Promise<boolean> => {
+          const parsed = extractSseAudioBase64AndError(payloadText);
+          if (parsed.error) {
+            throw classifyTtsApiError(parsed.error.status, parsed.error.data, undefined);
+          }
+          if (parsed.audioBase64) {
+            const bytes = decodeBase64ToUint8Array(parsed.audioBase64);
+            if (bytes.byteLength > 0) {
+              mp3Chunks.push(bytes);
+              totalMp3Bytes += bytes.byteLength;
+              await decodeCumulativeMp3(Boolean(parsed.done));
+            }
+          }
+          return Boolean(parsed.done);
+        };
+
+        const processBufferedLines = async (): Promise<boolean> => {
+          let newlineIdx: number;
+          while ((newlineIdx = sseBuffer.indexOf('\n')) >= 0) {
+            const rawLine = sseBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+            sseBuffer = sseBuffer.slice(newlineIdx + 1);
+            if (rawLine === '') {
+              if (currentEventData.length > 0) {
+                const payloadText = currentEventData.join('\n').trim();
+                currentEventData = [];
+                if (await handlePayload(payloadText)) {
+                  return true;
+                }
+              }
+              continue;
+            }
+            if (rawLine.startsWith(':')) continue;
+            if (rawLine.startsWith('data:')) {
+              currentEventData.push(rawLine.slice(5).trim());
+            }
+          }
+          return false;
+        };
+
+        let reachedDone = false;
+        while (!core.isAborted() && !reachedDone) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            recordNetworkActivity();
+            sseBuffer += decoder.decode(value, { stream: true });
+            reachedDone = await processBufferedLines();
+          }
+        }
+
+        if (!core.isAborted() && !reachedDone) {
+          sseBuffer += decoder.decode();
+          if (sseBuffer.length > 0) {
+            sseBuffer += '\n';
+            reachedDone = await processBufferedLines();
+          }
+          if (!reachedDone && currentEventData.length > 0) {
+            await handlePayload(currentEventData.join('\n').trim());
+          }
+        }
+      } else {
+        while (!core.isAborted()) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            recordNetworkActivity();
+            mp3Chunks.push(value);
+            totalMp3Bytes += value.byteLength;
+            await decodeCumulativeMp3(false);
+          }
+        }
+      }
+
+      if (!core.isAborted()) {
+        await decodeCumulativeMp3(true);
+        if (!sawFirstAudio) {
+          throw new Error('Edge TTS stream kết thúc nhưng không trả về âm thanh.');
+        }
+        core.markDone();
+      }
+    } catch (error) {
+      core.markError(error);
+    } finally {
+      endNetworkTransfer();
+    }
+  });
 }

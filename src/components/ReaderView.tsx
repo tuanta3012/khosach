@@ -206,10 +206,15 @@ import {
   type SentenceSpan,
 } from '../utils/readerViewHelpers';
 import {
+  DEFAULT_EDGE_CHARACTER_VOICE,
+  DEFAULT_EDGE_NARRATOR_VOICE,
+  DEFAULT_EDGE_SINGLE_VOICE,
   DEFAULT_FOREIGN_VOICE_GENDER,
+  EDGE_TTS_VOICES,
   FOREIGN_VOICE_OPTIONS,
   getForeignVoiceForGender,
   getTtsVoicePreset,
+  isEdgeTtsVoiceId,
   suggestTtsVoicePreset,
   TTS_VOICE_PRESETS,
 } from '../config/ttsVoicePresets';
@@ -309,6 +314,9 @@ function applyReaderVoicePreset(
     characterVoice: preset.characterVoices[0],
     character1Voice: preset.characterVoices[0],
     character2Voice: preset.characterVoices[1],
+    edgeSingleVoice: preset.edgeProfile.singleVoice,
+    edgeNarratorVoice: preset.edgeProfile.narratorVoice,
+    edgeCharacter1Voice: preset.edgeProfile.characterVoices[0],
   };
 }
 
@@ -676,6 +684,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [activeGenderTab, setActiveGenderTab] = useState<'all' | 'male' | 'female'>('all');
   const [manualVoiceLocked, setManualVoiceLocked] = useState(false);
   const [activeVoiceRole, setActiveVoiceRole] = useState<TtsVoiceRole>('narratorVoice');
+  const [activeVoiceCatalogTab, setActiveVoiceCatalogTab] = useState<'gemini' | 'edge'>('gemini');
   const voicePreviewActiveRef = useRef(false);
   const voicePreviewUsedInSettingsRef = useRef(false);
   const ttsSettingsOpenedDraftRef = useRef<ReaderTtsSettings | null>(null);
@@ -7293,6 +7302,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const hasTtsVoiceSettingsChanged = (a: ReaderTtsSettings, b: ReaderTtsSettings): boolean => (
     a.mode !== b.mode ||
+    (a.onlineEngine || 'auto') !== (b.onlineEngine || 'auto') ||
+    (a.audioBookEngine || 'auto') !== (b.audioBookEngine || 'auto') ||
     a.region !== b.region ||
     a.presetId !== b.presetId ||
     a.presetManuallySelected !== b.presetManuallySelected ||
@@ -7303,6 +7314,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     a.narratorVoice !== b.narratorVoice ||
     a.character1Voice !== b.character1Voice ||
     a.character2Voice !== b.character2Voice ||
+    (a.edgeSingleVoice || DEFAULT_EDGE_SINGLE_VOICE) !== (b.edgeSingleVoice || DEFAULT_EDGE_SINGLE_VOICE) ||
+    (a.edgeNarratorVoice || DEFAULT_EDGE_NARRATOR_VOICE) !== (b.edgeNarratorVoice || DEFAULT_EDGE_NARRATOR_VOICE) ||
+    (a.edgeCharacter1Voice || DEFAULT_EDGE_CHARACTER_VOICE) !== (b.edgeCharacter1Voice || DEFAULT_EDGE_CHARACTER_VOICE) ||
     a.style !== b.style ||
     (a.languageOverride || 'auto') !== (b.languageOverride || 'auto') ||
     (a.foreignGender || 'female') !== (b.foreignGender || 'female')
@@ -7681,6 +7695,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const startVoicePreview = async (
     voiceOverride?: string,
     settingsOverride: ReaderTtsSettings = draftTtsSettings,
+    engineOverride?: 'gemini' | 'edge',
   ) => {
     if (ttsPlayerStatusRef.current === 'loading' || ttsPlayerStatusRef.current === 'playing') {
       cancelTtsSession(false, 'idle', 'Đã dừng nghe thử.');
@@ -7693,11 +7708,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       settingsOverride.languageOverride,
     );
     const isForeignPreview = effectiveLang !== 'vi';
+    const previewIsEdge = !isForeignPreview && (engineOverride === 'edge' || isEdgeTtsVoiceId(voiceOverride));
     const previewVoice = isForeignPreview
       ? voiceOverride || getForeignVoiceForGender(settingsOverride.foreignGender)
-      : voiceOverride || settingsOverride[
-          settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
-        ];
+      : previewIsEdge
+        ? (isEdgeTtsVoiceId(voiceOverride)
+            ? voiceOverride
+            : settingsOverride.mode === 'dialogue'
+              ? settingsOverride.edgeNarratorVoice || DEFAULT_EDGE_NARRATOR_VOICE
+              : settingsOverride.edgeSingleVoice || DEFAULT_EDGE_SINGLE_VOICE)
+        : voiceOverride || settingsOverride[
+            settingsOverride.mode === 'dialogue' ? activeVoiceRole : 'singleVoice'
+          ];
+    const edgeVoiceInfo = EDGE_TTS_VOICES.find((voice) => voice.id === previewVoice);
+    const previewLabel = previewIsEdge ? (edgeVoiceInfo?.name || previewVoice) : previewVoice;
     voicePreviewActiveRef.current = true;
     voicePreviewUsedInSettingsRef.current = true;
     setIsVoicePreviewing(true);
@@ -7706,8 +7730,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       narratorVoice: previewVoice,
       mode: isForeignPreview ? 'single' : settingsOverride.mode,
       languageCode: effectiveLang,
+      ...(engineOverride ? { engine: engineOverride } : {}),
     });
-    cancelTtsSession(false, 'loading', `Đang tạo giọng thử (${previewVoice})…`);
+    cancelTtsSession(false, 'loading', `Đang tạo giọng thử (${previewLabel})…`);
     const controller = new AbortController();
     speechAbortRef.current = controller;
     try {
@@ -7720,26 +7745,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             { ...settingsOverride, singleVoice: previewVoice },
             effectiveLang,
           )
-        : {
-            ...settingsOverride,
-            languageCode: 'vi' as BookLanguageCode,
-            singleVoice: previewVoice,
-            narratorVoice: previewVoice,
-            mode: 'single' as const,
-          };
+        : previewIsEdge
+          ? {
+              ...settingsOverride,
+              languageCode: 'vi' as BookLanguageCode,
+              edgeSingleVoice: previewVoice,
+              edgeNarratorVoice: previewVoice,
+              mode: 'single' as const,
+            }
+          : {
+              ...settingsOverride,
+              languageCode: 'vi' as BookLanguageCode,
+              singleVoice: previewVoice,
+              narratorVoice: previewVoice,
+              mode: 'single' as const,
+            };
       const result = await generateReaderTtsAudio(
         previewText,
         previewSettings,
         controller.signal,
-        { awaitCacheWrite: true, requireCacheWrite: true, cachePurpose: 'voice-preview' },
+        {
+          awaitCacheWrite: true,
+          requireCacheWrite: true,
+          cachePurpose: 'voice-preview',
+          ...(engineOverride ? { engine: engineOverride, allowEdgeFallback: engineOverride !== 'edge' } : {}),
+        },
       );
       if (controller.signal.aborted) return;
       updateTtsPlayerState('playing', 'Đang phát thử giọng…');
-      const voiceInfo = READER_TTS_VOICES.find((voice) => voice.id === previewVoice);
+      const voiceInfo = previewIsEdge
+        ? edgeVoiceInfo
+        : READER_TTS_VOICES.find((voice) => voice.id === previewVoice);
       const foreignInfo = FOREIGN_VOICE_OPTIONS.find((opt) => opt.voiceId === previewVoice);
       const previewSubtitle = isForeignPreview
         ? `Nghe thử · ${foreignInfo?.label || previewVoice} (${foreignSample?.phraseLabel || getLanguageDisplayLabel(effectiveLang)})`
-        : `Nghe thử · ${previewVoice} (${voiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'}) · Giọng miền Bắc`;
+        : previewIsEdge
+          ? `Nghe thử · Edge TTS · ${edgeVoiceInfo?.name || previewVoice} (${edgeVoiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'})`
+          : `Nghe thử · ${previewVoice} (${voiceInfo?.gender === 'male' ? 'Nam' : 'Nữ'}) · Giọng miền Bắc`;
       await playReaderAudio(result.blob, controller.signal, {
         subtitle: previewSubtitle,
       });
@@ -7803,6 +7845,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (settings.mode === 'dialogue') {
       setActiveVoiceRole('narratorVoice');
     }
+    const onlyEdgeConfigured =
+      (settings.onlineEngine || 'auto') === 'edge' &&
+      (settings.audioBookEngine || 'auto') === 'edge';
+    setActiveVoiceCatalogTab(onlyEdgeConfigured ? 'edge' : 'gemini');
     setActiveGenderTab('all');
     setTranslationEditorOpen(false);
     setTranslationProfileError('');
@@ -8489,9 +8535,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     });
   };
 
-  const applyGenderPresetVoice = (gender: 'male' | 'female') => {
+  const applyGenderPresetVoice = (gender: 'male' | 'female', useEdgeCatalog = false) => {
     if (manualVoiceLocked) return;
     setDraftTtsSettings((current) => {
+      if (useEdgeCatalog) {
+        const matchingEdge = EDGE_TTS_VOICES.find((voice) => voice.gender === gender);
+        if (!matchingEdge) return current;
+        return {
+          ...current,
+          edgeSingleVoice: matchingEdge.id,
+          presetManuallySelected: true,
+        };
+      }
       const preset = getTtsVoicePreset(current.presetId);
       const profile = preset.singleVoiceProfiles?.[gender];
       const candidates = [
@@ -10410,30 +10465,56 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         const currentRole = draftTtsSettings.mode === 'dialogue'
           ? activeVoiceRole
           : 'singleVoice';
+        const draftOnlineEngine = draftTtsSettings.onlineEngine || 'auto';
+        const draftAudioBookEngine = draftTtsSettings.audioBookEngine || 'auto';
+        const canEditGeminiVoices = draftOnlineEngine !== 'edge' || draftAudioBookEngine !== 'edge';
+        const canEditEdgeVoices = draftOnlineEngine !== 'gemini' || draftAudioBookEngine !== 'gemini';
+        const isEditingEdgeVoices = !canEditGeminiVoices || (canEditEdgeVoices && activeVoiceCatalogTab === 'edge');
+        const activeVoiceCatalog = isEditingEdgeVoices ? EDGE_TTS_VOICES : READER_TTS_VOICES;
+        const activeEdgeSingleVoice = isEdgeTtsVoiceId(draftTtsSettings.edgeSingleVoice)
+          ? draftTtsSettings.edgeSingleVoice
+          : DEFAULT_EDGE_SINGLE_VOICE;
+        const activeEdgeNarratorVoice = isEdgeTtsVoiceId(draftTtsSettings.edgeNarratorVoice)
+          ? draftTtsSettings.edgeNarratorVoice
+          : DEFAULT_EDGE_NARRATOR_VOICE;
+        const activeEdgeChar1Voice = isEdgeTtsVoiceId(draftTtsSettings.edgeCharacter1Voice)
+          ? draftTtsSettings.edgeCharacter1Voice
+          : DEFAULT_EDGE_CHARACTER_VOICE;
         const selectedVoiceId = isForeignDraft
           ? selectedForeignOption.voiceId
-          : currentRole === 'singleVoice'
-            ? draftTtsSettings.singleVoice
-            : draftTtsSettings[currentRole];
+          : isEditingEdgeVoices
+            ? currentRole === 'singleVoice'
+              ? activeEdgeSingleVoice
+              : currentRole === 'character1Voice'
+                ? activeEdgeChar1Voice
+                : activeEdgeNarratorVoice
+            : currentRole === 'singleVoice'
+              ? draftTtsSettings.singleVoice
+              : draftTtsSettings[currentRole];
         const selectedPreset = getTtsVoicePreset(draftTtsSettings.presetId);
         const suggestedPreset = suggestTtsVoicePreset(category);
-        const dialogueVoices = [
-          draftTtsSettings.narratorVoice,
-          draftTtsSettings.character1Voice,
-        ];
+        const dialogueVoices = isEditingEdgeVoices
+          ? [activeEdgeNarratorVoice, activeEdgeChar1Voice]
+          : [draftTtsSettings.narratorVoice, draftTtsSettings.character1Voice];
         const unavailableVoiceIds = draftTtsSettings.mode === 'dialogue'
           ? dialogueVoices.filter((voiceId, index) => dialogueVoices.indexOf(voiceId) !== index ||
               (currentRole === 'narratorVoice' && index !== 0) ||
               (currentRole === 'character1Voice' && index !== 1))
           : [];
-        const filteredVoices = READER_TTS_VOICES.filter(
+        const filteredVoices = activeVoiceCatalog.filter(
           (voice) => activeGenderTab === 'all' || voice.gender === activeGenderTab,
         );
         const isPreviewBusy = ttsPlayerStatus === 'loading' || ttsPlayerStatus === 'playing';
-        const selectedVoice = READER_TTS_VOICES.find((voice) => voice.id === selectedVoiceId);
+        const selectedVoice = activeVoiceCatalog.find((voice) => voice.id === selectedVoiceId);
+        const edgeNarratorName = EDGE_TTS_VOICES.find((v) => v.id === activeEdgeNarratorVoice)?.name || activeEdgeNarratorVoice;
+        const edgeChar1Name = EDGE_TTS_VOICES.find((v) => v.id === activeEdgeChar1Voice)?.name || activeEdgeChar1Voice;
         const presetVoiceSummary = draftTtsSettings.mode === 'single'
-          ? `${selectedVoice?.name || draftTtsSettings.singleVoice} (${selectedVoice?.gender === 'male' ? 'Nam' : 'Nữ'})${selectedVoice?.bestFor ? ` · ${selectedVoice.bestFor}` : ''}`
-          : `Dẫn: ${draftTtsSettings.narratorVoice} · Nhân vật chính: ${draftTtsSettings.character1Voice}`;
+          ? isEditingEdgeVoices
+            ? `Edge · ${selectedVoice?.name || activeEdgeSingleVoice} (${selectedVoice?.gender === 'male' ? 'Nam' : 'Nữ'})`
+            : `${selectedVoice?.name || draftTtsSettings.singleVoice} (${selectedVoice?.gender === 'male' ? 'Nam' : 'Nữ'})${selectedVoice?.bestFor ? ` · ${selectedVoice.bestFor}` : ''}`
+          : isEditingEdgeVoices
+            ? `Edge · Dẫn: ${edgeNarratorName} · NV: ${edgeChar1Name}`
+            : `Dẫn: ${draftTtsSettings.narratorVoice} · Nhân vật chính: ${draftTtsSettings.character1Voice}`;
         const palette = theme === 'dark'
           ? {
               panel: 'bg-[#1b1815] text-[#f0eae1]',
@@ -10498,6 +10579,55 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </header>
 
               <div className={`min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-2.5 ${palette.surface}`}>
+                <div className={`space-y-2 rounded-xl border p-3 ${palette.card}`}>
+                  <div className={`text-xs font-bold ${palette.text}`}>Bộ máy AI đọc sách</div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-[11px] font-semibold ${palette.muted}`}>Nghe trực tuyến</span>
+                      <div className={`grid grid-cols-3 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
+                        {(['auto', 'gemini', 'edge'] as const).map((eng) => (
+                          <button
+                            key={eng}
+                            type="button"
+                            aria-pressed={draftOnlineEngine === eng}
+                            onClick={() => updateDraftTtsSettings({ onlineEngine: eng })}
+                            className={`min-h-7 rounded-md px-2 text-[10px] font-bold transition ${
+                              draftOnlineEngine === eng
+                                ? 'bg-accent text-white shadow-xs'
+                                : palette.buttonMuted
+                            }`}
+                          >
+                            {eng === 'auto' ? 'Tự động' : eng === 'gemini' ? 'Gemini' : 'Edge'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-[11px] font-semibold ${palette.muted}`}>Tải AudioBook</span>
+                      <div className={`grid grid-cols-3 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
+                        {(['auto', 'gemini', 'edge'] as const).map((eng) => (
+                          <button
+                            key={eng}
+                            type="button"
+                            aria-pressed={draftAudioBookEngine === eng}
+                            onClick={() => updateDraftTtsSettings({ audioBookEngine: eng })}
+                            className={`min-h-7 rounded-md px-2 text-[10px] font-bold transition ${
+                              draftAudioBookEngine === eng
+                                ? 'bg-accent text-white shadow-xs'
+                                : palette.buttonMuted
+                            }`}
+                          >
+                            {eng === 'auto' ? 'Tự động' : eng === 'gemini' ? 'Gemini' : 'Edge'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <p className={`text-[10px] leading-snug ${palette.muted}`}>
+                      Tự động: Wi-Fi dùng Gemini, Mobile Data dùng Edge TTS.
+                    </p>
+                  </div>
+                </div>
+
                 <div>
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <span className={`text-xs font-bold ${palette.text}`}>Ngôn ngữ đọc</span>
@@ -10943,10 +11073,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     {draftTtsSettings.mode === 'dialogue' && (
                       <div className={`grid grid-cols-2 gap-1 rounded-xl p-1 ${palette.raised}`}>
                         {([
-                          { key: 'narratorVoice' as const, label: 'Dẫn chuyện', voiceId: draftTtsSettings.narratorVoice },
-                          { key: 'character1Voice' as const, label: 'Nhân vật chính', voiceId: draftTtsSettings.character1Voice },
+                          {
+                            key: 'narratorVoice' as const,
+                            label: 'Dẫn chuyện',
+                            voiceId: isEditingEdgeVoices ? activeEdgeNarratorVoice : draftTtsSettings.narratorVoice,
+                          },
+                          {
+                            key: 'character1Voice' as const,
+                            label: 'Nhân vật chính',
+                            voiceId: isEditingEdgeVoices ? activeEdgeChar1Voice : draftTtsSettings.character1Voice,
+                          },
                         ]).map((role) => {
-                          const roleVoice = READER_TTS_VOICES.find((voice) => voice.id === role.voiceId);
+                          const roleVoice = activeVoiceCatalog.find((voice) => voice.id === role.voiceId);
                           const active = activeVoiceRole === role.key;
                           return (
                             <button
@@ -10973,13 +11111,37 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                     <div>
                       <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <span className={`truncate text-xs font-bold ${palette.text}`}>
-                          {draftTtsSettings.mode === 'dialogue'
-                            ? activeVoiceRole === 'narratorVoice'
-                              ? 'Giọng dẫn chuyện'
-                              : 'Giọng nhân vật chính'
-                            : 'Giọng đọc'}
-                        </span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={`truncate text-xs font-bold ${palette.text}`}>
+                            {draftTtsSettings.mode === 'dialogue'
+                              ? activeVoiceRole === 'narratorVoice'
+                                ? 'Giọng dẫn chuyện'
+                                : 'Giọng nhân vật chính'
+                              : 'Giọng đọc'}
+                          </span>
+                          {canEditGeminiVoices && canEditEdgeVoices && (
+                            <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
+                              {(['gemini', 'edge'] as const).map((tab) => (
+                                <button
+                                  key={tab}
+                                  type="button"
+                                  aria-pressed={isEditingEdgeVoices === (tab === 'edge')}
+                                  onClick={() => {
+                                    setActiveVoiceCatalogTab(tab);
+                                    setActiveGenderTab('all');
+                                  }}
+                                  className={`min-h-6 rounded-md px-1.5 text-[10px] font-bold transition ${
+                                    isEditingEdgeVoices === (tab === 'edge')
+                                      ? 'bg-accent text-white shadow-xs'
+                                      : palette.buttonMuted
+                                  }`}
+                                >
+                                  {tab === 'gemini' ? 'Gemini' : 'Edge'}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                         <div className={`flex shrink-0 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
                           {([
                             { id: 'all' as const, label: 'Tất cả' },
@@ -10993,7 +11155,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               onClick={() => {
                                 setActiveGenderTab(filter.id);
                                 if (filter.id !== 'all') {
-                                  applyGenderPresetVoice(filter.id);
+                                  applyGenderPresetVoice(filter.id, isEditingEdgeVoices);
                                 }
                               }}
                               className={`min-h-7 rounded-md px-2 text-[11px] font-bold transition ${
@@ -11022,11 +11184,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               aria-pressed={active}
                               disabled={unavailable}
                               onClick={() => updateDraftTtsSettings(
-                                currentRole === 'singleVoice'
-                                  ? { singleVoice: voice.id }
-                                  : currentRole === 'character1Voice'
-                                    ? { character1Voice: voice.id, characterVoice: voice.id }
-                                    : { [currentRole]: voice.id },
+                                isEditingEdgeVoices
+                                  ? currentRole === 'singleVoice'
+                                    ? { edgeSingleVoice: voice.id }
+                                    : currentRole === 'character1Voice'
+                                      ? { edgeCharacter1Voice: voice.id }
+                                      : { edgeNarratorVoice: voice.id }
+                                  : currentRole === 'singleVoice'
+                                    ? { singleVoice: voice.id }
+                                    : currentRole === 'character1Voice'
+                                      ? { character1Voice: voice.id, characterVoice: voice.id }
+                                      : { [currentRole]: voice.id },
                               )}
                               className={`flex flex-col justify-center rounded-xl border px-2.5 py-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45 ${
                                 active ? palette.selected : `${palette.card} hover:border-accent/60`
@@ -11079,7 +11247,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <div className="flex gap-2 pb-2">
                   <button
                     type="button"
-                    onClick={() => void startVoicePreview(selectedVoiceId)}
+                    onClick={() => void startVoicePreview(
+                      selectedVoiceId,
+                      draftTtsSettings,
+                      isForeignDraft ? undefined : (isEditingEdgeVoices ? 'edge' : 'gemini'),
+                    )}
                     className={`flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold ${
                       isPreviewBusy
                         ? 'border-amber-300 bg-amber-50 text-amber-800'

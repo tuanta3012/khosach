@@ -248,6 +248,9 @@ public class BackgroundReaderService extends Service {
         final String url;
         final Map<String, String> headers;
         final String bodyJson;
+        final String engine;
+        final String edgeSsml;
+        final String edgeTurnsJson;
         final int initialSeekMs;
         final int preGapMs;
         final Object lock = new Object();
@@ -267,6 +270,7 @@ public class BackgroundReaderService extends Service {
         volatile String errorMessage = "";
         volatile float volume = 1.0f;
         volatile HttpURLConnection activeConnection = null;
+        volatile EdgeTtsClient.CancelHandle activeEdgeCancelHandle = null;
         volatile AudioTrack activeAudioTrack = null;
 
         final long createdAtMs;
@@ -280,6 +284,9 @@ public class BackgroundReaderService extends Service {
             String url,
             Map<String, String> headers,
             String bodyJson,
+            String engine,
+            String edgeSsml,
+            String edgeTurnsJson,
             int initialSeekMs,
             int preGapMs
         ) {
@@ -287,9 +294,12 @@ public class BackgroundReaderService extends Service {
             this.afterPlaybackId = afterPlaybackId != null ? afterPlaybackId : "";
             this.title = title;
             this.subtitle = subtitle;
-            this.url = url;
+            this.url = url != null ? url : "";
             this.headers = headers;
-            this.bodyJson = bodyJson;
+            this.bodyJson = bodyJson != null ? bodyJson : "";
+            this.engine = "edge".equals(engine) ? "edge" : "gemini";
+            this.edgeSsml = edgeSsml != null ? edgeSsml : "";
+            this.edgeTurnsJson = edgeTurnsJson != null ? edgeTurnsJson : "";
             this.initialSeekMs = Math.max(0, initialSeekMs);
             this.preGapMs = Math.max(0, Math.min(10000, preGapMs));
             this.createdAtMs = android.os.SystemClock.elapsedRealtime();
@@ -321,6 +331,11 @@ public class BackgroundReaderService extends Service {
                     } catch (Exception ignored) {
                     }
                 });
+            }
+            EdgeTtsClient.CancelHandle edgeHandle = activeEdgeCancelHandle;
+            activeEdgeCancelHandle = null;
+            if (edgeHandle != null) {
+                edgeHandle.cancel();
             }
             synchronized (lock) {
                 blocks.clear();
@@ -1335,6 +1350,34 @@ public class BackgroundReaderService extends Service {
         int startTimeMs,
         int transitionPauseMs
     ) {
+        return startTtsStreamSync(
+            playbackId,
+            url,
+            headers,
+            bodyJson,
+            "gemini",
+            "",
+            "",
+            title,
+            subtitle,
+            startTimeMs,
+            transitionPauseMs
+        );
+    }
+
+    public StreamStartOutcome startTtsStreamSync(
+        String playbackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String engine,
+        String edgeSsml,
+        String edgeTurnsJson,
+        String title,
+        String subtitle,
+        int startTimeMs,
+        int transitionPauseMs
+    ) {
         final PcmStreamSession session = new PcmStreamSession(
             playbackId,
             "",
@@ -1343,6 +1386,9 @@ public class BackgroundReaderService extends Service {
             url,
             headers,
             bodyJson,
+            engine,
+            edgeSsml,
+            edgeTurnsJson,
             startTimeMs,
             transitionPauseMs
         );
@@ -1457,6 +1503,34 @@ public class BackgroundReaderService extends Service {
         String subtitle,
         int transitionPauseMs
     ) {
+        return queueNextTtsStreamSync(
+            playbackId,
+            afterPlaybackId,
+            url,
+            headers,
+            bodyJson,
+            "gemini",
+            "",
+            "",
+            title,
+            subtitle,
+            transitionPauseMs
+        );
+    }
+
+    public StreamStartOutcome queueNextTtsStreamSync(
+        String playbackId,
+        String afterPlaybackId,
+        String url,
+        Map<String, String> headers,
+        String bodyJson,
+        String engine,
+        String edgeSsml,
+        String edgeTurnsJson,
+        String title,
+        String subtitle,
+        int transitionPauseMs
+    ) {
         if (playbackId == null || playbackId.isEmpty() || afterPlaybackId == null || afterPlaybackId.isEmpty()) {
             return new StreamStartOutcome(false, true, 0, "", "", "Missing playbackId");
         }
@@ -1468,6 +1542,9 @@ public class BackgroundReaderService extends Service {
             url,
             headers,
             bodyJson,
+            engine,
+            edgeSsml,
+            edgeTurnsJson,
             0,
             transitionPauseMs
         );
@@ -1566,6 +1643,10 @@ public class BackgroundReaderService extends Service {
     }
 
     private void startStreamNetworkReader(PcmStreamSession session) {
+        if ("edge".equals(session.engine)) {
+            startEdgeStreamNetworkReader(session);
+            return;
+        }
         streamNetExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
@@ -1651,6 +1732,78 @@ public class BackgroundReaderService extends Service {
                         conn.disconnect();
                     } catch (Exception ignored) {
                     }
+                }
+                synchronized (session.lock) {
+                    session.lock.notifyAll();
+                }
+                session.firstAudioOrErrorLatch.countDown();
+            }
+        });
+    }
+
+    private void startEdgeStreamNetworkReader(PcmStreamSession session) {
+        final EdgeTtsClient.CancelHandle cancelHandle = new EdgeTtsClient.CancelHandle();
+        session.activeEdgeCancelHandle = cancelHandle;
+        streamNetExecutor.execute(() -> {
+            Mp3PcmStreamDecoder decoder = null;
+            try {
+                if (session.cancelled) {
+                    cancelHandle.cancel();
+                    return;
+                }
+                List<EdgeTtsClient.TurnSpec> turns = EdgeTtsClient.parseTurnsJson(session.edgeTurnsJson);
+                decoder = new Mp3PcmStreamDecoder(STREAM_SAMPLE_RATE, pcm -> {
+                    if (session.cancelled || pcm == null || pcm.length == 0) return;
+                    boolean isFirst;
+                    synchronized (session.lock) {
+                        isFirst = !session.firstAudioReceived;
+                        if (isFirst) {
+                            applyPcm16FadeInInPlace(pcm, 192);
+                            session.firstAudioReceived = true;
+                        }
+                        session.blocks.add(pcm);
+                        session.totalReceivedBytes += pcm.length;
+                        session.lock.notifyAll();
+                    }
+                    if (isFirst) {
+                        session.firstAudioOrErrorLatch.countDown();
+                        mainHandler.post(() -> onStreamFirstAudioOnMain(session));
+                    }
+                });
+                final Mp3PcmStreamDecoder activeDecoder = decoder;
+                EdgeTtsClient.synthesizeOrStream(
+                    session.edgeSsml,
+                    turns,
+                    cancelHandle,
+                    mp3Chunk -> {
+                        if (session.cancelled) {
+                            cancelHandle.cancel();
+                            return;
+                        }
+                        activeDecoder.feed(mp3Chunk);
+                    }
+                );
+                if (!session.cancelled) {
+                    decoder.finish();
+                    if (session.firstAudioReceived) {
+                        session.httpStatus = 200;
+                        session.networkCompleted = true;
+                    } else {
+                        session.httpStatus = 502;
+                        session.errorMessage = "Edge TTS stream kết thúc nhưng không có dữ liệu âm thanh.";
+                    }
+                }
+            } catch (Exception error) {
+                if (!session.cancelled && session.errorMessage.isEmpty()) {
+                    session.httpStatus = 502;
+                    session.errorMessage = error.getMessage() != null
+                        ? error.getMessage()
+                        : "Không thể kết nối luồng âm thanh Edge TTS.";
+                }
+            } finally {
+                session.activeEdgeCancelHandle = null;
+                if (decoder != null) {
+                    decoder.close();
                 }
                 synchronized (session.lock) {
                     session.lock.notifyAll();

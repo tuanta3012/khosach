@@ -30,6 +30,7 @@ import {
   computeChunkTextHash,
   generateReaderTtsAudio,
   createReaderTtsAudioCacheKey,
+  loadReaderTtsSettings,
   readReaderTtsCachedAudio,
   createRequestId,
   splitTextIntoBalancedHalves,
@@ -37,6 +38,11 @@ import {
   type ReaderTtsCacheIdentityScope,
   type ReaderTtsSettings,
 } from './readerTtsService';
+import {
+  resolveTtsEngineForNetwork,
+  type TtsEnginePreference,
+} from './edgeTtsSsml';
+import { getNetworkStatus } from './networkService';
 import type { PdfAudioBookExtractProgress } from './audioBookPdfExtractor';
 import {
   DEFAULT_FOREIGN_VOICE_GENDER,
@@ -236,6 +242,10 @@ export interface AudioBookVoiceConfig {
   languageCode?: BookLanguageCode;
   languageOverride?: LanguageOverrideMode;
   foreignGender?: ForeignVoiceGender;
+  engine?: TtsEnginePreference;
+  edgeSingleVoice?: string;
+  edgeNarratorVoice?: string;
+  edgeCharacter1Voice?: string;
 }
 
 export function isVoiceConfigEqual(
@@ -324,6 +334,7 @@ export interface AudioBookManifest {
   completedChunks: number;
   avgChunkDurationMs: number;
   audioFormat: AudioBookAudioFormat;
+  mixedFormats?: string[];
   createdAt: number;
   updatedAt: number;
   chunks: AudioBookChunkEntry[];
@@ -333,6 +344,43 @@ export interface AudioBookManifest {
   onlyFromCurrentPosition?: boolean;
   downloadStartChunkIndex?: number;
   sourceLanguage?: BookLanguageCode;
+}
+
+export function getManifestAudioFormatBreakdown(
+  manifest: Pick<AudioBookManifest, 'chunks' | 'audioFormat'> | null | undefined,
+): {
+  extensions: string[];
+  isMixed: boolean;
+  hasEdgeChunks: boolean;
+  hasGeminiChunks: boolean;
+} {
+  if (!manifest) {
+    return { extensions: [], isMixed: false, hasEdgeChunks: false, hasGeminiChunks: false };
+  }
+  const extSet = new Set<string>();
+  let hasEdgeChunks = false;
+  let hasGeminiChunks = false;
+  for (const chunk of manifest.chunks || []) {
+    if (chunk.status !== 'done') continue;
+    if (chunk.filePath) {
+      const dotIdx = chunk.filePath.lastIndexOf('.');
+      if (dotIdx >= 0 && dotIdx < chunk.filePath.length - 1) {
+        extSet.add(chunk.filePath.slice(dotIdx + 1).toLowerCase());
+      }
+    }
+    if (chunk.modelUsed && chunk.modelUsed.startsWith('edge-tts')) {
+      hasEdgeChunks = true;
+    } else if (chunk.modelUsed) {
+      hasGeminiChunks = true;
+    }
+  }
+  const extensions = Array.from(extSet).sort();
+  return {
+    extensions,
+    isMixed: extensions.length > 1,
+    hasEdgeChunks,
+    hasGeminiChunks,
+  };
 }
 
 export type AudioBookAvailabilityStatus = 'none' | 'partial' | 'complete';
@@ -440,6 +488,10 @@ export function toAudioBookVoiceConfig(settings: ReaderTtsSettings): AudioBookVo
     languageCode,
     languageOverride: settings.languageOverride || 'auto',
     foreignGender,
+    engine: settings.audioBookEngine,
+    edgeSingleVoice: settings.edgeSingleVoice,
+    edgeNarratorVoice: settings.edgeNarratorVoice,
+    edgeCharacter1Voice: settings.edgeCharacter1Voice,
   };
 }
 
@@ -460,6 +512,11 @@ export function voiceConfigToReaderTtsSettings(
   const isForeign = languageCode !== 'vi';
 
   return {
+    onlineEngine: baseSettings?.onlineEngine ?? 'auto',
+    audioBookEngine: config.engine ?? baseSettings?.audioBookEngine ?? 'auto',
+    edgeSingleVoice: config.edgeSingleVoice ?? baseSettings?.edgeSingleVoice,
+    edgeNarratorVoice: config.edgeNarratorVoice ?? baseSettings?.edgeNarratorVoice,
+    edgeCharacter1Voice: config.edgeCharacter1Voice ?? baseSettings?.edgeCharacter1Voice,
     mode: isForeign ? 'single' : config.mode === 'dialogue' ? 'dialogue' : 'single',
     region: 'north',
     singleVoice: isForeign
@@ -1673,6 +1730,9 @@ export async function inspectAudioBookPackage(
         sampleRate: AUDIOBOOK_SPEECH_PROFILE.sampleRate,
         bitrateKbps: 384,
       },
+      ...(Array.isArray(parsed.mixedFormats)
+        ? { mixedFormats: parsed.mixedFormats.filter((x): x is string => typeof x === 'string') }
+        : {}),
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       chunks: normalizedChunks,
@@ -2093,6 +2153,8 @@ export interface RunAudioBookDownloadParams {
     settings: ReaderTtsSettings,
     signal?: AbortSignal,
     options?: {
+      engine?: TtsEnginePreference | 'gemini' | 'edge';
+      allowEdgeFallback?: boolean;
       priority?: GeminiRequestPriority;
       bookId?: string;
       unitId?: string;
@@ -2932,6 +2994,14 @@ export async function runAudioBookDownload(
       }
     }
 
+    const currentTtsSettings = loadReaderTtsSettings();
+    const netStatus = await getNetworkStatus();
+    const effectiveAudioBookEngine = resolveTtsEngineForNetwork(
+      params.voiceConfig.engine || currentTtsSettings.audioBookEngine,
+      netStatus.connectionType,
+    );
+    const isEdgeActive = effectiveAudioBookEngine === 'edge';
+
     const allConfiguredKeys = typeof localStorage === 'undefined' ? [] : getEffectiveGeminiKeys();
     const configuredKeyCount = allConfiguredKeys.length;
     const primaryReadyKeys = allConfiguredKeys.filter(
@@ -2950,7 +3020,12 @@ export async function runAudioBookDownload(
     const defaultModelWorkers = getModelWorkerCount(PRIMARY_TTS_MODEL, effectiveKeyCount);
     // Trên Android native, giới hạn tối đa 3 worker tải TTS song song để cân bằng với 2 bộ giải mã MediaCodec Opus
     // và tránh bão hòa mạng 4G/CPU gây lỗi timeout 408 khi tải đồng thời nhiều file WAV 18MB.
-    const effectiveWorkerCeiling = isAndroidNative ? Math.min(3, defaultModelWorkers) : defaultModelWorkers;
+    // Với Edge TTS: giới hạn tối đa 2 worker song song để duy trì kết nối WebSocket ổn định.
+    const effectiveWorkerCeiling = isEdgeActive
+      ? 2
+      : isAndroidNative
+        ? Math.min(3, defaultModelWorkers)
+        : defaultModelWorkers;
     const requestedConcurrency = params.maxConcurrency !== undefined && Number.isFinite(params.maxConcurrency)
       ? Math.max(1, Math.floor(params.maxConcurrency))
       : effectiveWorkerCeiling;
@@ -2958,7 +3033,7 @@ export async function runAudioBookDownload(
       1,
       Math.min(
         requestedConcurrency,
-        Math.max(1, effectiveKeyCount),
+        isEdgeActive ? 2 : Math.max(1, effectiveKeyCount),
         effectiveWorkerCeiling,
       ),
     );
@@ -2966,7 +3041,20 @@ export async function runAudioBookDownload(
       ? Math.min(pendingEntries.length || 1, maxAllowedWorkers)
       : maxAllowedWorkers;
     workerCount = workerLimit;
-    if (configuredKeyCount > 0 && pendingEntries.length >= 2) {
+    if (isEdgeActive) {
+      log.tts('audiobook.batch.edge-pool', {
+        bookId: manifest.bookId,
+        pendingChunks: pendingEntries.length,
+        workerLimit,
+        engine: effectiveAudioBookEngine,
+      });
+      emitSnapshot(
+        'preparing',
+        pendingEntries[0]?.index ?? manifest.totalChunks,
+        `Chuẩn bị tải với Edge TTS (MP3 48 kbps) · ${workerLimit} luồng...`,
+        'edge-tts',
+      );
+    } else if (configuredKeyCount > 0 && pendingEntries.length >= 2) {
       log.tts('audiobook.batch.key-pool', {
         bookId: manifest.bookId,
         pendingChunks: pendingEntries.length,
@@ -3263,7 +3351,7 @@ export async function runAudioBookDownload(
           hasUnsavedManifestChanges = true;
           scheduleManifestAndScriptsSave();
         }
-        const activeTtsSettings = voiceConfigToReaderTtsSettings(manifest!.voiceConfig);
+        const activeTtsSettings = voiceConfigToReaderTtsSettings(manifest!.voiceConfig, currentTtsSettings);
 
         emitSnapshot(
           'downloading',
@@ -3428,8 +3516,9 @@ export async function runAudioBookDownload(
                 ? [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]
                 : undefined;
 
-          const baseCacheModels =
-            resolvedSplitDepth > 0
+          const baseCacheModels = isEdgeActive
+            ? ['edge-tts']
+            : resolvedSplitDepth > 0
               ? [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL]
               : dynamicPreferredModels && dynamicPreferredModels.length > 0
                 ? [...dynamicPreferredModels, PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL]
@@ -3437,7 +3526,7 @@ export async function runAudioBookDownload(
           const cacheLookupModels = Array.from(new Set(baseCacheModels));
 
           const cacheLookupStartedAt = Date.now();
-          let lookupModel = cacheLookupModels[0] || PRIMARY_TTS_MODEL;
+          let lookupModel = cacheLookupModels[0] || (isEdgeActive ? 'edge-tts' : PRIMARY_TTS_MODEL);
           let primaryCacheKey = '';
           let cachedOnlineBlob: Blob | null = null;
           for (const candidateModel of cacheLookupModels) {
@@ -3503,6 +3592,8 @@ export async function runAudioBookDownload(
             const useDirectRewrite =
               resolvedSplitDepth > 0 || audioBookAttemptPlan.preferDirectRewrite;
             synthResult = await synthesize(chunkText, activeTtsSettings, workersController.signal, {
+              engine: effectiveAudioBookEngine,
+              allowEdgeFallback: true,
               priority: 'background',
               bookId: manifest!.bookId,
               unitId,
@@ -3686,7 +3777,13 @@ export async function runAudioBookDownload(
                 Date.now() - capturedChunkStartedAt,
               );
               sessionSampleCount += 1;
-              manifest!.audioFormat = packaged.audioFormat;
+              const formatBreakdown = getManifestAudioFormatBreakdown(manifest!);
+              if (formatBreakdown.isMixed) {
+                manifest!.mixedFormats = formatBreakdown.extensions;
+              } else {
+                delete manifest!.mixedFormats;
+                manifest!.audioFormat = packaged.audioFormat;
+              }
 
               activeEntries.delete(entry);
               activeChunkStartedAt.delete(entry);
@@ -3852,6 +3949,8 @@ export async function runAudioBookDownload(
                   model: FALLBACK_TTS_MODEL,
                 });
                 const fallbackSynth = await synthesize(chunkText, singleFallbackSettings, workersController.signal, {
+                  engine: effectiveAudioBookEngine,
+                  allowEdgeFallback: true,
                   priority: 'background',
                   bookId: manifest!.bookId,
                   unitId: resolveAudioBookChunkUnitId(entry),

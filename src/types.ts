@@ -72,10 +72,15 @@ export interface SyncedReaderPrefs {
 
 export interface SyncedTtsPrefs {
   mode: 'single' | 'dialogue';
+  onlineEngine?: 'auto' | 'gemini' | 'edge';
+  audioBookEngine?: 'auto' | 'gemini' | 'edge';
   singleVoice: string;
   narratorVoice: string;
   character1Voice: string;
   character2Voice: string;
+  edgeSingleVoice?: string;
+  edgeNarratorVoice?: string;
+  edgeCharacter1Voice?: string;
   stylePreset: string;
   presetId: string;
   presetManuallySelected: boolean;
