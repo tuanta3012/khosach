@@ -2839,6 +2839,23 @@ export async function runAudioBookDownload(
       PRIMARY_TTS_MODEL;
     let sessionSampleCount = manifest.avgChunkDurationMs > 0 ? Math.min(manifest.completedChunks, 3) : 0;
     let workerCount = 1;
+    let latestActiveChapterInfo = '';
+    const getLiveStreamCapacity = (): number => {
+      if (typeof localStorage === 'undefined') return workerCount;
+      const liveKeys = getEffectiveGeminiKeys();
+      if (liveKeys.length === 0) return workerCount;
+      const liveUsable = liveKeys.filter(
+        (key) =>
+          !geminiApiCoordinator.isChannelRpdBlocked(key, PRIMARY_TTS_MODEL) ||
+          !geminiApiCoordinator.isChannelRpdBlocked(key, FALLBACK_TTS_MODEL),
+      ).length;
+      return Math.max(1, Math.min(workerCount, liveUsable || 1));
+    };
+    const formatActiveDownloadStatus = (chapterSuffix = latestActiveChapterInfo): string => {
+      const cap = getLiveStreamCapacity();
+      const activeCount = Math.min(activeEntries.size, cap);
+      return `Đang tải ${activeCount}/${cap} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}${chapterSuffix}`;
+    };
     const initialChunkCount = Math.max(
       manifest.totalChunks || manifest.chunks.length,
       manifest.chunks.length,
@@ -2887,13 +2904,14 @@ export async function runAudioBookDownload(
       const paused400Indices = manifest!.chunks
         .filter((chunk) => chunk.status === 'paused_400')
         .map((chunk) => chunk.index);
+      const liveCap = getLiveStreamCapacity();
       params.onProgress({
         state,
         completedChunks: completed,
         totalChunks: total,
         percent,
         avgChunkDurationMs: manifest!.avgChunkDurationMs,
-        estimatedRemainingMs: estimateRemainingDownloadMs(manifest!, sessionSampleCount, workerCount),
+        estimatedRemainingMs: estimateRemainingDownloadMs(manifest!, sessionSampleCount, liveCap),
         currentChunkIndex,
         currentChunkPercent:
           state === 'completed'
@@ -3114,6 +3132,39 @@ export async function runAudioBookDownload(
     let failedChunkIndex: number | null = null;
     let stopSpawning = false;
     const activeEntries = new Set<AudioBookChunkEntry>();
+    const activeTtsEntries = new Set<AudioBookChunkEntry>();
+    const ttsSlotWaiters: Array<() => void> = [];
+    const wakeTtsSlotWaiters = (): void => {
+      while (ttsSlotWaiters.length > 0) {
+        const next = ttsSlotWaiters.shift();
+        next?.();
+      }
+    };
+    const waitForTtsSlot = async (): Promise<void> => {
+      while (
+        activeTtsEntries.size >= getLiveStreamCapacity() &&
+        !firstFatalError &&
+        !stopSpawning &&
+        !params.signal.aborted &&
+        !workersController.signal.aborted
+      ) {
+        await new Promise<void>((resolve) => {
+          const onAbort = () => {
+            const idx = ttsSlotWaiters.indexOf(onReady);
+            if (idx >= 0) ttsSlotWaiters.splice(idx, 1);
+            resolve();
+          };
+          const onReady = () => {
+            params.signal.removeEventListener('abort', onAbort);
+            workersController.signal.removeEventListener('abort', onAbort);
+            resolve();
+          };
+          params.signal.addEventListener('abort', onAbort, { once: true });
+          workersController.signal.addEventListener('abort', onAbort, { once: true });
+          ttsSlotWaiters.push(onReady);
+        });
+      }
+    };
     let manifestSaveQueue = Promise.resolve();
     let manifestSaveTimer: ReturnType<typeof setTimeout> | null = null;
     let dirtyCompletionsSinceSave = 0;
@@ -3298,6 +3349,10 @@ export async function runAudioBookDownload(
           return;
         }
 
+        if (activeTtsEntries.size >= getLiveStreamCapacity()) {
+          await waitForTtsSlot();
+          continue;
+        }
         const entry = pendingEntries.shift();
         if (!entry) {
           if (!ocrProducerDone && !stopSpawning && !firstFatalError && !ocrProducerError) {
@@ -3327,9 +3382,16 @@ export async function runAudioBookDownload(
         const rawChunkText = (scripts[entryArrayIndex] || '').trim();
         let chunkText = rawChunkText;
         activeEntries.add(entry);
+        activeTtsEntries.add(entry);
+        const releaseTtsEntrySlot = (): void => {
+          if (activeTtsEntries.delete(entry)) {
+            wakeTtsSlotWaiters();
+          }
+        };
         const chunkStartedAt = Date.now();
         activeChunkStartedAt.set(entry, chunkStartedAt);
         const chapterInfo = entry.chapterTitle ? ` · ${entry.chapterTitle}` : '';
+        latestActiveChapterInfo = chapterInfo;
 
         // Dynamically pick up any voice updates saved during this session
         const rawCurrentVoiceConfig = params.getVoiceConfig ? params.getVoiceConfig() : params.voiceConfig;
@@ -3367,7 +3429,7 @@ export async function runAudioBookDownload(
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${Math.min(activeEntries.size, workerCount)}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}${chapterInfo}`,
+          formatActiveDownloadStatus(chapterInfo),
           currentActiveModel,
         );
 
@@ -3585,10 +3647,11 @@ export async function runAudioBookDownload(
               cacheModel: lookupModel,
               voiceConfig: manifest!.voiceConfig,
             });
+            const liveCap = getLiveStreamCapacity();
             emitSnapshot(
               'downloading',
               currentChunkIndex(),
-              `Tái sử dụng cache online · ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+              `Dùng cache online · ${Math.min(activeEntries.size, liveCap)}/${liveCap} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
               lookupModel,
             );
           } else {
@@ -3627,7 +3690,7 @@ export async function runAudioBookDownload(
                 emitSnapshot(
                   'downloading',
                   currentChunkIndex(),
-                  `Đang tải ${activeEntries.size}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${chapterInfo}`,
+                  formatActiveDownloadStatus(chapterInfo),
                   selectedModel,
                 );
               },
@@ -3643,11 +3706,12 @@ export async function runAudioBookDownload(
             );
           }
           currentActiveModel = synthResult.model;
+          releaseTtsEntrySlot();
           if (params.signal.aborted || workersController.signal.aborted) {
             throw new DOMException('Đã tạm dừng tải AudioBook.', 'AbortError');
           }
 
-          // Chờ slot nén/ghi (tối đa 6 blob WAV cùng lúc trong RAM) rồi giao hậu xử lý chạy song song
+          // Chờ slot nén/ghi rồi giao hậu xử lý chạy song song
           // để worker lập tức gọi TTS đoạn tiếp theo thay vì chờ nén + ghi đĩa (~18-25s/đoạn).
           await waitForPostProcessSlot();
           if (params.signal.aborted || workersController.signal.aborted) {
@@ -4112,9 +4176,13 @@ export async function runAudioBookDownload(
           }
           return;
         } finally {
+          releaseTtsEntrySlot();
           if (!handedOffToPostProcess) {
             activeEntries.delete(entry);
             activeChunkStartedAt.delete(entry);
+          }
+          if (firstFatalError || stopSpawning) {
+            wakeTtsSlotWaiters();
           }
         }
       }
@@ -4125,7 +4193,7 @@ export async function runAudioBookDownload(
         emitSnapshot(
           'downloading',
           currentChunkIndex(),
-          `Đang tải ${Math.min(activeEntries.size, workerCount)}/${workerCount} luồng · ${manifest!.completedChunks}/${manifest!.totalChunks} đoạn${ocrPagesProgressLabel}`,
+          formatActiveDownloadStatus(),
           currentActiveModel,
         );
       } else if (!ocrProducerDone && ocrPagesProgressLabel && !params.signal.aborted && !workersController.signal.aborted) {
@@ -4225,8 +4293,8 @@ export async function runAudioBookDownload(
       'completed',
       manifest.totalChunks,
       finalRangeSummary.isPartialFromPosition
-        ? `Đã tải hoàn tất ${finalRangeSummary.rangeCompleted}/${finalRangeSummary.rangeTotal} đoạn (từ đoạn ${finalRangeSummary.startIndex + 1} đến hết sách).`
-        : `Đã tải hoàn tất ${manifest.totalChunks} đoạn AudioBook offline.`,
+        ? `Hoàn tất ${finalRangeSummary.rangeCompleted}/${finalRangeSummary.rangeTotal} đoạn (từ đoạn ${finalRangeSummary.startIndex + 1}).`
+        : `Hoàn tất ${manifest.totalChunks} đoạn AudioBook offline.`,
     );
     return manifest;
   } finally {

@@ -9949,13 +9949,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={openAudioBookSheet}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-ink">
-                      <span className="truncate">
+                    <div className="flex h-[16px] items-center justify-between gap-2 whitespace-nowrap text-[11px] font-bold leading-[16px] text-ink">
+                      <span className="min-w-0 truncate">
                         {isPausingAudioBook
                           ? `Đang tạm dừng AudioBook · ${displayCompletedChunks}/${displayTotalChunks}`
                           : `Đang tải AudioBook · ${displayCompletedChunks}/${displayTotalChunks} (${displayPercent}%)${audioBookDownload.currentModel ? ` · ${formatTtsModelShortName(audioBookDownload.currentModel)}` : ''}`}
                       </span>
-                      <span className="shrink-0 font-semibold text-accent">
+                      <span className="max-w-[45%] shrink-0 truncate font-semibold text-accent">
                         {etaLabel || 'Đang ước lượng…'}
                       </span>
                     </div>
@@ -9965,11 +9965,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         style={{ width: `${displayPercent}%` }}
                       />
                     </div>
-                    {activeAudioBookChunk > 0 && (
-                      <p className="mt-1 text-[10px] font-semibold tabular-nums text-ink-muted">
-                        Đoạn {activeAudioBookChunk}/{displayTotalChunks} · ~{audioBookDownload.currentChunkPercent || 0}%
-                      </p>
-                    )}
+                    <p className="mt-1 h-[15px] truncate whitespace-nowrap text-[10px] font-semibold leading-[15px] tabular-nums text-ink-muted">
+                      {activeAudioBookChunk > 0
+                        ? `Đoạn ${activeAudioBookChunk}/${displayTotalChunks} · ~${audioBookDownload.currentChunkPercent || 0}%`
+                        : 'Đang chuẩn bị đoạn…'}
+                    </p>
                   </button>
                   <button
                     type="button"

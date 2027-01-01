@@ -1615,3 +1615,151 @@ test('fails fast on RPM cooldown for cover_grounding instead of looping infinite
   assert.equal(attempts, 1);
   assert.equal(sleepCalls.length, 0);
 });
+
+test('does not trip model transient overload cooldown on local client socket aborts', async () => {
+  let now = Date.parse('2027-01-01T12:56:40Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    random: () => 0,
+    onEvent: (event, details) => {
+      events.push({ event, details });
+    },
+  });
+
+  const keys = ['k1', 'k2', 'k3'];
+  const trace: Array<{ key: string; model: string }> = [];
+  const res = await coordinator.executeAcrossModels({
+    keys,
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 2_000,
+    execute: async (key, model) => {
+      trace.push({ key, model });
+      if (model === PRIMARY_TTS_MODEL && key !== 'k3') {
+        throw classifyTtsApiError(0, { message: 'Software caused connection abort' });
+      }
+      return `ok-${key}-${model}`;
+    },
+  });
+
+  assert.equal(res.model, PRIMARY_TTS_MODEL);
+  assert.equal(res.result, 'ok-k3-gemini-3.8-flash-tts');
+  assert.equal(events.some((e) => e.event === 'quota.model.transient-overloaded'), false);
+  assert.equal(coordinator.isModelTransientOverloaded(PRIMARY_TTS_MODEL, now), false);
+});
+
+test('deduplicates concurrent network probes across simultaneous socket failures and avoids duplicate success events', async () => {
+  let now = Date.parse('2027-01-01T12:56:40Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  let probeCalls = 0;
+  let resolveProbe!: (online: boolean) => void;
+
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    random: () => 0,
+    onEvent: (event, details) => {
+      events.push({ event, details });
+    },
+    networkProbe: async () => {
+      probeCalls += 1;
+      return new Promise<boolean>((resolve) => {
+        resolveProbe = resolve;
+      });
+    },
+  });
+
+  const keys = ['k1', 'k2', 'k3', 'k4'];
+  let failedOnce = 0;
+  const requests = ['req-a', 'req-b', 'req-c'].map((requestId) =>
+    coordinator.executeAcrossModels({
+      keys,
+      models: [PRIMARY_TTS_MODEL],
+      estimatedTokens: 1_000,
+      priority: 'playback',
+      requestId,
+      execute: async () => {
+        if (failedOnce < 3) {
+          failedOnce += 1;
+          throw classifyTtsApiError(0, { message: 'Software caused connection abort' });
+        }
+        return `ok-${requestId}`;
+      },
+    }),
+  );
+
+  for (let i = 0; i < 40 && probeCalls === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(probeCalls, 1);
+  resolveProbe(true);
+
+  const results = await Promise.all(requests);
+  assert.equal(results.length, 3);
+  assert.equal(probeCalls, 1);
+  assert.equal(events.filter((e) => e.event === 'network.probe.completed').length, 1);
+  assert.equal(events.filter((e) => e.event === 'api.request.success').length, 0);
+});
+
+test('emits lightweight quota.model.rpd-draining-fallback instead of quota.no-key-available when draining primary keys are busy', async () => {
+  let now = Date.parse('2027-01-01T13:02:00Z');
+  const events: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const coordinator = new TtsApiCoordinator({
+    storage: new MemoryStorage(),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    random: () => 0,
+    onEvent: (event, details) => {
+      events.push({ event, details });
+    },
+  });
+
+  coordinator.reportKeyFailure(
+    'k1',
+    PRIMARY_TTS_MODEL,
+    classifyTtsApiError(429, { error: 'Requests per day exceeded', failureKind: 'RPD' }),
+    now,
+  );
+
+  let releaseBusy!: () => void;
+  const busyTask = coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    priority: 'playback',
+    execute: async () =>
+      new Promise<string>((resolve) => {
+        releaseBusy = () => resolve('primary-ok');
+      }),
+  });
+
+  for (let i = 0; i < 40 && !releaseBusy; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  const fallbackRes = await coordinator.executeAcrossModels({
+    keys: ['k1', 'k2'],
+    models: [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL],
+    estimatedTokens: 1_000,
+    priority: 'playback',
+    execute: async (_key, model) => `ok-${model}`,
+  });
+
+  assert.equal(fallbackRes.model, FALLBACK_TTS_MODEL);
+  assert.equal(events.some((e) => e.event === 'quota.model.rpd-draining-fallback'), true);
+  assert.equal(events.some((e) => e.event === 'quota.no-key-available'), false);
+
+  releaseBusy();
+  await busyTask;
+});
+

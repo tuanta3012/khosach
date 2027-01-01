@@ -436,14 +436,25 @@ export function readOggOpusDurationMs(bytes: Uint8Array, fallbackBitrateKbps = 3
   return Math.max(500, Math.round((bytes.byteLength * 8 * 1000) / (kbps * 1000)));
 }
 
-export function shapeMonoPcm16SpeechBoundaries(
+interface MonoPcm16BoundaryPlan {
+  alignedBytes: number;
+  sampleCount: number;
+  sliceStartSample: number;
+  keptSamples: number;
+  lastOriginalSample: number;
+  declickRampSamples: number;
+  tailCushionSamples: number;
+  totalOutSamples: number;
+}
+
+function inspectMonoPcm16SpeechBoundaries(
   monoPcm: Uint8Array,
   sampleRate: number,
-): Uint8Array {
+): MonoPcm16BoundaryPlan | null {
   const safeRate = Math.max(8000, Math.round(sampleRate || AUDIOBOOK_SPEECH_PROFILE.sampleRate));
   const alignedBytes = monoPcm.byteLength & ~1;
   if (alignedBytes < 4) {
-    return monoPcm.subarray(0, alignedBytes);
+    return null;
   }
   const sampleCount = alignedBytes >> 1;
   const srcView = new DataView(monoPcm.buffer, monoPcm.byteOffset, alignedBytes);
@@ -478,22 +489,52 @@ export function shapeMonoPcm16SpeechBoundaries(
   const tailCushionSamples = Math.round(safeRate * 0.16);
   const totalOutSamples = keptSamples + declickRampSamples + tailCushionSamples;
 
-  const out = new Uint8Array(totalOutSamples * 2);
-  out.set(monoPcm.subarray(sliceStartSample * 2, sampleCount * 2), 0);
-  const outView = new DataView(out.buffer);
+  return {
+    alignedBytes,
+    sampleCount,
+    sliceStartSample,
+    keptSamples,
+    lastOriginalSample,
+    declickRampSamples,
+    tailCushionSamples,
+    totalOutSamples,
+  };
+}
 
-  const fadeInSamples = Math.min(Math.floor(keptSamples / 4), Math.round(safeRate * 0.008));
+function writeShapedMonoPcm16Into(
+  monoPcm: Uint8Array,
+  plan: MonoPcm16BoundaryPlan,
+  safeRate: number,
+  target: Uint8Array,
+  targetOffset = 0,
+): void {
+  target.set(monoPcm.subarray(plan.sliceStartSample * 2, plan.sampleCount * 2), targetOffset);
+  const outView = new DataView(target.buffer, target.byteOffset + targetOffset, plan.totalOutSamples * 2);
+
+  const fadeInSamples = Math.min(Math.floor(plan.keptSamples / 4), Math.round(safeRate * 0.008));
   for (let i = 0; i < fadeInSamples; i += 1) {
     const sample = outView.getInt16(i * 2, true);
     const gain = (i + 1) / Math.max(1, fadeInSamples);
     outView.setInt16(i * 2, Math.round(sample * gain), true);
   }
 
-  for (let i = 0; i < declickRampSamples; i += 1) {
-    const gain = Math.max(0, 1 - (i + 1) / declickRampSamples);
-    outView.setInt16((keptSamples + i) * 2, Math.round(lastOriginalSample * gain), true);
+  for (let i = 0; i < plan.declickRampSamples; i += 1) {
+    const gain = Math.max(0, 1 - (i + 1) / plan.declickRampSamples);
+    outView.setInt16((plan.keptSamples + i) * 2, Math.round(plan.lastOriginalSample * gain), true);
   }
+}
 
+export function shapeMonoPcm16SpeechBoundaries(
+  monoPcm: Uint8Array,
+  sampleRate: number,
+): Uint8Array {
+  const safeRate = Math.max(8000, Math.round(sampleRate || AUDIOBOOK_SPEECH_PROFILE.sampleRate));
+  const plan = inspectMonoPcm16SpeechBoundaries(monoPcm, safeRate);
+  if (!plan) {
+    return monoPcm.subarray(0, monoPcm.byteLength & ~1);
+  }
+  const out = new Uint8Array(plan.totalOutSamples * 2);
+  writeShapedMonoPcm16Into(monoPcm, plan, safeRate, out, 0);
   return out;
 }
 
@@ -525,8 +566,8 @@ export function createMonoWavBytesFromPcm16(
     }
   }
 
-  const monoPcm = shapeMonoPcm16SpeechBoundaries(rawMonoPcm, safeRate);
-  const dataLen = monoPcm.byteLength;
+  const plan = inspectMonoPcm16SpeechBoundaries(rawMonoPcm, safeRate);
+  const dataLen = plan ? plan.totalOutSamples * 2 : (rawMonoPcm.byteLength & ~1);
   const wavBytes = new Uint8Array(44 + dataLen);
   const view = new DataView(wavBytes.buffer);
 
@@ -546,7 +587,11 @@ export function createMonoWavBytesFromPcm16(
   // data chunk
   wavBytes.set([0x64, 0x61, 0x74, 0x61], 36); // "data"
   view.setUint32(40, dataLen, true);
-  wavBytes.set(monoPcm, 44);
+  if (plan) {
+    writeShapedMonoPcm16Into(rawMonoPcm, plan, safeRate, wavBytes, 44);
+  } else if (dataLen > 0) {
+    wavBytes.set(rawMonoPcm.subarray(0, dataLen), 44);
+  }
 
   const sampleCount = dataLen / 2;
   const durationMs = Math.max(0, Math.round((sampleCount * 1000) / safeRate));
@@ -1008,12 +1053,17 @@ export class AudioPackager {
     }
     const sourceExt = extensionFromMimeType(sourceBlob.type);
     const isAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
-    const rawBuffer = await sourceBlob.arrayBuffer();
+    let rawBuffer: ArrayBuffer | null = await sourceBlob.arrayBuffer();
     if (options?.signal?.aborted) {
       throw new DOMException('Đã hủy nén âm thanh.', 'AbortError');
     }
-    const rawBytes = new Uint8Array(rawBuffer);
+    let rawBytes: Uint8Array | null = new Uint8Array(rawBuffer);
     const normalized = normalizeWavBytesToCompactMono(rawBytes, sourceBlob.type || 'audio/wav');
+    if (normalized.isPcmWav) {
+      // normalized.wavBytes owns its compact copy; drop source PCM bytes immediately to ease GC pressure.
+      rawBuffer = null;
+      rawBytes = null;
+    }
     if (normalized.isPcmWav && normalized.durationMs <= 0) {
       throw new Error('Dữ liệu PCM không chứa mẫu audio hợp lệ.');
     }
@@ -1110,14 +1160,15 @@ export class AudioPackager {
 
     const extension = sourceExt;
     const mimeType = sourceBlob.type || (extension === 'ogg' ? 'audio/ogg' : extension === 'mp3' ? 'audio/mpeg' : 'audio/wav');
-    const base64 = await encodeBytesToBase64Async(rawBytes, options?.signal);
+    const fallbackBytes = rawBytes || normalized.wavBytes;
+    const base64 = await encodeBytesToBase64Async(fallbackBytes, options?.signal);
     const effectiveDurationMs =
       normalized.durationMs > 0
         ? normalized.durationMs
         : extension === 'ogg'
-          ? readOggOpusDurationMs(rawBytes, bitrateKbps)
+          ? readOggOpusDurationMs(fallbackBytes, bitrateKbps)
           : extension === 'm4a'
-            ? readMp4DurationMs(rawBytes, bitrateKbps)
+            ? readMp4DurationMs(fallbackBytes, bitrateKbps)
             : 0;
     const packagedResult: PackagedAudioChunk = {
       blob: sourceBlob,
@@ -1125,7 +1176,7 @@ export class AudioPackager {
       mimeType,
       extension,
       durationMs: effectiveDurationMs,
-      sizeBytes: rawBytes.byteLength,
+      sizeBytes: fallbackBytes.byteLength,
       ...(fallbackReason ? { fallbackReason } : {}),
       audioFormat: {
         container: extension,

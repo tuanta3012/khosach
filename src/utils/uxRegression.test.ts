@@ -84,3 +84,10 @@ test('remaining action handlers expose busy or error feedback and guard listener
   assert.ok(removeCalls.length >= 2);
   assert.equal(guardedCalls.length, removeCalls.length);
 });
+
+test('AudioBookDownloadSheet locks single-line fixed height on download status rows to prevent layout jump', () => {
+  const sheet = readWorkspaceFile('src/components/AudioBookDownloadSheet.tsx');
+  assert.match(sheet, /h-\[18px\] w-full min-w-0 truncate whitespace-nowrap/);
+  assert.match(sheet, /h-\[18px\] items-center justify-between gap-2 whitespace-nowrap/);
+});
+

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   AudioPackager,
   computeBase64DecodedByteLength,
+  createMonoWavBytesFromPcm16,
   resolveDefaultAndroidCompressionConcurrency,
   shapeMonoPcm16SpeechBoundaries,
   uint8ArrayToBase64,
@@ -68,6 +69,24 @@ test('shapeMonoPcm16SpeechBoundaries leaves final original samples unattenuated 
   assert.equal(outView.getInt16((totalSamples + declickSamples - 1) * 2, true), 0);
   // Trailing 160ms silent cushion ends cleanly at zero
   assert.equal(outView.getInt16((totalSamples + declickSamples + padSamples - 1) * 2, true), 0);
+});
+
+test('createMonoWavBytesFromPcm16 writes valid RIFF/WAVE header matching shapeMonoPcm16SpeechBoundaries payload', () => {
+  const sampleRate = 24_000;
+  const totalSamples = Math.round(sampleRate * 0.8);
+  const pcm = new Uint8Array(totalSamples * 2);
+  const view = new DataView(pcm.buffer);
+  for (let i = Math.round(sampleRate * 0.35); i < totalSamples; i += 1) {
+    view.setInt16(i * 2, 4_200, true);
+  }
+  const shaped = shapeMonoPcm16SpeechBoundaries(pcm, sampleRate);
+  const wavResult = createMonoWavBytesFromPcm16(pcm, sampleRate, 1);
+
+  assert.equal(wavResult.wavBytes.byteLength, 44 + shaped.byteLength);
+  assert.deepEqual(wavResult.wavBytes.subarray(44), shaped);
+  const headerView = new DataView(wavResult.wavBytes.buffer);
+  assert.equal(headerView.getUint32(4, true), 36 + shaped.byteLength);
+  assert.equal(headerView.getUint32(40, true), shaped.byteLength);
 });
 
 test('resolveDefaultAndroidCompressionConcurrency enables 3 MediaCodec slots only on 6+ core and 6GB+ devices', () => {

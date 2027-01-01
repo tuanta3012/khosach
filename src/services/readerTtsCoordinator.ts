@@ -441,6 +441,22 @@ export function classifyUnknownTtsError(error: unknown): TtsQuotaKind {
   }).quotaKind || 'OTHER';
 }
 
+export function isLocalNetworkTransportError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const apiError = error as TtsClassifiedApiError & { response?: { status?: number } };
+  const status =
+    typeof apiError.status === 'number'
+      ? apiError.status
+      : typeof apiError.response?.status === 'number'
+        ? apiError.response.status
+        : 0;
+  if (status >= 500 || status === 408) return false;
+  const message = `${apiError.message || ''}`.toLowerCase();
+  return /software caused connection abort|connection abort|connection reset|econnreset|econnrefused|ehostunreach|enetunreach|enotfound|failed to fetch|networkerror|network error|dns|socket|offline|internet/.test(
+    message,
+  );
+}
+
 function getDefaultStorage(): TtsCoordinatorStorage | null {
   try {
     return typeof localStorage !== 'undefined' ? localStorage : null;
@@ -471,6 +487,9 @@ export class TtsApiCoordinator {
     wake: () => void;
   }> = [];
   private waiterSequence = 0;
+  private activeNetworkProbe: Promise<boolean> | null = null;
+  private lastNetworkProbeAt = 0;
+  private lastNetworkProbeResult: boolean | null = null;
 
   constructor(options: TtsCoordinatorOptions = {}) {
     this.storage = options.storage === undefined ? getDefaultStorage() : options.storage;
@@ -1182,18 +1201,13 @@ export class TtsApiCoordinator {
     this.notifyLaneWaiter(slot.model);
   }
 
-  reportKeySuccess(key: string, model: string, requestId?: string): void {
+  reportKeySuccess(key: string, model: string, _requestId?: string): void {
     const state = this.getChannelState(key, model, this.now());
     state.consecutiveErrors = 0;
     state.lastFailureAt = 0;
     state.lastFailureKind = undefined;
     this.clearModelTransientOverload(model);
     this.saveStore();
-    this.onEvent?.('api.request.success', {
-      requestId,
-      model,
-      keyHash: fingerprintKey(key),
-    });
   }
 
   reportKeyFailure(
@@ -1569,13 +1583,12 @@ export class TtsApiCoordinator {
                 adjustPendingDispatch(-1);
                 hasPendingDispatch = false;
               }
-              this.onEvent?.('quota.no-key-available', {
+              this.onEvent?.('quota.model.rpd-draining-fallback', {
                 requestId,
                 model,
-                reason: 'primary-rpd-draining-fallback',
+                fallbackModel: nextModel,
                 totalKeys: uniqueKeys.length,
-                availableKeysCount: 0,
-                keyStates: this.getQuotaSummary(uniqueKeys, model, now),
+                fallbackAvailableKeysCount: nextAvail.availableKeysCount,
               });
               fallbackReason = 'primary-model-rpd-draining';
               shouldTryFallback = true;
@@ -1687,7 +1700,7 @@ export class TtsApiCoordinator {
             shouldTryFallback = true;
             break;
           }
-          if (failureKind === 'TRANSIENT') {
+          if (failureKind === 'TRANSIENT' && !isLocalNetworkTransportError(error)) {
             modelTransientFailures += 1;
             if (
               modelIndex < models.length - 1 &&
@@ -1753,15 +1766,36 @@ export class TtsApiCoordinator {
             ) &&
             this.networkProbe
           ) {
-            try {
-              const isOnline = await this.networkProbe(signal);
-              this.onEvent?.('network.probe.completed', { requestId, model, isOnline });
-            } catch (probeError) {
-              this.onEvent?.('network.probe.failed', {
-                requestId,
-                model,
-                error: probeError instanceof Error ? probeError.message : String(probeError),
-              });
+            const probeNow = this.now();
+            if (this.activeNetworkProbe) {
+              await this.activeNetworkProbe.catch(() => false);
+            } else if (
+              this.lastNetworkProbeResult !== null &&
+              probeNow - this.lastNetworkProbeAt < 2_000
+            ) {
+              // Skip redundant duplicate probe immediately after a recent check
+            } else {
+              const probeRunner = this.networkProbe;
+              const sharedProbe = probeRunner(signal);
+              this.activeNetworkProbe = sharedProbe;
+              try {
+                const isOnline = await sharedProbe;
+                this.lastNetworkProbeAt = this.now();
+                this.lastNetworkProbeResult = isOnline;
+                this.onEvent?.('network.probe.completed', { requestId, model, isOnline });
+              } catch (probeError) {
+                this.lastNetworkProbeAt = this.now();
+                this.lastNetworkProbeResult = null;
+                this.onEvent?.('network.probe.failed', {
+                  requestId,
+                  model,
+                  error: probeError instanceof Error ? probeError.message : String(probeError),
+                });
+              } finally {
+                if (this.activeNetworkProbe === sharedProbe) {
+                  this.activeNetworkProbe = null;
+                }
+              }
             }
           }
           this.onEvent?.('api.request.failover', {
