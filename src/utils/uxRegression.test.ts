@@ -85,9 +85,16 @@ test('remaining action handlers expose busy or error feedback and guard listener
   assert.equal(guardedCalls.length, removeCalls.length);
 });
 
-test('AudioBookDownloadSheet locks single-line fixed height on download status rows to prevent layout jump', () => {
+test('AudioBookDownloadSheet keeps single-line status rows without fixed pixel height clipping', () => {
   const sheet = readWorkspaceFile('src/components/AudioBookDownloadSheet.tsx');
-  assert.match(sheet, /h-\[18px\] w-full min-w-0 truncate whitespace-nowrap/);
-  assert.match(sheet, /h-\[18px\] items-center justify-between gap-2 whitespace-nowrap/);
+  assert.match(sheet, /w-full min-w-0 truncate whitespace-nowrap py-0\.5 text-\[11px\] leading-normal/);
+  assert.match(sheet, /items-center justify-between gap-2 whitespace-nowrap text-\[11px\] leading-normal/);
+  assert.doesNotMatch(sheet, /\bh-\[(15|16|18)px\]\b/);
+  assert.doesNotMatch(sheet, /\bleading-\[(15|16|18)px\]\b/);
+
+  const reader = readWorkspaceFile('src/components/ReaderView.tsx');
+  assert.match(reader, /truncate whitespace-nowrap py-0\.5 text-\[10px\] font-semibold leading-normal/);
+  assert.doesNotMatch(reader, /\bh-\[(15|16)px\] leading-\[(15|16)px\]/);
 });
+
 

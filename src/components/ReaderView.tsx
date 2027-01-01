@@ -9949,7 +9949,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={openAudioBookSheet}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="flex h-[16px] items-center justify-between gap-2 whitespace-nowrap text-[11px] font-bold leading-[16px] text-ink">
+                    <div className="flex items-center justify-between gap-2 whitespace-nowrap text-[11px] font-bold leading-normal text-ink">
                       <span className="min-w-0 truncate">
                         {isPausingAudioBook
                           ? `Đang tạm dừng AudioBook · ${displayCompletedChunks}/${displayTotalChunks}`
@@ -9965,7 +9965,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         style={{ width: `${displayPercent}%` }}
                       />
                     </div>
-                    <p className="mt-1 h-[15px] truncate whitespace-nowrap text-[10px] font-semibold leading-[15px] tabular-nums text-ink-muted">
+                    <p className="mt-1 truncate whitespace-nowrap py-0.5 text-[10px] font-semibold leading-normal tabular-nums text-ink-muted">
                       {activeAudioBookChunk > 0
                         ? `Đoạn ${activeAudioBookChunk}/${displayTotalChunks} · ~${audioBookDownload.currentChunkPercent || 0}%`
                         : 'Đang chuẩn bị đoạn…'}

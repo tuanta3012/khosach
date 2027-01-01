@@ -481,7 +481,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                     <span className={`block text-xs font-bold leading-snug ${sheetPalette.text}`}>
                       Tải từ vị trí hiện tại đến hết sách
                     </span>
-                    <span className={`mt-0.5 block h-[16px] truncate whitespace-nowrap text-[11px] leading-[16px] tabular-nums ${sheetPalette.muted}`}>
+                    <span className={`mt-0.5 block truncate whitespace-nowrap py-0.5 text-[11px] leading-normal tabular-nums ${sheetPalette.muted}`}>
                       {downloadPrioritizeCurrent
                         ? currentOfflineChunkIndex > 0
                           ? `Bắt đầu từ đoạn ${currentOfflineChunkIndex + 1} đến hết sách`
@@ -493,7 +493,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
               )}
 
               <div className="py-2.5">
-                <div className="flex h-[18px] items-center justify-between gap-2 whitespace-nowrap text-xs font-bold leading-[18px] tabular-nums">
+                <div className="flex items-center justify-between gap-2 whitespace-nowrap text-xs font-bold leading-normal tabular-nums">
                   <span className="min-w-0 truncate">
                     {effectiveDisplayCompleted}/{effectiveDisplayTotal || 0} đoạn ({displayPercent}%)
                   </span>
@@ -536,18 +536,18 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   />
                 </div>
                 {showRangeBar && (
-                  <div className={`mt-1 flex h-[16px] items-center justify-between gap-2 whitespace-nowrap text-[10px] leading-[16px] tabular-nums ${sheetPalette.muted}`}>
+                  <div className={`mt-1 flex items-center justify-between gap-2 whitespace-nowrap text-[10px] leading-normal tabular-nums ${sheetPalette.muted}`}>
                     <span className="min-w-0 truncate">Bỏ qua: 1–{audioBookRangeSummary.startIndex}</span>
                     <span className="shrink-0 truncate">Phạm vi: {rangeStartDisplay}–{displayTotalChunks}</span>
                   </div>
                 )}
                 {(chunkDetailLabel || displayedModelName || isDownloadingAudioBook) && (
-                  <div className="mt-1.5 flex h-[18px] items-center justify-between gap-2 whitespace-nowrap text-[11px] leading-[18px] tabular-nums">
-                    <span className={`min-w-0 truncate ${sheetPalette.muted}`}>
+                  <div className="mt-1.5 flex items-center justify-between gap-2 whitespace-nowrap text-[11px] leading-normal tabular-nums">
+                    <span className={`min-w-0 truncate py-0.5 ${sheetPalette.muted}`}>
                       {chunkDetailLabel || '\u00A0'}
                     </span>
                     {displayedModelName && (
-                      <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-accent">
+                      <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold leading-tight text-accent">
                         {displayedModelName}
                       </span>
                     )}
@@ -612,7 +612,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 ) : (
                   <p
                     title={compactDownloadMessage || undefined}
-                    className={`mt-1 block h-[18px] w-full min-w-0 truncate whitespace-nowrap text-[11px] leading-[18px] tabular-nums ${sheetPalette.muted}`}
+                    className={`mt-1 block w-full min-w-0 truncate whitespace-nowrap py-0.5 text-[11px] leading-normal tabular-nums ${sheetPalette.muted}`}
                   >
                     {compactDownloadMessage || '\u00A0'}
                   </p>
