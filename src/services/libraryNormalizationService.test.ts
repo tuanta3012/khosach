@@ -128,7 +128,7 @@ test('Stage 0 Community Rules solve dirty metadata at zero Gemini cost while cov
     },
   ];
 
-  // Book 1: dirty tags & author prefix, all 6 fields otherwise present -> Stage 0 solves completely (0 Gemini)
+  // Book 1: publisher/category/summary/cover already AI-normalized; only dirty title/author left -> Stage 0 solves completely (0 Gemini)
   const bookRuleSolved = makeBook({
     id: 'rule-only',
     title: 'Phải Sống (Z-Library)',
@@ -137,9 +137,10 @@ test('Stage 0 Community Rules solve dirty metadata at zero Gemini cost while cov
     publisher: 'NXB Văn học',
     summary: 'Tiểu thuyết về nghị lực sống của Phú Quý qua nhiều biến cố lịch sử.',
     cover_url: 'https://example.test/phai-song.jpg',
+    ai_normalized_fields: ['category', 'publisher', 'summary', 'cover_url'],
   });
 
-  // Book 2: clean text metadata, only missing cover_url -> routed directly to parallel cover queue (0 Gemini)
+  // Book 2: all 5 text fields already AI-normalized, only missing cover_url -> routed directly to parallel cover queue (0 Gemini)
   const bookCoverOnly = makeBook({
     id: 'cover-only',
     title: 'Số Đỏ',
@@ -148,6 +149,7 @@ test('Stage 0 Community Rules solve dirty metadata at zero Gemini cost while cov
     publisher: 'NXB Văn học',
     summary: 'Tác phẩm trào phúng kinh điển khắc họa xã hội thành thị Việt Nam.',
     cover_url: '',
+    ai_normalized_fields: ['title', 'author', 'category', 'publisher', 'summary'],
   });
 
   // Book 3: missing summary & cover -> calls Gemini once then streams into cover queue
@@ -398,11 +400,134 @@ test('Auto mode enables shared source lookup, re-queues foreign summaries, and s
   });
 
   assert.equal(passedWithSources, true);
-  assert.deepEqual(passedFields, ['summary']);
+  assert.deepEqual(passedFields, ['title', 'author', 'category', 'publisher', 'summary']);
   assert.deepEqual(calledIds, ['en-summary']);
   assert.equal(result.candidateCount, 1);
   assert.equal(result.aiProcessedCount, 1);
   assert.equal(persisted.has('vi-complete'), false);
   assert.match(persisted.get('en-summary')?.summary || '', /Tiểu thuyết giàu chất thơ/);
+});
+
+test('Auto mode marks foreign-summary book as failed when AI echoes an untranslated English summary', async () => {
+  const englishText =
+    'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam. The book bursts with characters, poetry, and philosophy.';
+  const englishSummaryBook = makeBook({
+    id: 'en-echo',
+    title: 'Chronicles of a village',
+    author: 'Nguyen Thanh Hien',
+    category: 'Văn học Việt Nam',
+    publisher: 'Yale University Press',
+    summary: englishText,
+    cover_url: 'https://example.test/chronicles.jpg',
+    is_ai_normalized: true,
+    ai_normalized_fields: [...ALL_SIX_FIELDS],
+  });
+
+  const persisted = new Map<string, BookRecord>();
+  const result = await runUnifiedLibraryNormalization({
+    mode: 'auto',
+    target: 'ebook',
+    books: [englishSummaryBook],
+    selectedFields: ALL_SIX_FIELDS,
+    onPersistBooks: async (updates) => {
+      updates.forEach((u) => persisted.set(u.id, u));
+    },
+    deps: {
+      syncStartupCloudRulesOnce: async () => undefined,
+      getActiveLearnedRules: () => [],
+      ensureGeminiAccessAvailable: async () => true,
+      batchNormalize: async (batchBooks, opts) => {
+        const normalized = batchBooks.map((b) => ({
+          id: b.id,
+          title: b.title,
+          author: 'Nguyễn Thanh Hiện',
+          category: b.category || 'Văn học Việt Nam',
+          publisher: b.publisher || 'Yale University Press',
+          summary: englishText,
+          is_ai_normalized: true,
+        }));
+        await opts?.onChunkComplete?.(normalized, 0);
+        return { success: true, normalized, failedChunks: [], stopped: false };
+      },
+      createStreamingCoverQueue: (opts) => makeFakeCoverQueue(opts).queue,
+    },
+  });
+
+  assert.deepEqual(result.aiFailedBookIds, ['en-echo']);
+  assert.equal(result.aiProcessedCount, 0);
+  assert.equal(persisted.get('en-echo')?.author, 'Nguyễn Thanh Hiện');
+});
+
+test('Auto mode batches publisher, category, summary, cover, and non-qualifying title/author to Gemini when not yet AI-normalized', async () => {
+  const vnBookNeedsRestAi = makeBook({
+    id: 'vn-needs-rest',
+    title: 'Mắt Biếc',
+    author: 'Nguyễn Nhật Ánh',
+    category: 'Văn học Việt Nam',
+    publisher: 'NXB Trẻ',
+    summary: 'Câu chuyện tình yêu học trò trong sáng và đầy nuối tiếc ở làng Đo Đo.',
+    cover_url: 'https://example.test/mat-biec.jpg',
+  });
+
+  const englishBookNeedsAllAi = makeBook({
+    id: 'en-needs-all',
+    title: 'Chronicles of a village',
+    author: 'Nguyen Thanh Hien',
+    category: 'Văn học Việt Nam',
+    publisher: 'Yale University Press',
+    summary:
+      'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam.',
+    cover_url: '',
+  });
+
+  const batchesByBookId = new Map<string, NormalizeFieldKey[]>();
+  const persisted = new Map<string, BookRecord>();
+
+  const result = await runUnifiedLibraryNormalization({
+    mode: 'auto',
+    target: 'ebook',
+    books: [vnBookNeedsRestAi, englishBookNeedsAllAi],
+    selectedFields: ALL_SIX_FIELDS,
+    onPersistBooks: async (updates) => {
+      updates.forEach((u) => persisted.set(u.id, u));
+    },
+    deps: {
+      syncStartupCloudRulesOnce: async () => undefined,
+      getActiveLearnedRules: () => [],
+      ensureGeminiAccessAvailable: async () => true,
+      batchNormalize: async (batchBooks, opts) => {
+        for (const b of batchBooks) {
+          batchesByBookId.set(b.id, [...(opts?.normalizeFields || [])]);
+        }
+        const normalized = batchBooks.map((b) => ({
+          id: b.id,
+          title: b.id === 'en-needs-all' ? 'Ký sự ngôi làng' : b.title,
+          author: b.id === 'en-needs-all' ? 'Nguyễn Thanh Hiện' : b.author,
+          category: 'Văn học Việt Nam',
+          publisher: b.publisher || 'NXB Trẻ',
+          summary:
+            'Tiểu thuyết giàu chất thơ khắc họa những truyền thuyết và số phận con người tại một ngôi làng Việt Nam.',
+          is_ai_normalized: true,
+        }));
+        await opts?.onChunkComplete?.(normalized, 0);
+        return { success: true, normalized, failedChunks: [], stopped: false };
+      },
+      createStreamingCoverQueue: (opts) =>
+        makeFakeCoverQueue(opts, { 'en-needs-all': 'https://example.test/chronicles-vi.jpg' }).queue,
+    },
+  });
+
+  assert.equal(result.rulesSolvedCount, 0);
+  assert.equal(result.aiTargetCount, 2);
+  assert.deepEqual(batchesByBookId.get('vn-needs-rest'), [
+    'category',
+    'publisher',
+    'summary',
+    'cover_url',
+  ]);
+  assert.deepEqual(batchesByBookId.get('en-needs-all'), ALL_SIX_FIELDS);
+  assert.equal(persisted.get('en-needs-all')?.title, 'Ký sự ngôi làng');
+  assert.equal(persisted.get('en-needs-all')?.author, 'Nguyễn Thanh Hiện');
+  assert.equal(persisted.get('en-needs-all')?.cover_url, 'https://example.test/chronicles-vi.jpg');
 });
 

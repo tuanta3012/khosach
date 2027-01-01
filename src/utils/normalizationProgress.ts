@@ -108,6 +108,76 @@ const ENGLISH_STOPWORDS = new Set([
   'most',
   'is',
   'it',
+  'life',
+  'world',
+  'young',
+  'man',
+  'woman',
+  'set',
+  'tells',
+  'follows',
+  'following',
+  'during',
+  'tale',
+  'classic',
+  'epic',
+  'journey',
+  'family',
+  'love',
+  'history',
+  'modern',
+  'against',
+  'across',
+  'inside',
+  'without',
+  'becomes',
+  'discovers',
+  'reveals',
+  'explores',
+  'portrait',
+  'memoir',
+  'essay',
+  'collection',
+  'human',
+  'time',
+  'people',
+  'new',
+  'old',
+  'first',
+  'last',
+  'true',
+  'dark',
+  'deep',
+  'small',
+  'great',
+  'how',
+  'why',
+  'what',
+  'where',
+  'also',
+  'only',
+  'even',
+  'still',
+  'just',
+  'very',
+  'much',
+  'many',
+  'some',
+  'such',
+  'each',
+  'every',
+  'both',
+  'never',
+  'always',
+  'among',
+  'around',
+  'within',
+  'beyond',
+  'under',
+  'above',
+  'towards',
+  'toward',
+  'upon',
 ]);
 
 /**
@@ -154,6 +224,11 @@ export function isForeignSummary(value: unknown): boolean {
   const viWordRatio = viWords / words.length;
   const viSpecificRatio = viSpecificWords / words.length;
 
+  // Tóm tắt song ngữ / tiếng Anh áp đảo (ví dụ mở đầu ngắn tiếng Việt rồi dán mô tả tiếng Anh dài)
+  if (enStopwordCount >= 6 && enStopwordCount > viStopwordCount * 2 && viWordRatio < 0.45) {
+    return true;
+  }
+
   // Văn bản tiếng Việt rõ ràng (kể cả khi xen lẫn tên riêng/nhan đề tiếng nước ngoài)
   if (viWordRatio >= 0.25 && viStopwordCount >= 1) return false;
   if (viWordRatio >= 0.35 && viSpecificRatio >= 0.08 && enStopwordCount < 4) return false;
@@ -165,7 +240,7 @@ export function isForeignSummary(value: unknown): boolean {
   if (enStopwordCount >= 4 && enStopwordCount > viStopwordCount * 2 && viWordRatio < 0.3) {
     return true;
   }
-  if (words.length >= 8 && viWordRatio < 0.12 && enStopwordCount >= 2) {
+  if (words.length >= 6 && viWordRatio < 0.12 && enStopwordCount >= 2) {
     return true;
   }
 

@@ -173,6 +173,13 @@ test('isForeignSummary flags non-Vietnamese summaries while preserving Vietnames
   const cjkSummary = '這是一本關於村莊傳說、悲劇與歷史的詩意小說，描繪了人物之間的情感與命運。';
   assert.equal(isForeignSummary(cjkSummary), true);
 
+  const shortEnglish = 'A classic novel about love and war.';
+  assert.equal(isForeignSummary(shortEnglish), true);
+
+  const mixedEnglishDominant =
+    'Giới thiệu: An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam with unforgettable characters and deep humanity.';
+  assert.equal(isForeignSummary(mixedEnglishDominant), true);
+
   const vietnameseWithForeignTitle =
     "Cuốn sách 'Chronicles of a Village' của Nguyễn Thanh Hiện kể về những truyền thuyết, bi kịch và lịch sử của một ngôi làng Việt Nam qua góc nhìn đầy chất thơ và nhân văn.";
   assert.equal(isForeignSummary(vietnameseWithForeignTitle), false);

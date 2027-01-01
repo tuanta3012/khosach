@@ -8,7 +8,7 @@ import {
 } from '../utils/metadataSentinel';
 import {
   getMissingAiFields,
-  groupBooksByMissingAiFields,
+  isForeignSummary,
   markAiFieldsComplete,
 } from '../utils/normalizationProgress';
 import { TitleAuthorProposal } from '../utils/pendingReviewStorage';
@@ -446,8 +446,24 @@ export async function runUnifiedLibraryNormalization(
           const enrichedPublisher = fieldsForCurrentGroup.includes('publisher')
             ? resolveMetadataText(normItem.publisher, orig.publisher)
             : orig.publisher || '';
+          const origHadForeignSummary =
+            fieldsForCurrentGroup.includes('summary') && isForeignSummary(orig.summary);
+          const candidateSummary = fieldsForCurrentGroup.includes('summary')
+            ? String(normItem.summary || '').trim()
+            : '';
+          const summaryTranslationFailed =
+            origHadForeignSummary &&
+            (!candidateSummary ||
+              isMetadataNotFound(candidateSummary) ||
+              isForeignSummary(candidateSummary));
+          if (summaryTranslationFailed) {
+            aiFailedBookIdSet.add(orig.id);
+            aiFailureMessages.push('AI chưa dịch được bản tóm tắt ngoại ngữ sang tiếng Việt.');
+          }
           const enrichedSummary = fieldsForCurrentGroup.includes('summary')
-            ? resolveMetadataText(normItem.summary, orig.summary)
+            ? summaryTranslationFailed
+              ? orig.summary || ''
+              : resolveMetadataText(normItem.summary, orig.summary)
             : orig.summary || '';
 
           const hasValidExistingCover = hasUsableCoverUrl(orig.cover_url);
@@ -455,6 +471,7 @@ export async function runUnifiedLibraryNormalization(
             (field) =>
               !(field === 'title' && titleMeaningfullyChanged) &&
               !(field === 'author' && authorMeaningfullyChanged) &&
+              !(field === 'summary' && summaryTranslationFailed) &&
               !(field === 'cover_url' && !hasValidExistingCover),
           );
 
@@ -476,7 +493,9 @@ export async function runUnifiedLibraryNormalization(
           latestBookById.set(updatedBook.id, updatedBook);
           updatedBookIds.add(updatedBook.id);
           bufferedBookUpdates.set(updatedBook.id, updatedBook);
-          aiProcessedCount += 1;
+          if (!summaryTranslationFailed) {
+            aiProcessedCount += 1;
+          }
 
           if (mode === 'manual' && (titleMeaningfullyChanged || authorMeaningfullyChanged)) {
             proposalBookIds.add(orig.id);
@@ -535,7 +554,24 @@ export async function runUnifiedLibraryNormalization(
       };
 
       try {
-        for (const group of groupBooksByMissingAiFields(aiPendingTargets, activeFields)) {
+        const aiGroups = new Map<string, { fields: NormalizeFieldKey[]; books: BookRecord[] }>();
+        const hasSummarySelected = activeFields.includes('summary');
+        for (const book of aiPendingTargets) {
+          const missing = getMissingAiFields(book, activeFields);
+          if (missing.length === 0) continue;
+          // Nếu tóm tắt đang là ngoại ngữ, mở rộng gửi kèm tất cả các trường chữ đang chọn
+          // để chuẩn hóa đồng bộ giống hệt nút AI trong trang Giới thiệu sách
+          const fields =
+            hasSummarySelected && isForeignSummary(book.summary)
+              ? activeFields.filter((f) => f !== 'cover_url' || missing.includes('cover_url'))
+              : missing;
+          const key = fields.join(',');
+          const group = aiGroups.get(key) || { fields, books: [] };
+          group.books.push(book);
+          aiGroups.set(key, group);
+        }
+
+        for (const group of aiGroups.values()) {
           if (isStopped()) break;
           fieldsForCurrentGroup = group.fields;
           const groupResult = await batchNormalizeFn(group.books, {

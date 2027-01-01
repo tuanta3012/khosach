@@ -531,8 +531,9 @@ test('createCommunityRulePrepass completes clean/rule-solvable books with 0 AI c
     targetFields: ['title', 'author', 'category', 'publisher', 'summary', 'cover_url'],
   });
 
-  // 1) All 6 fields valid after tag strip + category rule -> 0 remainingMissingFields!
-  const solved = prepassWithoutSemantic(
+  // 1a) Unnormalized book: Stage 0 strips tags/category rule and resolves ONLY qualifying VN title/author,
+  // keeping publisher, category, summary, and cover_url in remainingMissingFields for AI batching.
+  const partialSolved = prepassWithoutSemantic(
     makeBook({
       id: 'pre-1',
       title: 'Lập Trình Python Cơ Bản (Z-Library)',
@@ -543,13 +544,36 @@ test('createCommunityRulePrepass completes clean/rule-solvable books with 0 AI c
       cover_url: 'https://example.test/py.jpg',
     }),
   );
-  assert.equal(solved.changed, true);
-  assert.equal(solved.book.title, 'Lập Trình Python Cơ Bản');
-  assert.equal(solved.book.category, 'Khoa học & Công nghệ');
-  assert.deepEqual(solved.remainingMissingFields, []);
-  assert.equal(solved.book.is_ai_normalized, true);
+  assert.equal(partialSolved.changed, true);
+  assert.equal(partialSolved.book.title, 'Lập Trình Python Cơ Bản');
+  assert.equal(partialSolved.book.category, 'Khoa học & Công nghệ');
+  assert.deepEqual(partialSolved.resolvedFields, ['title', 'author']);
+  assert.deepEqual(partialSolved.remainingMissingFields, [
+    'category',
+    'publisher',
+    'summary',
+    'cover_url',
+  ]);
 
-  // 2) Unaccented Vietnamese title stays in remainingMissingFields for Gemini accent restoration
+  // 1b) If category/publisher/summary/cover_url were already AI-normalized, Stage 0 completes the book with 0 AI cost
+  const fullySolved = prepassWithoutSemantic(
+    makeBook({
+      id: 'pre-1b',
+      title: 'Lập Trình Python Cơ Bản (Z-Library)',
+      author: 'Nguyễn Văn A',
+      category: 'Chung',
+      publisher: 'NXB Trẻ',
+      summary: 'Giáo trình thực hành Python từ cơ bản đến nâng cao cho người mới.',
+      cover_url: 'https://example.test/py.jpg',
+      ai_normalized_fields: ['category', 'publisher', 'summary', 'cover_url'],
+    }),
+  );
+  assert.equal(fullySolved.changed, true);
+  assert.deepEqual(fullySolved.resolvedFields, ['title', 'author']);
+  assert.deepEqual(fullySolved.remainingMissingFields, []);
+  assert.equal(fullySolved.book.is_ai_normalized, true);
+
+  // 2) Unaccented Vietnamese or English title/author stays in remainingMissingFields alongside publisher/category/summary/cover
   const unaccented = prepassWithoutSemantic(
     makeBook({
       id: 'pre-2',
@@ -561,7 +585,36 @@ test('createCommunityRulePrepass completes clean/rule-solvable books with 0 AI c
       cover_url: 'https://example.test/drpn.jpg',
     }),
   );
-  assert.ok(unaccented.remainingMissingFields.includes('title'));
+  assert.deepEqual(unaccented.resolvedFields, ['author']);
+  assert.deepEqual(unaccented.remainingMissingFields, [
+    'title',
+    'category',
+    'publisher',
+    'summary',
+    'cover_url',
+  ]);
+
+  const englishMeta = prepassWithoutSemantic(
+    makeBook({
+      id: 'pre-2b',
+      title: 'Chronicles of a village (Z-Library)',
+      author: 'Nguyen Thanh Hien',
+      category: 'Văn học Việt Nam',
+      publisher: 'Yale University Press',
+      summary: 'Tác phẩm văn học viết về làng quê Việt Nam.',
+      cover_url: 'https://example.test/chronicles.jpg',
+    }),
+  );
+  assert.equal(englishMeta.book.title, 'Chronicles of a village');
+  assert.deepEqual(englishMeta.resolvedFields, []);
+  assert.deepEqual(englishMeta.remainingMissingFields, [
+    'title',
+    'author',
+    'category',
+    'publisher',
+    'summary',
+    'cover_url',
+  ]);
 
   // 3) Active AI_GUIDELINE on author keeps 'author' in remainingMissingFields so Gemini verifies semantics
   const prepassWithSemantic = createCommunityRulePrepass({
@@ -577,6 +630,36 @@ test('createCommunityRulePrepass completes clean/rule-solvable books with 0 AI c
   );
   assert.ok(deferredAuthor.remainingMissingFields.includes('title') === false);
   assert.ok(deferredAuthor.remainingMissingFields.includes('author'));
+});
+
+test('createCommunityRulePrepass defers all fields to AI when the book has a foreign summary', () => {
+  const prepass = createCommunityRulePrepass({
+    activeRules: [],
+    targetFields: ['title', 'author', 'category', 'publisher', 'summary', 'cover_url'],
+  });
+
+  const res = prepass(
+    makeBook({
+      id: 'pre-foreign-summary',
+      title: 'Nhật Ký Ngôi Làng',
+      author: 'Nguyễn Thanh Hiện',
+      category: 'Văn học Việt Nam',
+      publisher: 'Yale University Press',
+      summary:
+        'An incantatory poetic novel that interweaves the legends, tragedies, and histories of a village in Vietnam.',
+      cover_url: 'https://example.test/chronicles.jpg',
+    }),
+  );
+
+  assert.deepEqual(res.resolvedFields, []);
+  assert.deepEqual(res.remainingMissingFields, [
+    'title',
+    'author',
+    'category',
+    'publisher',
+    'summary',
+    'cover_url',
+  ]);
 });
 
 

@@ -1686,17 +1686,6 @@ const UNKNOWN_AUTHOR_PLACEHOLDERS = new Set([
   'n/a',
   'na',
   'various',
-  'none',
-]);
-
-const UNKNOWN_PUBLISHER_PLACEHOLDERS = new Set([
-  'chua ro',
-  'khong ro',
-  'unknown',
-  'n/a',
-  'na',
-  'dang cap nhat',
-  'none',
 ]);
 
 function looksLikeUnaccentedVietnameseTitle(title: string): boolean {
@@ -1732,10 +1721,21 @@ export interface CommunityRulePrepassOptions {
   categoriesList?: readonly string[];
 }
 
+function hasDuplicateParenTitle(title: string): boolean {
+  const match = title.match(/\(([^)]+)\)\s*$/);
+  if (!match) return false;
+  const inner = normalizePlain(match[1]);
+  const base = normalizePlain(title.slice(0, match.index));
+  return Boolean(inner && base && (inner === base || base.endsWith(inner)));
+}
+
 /**
  * Tầng tiền xử lý 0 tốn AI:
- * Chạy toàn bộ quy tắc cộng đồng cục bộ trước khi gọi Gemini, đồng thời đánh dấu hoàn tất
- * các trường đã sạch hoặc đã được quy tắc xử lý trọn vẹn để chỉ gửi phần còn thiếu sang AI.
+ * Chạy các quy tắc cộng đồng cục bộ trước khi gọi Gemini. Chỉ đánh dấu hoàn tất tại Stage 0 cho
+ * `title` và `author` khi thỏa mãn đầy đủ điều kiện chặt chẽ (tiếng Việt có dấu, >= 2 từ, sạch định dạng,
+ * không chịu AI_GUIDELINE, không có tóm tắt ngoại ngữ).
+ * Các trường `publisher`, `category`, `summary`, `cover_url` và `title`/`author` chưa đạt điều kiện
+ * sẽ được giữ lại để gom lô gọi AI xử lý tiếp.
  */
 export function createCommunityRulePrepass(options: CommunityRulePrepassOptions) {
   const { activeRules, targetFields, categoriesList } = options;
@@ -1745,8 +1745,6 @@ export function createCommunityRulePrepass(options: CommunityRulePrepassOptions)
   const hasAiGuideline = {
     title: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'title'),
     author: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'author'),
-    category: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'category'),
-    publisher: enabledRules.some((r) => r.action === 'AI_GUIDELINE' && r.targetField === 'publisher'),
   };
 
   const hasActiveRuleId = (id: string) => enabledRules.some((r) => r.id === id);
@@ -1778,10 +1776,7 @@ export function createCommunityRulePrepass(options: CommunityRulePrepassOptions)
     }
 
     const ruleNormalized = applyRules(book);
-    const titleChangedByRule = ruleNormalized.title !== book.title;
     const authorChangedByRule = ruleNormalized.author !== book.author;
-    const publisherChangedByRule = (ruleNormalized.publisher || '') !== (book.publisher || '');
-    const categoryChangedByRule = (ruleNormalized.category || 'Chung') !== (book.category || 'Chung');
 
     let nextTitle = targetFields.includes('title') ? (ruleNormalized.title || '').trim() : book.title;
     let nextAuthor = targetFields.includes('author') ? (ruleNormalized.author || '').trim() : book.author;
@@ -1798,77 +1793,50 @@ export function createCommunityRulePrepass(options: CommunityRulePrepassOptions)
     }
 
     const resolvedFields: NormalizeFieldKey[] = [];
+    const hasForeignSummary = targetFields.includes('summary') && isForeignSummary(book.summary);
 
-    // 1. cover_url: chỉ coi như hoàn tất cục bộ nếu đã có URL/ảnh bìa thật hợp lệ
-    if (missingBefore.includes('cover_url')) {
-      const cover = (book.cover_url || '').trim();
-      if (cover && !isMetadataNotFound(cover)) {
-        resolvedFields.push('cover_url');
+    // Tiền xử lý quy tắc chỉ hoàn tất cục bộ cho `title` và `author` khi đủ điều kiện chặt chẽ.
+    // Các trường còn lại (nhà xuất bản, thể loại, tóm tắt, bìa sách) và title/author chưa đạt chuẩn
+    // luôn đi qua lô AI / hàng đợi xử lý tiếp.
+    if (!hasForeignSummary) {
+      // 1. title: phải có dấu tiếng Việt, >= 2 từ, sạch nhãn/dấu câu, không lặp ngoặc và không chịu AI_GUIDELINE
+      if (missingBefore.includes('title') && !hasAiGuideline.title && nextTitle && !isMetadataNotFound(nextTitle)) {
+        const titleStillDirty =
+          EBOOK_EXT_RE.test(nextTitle) ||
+          isAllUpperOrLower(nextTitle) ||
+          hasPunctuationDirt(nextTitle) ||
+          (stripSourceTagsOn && hasTrailingSourceTag(nextTitle)) ||
+          (stripEnglishParenOn && hasTrailingEnglishParen(nextTitle)) ||
+          hasDuplicateParenTitle(nextTitle) ||
+          looksLikeUnaccentedVietnameseTitle(nextTitle);
+
+        if (
+          !titleStillDirty &&
+          VIETNAMESE_DIACRITIC_RE.test(nextTitle) &&
+          nextTitle.split(/\s+/).length >= 2
+        ) {
+          resolvedFields.push('title');
+        }
       }
-    }
 
-    // 2. title: hoàn tất không tốn AI nếu sạch sau quy tắc cộng đồng & không bị AI_GUIDELINE chi phối
-    if (missingBefore.includes('title') && !hasAiGuideline.title && nextTitle && !isMetadataNotFound(nextTitle)) {
-      const titleStillDirty =
-        EBOOK_EXT_RE.test(nextTitle) ||
-        isAllUpperOrLower(nextTitle) ||
-        hasPunctuationDirt(nextTitle) ||
-        (stripSourceTagsOn && hasTrailingSourceTag(nextTitle)) ||
-        (stripEnglishParenOn && hasTrailingEnglishParen(nextTitle)) ||
-        looksLikeUnaccentedVietnameseTitle(nextTitle);
-
-      if (!titleStillDirty && (titleChangedByRule || VIETNAMESE_DIACRITIC_RE.test(nextTitle) || nextTitle.split(/\s+/).length >= 2)) {
-        resolvedFields.push('title');
-      }
-    }
-
-    // 3. author: hoàn tất không tốn AI nếu tên tác giả rõ ràng, không placeholder, không đảo họ-tên & không bị AI_GUIDELINE chi phối
-    if (missingBefore.includes('author') && !hasAiGuideline.author && nextAuthor && !isMetadataNotFound(nextAuthor)) {
-      const normAuthorPlain = normalizePlain(nextAuthor);
-      const isPlaceholder = !normAuthorPlain || UNKNOWN_AUTHOR_PLACEHOLDERS.has(normAuthorPlain);
-      const authorStillDirty =
-        isPlaceholder ||
-        isAllUpperOrLower(nextAuthor) ||
-        isCommaAuthor(nextAuthor) ||
-        (!authorChangedByRule && hasPunctuationDirt(nextAuthor)) ||
-        (stripAuthorPrefixOn && hasAuthorPrefix(nextAuthor)) ||
-        (stripAuthorEditorialOn && hasAuthorEditorial(nextAuthor));
-      if (!authorStillDirty) {
-        resolvedFields.push('author');
-      }
-    }
-
-    // 4. category: hoàn tất không tốn AI nếu quy tắc SET_CATEGORY gán hoặc sách đã có thể loại chuẩn xác
-    if (missingBefore.includes('category') && !hasAiGuideline.category && nextCategory && !isMetadataNotFound(nextCategory)) {
-      const isChung = nextCategory.toLocaleLowerCase() === 'chung';
-      const inKnownCategories =
-        categoryCanonicalMap.size === 0 ||
-        categoryCanonicalMap.has(nextCategory.toLocaleLowerCase()) ||
-        categoryCanonicalMap.has(normalizePlain(nextCategory));
-      if (!isChung && (categoryChangedByRule || inKnownCategories)) {
-        resolvedFields.push('category');
-      }
-    }
-
-    // 5. publisher: hoàn tất không tốn AI nếu đã có tên NXB hợp lệ hoặc vừa được quy tắc làm sạch
-    if (missingBefore.includes('publisher') && !hasAiGuideline.publisher && nextPublisher && !isMetadataNotFound(nextPublisher)) {
-      const normPub = normalizePlain(nextPublisher);
-      if (normPub && !UNKNOWN_PUBLISHER_PLACEHOLDERS.has(normPub) && (publisherChangedByRule || !hasPunctuationDirt(nextPublisher))) {
-        resolvedFields.push('publisher');
-      }
-    }
-
-    // 6. summary: hoàn tất không tốn AI nếu đã có đoạn tóm tắt tiếng Việt đủ nội dung (loại trừ ngoại ngữ có xen tên riêng Việt)
-    if (missingBefore.includes('summary')) {
-      const existingSummary = (book.summary || '').trim();
-      if (
-        existingSummary &&
-        !isMetadataNotFound(existingSummary) &&
-        existingSummary.length >= 40 &&
-        VIETNAMESE_DIACRITIC_RE.test(existingSummary) &&
-        !isForeignSummary(existingSummary)
-      ) {
-        resolvedFields.push('summary');
+      // 2. author: phải có dấu tiếng Việt, >= 2 từ, không placeholder/đảo dấu phẩy/học hàm thừa và không chịu AI_GUIDELINE
+      if (missingBefore.includes('author') && !hasAiGuideline.author && nextAuthor && !isMetadataNotFound(nextAuthor)) {
+        const normAuthorPlain = normalizePlain(nextAuthor);
+        const isPlaceholder = !normAuthorPlain || UNKNOWN_AUTHOR_PLACEHOLDERS.has(normAuthorPlain);
+        const authorStillDirty =
+          isPlaceholder ||
+          isAllUpperOrLower(nextAuthor) ||
+          isCommaAuthor(nextAuthor) ||
+          (!authorChangedByRule && hasPunctuationDirt(nextAuthor)) ||
+          (stripAuthorPrefixOn && hasAuthorPrefix(nextAuthor)) ||
+          (stripAuthorEditorialOn && hasAuthorEditorial(nextAuthor));
+        if (
+          !authorStillDirty &&
+          VIETNAMESE_DIACRITIC_RE.test(nextAuthor) &&
+          nextAuthor.split(/\s+/).length >= 2
+        ) {
+          resolvedFields.push('author');
+        }
       }
     }
 
