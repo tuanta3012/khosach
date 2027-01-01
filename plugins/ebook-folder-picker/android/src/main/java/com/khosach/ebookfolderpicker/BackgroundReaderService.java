@@ -1515,31 +1515,6 @@ public class BackgroundReaderService extends Service {
         int startTimeMs,
         int transitionPauseMs
     ) {
-        return startTtsStreamSync(
-            playbackId,
-            url,
-            headers,
-            bodyJson,
-            "gemini",
-            "",
-            "",
-            title,
-            subtitle,
-            startTimeMs,
-            transitionPauseMs
-        );
-    }
-
-    public StreamStartOutcome startTtsStreamSync(
-        String playbackId,
-        String url,
-        Map<String, String> headers,
-        String bodyJson,
-        String title,
-        String subtitle,
-        int startTimeMs,
-        int transitionPauseMs
-    ) {
         final PcmStreamSession session = new PcmStreamSession(
             playbackId,
             "",
@@ -1649,31 +1624,6 @@ public class BackgroundReaderService extends Service {
             title,
             subtitle,
             0
-        );
-    }
-
-    public StreamStartOutcome queueNextTtsStreamSync(
-        String playbackId,
-        String afterPlaybackId,
-        String url,
-        Map<String, String> headers,
-        String bodyJson,
-        String title,
-        String subtitle,
-        int transitionPauseMs
-    ) {
-        return queueNextTtsStreamSync(
-            playbackId,
-            afterPlaybackId,
-            url,
-            headers,
-            bodyJson,
-            "gemini",
-            "",
-            "",
-            title,
-            subtitle,
-            transitionPauseMs
         );
     }
 
