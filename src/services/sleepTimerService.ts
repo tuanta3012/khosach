@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { BackgroundReaderAudio } from '@khosach/ebook-folder-picker';
 import { log } from '../utils/logger';
 
 export interface SleepTimerState {
@@ -16,7 +18,50 @@ let activeTargetEndTimeMs: number | null = null;
 let activeTotalMinutes = DEFAULT_SLEEP_TIMER_MINUTES;
 let intervalTimer: number | null = null;
 let onExpireCallback: SleepTimerExpireCallback | null = null;
+let nativeListenerAttached = false;
+let nativeListenerPromise: Promise<void> | null = null;
+let isTriggeringExpire = false;
 const listeners = new Set<SleepTimerListener>();
+
+function isNativePlatformSafe(): boolean {
+  try {
+    return typeof Capacitor !== 'undefined' && typeof Capacitor.isNativePlatform === 'function' && Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+function ensureNativeSleepTimerListener(): void {
+  if (!isNativePlatformSafe() || nativeListenerAttached || nativeListenerPromise) return;
+  nativeListenerPromise = BackgroundReaderAudio.addListener('sleepTimerExpired', () => {
+    log.info('[SleepTimer] Nhận sự kiện hết giờ từ dịch vụ nền Android.');
+    void triggerExpire();
+  })
+    .then(() => {
+      nativeListenerAttached = true;
+    })
+    .catch((err) => {
+      log.warn('[SleepTimer] Không thể đăng ký listener sleepTimerExpired native:', err);
+    })
+    .finally(() => {
+      nativeListenerPromise = null;
+    });
+}
+
+function syncNativeSleepTimer(targetEndTimeMs: number | null): void {
+  if (!isNativePlatformSafe()) return;
+  if (targetEndTimeMs === null) {
+    void BackgroundReaderAudio.cancelSleepTimer().catch((err) => {
+      log.warn('[SleepTimer] Không thể hủy hẹn giờ native:', err);
+    });
+    return;
+  }
+  ensureNativeSleepTimerListener();
+  const durationMs = Math.max(1000, targetEndTimeMs - Date.now());
+  void BackgroundReaderAudio.setSleepTimer({ durationMs, targetEndTimeMs }).catch((err) => {
+    log.warn('[SleepTimer] Không thể đặt hẹn giờ native:', err);
+  });
+}
 
 function computeRemainingSeconds(): number {
   if (!activeTargetEndTimeMs) return 0;
@@ -61,18 +106,23 @@ function clearInternalTimer(): void {
 }
 
 async function triggerExpire(): Promise<void> {
+  if (isTriggeringExpire) return;
+  if (activeTargetEndTimeMs === null && onExpireCallback === null) return;
+  isTriggeringExpire = true;
   clearInternalTimer();
   activeTargetEndTimeMs = null;
   const cb = onExpireCallback;
   onExpireCallback = null;
   notifyListeners();
 
-  if (cb) {
-    try {
+  try {
+    if (cb) {
       await cb();
-    } catch (err) {
-      log.error('[SleepTimer] Lỗi khi thực thi lệnh tắt app/dừng phát:', err);
     }
+  } catch (err) {
+    log.error('[SleepTimer] Lỗi khi thực thi lệnh tắt app/dừng phát:', err);
+  } finally {
+    isTriggeringExpire = false;
   }
 }
 
@@ -97,6 +147,7 @@ export function startSleepTimer(
     onExpireCallback = onExpire;
   }
 
+  syncNativeSleepTimer(activeTargetEndTimeMs);
   notifyListeners();
 
   intervalTimer = globalThis.setInterval(() => {
@@ -117,6 +168,7 @@ export function extendSleepTimer(extraMinutes: number): void {
   const addedMs = Math.max(1, Math.round(extraMinutes)) * 60 * 1000;
   activeTargetEndTimeMs += addedMs;
   activeTotalMinutes += Math.round(extraMinutes);
+  syncNativeSleepTimer(activeTargetEndTimeMs);
   notifyListeners();
   log.info(`[SleepTimer] Đã gia hạn thêm ${extraMinutes} phút.`);
 }
@@ -126,6 +178,7 @@ export function cancelSleepTimer(): void {
   const hadTimer = activeTargetEndTimeMs !== null;
   activeTargetEndTimeMs = null;
   onExpireCallback = null;
+  syncNativeSleepTimer(null);
   notifyListeners();
   if (hadTimer) {
     log.info('[SleepTimer] Đã hủy hẹn giờ tắt app.');

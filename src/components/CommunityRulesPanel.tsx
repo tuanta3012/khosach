@@ -243,7 +243,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="w-full px-3 py-3 flex items-center justify-between gap-2 text-left active:bg-surface-muted cursor-pointer"
+        className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left active:bg-surface-muted cursor-pointer"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <BookOpen className="w-4 h-4 shrink-0 text-accent-2" />
@@ -251,8 +251,8 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
             <div className="text-xs font-black text-ink leading-tight truncate">
               Quy tắc cộng đồng
             </div>
-            <div className="text-[11px] font-medium text-ink-muted">
-              {activeCount}/{rules.length} đang bật · Tự áp dụng cho hiệu chỉnh AI
+            <div className="text-[10.5px] font-medium text-ink-muted">
+              {activeCount}/{rules.length} đang bật
             </div>
           </div>
         </div>
@@ -264,61 +264,51 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
       </button>
 
       {expanded && (
-        <div className="border-t border-line px-3 py-3 space-y-3 bg-surface-muted/40">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-ink-muted leading-snug flex-1 min-w-[180px]">
-              Hiệu chỉnh AI và dọn trùng lặp tự thực hiện theo các quy tắc đang bật.
-            </span>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => (composerOpen ? handleCloseComposer() : handleOpenComposer())}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent-2 hover:bg-accent-2-hover text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{composerOpen ? 'Đóng' : 'Thêm quy tắc'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRefresh()}
-                disabled={isRefreshing}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-line bg-surface text-xs font-bold text-ink-muted active:bg-surface-muted disabled:opacity-60 whitespace-nowrap cursor-pointer"
-              >
-                {isRefreshing ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5" />
-                )}
-                <span>Làm mới</span>
-              </button>
-            </div>
+        <div className="border-t border-line px-3 py-2.5 space-y-2.5 bg-surface-muted/40">
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => (composerOpen ? handleCloseComposer() : handleOpenComposer())}
+              className="min-h-[36px] inline-flex items-center gap-1 px-3 rounded-xl bg-accent-2 hover:bg-accent-2-hover text-white text-xs font-bold active:scale-95 transition whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{composerOpen ? 'Đóng' : 'Thêm'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={isRefreshing}
+              className="min-h-[36px] inline-flex items-center gap-1 px-2.5 rounded-xl border border-line bg-surface text-xs font-bold text-ink-muted active:bg-surface-muted disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            >
+              {isRefreshing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Tải lại</span>
+            </button>
           </div>
 
           {composerOpen && (
             <div className="rounded-xl border border-line bg-surface p-3 space-y-3">
               {!draftRule ? (
                 <>
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="custom-community-rule-prompt"
-                      className="block text-xs font-black text-ink"
-                    >
-                      Mô tả quy tắc bằng tiếng Việt
-                    </label>
-                    <p className="text-[11px] text-ink-muted leading-snug">
-                      Viết yêu cầu hiệu chỉnh bạn muốn, AI sẽ định nghĩa cấu trúc kèm ví dụ để bạn kiểm tra trước khi lưu lên cộng đồng chung.
-                    </p>
-                  </div>
+                  <label
+                    htmlFor="custom-community-rule-prompt"
+                    className="block text-xs font-black text-ink"
+                  >
+                    Mô tả quy tắc
+                  </label>
 
                   <textarea
                     id="custom-community-rule-prompt"
-                    rows={3}
+                    rows={2}
                     value={promptInput}
                     onChange={(e) => {
                       setPromptInput(e.target.value);
                       if (analyzeError) setAnalyzeError('');
                     }}
-                    placeholder="Ví dụ: Không dịch tên tác giả nước ngoài sang âm Hán Việt, hoặc xóa nhãn [Bản đẹp] ở cuối tên sách..."
+                    placeholder="VD: Không dịch tên tác giả sang Hán Việt..."
                     className="w-full rounded-xl border border-line bg-surface-muted/50 px-3 py-2 text-xs text-ink placeholder:text-ink-subtle focus:outline-none focus:border-accent-2 focus:bg-surface transition"
                   />
 
@@ -367,7 +357,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                       ) : (
                         <Sparkles className="w-4 h-4" />
                       )}
-                      <span>{isAnalyzing ? 'Đang phân tích...' : 'AI phân tích quy tắc'}</span>
+                      <span>{isAnalyzing ? 'Đang phân tích...' : 'Phân tích'}</span>
                     </button>
                   </div>
                 </>
@@ -375,7 +365,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-black text-ink">
-                      Xem trước &amp; duyệt quy tắc
+                      Xem trước
                     </span>
                     <span className="text-[11px] font-semibold text-accent-2">
                       {resolvedPreviewDraft?.executionMode === 'hybrid'
@@ -484,7 +474,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         htmlFor="draft-rule-desc"
                         className="block text-[11px] font-bold text-ink-muted mb-1"
                       >
-                        Chỉ dẫn nạp cho AI
+                        Chỉ dẫn AI
                       </label>
                       <textarea
                         id="draft-rule-desc"
@@ -504,7 +494,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         htmlFor="draft-rule-example"
                         className="block text-[11px] font-bold text-ink-muted mb-1"
                       >
-                        Ví dụ minh họa (Trước → Sau)
+                        Ví dụ (Trước → Sau)
                       </label>
                       <input
                         id="draft-rule-example"
@@ -560,7 +550,7 @@ export const CommunityRulesPanel: FC<CommunityRulesPanelProps> = ({
                         ) : (
                           <Check className="w-4 h-4" />
                         )}
-                        <span>{isSavingRule ? 'Đang lưu...' : 'Lưu & Chia sẻ cộng đồng'}</span>
+                        <span>{isSavingRule ? 'Đang lưu...' : 'Lưu & chia sẻ'}</span>
                       </button>
                     </div>
                   </div>

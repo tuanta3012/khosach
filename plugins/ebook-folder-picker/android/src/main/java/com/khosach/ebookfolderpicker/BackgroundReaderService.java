@@ -1,5 +1,6 @@
 package com.khosach.ebookfolderpicker;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -28,6 +29,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.util.Base64;
 import android.util.Log;
@@ -69,6 +71,8 @@ public class BackgroundReaderService extends Service {
     public static final String ACTION_PREVIOUS = "com.khosach.ebookfolderpicker.ACTION_PREVIOUS";
     public static final String ACTION_NEXT = "com.khosach.ebookfolderpicker.ACTION_NEXT";
     public static final String ACTION_STOP = "com.khosach.ebookfolderpicker.ACTION_STOP";
+    public static final String ACTION_SLEEP_TIMER_EXPIRE = "com.khosach.ebookfolderpicker.ACTION_SLEEP_TIMER_EXPIRE";
+    private static final int SLEEP_TIMER_REQUEST_CODE = 4110;
 
     public static final class OfflineQueueItem {
         public final int index;
@@ -188,7 +192,11 @@ public class BackgroundReaderService extends Service {
         void onQueueFinished(String queueSessionId, int lastChunkIndex);
         void onQueuedAudioStarted(String playbackId, String afterPlaybackId, String subtitle);
         void onPlaybackStateChanged(String state);
+        void onSleepTimerExpired();
     }
+
+    private static volatile long sleepTimerEndElapsedMs = 0L;
+    private static volatile long sleepTimerTargetWallMs = 0L;
 
     private static volatile BackgroundReaderService instance;
     private static volatile Listener listener;
@@ -576,9 +584,14 @@ public class BackgroundReaderService extends Service {
         );
     }
 
+    private final Runnable sleepTimerRunnable = this::checkAndTriggerSleepTimer;
+
     private final Runnable progressRunnable = new Runnable() {
         @Override
         public void run() {
+            if (checkAndTriggerSleepTimer()) {
+                return;
+            }
             PcmStreamSession stream = activeStreamSession;
             if (stream != null && !stream.cancelled) {
                 if ("playing".equals(currentState)) {
@@ -903,6 +916,161 @@ public class BackgroundReaderService extends Service {
         listener = nextListener;
     }
 
+    public static long getSleepTimerTargetWallMs() {
+        return sleepTimerTargetWallMs;
+    }
+
+    public static boolean isSleepTimerActive() {
+        long endElapsed = sleepTimerEndElapsedMs;
+        return endElapsed > 0L && SystemClock.elapsedRealtime() < endElapsed;
+    }
+
+    public static void setSleepTimerStatic(@Nullable Context context, long durationMs, long targetWallMs) {
+        long safeDurationMs = Math.max(1000L, durationMs);
+        sleepTimerEndElapsedMs = SystemClock.elapsedRealtime() + safeDurationMs;
+        sleepTimerTargetWallMs = targetWallMs > 0L ? targetWallMs : (System.currentTimeMillis() + safeDurationMs);
+        BackgroundReaderService service = instance;
+        if (service != null) {
+            service.scheduleSleepTimerOnMain(safeDurationMs);
+        }
+    }
+
+    public static void cancelSleepTimerStatic(@Nullable Context context) {
+        sleepTimerEndElapsedMs = 0L;
+        sleepTimerTargetWallMs = 0L;
+        BackgroundReaderService service = instance;
+        if (service != null) {
+            service.cancelSleepTimerOnMain();
+        } else if (context != null) {
+            cancelServiceSleepTimerAlarm(context.getApplicationContext());
+        }
+    }
+
+    private static PendingIntent buildSleepTimerPendingIntent(Context context) {
+        Intent intent = new Intent(context, BackgroundReaderService.class);
+        intent.setAction(ACTION_SLEEP_TIMER_EXPIRE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getService(context, SLEEP_TIMER_REQUEST_CODE, intent, flags);
+    }
+
+    private static void cancelServiceSleepTimerAlarm(Context context) {
+        try {
+            AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.cancel(buildSleepTimerPendingIntent(context));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void scheduleSleepTimerOnMain(long durationMs) {
+        Runnable task = () -> {
+            mainHandler.removeCallbacks(sleepTimerRunnable);
+            long endElapsed = sleepTimerEndElapsedMs;
+            if (endElapsed <= 0L) {
+                cancelServiceSleepTimerAlarm(getApplicationContext());
+                return;
+            }
+            long remainingMs = endElapsed - SystemClock.elapsedRealtime();
+            if (remainingMs <= 0L) {
+                triggerSleepTimerExpiredOnMain();
+                return;
+            }
+            long nextCheckMs = Math.min(remainingMs, 60_000L);
+            mainHandler.postDelayed(sleepTimerRunnable, Math.max(100L, nextCheckMs));
+            try {
+                AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (alarmManager != null) {
+                    PendingIntent pi = buildSleepTimerPendingIntent(getApplicationContext());
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        if (alarmManager.canScheduleExactAlarms()) {
+                            alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, endElapsed, pi);
+                        } else {
+                            alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, endElapsed, pi);
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, endElapsed, pi);
+                    } else {
+                        alarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, endElapsed, pi);
+                    }
+                }
+            } catch (SecurityException se) {
+                try {
+                    AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                    if (alarmManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        alarmManager.setAndAllowWhileIdle(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                            endElapsed,
+                            buildSleepTimerPendingIntent(getApplicationContext())
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            } catch (Exception error) {
+                Log.w(TAG, "Unable to schedule native sleep timer alarm", error);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            mainHandler.post(task);
+        }
+    }
+
+    private void cancelSleepTimerOnMain() {
+        Runnable task = () -> {
+            mainHandler.removeCallbacks(sleepTimerRunnable);
+            cancelServiceSleepTimerAlarm(getApplicationContext());
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            mainHandler.post(task);
+        }
+    }
+
+    private boolean checkAndTriggerSleepTimer() {
+        long endElapsed = sleepTimerEndElapsedMs;
+        if (endElapsed <= 0L) {
+            return false;
+        }
+        long remainingMs = endElapsed - SystemClock.elapsedRealtime();
+        if (remainingMs <= 0L) {
+            triggerSleepTimerExpiredOnMain();
+            return true;
+        }
+        mainHandler.removeCallbacks(sleepTimerRunnable);
+        mainHandler.postDelayed(sleepTimerRunnable, Math.max(100L, Math.min(remainingMs, 60_000L)));
+        return false;
+    }
+
+    void triggerSleepTimerExpiredOnMain() {
+        Runnable expireTask = () -> {
+            sleepTimerEndElapsedMs = 0L;
+            sleepTimerTargetWallMs = 0L;
+            mainHandler.removeCallbacks(sleepTimerRunnable);
+            cancelServiceSleepTimerAlarm(getApplicationContext());
+            Log.i(TAG, "Native sleep timer expired; persisting position and stopping playback.");
+            persistOfflineQueuePosition(true);
+            Listener current = listener;
+            if (current != null) {
+                try {
+                    current.onSleepTimerExpired();
+                } catch (Exception ignored) {
+                }
+            }
+            stopPlaybackAndService(true);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            expireTask.run();
+        } else {
+            mainHandler.post(expireTask);
+        }
+    }
+
     @Nullable
     public static BackgroundReaderService getInstance() {
         return instance;
@@ -1131,6 +1299,14 @@ public class BackgroundReaderService extends Service {
         if (cfg != null) {
             applyAmbientConfig(cfg);
         }
+        if (sleepTimerEndElapsedMs > 0L) {
+            long remainingMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime();
+            if (remainingMs <= 0L) {
+                triggerSleepTimerExpiredOnMain();
+            } else {
+                scheduleSleepTimerOnMain(remainingMs);
+            }
+        }
     }
 
     @Override
@@ -1150,6 +1326,8 @@ public class BackgroundReaderService extends Service {
             queueFinishedFlag = false;
             notifyMediaAction("stop");
             stopPlaybackAndService(true);
+        } else if (ACTION_SLEEP_TIMER_EXPIRE.equals(action)) {
+            triggerSleepTimerExpiredOnMain();
         } else {
             ensureForeground();
         }
@@ -1175,6 +1353,8 @@ public class BackgroundReaderService extends Service {
         cancelPendingOfflineGap();
         mainHandler.removeCallbacks(progressRunnable);
         mainHandler.removeCallbacks(waitingNextChunkWatchdog);
+        mainHandler.removeCallbacks(sleepTimerRunnable);
+        cancelServiceSleepTimerAlarm(getApplicationContext());
         ambientBedEngine.stopImmediately();
         clearStreamSessions();
         releasePlayerAndTempFile();

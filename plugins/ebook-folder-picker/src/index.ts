@@ -425,6 +425,12 @@ export interface BackgroundReaderAudioPlugin {
     downloadUrl?: string;
   }): Promise<{ ready: boolean; downloaded: boolean; trackCount: number; error?: string }>;
   stopSession(): Promise<void>;
+  setSleepTimer(options: {
+    durationMs: number;
+    targetEndTimeMs: number;
+  }): Promise<{ active: boolean; targetEndTimeMs: number }>;
+  cancelSleepTimer(): Promise<{ active: boolean }>;
+  getSleepTimerState(): Promise<{ active: boolean; targetEndTimeMs: number }>;
   getLastOfflinePosition(options: {
     folderUri: string;
     bookDir: string;
@@ -468,6 +474,10 @@ export interface BackgroundReaderAudioPlugin {
   addListener(
     eventName: 'queuedAudioStarted',
     listenerFunc: (event: BackgroundReaderQueuedAudioStartedEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'sleepTimerExpired',
+    listenerFunc: (event: { expiredAt: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 

@@ -44,11 +44,11 @@ export const GeminiApiKeySection: React.FC<GeminiApiKeySectionProps> = ({
           </span>
           {apiKeys.length > 0 || sharedGroupKeysCount > 0 ? (
             <span className="text-[10px] font-bold px-2 py-0.5 bg-accent-soft text-accent border border-accent/25 rounded-full">
-              Đã kích hoạt
+              Đã bật
             </span>
           ) : (
             <span className="text-[10px] font-bold px-2 py-0.5 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-500/30 rounded-full">
-              Chưa cấu hình
+              Chưa có
             </span>
           )}
           {sharedGroupKeysCount > 0 && (
@@ -78,7 +78,7 @@ export const GeminiApiKeySection: React.FC<GeminiApiKeySectionProps> = ({
       <div className="space-y-2.5 pt-2 mt-1.5 border-t border-line">
         <div className="p-2 px-3 bg-accent-soft/60 border border-line rounded-xl flex items-center justify-between">
           <span className="text-xs font-bold text-ink">
-            Chia sẻ key với nhóm
+            Chia sẻ nhóm
           </span>
           <button
             type="button"
@@ -127,13 +127,13 @@ export const GeminiApiKeySection: React.FC<GeminiApiKeySectionProps> = ({
               data-form-type="other"
               value={newKeyInput}
               onChange={(event) => onNewKeyInputChange(event.target.value)}
-              placeholder={'Dán một hoặc nhiều API Key\nMỗi dòng một key hoặc phân cách bằng dấu phẩy'}
-              rows={Math.min(6, Math.max(3, draftKeyCount))}
+              placeholder={'Mỗi dòng 1 key (hoặc dấu phẩy)'}
+              rows={Math.min(5, Math.max(2, draftKeyCount))}
               className="w-full resize-y rounded-xl border border-line bg-surface-muted/60 px-3 py-2 font-mono text-xs font-medium text-ink transition focus:border-accent focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20"
             />
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] text-ink-subtle">
-                {draftKeyCount ? `${draftKeyCount} key trong ô nhập` : 'Ô nhập đang trống'}
+                {draftKeyCount ? `${draftKeyCount} key` : 'Trống'}
               </span>
               <div className="flex items-center gap-2">
                 {apiKeys.length > 0 && (
@@ -143,7 +143,7 @@ export const GeminiApiKeySection: React.FC<GeminiApiKeySectionProps> = ({
                     disabled={isTestingKeyGroup}
                     className="rounded-lg border border-rose-200 dark:border-rose-500/30 px-2.5 py-1.5 text-[10px] font-bold text-rose-600 dark:text-rose-300 transition hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50"
                   >
-                    Xóa hết
+                    Xóa
                   </button>
                 )}
                 <button
@@ -152,7 +152,7 @@ export const GeminiApiKeySection: React.FC<GeminiApiKeySectionProps> = ({
                   className="flex min-w-16 items-center justify-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-bold text-accent-ink transition hover:bg-accent-hover disabled:opacity-40 cursor-pointer"
                 >
                   {isTestingKeyGroup && <Loader2 className="h-3 w-3 animate-spin" />}
-                  {isTestingKeyGroup ? 'Đang test' : 'Thêm'}
+                  {isTestingKeyGroup ? 'Đang thử' : 'Lưu'}
                 </button>
               </div>
             </div>

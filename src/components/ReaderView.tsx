@@ -8956,13 +8956,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
       if (document.visibilityState !== 'visible') return;
+      checkSleepTimerExpiration();
       scheduleResumeReconcile();
     };
     const handleFocus = () => {
       if (document.visibilityState !== 'visible') return;
+      checkSleepTimerExpiration();
       scheduleResumeReconcile();
     };
     const handlePageShow = () => {
+      checkSleepTimerExpiration();
       scheduleResumeReconcile();
     };
     const handlePageHide = () => {
@@ -8982,6 +8985,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           persistLatestBeforeBackground();
           return;
         }
+        checkSleepTimerExpiration();
         scheduleResumeReconcile();
       }).then((handle) => {
         if (disposed) {
@@ -10564,26 +10568,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               className={`flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border shadow-2xl sm:rounded-2xl ${palette.panel} ${palette.border}`}
               style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
             >
-              <header className="flex shrink-0 items-center justify-between gap-3 border-b border-header-border bg-header-bg px-4 py-2.5 text-header-ink">
+              <header className="flex shrink-0 items-center justify-between gap-3 border-b border-header-border bg-header-bg px-4 py-2 text-header-ink">
                 <h2 id="reader-tts-title" className="min-w-0 text-sm font-extrabold">
-                  Cấu hình AI đọc sách
+                  AI đọc sách
                 </h2>
                 <button
                   type="button"
                   onClick={closeTtsSettings}
                   aria-label="Đóng cấu hình giọng đọc"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-header-muted hover:bg-surface-muted hover:text-header-ink"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-header-muted hover:bg-surface-muted hover:text-header-ink"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </header>
 
-              <div className={`min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-2.5 ${palette.surface}`}>
-                <div className={`space-y-2 rounded-xl border p-3 ${palette.card}`}>
-                  <div className={`text-xs font-bold ${palette.text}`}>Bộ máy AI đọc sách</div>
-                  <div className="space-y-2">
+              <div className={`min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-3 py-2 ${palette.surface}`}>
+                <div className={`space-y-1.5 rounded-xl border p-2.5 ${palette.card}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-xs font-bold ${palette.text}`}>Bộ máy</span>
+                    <span className={`text-[10px] ${palette.muted}`}>Tự động: Wi-Fi → Gemini · 4G → Edge</span>
+                  </div>
+                  <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className={`text-[11px] font-semibold ${palette.muted}`}>Nghe trực tuyến</span>
+                      <span className={`text-[11px] font-semibold ${palette.muted}`}>Nghe online</span>
                       <div className={`grid grid-cols-3 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
                         {(['auto', 'gemini', 'edge'] as const).map((eng) => (
                           <button
@@ -10603,7 +10610,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <span className={`text-[11px] font-semibold ${palette.muted}`}>Tải AudioBook</span>
+                      <span className={`text-[11px] font-semibold ${palette.muted}`}>AudioBook</span>
                       <div className={`grid grid-cols-3 gap-0.5 rounded-lg p-0.5 ${palette.raised}`}>
                         {(['auto', 'gemini', 'edge'] as const).map((eng) => (
                           <button
@@ -10622,17 +10629,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         ))}
                       </div>
                     </div>
-                    <p className={`text-[10px] leading-snug ${palette.muted}`}>
-                      Tự động: Wi-Fi dùng Gemini, Mobile Data dùng Edge TTS.
-                    </p>
                   </div>
                 </div>
 
                 <div>
                   <div className="mb-1 flex items-center justify-between gap-2">
-                    <span className={`text-xs font-bold ${palette.text}`}>Ngôn ngữ đọc</span>
-                    <span className={`text-[11px] font-medium ${palette.muted}`}>
-                      Nhận dạng: {getLanguageDisplayLabel(detectedBookLanguage)}
+                    <span className={`text-xs font-bold ${palette.text}`}>Ngôn ngữ</span>
+                    <span className={`text-[10.5px] font-medium ${palette.muted}`}>
+                      Gốc: {getLanguageDisplayLabel(detectedBookLanguage)}
                     </span>
                   </div>
                   <div className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${palette.raised}`}>
@@ -10651,7 +10655,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             void ensureTranslationProfileDraft(detectedBookLanguageRef.current);
                           }
                         }}
-                        className={`min-h-10 rounded-lg px-2 text-xs font-bold transition ${
+                        className={`min-h-9 rounded-lg px-2 text-xs font-bold transition ${
                           draftLanguageOverride === opt.value
                             ? 'bg-accent text-white shadow-sm'
                             : palette.buttonMuted
@@ -10663,13 +10667,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                 </div>
 
-                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 ${palette.card}`}>
                   <div className="min-w-0 flex-1">
                     <div className={`text-xs font-bold ${palette.text}`}>Tắt đèn tự động</div>
-                    <p className={`mt-0.5 text-[11px] leading-snug ${palette.muted}`}>
+                    <p className={`text-[10.5px] leading-snug ${palette.muted}`}>
                       {shouldTranslateForeignToVietnamese(detectedBookLanguage, draftLanguageOverride)
-                        ? 'Tạm giữ sáng khi dịch sách ngoại ngữ sang tiếng Việt'
-                        : 'Tự giảm tối màn hình sau 15 giây không chạm khi đang nghe hoặc tải AudioBook'}
+                        ? 'Giữ sáng khi đang dịch'
+                        : 'Tối màn hình sau 15s không chạm'}
                     </p>
                   </div>
                   <button
@@ -10698,13 +10702,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </button>
                 </div>
 
-                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 ${palette.card}`}>
-                  <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>Nhạc nền khi nghe</div>
+                <div className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 ${palette.card}`}>
+                  <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>Nhạc nền</div>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={draftTtsSettings.ambientBedEnabled === true}
-                    aria-label="Nhạc nền khi nghe"
+                    aria-label="Nhạc nền"
                     onClick={() =>
                       updateDraftTtsSettings({
                         ambientBedEnabled: draftTtsSettings.ambientBedEnabled !== true,
@@ -10740,12 +10744,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   );
 
                   return (
-                    <div className={`space-y-2.5 rounded-xl border px-3 py-2.5 ${palette.card}`}>
+                    <div className={`space-y-2 rounded-xl border px-3 py-2 ${palette.card}`}>
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
                           <div className={`flex items-center gap-1.5 text-xs font-bold ${palette.text}`}>
                             <Volume2 className="h-3.5 w-3.5 shrink-0 text-accent" />
-                            <span>Âm lượng nhạc nền</span>
+                            <span>Âm lượng</span>
                           </div>
                           <div className="flex items-center gap-2">
                             {draftAmbientVolumePercent !== DEFAULT_AMBIENT_VOLUME_PERCENT && (
@@ -10784,7 +10788,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                       <div className={`flex items-center justify-between gap-3 border-t pt-2 ${palette.border}`}>
                         <div className={`min-w-0 flex-1 text-xs font-bold ${palette.text}`}>
-                          Nhạc từ thư mục
+                          Thư mục riêng
                         </div>
                         <button
                           type="button"
@@ -10868,9 +10872,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <div className={`border-t pt-2.5 ${palette.border}`}>
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className={`text-xs font-bold ${palette.text}`}>Dịch tự động sang tiếng Việt</div>
-                          <p className={`mt-0.5 truncate text-[11px] ${palette.muted}`}>
-                            {isAnalyzingTranslationProfile ? 'Đang nhận diện văn phong sách…' : summaryLine}
+                          <div className={`text-xs font-bold ${palette.text}`}>Dịch sang tiếng Việt</div>
+                          <p className={`mt-0.5 truncate text-[10.5px] ${palette.muted}`}>
+                            {isAnalyzingTranslationProfile ? 'Đang nhận diện văn phong…' : summaryLine}
                           </p>
                         </div>
                         <button
@@ -10881,9 +10885,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             }
                             setTranslationEditorOpen((open) => !open);
                           }}
-                          className={`inline-flex min-h-[44px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition ${palette.raised} ${palette.text} hover:opacity-90`}
+                          className={`inline-flex min-h-[38px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition ${palette.raised} ${palette.text} hover:opacity-90`}
                         >
-                          <span>{translationEditorOpen ? 'Thu gọn' : 'Chỉnh văn phong'}</span>
+                          <span>{translationEditorOpen ? 'Thu gọn' : 'Văn phong'}</span>
                           {translationEditorOpen ? (
                             <ChevronUp className="h-4 w-4 shrink-0" />
                           ) : (
@@ -10893,15 +10897,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       </div>
 
                       {translationEditorOpen && (
-                        <div className={`mt-2 space-y-2.5 rounded-xl p-3 ${palette.raised}`}>
+                        <div className={`mt-2 space-y-2 rounded-xl p-2.5 ${palette.raised}`}>
                           <label className="block">
                             <span className={`mb-1 block text-[11px] font-semibold ${palette.muted}`}>
-                              Thể loại & văn phong
+                              Thể loại
                             </span>
                             <select
                               value={translationDraftGenre}
                               onChange={(e) => setTranslationDraftGenre(e.target.value as EpubGenreId)}
-                              className={`min-h-[44px] w-full rounded-lg border px-2.5 text-xs font-medium outline-none focus:border-accent ${palette.card} ${palette.text}`}
+                              className={`min-h-[40px] w-full rounded-lg border px-2.5 text-xs font-medium outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             >
                               {TTS_TRANSLATION_GENRES.map((genre) => (
                                 <option key={genre.id} value={genre.id}>
@@ -10913,27 +10917,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                           <label className="block">
                             <span className={`mb-1 block text-[11px] font-semibold ${palette.muted}`}>
-                              Quy tắc xưng hô & thuật ngữ
+                              Xưng hô &amp; thuật ngữ
                             </span>
                             <textarea
                               rows={2}
                               value={translationDraftPronouns}
                               onChange={(e) => setTranslationDraftPronouns(e.target.value)}
-                              placeholder="VD: Kể chuyện: tôi; giữ nguyên tên nhân vật chính…"
-                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
+                              placeholder="VD: Kể chuyện: tôi; giữ nguyên tên riêng…"
+                              className={`w-full rounded-lg border px-2.5 py-1.5 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             />
                           </label>
 
                           <label className="block">
                             <span className={`mb-1 block text-[11px] font-semibold ${palette.muted}`}>
-                              Ghi chú thêm (tùy chọn)
+                              Ghi chú
                             </span>
                             <textarea
                               rows={2}
                               value={translationDraftNotes}
                               onChange={(e) => setTranslationDraftNotes(e.target.value)}
-                              placeholder="VD: Dịch mượt mà kiểu truyện cổ điển, câu ngắn dễ nghe…"
-                              className={`w-full rounded-lg border px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
+                              placeholder="VD: Câu ngắn, văn phong cổ điển…"
+                              className={`w-full rounded-lg border px-2.5 py-1.5 text-xs leading-relaxed outline-none focus:border-accent ${palette.card} ${palette.text}`}
                             />
                           </label>
 
@@ -10942,7 +10946,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                               type="button"
                               disabled={isAnalyzingTranslationProfile}
                               onClick={() => void handleReanalyzeTranslationProfile()}
-                              className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-60 ${palette.card} ${palette.text}`}
+                              className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-60 ${palette.card} ${palette.text}`}
                             >
                               {isAnalyzingTranslationProfile ? (
                                 <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
@@ -10954,9 +10958,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleSaveTranslationProfile()}
-                              className="inline-flex min-h-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-accent px-4 text-xs font-bold text-white transition hover:bg-accent-hover"
+                              className="inline-flex min-h-[38px] items-center justify-center whitespace-nowrap rounded-lg bg-accent px-4 text-xs font-bold text-white transition hover:bg-accent-hover"
                             >
-                              Lưu hồ sơ
+                              Lưu
                             </button>
                           </div>
 
@@ -10979,8 +10983,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                 {isForeignDraft ? (
                   <div className="space-y-2 pb-10">
-                    <p className={`text-[11px] leading-relaxed ${palette.muted}`}>
-                      Sách ngoại ngữ ({getLanguageDisplayLabel(effectiveDraftLanguage)}) sử dụng giọng đọc phổ biến tự nhiên theo ngôn ngữ gốc của sách.
+                    <p className={`text-[11px] leading-snug ${palette.muted}`}>
+                      Giọng đọc tự nhiên theo ngôn ngữ gốc ({getLanguageDisplayLabel(effectiveDraftLanguage)}).
                     </p>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {FOREIGN_VOICE_OPTIONS.map((option) => {
@@ -11272,7 +11276,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-bold text-white hover:bg-accent-hover"
                   >
                     <Check className="h-4 w-4" />
-                    <span>Lưu / Xong</span>
+                    <span>Lưu</span>
                   </button>
                 </div>
               </footer>
@@ -11384,10 +11388,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   </div>
                   <div>
                     <h3 id="sleep-timer-title" className="text-sm font-bold">
-                      Hẹn giờ tắt app
+                      Hẹn giờ tắt
                     </h3>
                     <p className={`text-[11px] ${modalPalette.muted}`}>
-                      {sleepTimerState.isActive ? 'Đang đếm ngược để tắt' : 'Tự dừng phát và thoát app'}
+                      {sleepTimerState.isActive ? 'Đang đếm ngược' : 'Dừng phát & thoát app'}
                     </p>
                   </div>
                 </div>
@@ -11406,13 +11410,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <div className="space-y-4">
                     <div className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center ${modalPalette.raised}`}>
                       <span className="text-xs font-semibold text-accent uppercase tracking-wider">
-                        Thời gian còn lại
+                        Còn lại
                       </span>
                       <span className="mt-1 text-3xl font-extrabold tabular-nums text-accent">
                         {formatSleepTimerRemaining(sleepTimerState.remainingSeconds)}
                       </span>
                       <p className={`mt-2 text-xs ${modalPalette.muted}`}>
-                        App sẽ tự động lưu vị trí, dừng đọc và thoát app sau khi hết giờ.
+                        Hết giờ sẽ lưu vị trí, dừng và thoát app.
                       </p>
                     </div>
 
@@ -11447,7 +11451,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <div className="space-y-4">
                     <div>
                       <label className={`block text-xs font-semibold mb-2 ${modalPalette.muted}`}>
-                        Chọn nhanh số phút
+                        Chọn nhanh
                       </label>
                       <div className="grid grid-cols-5 gap-1.5">
                         {PRESET_MINUTES.map((m) => {
@@ -11472,7 +11476,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
                     <div>
                       <label className={`block text-xs font-semibold mb-2 ${modalPalette.muted}`}>
-                        Hoặc tùy chỉnh số phút
+                        Tùy chỉnh
                       </label>
                       <div className={`flex items-center justify-between rounded-xl border p-1.5 ${modalPalette.raised}`}>
                         <button
@@ -11521,7 +11525,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-accent text-xs font-bold text-white shadow-sm transition hover:bg-accent-hover active:scale-[0.99]"
                     >
                       <Timer className="h-4 w-4" />
-                      <span>Bắt đầu hẹn giờ ({sleepTimerMinutes} phút)</span>
+                      <span>Hẹn tắt ({sleepTimerMinutes} phút)</span>
                     </button>
                   </div>
                 )}

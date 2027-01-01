@@ -415,7 +415,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-sm font-bold text-ink">Z-Library (EAPI)</span>
+              <span className="truncate text-sm font-bold text-ink">Z-Library</span>
               {isExpanded ? (
                 <ChevronUp className="h-4 w-4 shrink-0 text-ink-subtle" />
               ) : (
@@ -426,7 +426,7 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
               {config.enabled
                 ? isSignedIn
                   ? `${config.email || `ID ${config.remixUserId}`}${accounts.length > 1 ? ` · ${accounts.length} TK` : ''}`
-                  : 'Đang bật · Chưa đăng nhập'
+                  : 'Chưa đăng nhập'
                 : 'Đang tắt'}
             </p>
           </div>
@@ -453,23 +453,23 @@ export const ZLibrarySettingsSection: FC<ZLibrarySettingsSectionProps> = ({
       {isExpanded && (
         <div className="space-y-3 border-t border-line bg-surface-muted/40 p-3">
           {!isNative && (
-            <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span>Chỉ hoạt động đầy đủ trên Android APK.</span>
+              <span>Đầy đủ tính năng trên Android.</span>
             </div>
           )}
 
-          <p className="text-[11px] text-ink-muted">
+          <p className="text-[10.5px] text-ink-muted">
             {isDriveConnected
               ? canSyncToDrive
-                ? 'Tự đồng bộ qua Drive Config · Không lưu mật khẩu.'
-                : 'Dùng chung từ Drive Config (chỉ xem).'
-              : 'Không lưu mật khẩu · Tự đồng bộ khi gắn Drive.'}
+                ? 'Đồng bộ Drive · Không lưu mật khẩu.'
+                : 'Dùng chung từ Drive.'
+              : 'Không lưu mật khẩu.'}
           </p>
 
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-2.5">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-2">
             <p className="min-w-0 flex-1 text-xs font-semibold text-ink">
-              Ưu tiên sách tiếng Việt
+              Ưu tiên tiếng Việt
             </p>
             <button
               type="button"

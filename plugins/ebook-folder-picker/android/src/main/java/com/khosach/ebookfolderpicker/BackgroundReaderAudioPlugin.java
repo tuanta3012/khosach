@@ -1,8 +1,13 @@
 package com.khosach.ebookfolderpicker;
 
 import android.Manifest;
+import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
@@ -45,6 +50,9 @@ import org.json.JSONObject;
 )
 public class BackgroundReaderAudioPlugin extends Plugin {
     private static final long WEBVIEW_PAUSE_GRACE_MS = 3_000L;
+    private static final String ACTION_SLEEP_TIMER_ALARM = "com.khosach.ebookfolderpicker.ACTION_SLEEP_TIMER_ALARM";
+    private static final int SLEEP_TIMER_PLUGIN_REQUEST_CODE = 4111;
+    private static final long SLEEP_TIMER_FALLBACK_EXIT_DELAY_MS = 4_500L;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService streamExecutor = Executors.newCachedThreadPool();
     private final ExecutorService packExecutor = Executors.newSingleThreadExecutor();
@@ -55,11 +63,57 @@ public class BackgroundReaderAudioPlugin extends Plugin {
     private volatile boolean webViewBackgroundKeepAliveActive = false;
     private volatile long lastBackgroundResumePulseMs = 0L;
     private volatile long webViewGraceUntilElapsedMs = 0L;
+    private volatile long sleepTimerSessionToken = 0L;
+    private volatile long sleepTimerLastExpiredToken = -1L;
     private final Runnable releaseWebViewKeepAliveRunnable = () -> syncWebViewBackgroundKeepAlive(false);
+    private final Runnable sleepTimerFallbackExitRunnable = () -> {
+        Activity activity = getActivity();
+        if (activity != null && !activity.isFinishing() && !BackgroundReaderService.isSleepTimerActive()) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    activity.finishAndRemoveTask();
+                } else {
+                    activity.finishAffinity();
+                }
+            } catch (Exception ignored) {
+                try {
+                    activity.finish();
+                } catch (Exception ignored2) {
+                }
+            }
+        }
+    };
+    private final BroadcastReceiver sleepTimerAlarmReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && ACTION_SLEEP_TIMER_ALARM.equals(intent.getAction())) {
+                BackgroundReaderService service = BackgroundReaderService.getInstance();
+                if (service != null) {
+                    service.triggerSleepTimerExpiredOnMain();
+                } else {
+                    handleNativeSleepTimerExpired();
+                }
+            }
+        }
+    };
+    private boolean sleepTimerReceiverRegistered = false;
 
     @Override
     public void load() {
         super.load();
+        if (!sleepTimerReceiverRegistered) {
+            try {
+                IntentFilter filter = new IntentFilter(ACTION_SLEEP_TIMER_ALARM);
+                ContextCompat.registerReceiver(
+                    getContext().getApplicationContext(),
+                    sleepTimerAlarmReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                );
+                sleepTimerReceiverRegistered = true;
+            } catch (Exception ignored) {
+            }
+        }
         BackgroundReaderService.setListener(new BackgroundReaderService.Listener() {
             @Override
             public void onPlaybackProgress(
@@ -193,6 +247,11 @@ public class BackgroundReaderAudioPlugin extends Plugin {
                 } else {
                     syncWebViewBackgroundKeepAlive(false);
                 }
+            }
+
+            @Override
+            public void onSleepTimerExpired() {
+                handleNativeSleepTimerExpired();
             }
         });
     }
@@ -933,6 +992,130 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod
+    public void setSleepTimer(PluginCall call) {
+        long durationMs = call.getLong("durationMs", 0L);
+        long targetEndTimeMs = call.getLong("targetEndTimeMs", 0L);
+        if (durationMs <= 0L && targetEndTimeMs > 0L) {
+            durationMs = Math.max(1000L, targetEndTimeMs - System.currentTimeMillis());
+        }
+        if (durationMs <= 0L) {
+            call.reject("durationMs must be positive");
+            return;
+        }
+        if (targetEndTimeMs <= 0L) {
+            targetEndTimeMs = System.currentTimeMillis() + durationMs;
+        }
+        sleepTimerSessionToken += 1L;
+        mainHandler.removeCallbacks(sleepTimerFallbackExitRunnable);
+        BackgroundReaderService.setSleepTimerStatic(getContext(), durationMs, targetEndTimeMs);
+        schedulePluginSleepTimerAlarm(durationMs);
+
+        JSObject res = new JSObject();
+        res.put("active", true);
+        res.put("targetEndTimeMs", targetEndTimeMs);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void cancelSleepTimer(PluginCall call) {
+        sleepTimerSessionToken += 1L;
+        mainHandler.removeCallbacks(sleepTimerFallbackExitRunnable);
+        cancelPluginSleepTimerAlarm();
+        BackgroundReaderService.cancelSleepTimerStatic(getContext());
+
+        JSObject res = new JSObject();
+        res.put("active", false);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getSleepTimerState(PluginCall call) {
+        JSObject res = new JSObject();
+        boolean active = BackgroundReaderService.isSleepTimerActive();
+        res.put("active", active);
+        res.put("targetEndTimeMs", active ? BackgroundReaderService.getSleepTimerTargetWallMs() : 0L);
+        call.resolve(res);
+    }
+
+    private PendingIntent buildPluginSleepTimerPendingIntent() {
+        Context appContext = getContext().getApplicationContext();
+        Intent intent = new Intent(ACTION_SLEEP_TIMER_ALARM);
+        intent.setPackage(appContext.getPackageName());
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(appContext, SLEEP_TIMER_PLUGIN_REQUEST_CODE, intent, flags);
+    }
+
+    private void schedulePluginSleepTimerAlarm(long durationMs) {
+        try {
+            Context appContext = getContext().getApplicationContext();
+            AlarmManager alarmManager = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager == null) return;
+            long triggerAtElapsed = SystemClock.elapsedRealtime() + Math.max(1000L, durationMs);
+            PendingIntent pi = buildPluginSleepTimerPendingIntent();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pi);
+                } else {
+                    alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pi);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pi);
+            } else {
+                alarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pi);
+            }
+        } catch (SecurityException se) {
+            try {
+                Context appContext = getContext().getApplicationContext();
+                AlarmManager alarmManager = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+                if (alarmManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    long triggerAtElapsed = SystemClock.elapsedRealtime() + Math.max(1000L, durationMs);
+                    alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAtElapsed,
+                        buildPluginSleepTimerPendingIntent()
+                    );
+                }
+            } catch (Exception ignored) {
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelPluginSleepTimerAlarm() {
+        try {
+            Context appContext = getContext().getApplicationContext();
+            AlarmManager alarmManager = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.cancel(buildPluginSleepTimerPendingIntent());
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handleNativeSleepTimerExpired() {
+        long token = sleepTimerSessionToken;
+        if (sleepTimerLastExpiredToken == token) {
+            return;
+        }
+        sleepTimerLastExpiredToken = token;
+        cancelPluginSleepTimerAlarm();
+        BackgroundReaderService.cancelSleepTimerStatic(getContext());
+
+        extendWebViewBackgroundGrace();
+        syncWebViewBackgroundKeepAlive(true);
+
+        JSObject payload = new JSObject();
+        payload.put("expiredAt", System.currentTimeMillis());
+        notifyListeners("sleepTimerExpired", payload);
+
+        mainHandler.removeCallbacks(sleepTimerFallbackExitRunnable);
+        mainHandler.postDelayed(sleepTimerFallbackExitRunnable, SLEEP_TIMER_FALLBACK_EXIT_DELAY_MS);
+    }
+
     @PermissionCallback
     private void notificationsPermsCallback(PluginCall call) {
         if (call != null && getPermissionState("notifications") == PermissionState.GRANTED) {
@@ -1159,6 +1342,14 @@ public class BackgroundReaderAudioPlugin extends Plugin {
         webViewGraceUntilElapsedMs = 0L;
         webViewBackgroundKeepAliveActive = false;
         mainHandler.removeCallbacks(releaseWebViewKeepAliveRunnable);
+        mainHandler.removeCallbacks(sleepTimerFallbackExitRunnable);
+        if (sleepTimerReceiverRegistered) {
+            try {
+                getContext().getApplicationContext().unregisterReceiver(sleepTimerAlarmReceiver);
+            } catch (Exception ignored) {
+            }
+            sleepTimerReceiverRegistered = false;
+        }
         BackgroundReaderService.setListener(null);
         BackgroundReaderService service = BackgroundReaderService.getInstance();
         if (service != null) {
