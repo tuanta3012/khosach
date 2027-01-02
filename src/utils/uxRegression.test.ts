@@ -110,5 +110,35 @@ test('ReaderView renders controls as floating overlays and EPUB tap targets reso
   assert.match(engine, /this\.onTapNavigation\(action, 'touch'\)/);
 });
 
+test('AudioBookDownloadSheet shows pre-download total and remaining chunk counts before download starts', () => {
+  const sheet = readWorkspaceFile('src/components/AudioBookDownloadSheet.tsx');
+  assert.match(sheet, /audioBookPreview\?: AudioBookDownloadPreview/);
+  assert.match(sheet, /Đang tính số đoạn…/);
+  assert.match(sheet, /Tổng \$\{previewPrefix\}\$\{previewTotalChunks\} đoạn cần tải/);
+  assert.match(sheet, /Cần tải \$\{previewPrefix\}\$\{previewDownloadChunks\}\/\$\{previewPrefix\}\$\{previewTotalChunks\} đoạn/);
+  assert.match(sheet, /Tải AudioBook \(\$\{previewPrefix\}\$\{previewDownloadChunks\} đoạn\)/);
+
+  const reader = readWorkspaceFile('src/components/ReaderView.tsx');
+  assert.match(reader, /audioBookPreview=\{audioBookPreview\}/);
+  assert.match(reader, /precomputedBlueprint: precomputedEpubBlueprint/);
+  assert.match(reader, /estimatePdfAudioBookChunks\(/);
+});
+
+test('Reader defaults to sepia theme across local preferences and both EPUB/PDF engines', () => {
+  const syncService = readWorkspaceFile('src/services/firestoreStateSyncService.ts');
+  assert.match(
+    syncService,
+    /export function loadLocalReaderPrefs\(\): SyncedReaderPrefs \{\s*const defaults: SyncedReaderPrefs = \{\s*theme: 'sepia',/,
+  );
+
+  const engine = readWorkspaceFile('src/services/bookReaderEngine.ts');
+  const sepiaDefaults = engine.match(/private theme: ReaderTheme = 'sepia';/g) || [];
+  assert.equal(sepiaDefaults.length, 2, 'Both EPUB and PDF engines should default to sepia theme');
+  assert.doesNotMatch(engine, /private theme: ReaderTheme = 'light';/);
+  assert.match(engine, /if \(options\?\.theme\) \{\s*this\.theme = options\.theme;/);
+});
+
+
+
 
 

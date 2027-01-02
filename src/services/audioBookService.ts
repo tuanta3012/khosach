@@ -459,6 +459,14 @@ export interface AudioBookBlueprint {
   detectedLanguageSample?: string;
 }
 
+export interface AudioBookDownloadPreview {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  totalChunks: number;
+  startChunkIndex: number;
+  isEstimate: boolean;
+  errorMessage?: string;
+}
+
 export function formatAudioBookChunkEntryId(
   parentChunkIndex: number,
   splitDepth = 0,
@@ -2166,6 +2174,7 @@ export interface RunAudioBookDownloadParams {
   sourceFilePath: string;
   bookDir: string;
   epubBuffer?: ArrayBuffer | null;
+  precomputedBlueprint?: AudioBookBlueprint | null;
   onSourceBufferReturned?: (buffer: ArrayBuffer) => void;
   voiceConfig: AudioBookVoiceConfig;
   getVoiceConfig?: () => AudioBookVoiceConfig;
@@ -2706,7 +2715,8 @@ export async function runAudioBookDownload(
 
     if (!canReuseExistingBlueprint || !manifest) {
       throwIfDownloadAborted(params.signal);
-      if (!params.epubBuffer) {
+      const canUsePrecomputedEpubBlueprint = Boolean(params.precomputedBlueprint && !isPdfSource);
+      if (!params.epubBuffer && !canUsePrecomputedEpubBlueprint) {
         throw new Error(
           isPdfSource
             ? 'Không tìm thấy dữ liệu PDF đang mở để tách trang và OCR tải sách nói.'
@@ -2733,15 +2743,50 @@ export async function runAudioBookDownload(
           throw ocrProducerError || new Error('Không trích xuất được nội dung văn bản đọc nào từ tệp PDF này.');
         }
       } else {
-        const blueprint = await buildAudioBookBlueprintFromEpub(params.epubBuffer, {
-          bookId: params.bookId,
-          bookTitle: params.bookTitle,
-          sourceFilePath: params.sourceFilePath,
-          bookDir: params.bookDir,
-          voiceConfig: params.voiceConfig,
-          compressionMode: params.compressionMode,
-          onSourceBufferReturned: params.onSourceBufferReturned,
-        });
+        const now = Date.now();
+        const blueprint: AudioBookBlueprint = params.precomputedBlueprint
+          ? {
+              manifest: {
+                ...params.precomputedBlueprint.manifest,
+                bookId: params.bookId,
+                bookTitle: params.bookTitle || params.precomputedBlueprint.manifest.bookTitle,
+                sourceFilePath: params.sourceFilePath,
+                bookDir:
+                  params.bookDir ||
+                  params.precomputedBlueprint.manifest.bookDir ||
+                  sanitizeAudioBookFolderName(params.bookTitle, params.bookId || params.sourceFilePath),
+                voiceConfig: { ...params.voiceConfig },
+                audioFormat: {
+                  container: compressionPreset.container,
+                  mimeType: compressionPreset.mimeType,
+                  codec: compressionPreset.codec,
+                  channels: AUDIOBOOK_SPEECH_PROFILE.channels,
+                  sampleRate: AUDIOBOOK_SPEECH_PROFILE.sampleRate,
+                  bitrateKbps: compressionPreset.opusBitrateKbps,
+                },
+                createdAt: now,
+                updatedAt: now,
+                completedChunks: 0,
+                avgChunkDurationMs: 0,
+                chunks: params.precomputedBlueprint.manifest.chunks.map((chunk) => ({
+                  ...chunk,
+                  durationMs: 0,
+                  status: 'pending' as const,
+                  filePath: '',
+                })),
+              },
+              scripts: [...params.precomputedBlueprint.scripts],
+              detectedLanguageSample: params.precomputedBlueprint.detectedLanguageSample,
+            }
+          : await buildAudioBookBlueprintFromEpub(params.epubBuffer!, {
+              bookId: params.bookId,
+              bookTitle: params.bookTitle,
+              sourceFilePath: params.sourceFilePath,
+              bookDir: params.bookDir,
+              voiceConfig: params.voiceConfig,
+              compressionMode: params.compressionMode,
+              onSourceBufferReturned: params.onSourceBufferReturned,
+            });
         blueprintDetectedLanguage = blueprint.manifest.voiceConfig.languageCode;
         if (blueprint.detectedLanguageSample) {
           const detectedEpubLang = detectLanguageFromText(blueprint.detectedLanguageSample);

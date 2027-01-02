@@ -598,7 +598,7 @@ class EpubReaderEngine implements BookReaderEngine {
   private rendition: Rendition | null = null;
   private contents: ReaderContentsItem[] = [];
   private fontSize = 18;
-  private theme: ReaderTheme = 'light';
+  private theme: ReaderTheme = 'sepia';
   private destroyed = false;
   private spineCount = 0;
   private lastContentSpineIndex = 0;
@@ -3898,7 +3898,7 @@ class PdfReaderEngine implements BookReaderEngine {
   private loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
   private currentPage = 1;
   private zoom = 1;
-  private theme: ReaderTheme = 'light';
+  private theme: ReaderTheme = 'sepia';
   private destroyed = false;
   private renderGeneration = 0;
   private navigationGeneration = 0;
@@ -3965,6 +3965,9 @@ class PdfReaderEngine implements BookReaderEngine {
     savedLocator: string | null,
     options?: BookOpenOptions,
   ): Promise<void> {
+    if (options?.theme) {
+      this.theme = options.theme;
+    }
     this.pdfOcrContext = options?.pdfOcrContext ?? null;
     this.pdfFingerprint = computePdfBufferFingerprint(source);
     this.loadingTask = pdfjsLib.getDocument({

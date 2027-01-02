@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   bandHasVisibleInk,
   collectPdfTextUnitPages,
+  computePdfChunkEstimateFromPageStats,
   DEFAULT_OCR_HALF_BANDS,
   findWhitespaceSplitBandsFromRowMetrics,
   isLikelyBlankEncodedPdfBand,
@@ -664,4 +665,67 @@ test('collectPdfTextUnitPages caps prefetch OCR concurrency at 2 pages simultane
   assert.ok(res);
   assert.ok(maxInFlight <= 2, `Expected prefetch OCR concurrency <= 2, got ${maxInFlight}`);
 });
+
+test('computePdfChunkEstimateFromPageStats estimates digital, scanned, cached, and sampled PDFs accurately', () => {
+  const empty = computePdfChunkEstimateFromPageStats({
+    totalPages: 0,
+    samples: [],
+    currentPage: 1,
+  });
+  assert.equal(empty.totalChunks, 0);
+  assert.equal(empty.isEstimate, true);
+
+  // Digital PDF with all pages inspected and exact startChunkIndex by word sum
+  const digitalSamples = [
+    { pageNumber: 1, speakableChars: 40, wordCount: 10 }, // cover
+    { pageNumber: 2, speakableChars: 1800, wordCount: 600 },
+    { pageNumber: 3, speakableChars: 1800, wordCount: 600 },
+    { pageNumber: 4, speakableChars: 1800, wordCount: 600 },
+    { pageNumber: 5, speakableChars: 1800, wordCount: 600 },
+    { pageNumber: 6, speakableChars: 1800, wordCount: 600 },
+    { pageNumber: 7, speakableChars: 1800, wordCount: 600 },
+  ];
+  const digital = computePdfChunkEstimateFromPageStats({
+    totalPages: 7,
+    samples: digitalSamples,
+    currentPage: 5,
+    targetWordsPerChunk: 1200,
+  });
+  assert.equal(digital.totalChunks, 3);
+  assert.equal(digital.scannedPagesEstimate, 0);
+  assert.equal(digital.startChunkIndex, 1);
+  assert.equal(digital.isEstimate, true);
+
+  // Mostly scanned PDF with partial OCR cache
+  const scannedSamples = [
+    { pageNumber: 1, speakableChars: 0, wordCount: 0, cachedOcrWordCount: 400 },
+    { pageNumber: 2, speakableChars: 0, wordCount: 0 },
+    { pageNumber: 3, speakableChars: 0, wordCount: 0 },
+    { pageNumber: 4, speakableChars: 0, wordCount: 0 },
+  ];
+  const scanned = computePdfChunkEstimateFromPageStats({
+    totalPages: 4,
+    samples: scannedSamples,
+    currentPage: 1,
+    targetWordsPerChunk: 1200,
+  });
+  assert.equal(scanned.totalChunks, 1);
+  assert.equal(scanned.scannedPagesEstimate, 3);
+
+  // Large sampled PDF (>100 pages) scales average words and uses page ratio for startChunkIndex
+  const sampled = computePdfChunkEstimateFromPageStats({
+    totalPages: 200,
+    samples: Array.from({ length: 50 }, (_, idx) => ({
+      pageNumber: idx * 4 + 1,
+      speakableChars: 1500,
+      wordCount: 300,
+    })),
+    currentPage: 101,
+    targetWordsPerChunk: 1200,
+  });
+  assert.equal(sampled.totalChunks, 50);
+  assert.equal(sampled.startChunkIndex, 25);
+  assert.equal(sampled.isEstimate, true);
+});
+
 

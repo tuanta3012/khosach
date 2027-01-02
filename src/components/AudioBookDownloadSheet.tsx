@@ -15,6 +15,7 @@ import {
   getManifestAudioFormatBreakdown,
   toAudioBookVoiceConfig,
   type AudioBookAvailabilityStatus,
+  type AudioBookDownloadPreview,
   type AudioBookDownloadProgressSnapshot,
   type AudioBookManifest,
   type AudioBookRangeSummary,
@@ -45,6 +46,7 @@ export interface AudioBookDownloadSheetProps {
   audioBookCompressionMode: AudioBookCompressionMode;
   setAudioBookCompressionMode: (mode: AudioBookCompressionMode) => void;
   audioBookDownload: AudioBookDownloadProgressSnapshot;
+  audioBookPreview?: AudioBookDownloadPreview;
   audioBookRangeSummary: AudioBookRangeSummary;
   isPartialRangeMode: boolean;
   isRangeComplete: boolean;
@@ -99,6 +101,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
   audioBookCompressionMode,
   setAudioBookCompressionMode,
   audioBookDownload,
+  audioBookPreview,
   audioBookRangeSummary,
   isPartialRangeMode,
   isRangeComplete,
@@ -251,6 +254,34 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
     isPartialRangeMode && activeAudioBookChunk > 0
       ? Math.max(1, activeAudioBookChunk - audioBookRangeSummary.startIndex)
       : activeAudioBookChunk;
+  const isPreviewMode =
+    !activeManifest &&
+    !isDownloadingAudioBook &&
+    !isErrorAudioBook &&
+    (!isRemoteAudioBookPendingSync || remoteAudioBookOverwriteConfirm);
+  const isPreviewLoading = isPreviewMode && audioBookPreview?.status === 'loading';
+  const isPreviewReady =
+    isPreviewMode &&
+    audioBookPreview?.status === 'ready' &&
+    audioBookPreview.totalChunks > 0;
+  const previewTotalChunks = isPreviewReady ? audioBookPreview!.totalChunks : 0;
+  const previewStartIndex = isPreviewReady && downloadPrioritizeCurrent
+    ? Math.min(Math.max(0, audioBookPreview!.startChunkIndex), Math.max(0, previewTotalChunks - 1))
+    : 0;
+  const previewDownloadChunks = isPreviewReady
+    ? Math.max(0, previewTotalChunks - previewStartIndex)
+    : 0;
+  const previewPrefix = audioBookPreview?.isEstimate ? '~' : '';
+  const isPreviewError = isPreviewMode && audioBookPreview?.status === 'error';
+
+  const headerProgressLabel = isPreviewLoading
+    ? 'Đang tính số đoạn…'
+    : isPreviewReady
+      ? downloadPrioritizeCurrent && previewStartIndex > 0
+        ? `Cần tải ${previewPrefix}${previewDownloadChunks}/${previewPrefix}${previewTotalChunks} đoạn`
+        : `Tổng ${previewPrefix}${previewTotalChunks} đoạn cần tải`
+      : `${effectiveDisplayCompleted}/${effectiveDisplayTotal || 0} đoạn (${displayPercent}%)`;
+
   const headerStatusLabel = isFullComplete
     ? 'Hoàn tất'
     : isShowingRangeComplete
@@ -267,9 +298,15 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 ? 'Tạm gián đoạn'
                 : hasPartialProgress
                   ? (etaLabel ? `Tạm dừng · ${etaLabel}` : 'Đang tạm dừng')
-                  : isRemoteAudioBookPendingSync
-                    ? 'Chờ đồng bộ'
-                    : 'Sẵn sàng tải';
+                  : isPreviewLoading
+                    ? 'Đang tính…'
+                    : isPreviewReady
+                      ? (audioBookPreview?.isEstimate ? 'Ước tính' : 'Sẵn sàng tải')
+                      : isPreviewError
+                        ? 'Chưa tính được'
+                        : isRemoteAudioBookPendingSync
+                          ? 'Chờ đồng bộ'
+                          : 'Sẵn sàng tải';
   const chunkDetailLabel = isFullComplete
     ? `Đã tải đủ ${displayTotalChunks} đoạn offline`
     : isShowingRangeComplete
@@ -300,20 +337,43 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                   ? isPartialRangeMode
                     ? `Còn ${audioBookRangeSummary.remainingInRange} đoạn (từ đoạn ${rangeStartDisplay}–${displayTotalChunks})`
                     : `Còn ${Math.max(0, displayTotalChunks - displayCompletedChunks)} đoạn chưa tải`
-                  : isRemoteAudioBookPendingSync
-                    ? ''
-                    : 'Sẵn sàng tải về máy';
+                  : isPreviewLoading
+                    ? (format === 'pdf' ? 'Đang quét nhanh số trang PDF (không tốn OCR)…' : 'Đang phân tích chương EPUB…')
+                    : isPreviewReady
+                      ? audioBookPreview?.isEstimate
+                        ? 'Ước tính từ văn bản PDF (số thực tế có thể đổi sau OCR)'
+                        : previewStartIndex > 0
+                          ? `Bỏ qua đoạn 1–${previewStartIndex} · tải đoạn ${previewStartIndex + 1}–${previewTotalChunks}`
+                          : `Tải từ đoạn 1–${previewTotalChunks} về máy`
+                      : isPreviewError
+                        ? (audioBookPreview?.errorMessage || 'Chưa tính trước được số đoạn; bấm tải để phân tích.')
+                        : isRemoteAudioBookPendingSync
+                          ? ''
+                          : 'Sẵn sàng tải về máy';
   const showRangeBar = isPartialRangeMode && audioBookRangeSummary.startIndex > 0;
   const barStartPercent = showRangeBar ? audioBookRangeSummary.startPercent : 0;
   const barFillPercent = showRangeBar ? audioBookRangeSummary.completedPercent : displayPercent;
   const previewStartPercent =
-    !showRangeBar &&
-    downloadPrioritizeCurrent &&
-    audioBookAvailability === 'none' &&
-    displayTotalChunks > 0 &&
-    currentOfflineChunkIndex > 0
-      ? Math.min(95, (currentOfflineChunkIndex / displayTotalChunks) * 100)
-      : 0;
+    !showRangeBar && isPreviewReady && downloadPrioritizeCurrent && previewStartIndex > 0
+      ? Math.min(95, (previewStartIndex / previewTotalChunks) * 100)
+      : !showRangeBar &&
+          downloadPrioritizeCurrent &&
+          audioBookAvailability === 'none' &&
+          displayTotalChunks > 0 &&
+          currentOfflineChunkIndex > 0
+        ? Math.min(95, (currentOfflineChunkIndex / displayTotalChunks) * 100)
+        : 0;
+  const checkboxSubtitle = isPreviewReady
+    ? downloadPrioritizeCurrent
+      ? previewStartIndex > 0
+        ? `Từ đoạn ${previewPrefix}${previewStartIndex + 1} đến hết sách (${previewPrefix}${previewDownloadChunks} đoạn)`
+        : `Tải từ đầu đến hết sách (${previewPrefix}${previewTotalChunks} đoạn)`
+      : `Tải đầy đủ từ đầu sách (${previewPrefix}${previewTotalChunks} đoạn)`
+    : downloadPrioritizeCurrent
+      ? currentOfflineChunkIndex > 0
+        ? `Bắt đầu từ đoạn ${currentOfflineChunkIndex + 1} đến hết sách`
+        : 'Tự lấy vị trí đang đọc và tải đến hết sách'
+      : 'Bỏ chọn: tải đầy đủ từ đầu sách (đoạn 1)';
 
   return (
     <div
@@ -482,11 +542,7 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                       Tải từ vị trí hiện tại đến hết sách
                     </span>
                     <span className={`mt-0.5 block truncate whitespace-nowrap py-0.5 text-[11px] leading-normal tabular-nums ${sheetPalette.muted}`}>
-                      {downloadPrioritizeCurrent
-                        ? currentOfflineChunkIndex > 0
-                          ? `Bắt đầu từ đoạn ${currentOfflineChunkIndex + 1} đến hết sách`
-                          : 'Tự lấy vị trí đang đọc và tải đến hết sách'
-                        : 'Bỏ chọn: tải đầy đủ từ đầu sách (đoạn 1)'}
+                      {checkboxSubtitle}
                     </span>
                   </span>
                 </label>
@@ -494,11 +550,14 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
 
               <div className="py-2.5">
                 <div className="flex items-center justify-between gap-2 whitespace-nowrap text-xs font-bold leading-normal tabular-nums">
-                  <span className="min-w-0 truncate">
-                    {effectiveDisplayCompleted}/{effectiveDisplayTotal || 0} đoạn ({displayPercent}%)
+                  <span className="flex min-w-0 items-center gap-1.5 truncate py-0.5">
+                    {isPreviewLoading && (
+                      <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                    )}
+                    <span className="min-w-0 truncate">{headerProgressLabel}</span>
                   </span>
                   <span
-                    className={`max-w-[52%] shrink-0 truncate ${
+                    className={`max-w-[52%] shrink-0 truncate py-0.5 ${
                       isComplete
                         ? 'text-accent-2'
                         : isErrorAudioBook
@@ -778,12 +837,14 @@ export const AudioBookDownloadSheet: React.FC<AudioBookDownloadSheetProps> = ({
                 className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-sm font-bold text-white hover:bg-accent-hover active:scale-[0.98] transition-transform"
               >
                 <Download className="h-4 w-4" />
-                <span>
+                <span className="truncate tabular-nums">
                   {isPaused400AudioBook
                     ? 'Thử lại đoạn lỗi (400)'
                     : isErrorAudioBook
                       ? 'Thử tải lại'
-                      : 'Tải AudioBook'}
+                      : isPreviewReady && previewDownloadChunks > 0
+                        ? `Tải AudioBook (${previewPrefix}${previewDownloadChunks} đoạn)`
+                        : 'Tải AudioBook'}
                 </span>
               </button>
             )}

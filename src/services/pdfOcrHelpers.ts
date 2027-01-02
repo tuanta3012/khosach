@@ -1078,3 +1078,109 @@ export async function collectPdfTextUnitPages(
   };
 }
 
+export interface PdfPageEstimateSample {
+  pageNumber: number;
+  speakableChars: number;
+  wordCount: number;
+  cachedOcrWordCount?: number;
+}
+
+export interface PdfAudioBookChunkEstimate {
+  totalPages: number;
+  totalChunks: number;
+  startChunkIndex: number;
+  scannedPagesEstimate: number;
+  isEstimate: true;
+}
+
+export function computePdfChunkEstimateFromPageStats(params: {
+  totalPages: number;
+  samples: PdfPageEstimateSample[];
+  currentPage?: number;
+  targetWordsPerChunk?: number;
+}): PdfAudioBookChunkEstimate {
+  const totalPages = Math.max(0, Math.floor(params.totalPages));
+  const samples = params.samples;
+  if (totalPages === 0 || samples.length === 0) {
+    return {
+      totalPages,
+      totalChunks: 0,
+      startChunkIndex: 0,
+      scannedPagesEstimate: 0,
+      isEstimate: true,
+    };
+  }
+
+  const targetWords = Math.max(100, Math.floor(params.targetWordsPerChunk || 1200));
+  let textOrCachedSamples = 0;
+  const bodyPageWordCounts: number[] = [];
+
+  for (const sample of samples) {
+    const cachedWords = Math.max(0, sample.cachedOcrWordCount || 0);
+    if (sample.speakableChars >= 120) {
+      textOrCachedSamples += 1;
+      if (sample.wordCount >= 40) bodyPageWordCounts.push(sample.wordCount);
+    } else if (cachedWords > 0) {
+      textOrCachedSamples += 1;
+      if (cachedWords >= 40) bodyPageWordCounts.push(cachedWords);
+    }
+  }
+
+  const avgBodyWords = bodyPageWordCounts.length > 0
+    ? bodyPageWordCounts.reduce((sum, count) => sum + count, 0) / bodyPageWordCounts.length
+    : 300;
+  const isMostlyScanned = textOrCachedSamples / samples.length < 0.5;
+  const fallbackScannedPageWords = Math.max(80, Math.round(avgBodyWords));
+
+  let sampledWordsTotal = 0;
+  let scannedSamples = 0;
+  let wordsBeforeCurrent = 0;
+  const clampedCurrentPage = Math.min(totalPages, Math.max(1, Math.floor(params.currentPage || 1)));
+  const allPagesInspected = samples.length >= totalPages;
+
+  for (const sample of samples) {
+    const cachedWords = Math.max(0, sample.cachedOcrWordCount || 0);
+    let pageWords = 0;
+    if (sample.speakableChars >= 120) {
+      pageWords = Math.max(0, sample.wordCount);
+    } else if (cachedWords > 0) {
+      pageWords = cachedWords;
+    } else if (isMostlyScanned) {
+      pageWords = fallbackScannedPageWords;
+      scannedSamples += 1;
+    } else {
+      pageWords = Math.max(0, sample.wordCount);
+    }
+    sampledWordsTotal += pageWords;
+    if (allPagesInspected && sample.pageNumber < clampedCurrentPage) {
+      wordsBeforeCurrent += pageWords;
+    }
+  }
+
+  const avgWordsPerSample = sampledWordsTotal / samples.length;
+  const estimatedTotalWords = allPagesInspected
+    ? sampledWordsTotal
+    : avgWordsPerSample * totalPages;
+  const totalChunks = estimatedTotalWords > 0
+    ? Math.max(1, Math.round(estimatedTotalWords / targetWords))
+    : Math.max(1, Math.round((totalPages * 300) / targetWords));
+  const scannedPagesEstimate = Math.round((scannedSamples / samples.length) * totalPages);
+
+  let startChunkIndex = 0;
+  if (clampedCurrentPage > 1 && totalChunks > 1) {
+    const ratio = allPagesInspected && sampledWordsTotal > 0
+      ? wordsBeforeCurrent / sampledWordsTotal
+      : (clampedCurrentPage - 1) / Math.max(1, totalPages);
+    startChunkIndex = Math.min(totalChunks - 1, Math.max(0, Math.floor(ratio * totalChunks)));
+  }
+
+  return {
+    totalPages,
+    totalChunks,
+    startChunkIndex,
+    scannedPagesEstimate,
+    isEstimate: true,
+  };
+}
+
+

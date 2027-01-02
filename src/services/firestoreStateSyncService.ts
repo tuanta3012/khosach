@@ -141,7 +141,7 @@ function isPermissionDeniedError(error: unknown): boolean {
 
 export function loadLocalReaderPrefs(): SyncedReaderPrefs {
   const defaults: SyncedReaderPrefs = {
-    theme: 'light',
+    theme: 'sepia',
     fontSize: 18,
     pdfZoom: 1,
     updatedAt: 0,

@@ -116,6 +116,7 @@ import { getEffectiveGeminiKeys } from '../services/geminiService';
 import { estimateChunkProgressPercent } from '../services/chunkProgress';
 import { sanitizeAudioBookFolderName } from '../services/audioBookStorage';
 import {
+  buildAudioBookBlueprintFromEpub,
   deleteAudioBookPackageData,
   deleteCachedAudioBookManifest,
   estimateRemainingDownloadMs,
@@ -135,13 +136,16 @@ import {
   skipPaused400Chunk,
   toAudioBookVoiceConfig,
   type AudioBookAvailabilityStatus,
+  type AudioBookBlueprint,
   type AudioBookChunkEntry,
+  type AudioBookDownloadPreview,
   type AudioBookDownloadProgressSnapshot,
   type AudioBookInspectionResult,
   type AudioBookManifest,
   type AudioBookVoiceConfig,
   type ViewportManifestAnchor,
 } from '../services/audioBookService';
+import { estimatePdfAudioBookChunks } from '../services/audioBookPdfExtractor';
 import {
   loadAudioBookCompressionMode,
   type AudioBookCompressionMode,
@@ -589,6 +593,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const audioScrubTargetRef = useRef<number | null>(null);
   const audioScrubCommitIdRef = useRef(0);
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const cachedEpubBlueprintRef = useRef<AudioBookBlueprint | null>(null);
+  const epubBlueprintPromiseRef = useRef<Promise<AudioBookBlueprint | null> | null>(null);
   const chunkNavCoordinatorRef = useRef(createChunkNavigationCoordinator());
   const prefetchedAudioRef = useRef<{
     key: string;
@@ -739,6 +746,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [remoteAudioBookRecheckHint, setRemoteAudioBookRecheckHint] = useState<string | null>(null);
   const [remoteAudioBookFallbackNotice, setRemoteAudioBookFallbackNotice] = useState<string | null>(null);
   const [downloadPrioritizeCurrent, setDownloadPrioritizeCurrent] = useState(true);
+  const [audioBookPreview, setAudioBookPreview] = useState<AudioBookDownloadPreview>({
+    status: 'idle',
+    totalChunks: 0,
+    startChunkIndex: 0,
+    isEstimate: false,
+  });
   const [audioBookCompressionMode, setAudioBookCompressionMode] = useState<AudioBookCompressionMode>(
     () => loadAudioBookCompressionMode(),
   );
@@ -2548,6 +2561,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       activeFetchController = null;
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      cachedEpubBlueprintRef.current = null;
+      epubBlueprintPromiseRef.current = null;
       epubBufferRef.current = null;
       preloadedOfflineChunkRef.current = null;
       if (bookScrubCommitTimerRef.current !== null) {
@@ -8171,6 +8188,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }));
         }
       }
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      let precomputedEpubBlueprint: AudioBookBlueprint | null = null;
+      if (!offlineManifestRef.current && format === 'epub') {
+        if (cachedEpubBlueprintRef.current) {
+          precomputedEpubBlueprint = cachedEpubBlueprintRef.current;
+        } else if (epubBlueprintPromiseRef.current) {
+          precomputedEpubBlueprint = await epubBlueprintPromiseRef.current.catch(() => null);
+          if (controller.signal.aborted) {
+            return;
+          }
+          if (!precomputedEpubBlueprint && cachedEpubBlueprintRef.current) {
+            precomputedEpubBlueprint = cachedEpubBlueprintRef.current;
+          }
+        }
+      }
       const sourceEpubBuffer = epubBufferRef.current;
       const finalManifest = await runAudioBookDownload({
         folderUri,
@@ -8179,6 +8212,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         sourceFilePath: filePath,
         bookDir: offlineManifestRef.current?.bookDir || resolvedAudioBookDirRef.current || audioBookDir,
         epubBuffer: sourceEpubBuffer,
+        precomputedBlueprint: precomputedEpubBlueprint,
         onSourceBufferReturned: (buffer) => {
           if (epubBufferRef.current === sourceEpubBuffer) {
             epubBufferRef.current = buffer;
@@ -8344,6 +8378,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       offlineManifestRef.current = null;
       offlineScriptsRef.current = null;
       offlineChunkIndexRef.current = 0;
+      cachedEpubBlueprintRef.current = null;
+      epubBlueprintPromiseRef.current = null;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      setAudioBookPreview({
+        status: 'idle',
+        totalChunks: 0,
+        startChunkIndex: 0,
+        isEstimate: false,
+      });
       pendingStartTimeSecRef.current = 0;
       clearSavedAudioResume();
       persistCurrentProgressImmediate(null);
@@ -8462,10 +8506,198 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const closeAudioBookSheet = () => {
     stopVoicePreview('Đã dừng nghe thử.');
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setRemoteAudioBookOverwriteConfirm(false);
     setRemoteAudioBookRecheckHint(null);
     setAudioBookSheetOpen(false);
   };
+
+  useEffect(() => {
+    if (!audioBookSheetOpen) {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      return;
+    }
+    if (!isAudioBookFormat || status !== 'ready') return;
+    if (offlineManifestRef.current || downloadAbortRef.current) return;
+    const pendingRemoteSync =
+      isRemoteAudioBookSyncing(initialBookProgress, {
+        hasLocalPlayableAudio: false,
+        localDeviceId: getCachedDeviceIdSync() || undefined,
+      });
+    if (pendingRemoteSync && !remoteAudioBookOverwriteConfirm) return;
+
+    let cancelled = false;
+    const previewController = new AbortController();
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = previewController;
+
+    const refreshPreview = async () => {
+      if (format === 'epub') {
+        const resolveEpubStartIndex = async (blueprint: AudioBookBlueprint): Promise<number> => {
+          try {
+            const anchor = await engineRef.current?.getCurrentAnchorPosition?.();
+            if (anchor) {
+              const mapped = mapViewportAnchorToManifestChunk(blueprint.manifest, anchor, blueprint.scripts);
+              if (mapped) {
+                return Math.min(Math.max(0, mapped.chunk.index), Math.max(0, blueprint.manifest.totalChunks - 1));
+              }
+            }
+          } catch {}
+          return 0;
+        };
+
+        if (cachedEpubBlueprintRef.current) {
+          const cached = cachedEpubBlueprintRef.current;
+          const startChunkIndex = await resolveEpubStartIndex(cached);
+          if (!cancelled && !previewController.signal.aborted) {
+            setAudioBookPreview({
+              status: 'ready',
+              totalChunks: cached.manifest.totalChunks,
+              startChunkIndex,
+              isEstimate: false,
+            });
+          }
+          return;
+        }
+
+        if (!epubBufferRef.current && !epubBlueprintPromiseRef.current) {
+          return;
+        }
+
+        setAudioBookPreview((prev) =>
+          prev.status === 'ready' && !prev.isEstimate
+            ? prev
+            : { status: 'loading', totalChunks: 0, startChunkIndex: 0, isEstimate: false },
+        );
+
+        let task = epubBlueprintPromiseRef.current;
+        if (!task) {
+          const sourceBuffer = epubBufferRef.current;
+          if (!sourceBuffer) return;
+          const voiceConfig = toAudioBookVoiceConfig(getEffectiveTtsSettings(ttsSettingsRef.current));
+          task = buildAudioBookBlueprintFromEpub(sourceBuffer, {
+            bookId: resolvedBookId,
+            bookTitle: safeTitle,
+            sourceFilePath: filePath,
+            bookDir: resolvedAudioBookDirRef.current || audioBookDir,
+            voiceConfig,
+            compressionMode: audioBookCompressionMode,
+            onSourceBufferReturned: (returnedBuffer) => {
+              if (epubBufferRef.current === sourceBuffer) {
+                epubBufferRef.current = returnedBuffer;
+              }
+            },
+          })
+            .then((blueprint) => {
+              cachedEpubBlueprintRef.current = blueprint;
+              return blueprint;
+            })
+            .catch((error: unknown) => {
+              log.warn('[AudioBook] Không thể tính trước số đoạn EPUB:', error);
+              return null;
+            })
+            .finally(() => {
+              if (epubBlueprintPromiseRef.current === task) {
+                epubBlueprintPromiseRef.current = null;
+              }
+            });
+          epubBlueprintPromiseRef.current = task;
+        }
+
+        const blueprint = await task;
+        if (cancelled || previewController.signal.aborted || offlineManifestRef.current || downloadAbortRef.current) {
+          return;
+        }
+        if (!blueprint) {
+          setAudioBookPreview({
+            status: 'error',
+            totalChunks: 0,
+            startChunkIndex: 0,
+            isEstimate: false,
+            errorMessage: 'Không tính trước được số đoạn.',
+          });
+          return;
+        }
+        const startChunkIndex = await resolveEpubStartIndex(blueprint);
+        if (!cancelled && !previewController.signal.aborted) {
+          setAudioBookPreview({
+            status: 'ready',
+            totalChunks: blueprint.manifest.totalChunks,
+            startChunkIndex,
+            isEstimate: false,
+          });
+        }
+        return;
+      }
+
+      if (format === 'pdf') {
+        const pdfBuffer = epubBufferRef.current;
+        if (!pdfBuffer) return;
+        const currentPage =
+          Number(latestLocationRef.current?.current || latestLocationRef.current?.locator) || 1;
+        setAudioBookPreview({
+          status: 'loading',
+          totalChunks: 0,
+          startChunkIndex: 0,
+          isEstimate: true,
+        });
+        try {
+          const estimate = await estimatePdfAudioBookChunks(pdfBuffer, {
+            folderUri,
+            bookDir: resolvedAudioBookDirRef.current || audioBookDir,
+            currentPage,
+            signal: previewController.signal,
+          });
+          if (cancelled || previewController.signal.aborted || offlineManifestRef.current || downloadAbortRef.current) {
+            return;
+          }
+          setAudioBookPreview({
+            status: estimate.totalChunks > 0 ? 'ready' : 'error',
+            totalChunks: estimate.totalChunks,
+            startChunkIndex: estimate.startChunkIndex,
+            isEstimate: true,
+            ...(estimate.totalChunks === 0 ? { errorMessage: 'Chưa ước tính được số đoạn PDF.' } : {}),
+          });
+        } catch (error) {
+          if (cancelled || previewController.signal.aborted || isAbortLikeError(error)) return;
+          log.warn('[AudioBook] Không thể ước tính số đoạn PDF:', error);
+          setAudioBookPreview({
+            status: 'error',
+            totalChunks: 0,
+            startChunkIndex: 0,
+            isEstimate: true,
+            errorMessage: 'Chưa ước tính được số đoạn PDF.',
+          });
+        }
+      }
+    };
+
+    void refreshPreview();
+
+    return () => {
+      cancelled = true;
+      previewController.abort();
+      if (previewAbortRef.current === previewController) {
+        previewAbortRef.current = null;
+      }
+    };
+  }, [
+    audioBookSheetOpen,
+    audioBookManifest,
+    audioBookDownload.state,
+    remoteAudioBookOverwriteConfirm,
+    status,
+    format,
+    isAudioBookFormat,
+    folderUri,
+    audioBookDir,
+    resolvedBookId,
+    safeTitle,
+    filePath,
+    initialBookProgress,
+  ]);
 
   useEffect(() => {
     if (!audioBookSheetOpen) return;
@@ -11194,6 +11426,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           audioBookCompressionMode={audioBookCompressionMode}
           setAudioBookCompressionMode={setAudioBookCompressionMode}
           audioBookDownload={audioBookDownload}
+          audioBookPreview={audioBookPreview}
           audioBookRangeSummary={audioBookRangeSummary}
           isPartialRangeMode={isPartialRangeMode}
           isRangeComplete={isRangeComplete}

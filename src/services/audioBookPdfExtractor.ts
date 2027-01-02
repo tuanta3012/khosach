@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { AudioBookEpubChapterMetadata } from './audioBookEpubProcessor';
 import {
+  READER_CHUNK_TARGET_WORDS,
   chunkReaderText,
   type ChapterChunkSourceSpan,
   type ChapterReaderTextChunk,
@@ -29,12 +30,15 @@ import {
 } from './geminiService';
 import type { GeminiRequestPriority } from './readerTtsCoordinator';
 import {
+  computePdfChunkEstimateFromPageStats,
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
   runPdfOcrWithRecitationFallback,
   splitTrailingPartialParagraph,
+  type PdfAudioBookChunkEstimate,
   type PdfOcrBandMemoEntry,
   type PdfOcrFallbackResult,
+  type PdfPageEstimateSample,
   type TrailingParagraphCarry,
 } from './pdfOcrHelpers';
 import {
@@ -46,14 +50,18 @@ import {
   seedLegacyOcrFlagsIntoPolicy,
   updateCopyrightPolicyState,
 } from './copyrightPolicy';
+import { readLocalPdfOcrCache } from './pdfOcrLocalCache';
 import { log } from '../utils/logger';
 import { getPdfjsDocumentAssetOptions } from '../utils/pdfjsConfig';
 
 export {
+  computePdfChunkEstimateFromPageStats,
   isRecitationBlockedError,
   mergeOverlappingOcrBands,
+  type PdfAudioBookChunkEstimate,
   type PdfOcrBandMemoEntry,
   type PdfOcrFallbackResult,
+  type PdfPageEstimateSample,
 };
 
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
@@ -1503,5 +1511,108 @@ export async function extractPdfPagesRollingForAudioBook(
     };
   } finally {
     await destroyDoc().catch(() => undefined);
+  }
+}
+
+function countEstimateWords(text: string): number {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+function countSpeakableChars(text: string): number {
+  return String(text || '').replace(/[^\p{L}\p{N}]/gu, '').length;
+}
+
+function buildSampledPdfPageNumbers(totalPages: number, maxSamples = 50): number[] {
+  if (totalPages <= 0) return [];
+  if (totalPages <= maxSamples) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  const picked = new Set<number>([1, totalPages]);
+  const step = (totalPages - 1) / Math.max(1, maxSamples - 1);
+  for (let i = 1; i < maxSamples - 1; i += 1) {
+    const pageNum = Math.min(totalPages, Math.max(1, Math.round(1 + i * step)));
+    picked.add(pageNum);
+  }
+  return Array.from(picked).sort((a, b) => a - b);
+}
+
+export async function estimatePdfAudioBookChunks(
+  pdfBuffer: ArrayBuffer,
+  params: {
+    folderUri?: string;
+    bookDir?: string;
+    currentPage?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<PdfAudioBookChunkEstimate> {
+  if (params.signal?.aborted) {
+    throw new DOMException('Đã hủy ước tính số đoạn PDF.', 'AbortError');
+  }
+
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBuffer.slice(0)),
+    ...getPdfjsDocumentAssetOptions(),
+  });
+
+  try {
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages;
+    if (!totalPages || totalPages <= 0) {
+      return {
+        totalPages: 0,
+        totalChunks: 0,
+        startChunkIndex: 0,
+        scannedPagesEstimate: 0,
+        isEstimate: true,
+      };
+    }
+
+    const pdfFingerprint = computePdfBufferFingerprint(pdfBuffer);
+    const localOcrCache = await readLocalPdfOcrCache(
+      params.folderUri,
+      params.bookDir,
+      totalPages,
+      pdfFingerprint,
+    ).catch(() => null);
+
+    const samplePages = buildSampledPdfPageNumbers(totalPages, totalPages <= 100 ? totalPages : 50);
+    const samples: PdfPageEstimateSample[] = [];
+
+    for (const pageNumber of samplePages) {
+      if (params.signal?.aborted) {
+        throw new DOMException('Đã hủy ước tính số đoạn PDF.', 'AbortError');
+      }
+      const cachedText = localOcrCache?.pages?.[String(pageNumber)]?.text || '';
+      const cachedOcrWordCount = cachedText ? countEstimateWords(cachedText) : 0;
+
+      let rawDigital = '';
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        rawDigital = await extractRawTextFromPdfPage(page);
+        if (typeof (page as { cleanup?: () => void }).cleanup === 'function') {
+          (page as { cleanup: () => void }).cleanup();
+        }
+      } catch {
+        rawDigital = '';
+      }
+
+      samples.push({
+        pageNumber,
+        speakableChars: countSpeakableChars(rawDigital),
+        wordCount: countEstimateWords(rawDigital),
+        cachedOcrWordCount,
+      });
+    }
+
+    return computePdfChunkEstimateFromPageStats({
+      totalPages,
+      samples,
+      currentPage: params.currentPage,
+      targetWordsPerChunk: READER_CHUNK_TARGET_WORDS,
+    });
+  } finally {
+    await loadingTask.destroy().catch(() => undefined);
   }
 }
