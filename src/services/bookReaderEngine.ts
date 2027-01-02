@@ -31,6 +31,7 @@ import {
   classifyReaderTapSegment,
   computeEpubScrolledPageTurn,
   hasExceededDragThreshold,
+  isInteractiveReaderTarget,
   resolvePdfPageScrollPosition,
   type PdfPageViewportAlignment,
 } from '../utils/readerViewHelpers';
@@ -209,7 +210,7 @@ export function createBookReaderEngine(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   onLocationChange: (location: ReaderLocation) => void,
-  onReaderTapAction: (action: ReaderTapAction) => void,
+  onReaderTapAction: (action: ReaderTapAction, tapSource?: 'touch' | 'click') => void,
   onUserActivity?: (source?: 'gesture' | 'scroll' | 'touch') => void,
 ): BookReaderEngine {
   if (format === 'epub') {
@@ -230,23 +231,46 @@ function hasNonCollapsedSelection(contentDocument: Document): boolean {
   }
 }
 
-function isInteractiveTapTarget(contentDocument: Document, target: EventTarget | null): boolean {
-  const ElementConstructor = contentDocument.defaultView?.Element;
-  if (!ElementConstructor || !(target instanceof ElementConstructor)) return true;
-  return Boolean(
-    target.closest('a, button, input, select, textarea, [contenteditable="true"]'),
+function getEpubViewportTapGeometry(
+  contentDocument: Document,
+  clientX: number,
+  clientY: number,
+): {
+  outerPoint: { x: number; y: number };
+  viewportLeft: number;
+  viewportWidth: number;
+  tapX: number;
+} {
+  const frameRect = contentDocument.defaultView?.frameElement?.getBoundingClientRect?.();
+  const viewportWidth = Math.max(
+    1,
+    contentDocument.defaultView?.innerWidth ||
+      contentDocument.documentElement?.clientWidth ||
+      frameRect?.width ||
+      1,
   );
+  if (frameRect) {
+    return {
+      outerPoint: { x: frameRect.left + clientX, y: frameRect.top + clientY },
+      viewportLeft: 0,
+      viewportWidth,
+      tapX: clientX,
+    };
+  }
+  return {
+    outerPoint: { x: clientX, y: clientY },
+    viewportLeft: 0,
+    viewportWidth,
+    tapX: clientX,
+  };
 }
 
 function getReaderTapAction(contentDocument: Document, event: MouseEvent): ReaderTapAction | null {
   if (event.defaultPrevented) return null;
-  if (isInteractiveTapTarget(contentDocument, event.target)) return null;
+  if (isInteractiveReaderTarget(event.target, contentDocument.defaultView)) return null;
   if (hasNonCollapsedSelection(contentDocument)) return null;
-  return classifyReaderTapSegment(
-    event.clientX,
-    0,
-    contentDocument.documentElement.clientWidth,
-  );
+  const geom = getEpubViewportTapGeometry(contentDocument, event.clientX, event.clientY);
+  return classifyReaderTapSegment(geom.tapX, geom.viewportLeft, geom.viewportWidth);
 }
 
 function normalizeEpubPath(path: string): string {
@@ -609,6 +633,7 @@ class EpubReaderEngine implements BookReaderEngine {
     indexed: IndexedDocumentText;
     validPointIndices: number[];
   }>();
+  private lastTouchTapAt = 0;
   private readonly renderedWaiters = new Map<number, Array<() => void>>();
   private readonly contentClickListeners = new Map<Document, (event: MouseEvent) => void>();
   private readonly contentActivityCleanups = new Map<Document, () => void>();
@@ -621,7 +646,7 @@ class EpubReaderEngine implements BookReaderEngine {
   constructor(
     private readonly container: HTMLElement,
     private readonly onLocationChange: (location: ReaderLocation) => void,
-    private readonly onTapNavigation: (action: ReaderTapAction) => void,
+    private readonly onTapNavigation: (action: ReaderTapAction, tapSource?: 'touch' | 'click') => void,
     private readonly onUserActivity?: (source?: 'gesture' | 'scroll' | 'touch') => void,
   ) {}
 
@@ -731,6 +756,9 @@ class EpubReaderEngine implements BookReaderEngine {
       manager: isFixedLayout ? 'default' : 'continuous',
       flow: isFixedLayout ? 'paginated' : 'scrolled-continuous',
       spread: 'none',
+      ...(!isFixedLayout
+        ? { offset: Math.max(900, Math.round((this.container.clientHeight || 800) * 1.15)) }
+        : {}),
     });
     this.rendition = rendition;
     const attachedPromise = new Promise<void>((resolve) => {
@@ -912,15 +940,14 @@ class EpubReaderEngine implements BookReaderEngine {
           }
         }
         this.applyThemeToDocument(contentDocument);
-        let lastIframeTouchTapAt = 0;
         if (!this.contentClickListeners.has(contentDocument)) {
           this.contentSectionIndexes.set(contentDocument, sectionIndex);
           const handleClick = (event: MouseEvent) => {
-            if (lastIframeTouchTapAt > 0 && Date.now() - lastIframeTouchTapAt < 650) {
+            if (this.lastTouchTapAt > 0 && Date.now() - this.lastTouchTapAt < 650) {
               return;
             }
             const action = getReaderTapAction(contentDocument, event);
-            if (action) this.onTapNavigation(action);
+            if (action) this.onTapNavigation(action, 'click');
           };
           contentDocument.addEventListener('click', handleClick);
           this.contentClickListeners.set(contentDocument, handleClick);
@@ -948,16 +975,24 @@ class EpubReaderEngine implements BookReaderEngine {
           const onTouchStart = (event: TouchEvent) => {
             if (event.touches.length === 1) {
               const touch = event.touches[0];
-              touchStart = touch ? { x: touch.clientX, y: touch.clientY } : null;
-              tapStart = touch
-                ? {
-                    x: touch.clientX,
-                    y: touch.clientY,
-                    at: Date.now(),
-                    target: event.target,
-                    moved: false,
-                  }
-                : null;
+              if (touch) {
+                const { outerPoint } = getEpubViewportTapGeometry(
+                  contentDocument,
+                  touch.clientX,
+                  touch.clientY,
+                );
+                touchStart = outerPoint;
+                tapStart = {
+                  x: outerPoint.x,
+                  y: outerPoint.y,
+                  at: Date.now(),
+                  target: event.target,
+                  moved: false,
+                };
+              } else {
+                touchStart = null;
+                tapStart = null;
+              }
             } else {
               touchStart = null;
               tapStart = null;
@@ -972,7 +1007,11 @@ class EpubReaderEngine implements BookReaderEngine {
             }
             const touch = event.touches[0];
             if (!touch) return;
-            const current = { x: touch.clientX, y: touch.clientY };
+            const { outerPoint: current } = getEpubViewportTapGeometry(
+              contentDocument,
+              touch.clientX,
+              touch.clientY,
+            );
             if (
               tapStart &&
               hasExceededDragThreshold(tapStart, current, READER_TAP_JITTER_THRESHOLD_PX)
@@ -995,26 +1034,35 @@ class EpubReaderEngine implements BookReaderEngine {
               !pendingTap.moved &&
               event.touches.length === 0 &&
               event.changedTouches.length === 1 &&
-              Date.now() - pendingTap.at <= 450
+              Date.now() - pendingTap.at <= 650
             ) {
               const changed = event.changedTouches[0];
-              if (
-                changed &&
-                !hasExceededDragThreshold(
-                  pendingTap,
-                  { x: changed.clientX, y: changed.clientY },
-                  READER_TAP_JITTER_THRESHOLD_PX,
-                ) &&
-                !isInteractiveTapTarget(contentDocument, pendingTap.target ?? event.target) &&
-                !hasNonCollapsedSelection(contentDocument)
-              ) {
-                lastIframeTouchTapAt = Date.now();
-                const action = classifyReaderTapSegment(
+              if (changed) {
+                const geom = getEpubViewportTapGeometry(
+                  contentDocument,
                   changed.clientX,
-                  0,
-                  contentDocument.documentElement.clientWidth,
+                  changed.clientY,
                 );
-                this.onTapNavigation(action);
+                if (
+                  !hasExceededDragThreshold(
+                    pendingTap,
+                    geom.outerPoint,
+                    READER_TAP_JITTER_THRESHOLD_PX,
+                  ) &&
+                  !isInteractiveReaderTarget(
+                    pendingTap.target ?? event.target,
+                    contentDocument.defaultView,
+                  ) &&
+                  !hasNonCollapsedSelection(contentDocument)
+                ) {
+                  this.lastTouchTapAt = Date.now();
+                  const action = classifyReaderTapSegment(
+                    geom.tapX,
+                    geom.viewportLeft,
+                    geom.viewportWidth,
+                  );
+                  this.onTapNavigation(action, 'touch');
+                }
               }
             }
           };
@@ -1348,13 +1396,22 @@ class EpubReaderEngine implements BookReaderEngine {
       behavior: 'auto',
     });
 
+    const stepSize = Math.max(120, Math.round(Math.max(120, container.clientHeight) * 0.9));
+    manager.scrollTop = container.scrollTop;
+    manager.scrollLeft = container.scrollLeft;
+    manager._bounds = manager.bounds?.() ?? manager._bounds;
+
+    const remainingBottom = container.scrollHeight - (container.scrollTop + container.clientHeight);
     if (
       typeof manager.fill === 'function' &&
-      (container.scrollTop <= 16 ||
-        container.scrollTop + container.clientHeight >= container.scrollHeight - 16)
+      ((direction === 'previous' && container.scrollTop <= stepSize + 48) ||
+        (direction === 'next' && remainingBottom <= stepSize + 48))
     ) {
       await manager.fill();
       if (this.destroyed || generation !== this.navigationGeneration) return;
+      manager.scrollTop = container.scrollTop;
+      manager.scrollLeft = container.scrollLeft;
+      manager._bounds = manager.bounds?.() ?? manager._bounds;
     }
 
     const turn = computeEpubScrolledPageTurn({
@@ -1364,7 +1421,31 @@ class EpubReaderEngine implements BookReaderEngine {
       scrollHeight: container.scrollHeight,
     });
 
-    if (turn.moved) {
+    const views = (manager.views?.all?.() || manager.views?.displayed?.() || [])
+      .filter((view) => typeof view?.section?.index === 'number');
+    const canAdvanceSection =
+      direction === 'next' &&
+      this.book &&
+      this.spineCount > 0 &&
+      views.reduce(
+        (max, view) => Math.max(max, view.section?.index ?? 0),
+        this.latestStartLocation?.endIndex ?? this.latestStartLocation?.index ?? 0,
+      ) + 1 < this.spineCount;
+    const canRetreatSection =
+      direction === 'previous' &&
+      this.book &&
+      this.spineCount > 0 &&
+      views.reduce(
+        (min, view) => Math.min(min, view.section?.index ?? min),
+        this.latestStartLocation?.index ?? 0,
+      ) > 0;
+    const movedDistance = Math.abs(turn.targetTop - container.scrollTop);
+    const shouldCrossBoundaryInsteadOfMicroNudge =
+      turn.moved &&
+      movedDistance < 28 &&
+      ((direction === 'next' && canAdvanceSection) || (direction === 'previous' && canRetreatSection));
+
+    if (turn.moved && !shouldCrossBoundaryInsteadOfMicroNudge) {
       if (typeof manager.trimTimeout === 'number') {
         window.clearTimeout(manager.trimTimeout);
         manager.trimTimeout = undefined;
@@ -1379,13 +1460,11 @@ class EpubReaderEngine implements BookReaderEngine {
         container.scrollTop,
       );
       void manager.fill?.();
-      await this.rendition.reportLocation();
+      void this.rendition.reportLocation();
       return;
     }
 
-    if (turn.boundaryReached && this.book && this.spineCount > 0) {
-      const views = (manager.views?.all?.() || manager.views?.displayed?.() || [])
-        .filter((view) => typeof view?.section?.index === 'number');
+    if ((turn.boundaryReached || shouldCrossBoundaryInsteadOfMicroNudge) && this.book && this.spineCount > 0) {
       if (direction === 'next') {
         const currentMaxIndex = views.reduce(
           (max, view) => Math.max(max, view.section?.index ?? 0),

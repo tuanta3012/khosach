@@ -1390,6 +1390,44 @@ export function shouldAcceptReaderTap(params: {
   return true;
 }
 
+export function isInteractiveReaderTarget(
+  target: EventTarget | null,
+  win?: Window | null,
+): boolean {
+  if (!target) return false;
+  const resolvedWin = win ?? (typeof window !== 'undefined' ? window : null);
+  const ElementCtor =
+    (resolvedWin as { Element?: typeof Element } | null)?.Element ??
+    (typeof Element !== 'undefined' ? Element : undefined);
+  const NodeCtor =
+    (resolvedWin as { Node?: typeof Node } | null)?.Node ??
+    (typeof Node !== 'undefined' ? Node : undefined);
+  let element: Element | null = null;
+  if (ElementCtor && target instanceof ElementCtor) {
+    element = target;
+  } else if (NodeCtor && target instanceof NodeCtor) {
+    element = target.parentElement;
+  } else {
+    const candidate = target as {
+      parentElement?: Element | null;
+      closest?: (selector: string) => Element | null;
+    };
+    if (typeof candidate.closest === 'function') {
+      element = target as Element;
+    } else if (candidate.parentElement) {
+      element = candidate.parentElement;
+    }
+  }
+  if (!element || typeof element.closest !== 'function') {
+    return false;
+  }
+  return Boolean(
+    element.closest(
+      'a, button, input, select, textarea, [contenteditable="true"], [role="button"], [role="link"], summary',
+    ),
+  );
+}
+
 export function computeEpubScrolledPageTurn(params: {
   direction: 'next' | 'previous';
   scrollTop: number;

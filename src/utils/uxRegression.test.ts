@@ -97,4 +97,18 @@ test('AudioBookDownloadSheet keeps single-line status rows without fixed pixel h
   assert.doesNotMatch(reader, /\bh-\[(15|16)px\] leading-\[(15|16)px\]/);
 });
 
+test('ReaderView renders controls as floating overlays and EPUB tap targets resolve Text nodes safely', () => {
+  const reader = readWorkspaceFile('src/components/ReaderView.tsx');
+  assert.match(reader, /pointer-events-none absolute inset-x-0 top-0 z-\[70\] flex flex-col/);
+  assert.match(reader, /absolute inset-x-0 bottom-0 z-40 transition-all duration-200 ease-out/);
+  assert.match(reader, /onClickCapture=\{handleControlOverlayClickCapture\}/);
+  assert.match(reader, /isInteractiveReaderTarget\(target, window\)/);
+
+  const engine = readWorkspaceFile('src/services/bookReaderEngine.ts');
+  assert.match(engine, /isInteractiveReaderTarget\(event\.target, contentDocument\.defaultView\)/);
+  assert.match(engine, /getEpubViewportTapGeometry/);
+  assert.match(engine, /this\.onTapNavigation\(action, 'touch'\)/);
+});
+
+
 

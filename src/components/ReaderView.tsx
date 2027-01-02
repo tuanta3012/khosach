@@ -181,6 +181,7 @@ import {
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   isForeignTranslatedVietnamesePlayback,
+  isInteractiveReaderTarget,
   isRemoteAudioBookSyncing,
   isStreamingDurationFinal,
   isTransientOnlineTtsPlaybackError,
@@ -479,6 +480,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const surfaceTapStartRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
   const lastTouchTapAtRef = useRef(0);
   const lastHandledReaderTapAtRef = useRef(0);
+  const lastTouchShowControlsAtRef = useRef(0);
   const manualNavigationEpochRef = useRef(0);
   const pendingExplicitManualSyncEpochRef = useRef(-1);
   const latestLocationRef = useRef<ReaderLocation | null>(null);
@@ -649,6 +651,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [selectedTocLocator, setSelectedTocLocator] = useState('');
   const [contentsOpen, setContentsOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsVisibleRef = useRef(true);
+  controlsVisibleRef.current = controlsVisible;
   const [fullscreenPlayerMinimized, setFullscreenPlayerMinimized] = useState(false);
   const [fullscreenPlayerActivityTick, setFullscreenPlayerActivityTick] = useState(0);
   const [saveError, setSaveError] = useState('');
@@ -1107,7 +1111,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const isUiTransitionSyncSuppressed = () =>
     Date.now() < uiTransitionSuppressSyncUntilRef.current;
 
-  const toggleOrSetControlsVisible = (next: boolean | ((visible: boolean) => boolean)) => {
+  const toggleOrSetControlsVisible = (
+    next: boolean | ((visible: boolean) => boolean),
+    tapSource?: 'touch' | 'click',
+  ) => {
     const isActiveAudio =
       ttsPlayerStatusRef.current === 'playing' || ttsPlayerStatusRef.current === 'loading';
     if (isActiveAudio && userSyncTimerRef.current !== null) {
@@ -1115,12 +1122,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       userSyncTimerRef.current = null;
     }
     const now = Date.now();
-    uiTransitionSuppressSyncUntilRef.current = now + 2200;
-    controlsTransitionUntilRef.current = now + 900;
+    const nextVisible = typeof next === 'function' ? next(controlsVisibleRef.current) : next;
+    if (!nextVisible) {
+      setContentsOpen(false);
+    } else if (tapSource === 'touch') {
+      lastTouchShowControlsAtRef.current = now;
+    }
+    uiTransitionSuppressSyncUntilRef.current = now + 400;
+    controlsTransitionUntilRef.current = now + 350;
     lastUiLayoutTransitionAtRef.current = now;
+    controlsVisibleRef.current = nextVisible;
     setFullscreenPlayerMinimized(false);
     setFullscreenPlayerActivityTick((tick) => tick + 1);
-    setControlsVisible(next);
+    setControlsVisible(nextVisible);
   };
 
   useEffect(() => {
@@ -2135,10 +2149,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           contentElement,
           canvas,
           persistLocation,
-          (action: ReaderTapAction) => {
+          (action: ReaderTapAction, tapSource: 'touch' | 'click' = 'click') => {
+            const now = Date.now();
+            if (
+              !shouldAcceptReaderTap({
+                now,
+                suppressUntil: suppressReaderClickUntilRef.current,
+                lastTapAt: lastHandledReaderTapAtRef.current,
+                lastTouchTapAt: lastTouchTapAtRef.current,
+                isSyntheticClick: tapSource === 'click',
+              })
+            ) {
+              return;
+            }
+            lastHandledReaderTapAtRef.current = now;
+            if (tapSource === 'touch') {
+              lastTouchTapAtRef.current = now;
+            }
             log.tts('reader.tap-navigation', { format, action });
             if (action === 'toggle-controls') {
-              toggleOrSetControlsVisible((visible) => !visible);
+              toggleOrSetControlsVisible((visible) => !visible, tapSource);
               return;
             }
             void runEngineAction((currentEngine) =>
@@ -2781,7 +2811,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         !hasOfflineEpub &&
         statusNow !== 'playing' &&
         statusNow !== 'loading' &&
-        statusNow !== 'paused'
+        statusNow !== 'paused' &&
+        (statusNow !== 'idle' ||
+          ttsPositionRef.current !== null ||
+          ttsUnitsRef.current.length > 0 ||
+          activePlaybackModeRef.current !== null)
       ) {
         cancelTtsSession(true, 'idle', '');
       }
@@ -9143,10 +9177,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ) {
       return;
     }
-    if (
-      target instanceof Element &&
-      target.closest('a, button, input, select, textarea, [contenteditable="true"]')
-    ) {
+    if (isInteractiveReaderTarget(target, window)) {
       return;
     }
     lastHandledReaderTapAtRef.current = now;
@@ -9157,7 +9188,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (action === 'previous') {
       void runEngineAction((engine) => engine.previous());
     } else if (action === 'toggle-controls') {
-      toggleOrSetControlsVisible((visible) => !visible);
+      toggleOrSetControlsVisible((visible) => !visible, tapSource);
     } else {
       void runEngineAction((engine) => engine.next());
     }
@@ -9219,6 +9250,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
+  const topControlsVisible = status !== 'ready' || controlsVisible;
+  const handleControlOverlayClickCapture = (event: React.MouseEvent<HTMLElement>) => {
+    const shownAt = lastTouchShowControlsAtRef.current;
+    if (shownAt > 0 && Date.now() - shownAt < 320) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
   return (
     <section
       className={`fixed inset-0 z-[100] flex flex-col overflow-hidden font-sans ${
@@ -9227,52 +9267,53 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }`}
       aria-label={`Trình đọc sách: ${safeTitle}`}
     >
-      {controlsVisible && (
-        <header
-          className={`z-10 flex min-h-14 shrink-0 items-center gap-2 border-b px-3 pb-2 shadow-sm ${
-            theme === 'dark'
-              ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
-              : theme === 'sepia'
-                ? 'border-[#d8c8aa] bg-[#ece0c6] text-[#3d3122]'
-                : 'border-header-border bg-header-bg text-header-ink'
-          }`}
-          style={{ paddingTop: 'calc(var(--sat) + 0.5rem)' }}
-        >
-          <button
-            type="button"
-            onClick={handleCloseReader}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
-            aria-label="Quay lại"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </button>
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-sm font-bold">{safeTitle}</h1>
-            <p className={`text-[11px] ${
-              theme === 'dark'
-                ? 'text-[#b5aa9d]'
-                : theme === 'sepia'
-                  ? 'text-[#6c5b43]'
-                  : 'text-header-muted'
-            }`}>{progressLabel}</p>
-          </div>
-        </header>
-      )}
-
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-[70] flex flex-col">
         <div
-          className={`flex min-h-0 flex-1 flex-col ${
-            status === 'ready' ? '' : 'pointer-events-none'
+          aria-hidden={!topControlsVisible}
+          onClickCapture={handleControlOverlayClickCapture}
+          className={`transition-all duration-200 ease-out ${
+            topControlsVisible
+              ? 'pointer-events-auto translate-y-0 opacity-100 visible'
+              : 'pointer-events-none -translate-y-2 opacity-0 invisible'
           }`}
-          aria-hidden={status !== 'ready'}
         >
-          {controlsVisible && (
-            <div className={`relative z-50 isolate flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 shadow-sm ${
+          <header
+            className={`z-10 flex min-h-14 shrink-0 items-center gap-2 border-b px-3 pb-2 shadow-sm backdrop-blur-md ${
               theme === 'dark'
-                ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
+                ? 'border-[#2f2923] bg-[#1b1815]/95 text-[#f0eae1]'
                 : theme === 'sepia'
-                  ? 'border-[#d8c8aa] bg-[#f4ecd8] text-[#433422]'
-                  : 'border-line bg-surface text-ink'
+                  ? 'border-[#d8c8aa] bg-[#ece0c6]/95 text-[#3d3122]'
+                  : 'border-header-border bg-header-bg/95 text-header-ink'
+            }`}
+            style={{ paddingTop: 'calc(var(--sat) + 0.5rem)' }}
+          >
+            <button
+              type="button"
+              onClick={handleCloseReader}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+              aria-label="Quay lại"
+            >
+              <ArrowLeft className="h-5 w-5" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-sm font-bold">{safeTitle}</h1>
+              <p className={`text-[11px] ${
+                theme === 'dark'
+                  ? 'text-[#b5aa9d]'
+                  : theme === 'sepia'
+                    ? 'text-[#6c5b43]'
+                    : 'text-header-muted'
+              }`}>{progressLabel}</p>
+            </div>
+          </header>
+
+          {status === 'ready' && (
+            <div className={`relative z-50 isolate flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 shadow-sm backdrop-blur-md ${
+              theme === 'dark'
+                ? 'border-[#2f2923] bg-[#1b1815]/95 text-[#f0eae1]'
+                : theme === 'sepia'
+                  ? 'border-[#d8c8aa] bg-[#f4ecd8]/95 text-[#433422]'
+                  : 'border-line bg-surface/95 text-ink'
             }`}>
               {contents.length > 0 && (
                 <div className="relative shrink-0">
@@ -9448,57 +9489,67 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </div>
             </div>
           )}
+        </div>
 
-          {textReadingFallbackNotice && (
-            <div
-              role="alert"
-              className={`z-20 flex shrink-0 items-start gap-2.5 border-b px-3 py-2 text-xs ${
-                theme === 'dark'
-                  ? 'border-amber-800/70 bg-amber-950/90 text-amber-100'
-                  : theme === 'sepia'
-                    ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
-                    : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
-              }`}
-            >
-              <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <div className="min-w-0 flex-1">
-                <p className="font-bold">Đã chuyển sang chế độ đọc văn bản</p>
-                <p className="mt-0.5 leading-snug opacity-90">{textReadingFallbackNotice}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTextReadingFallbackNotice(null)}
-                aria-label="Đóng thông báo chuyển chế độ đọc văn bản"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
-              >
-                <X className="h-4 w-4" />
-              </button>
+        {status === 'ready' && textReadingFallbackNotice && (
+          <div
+            role="alert"
+            className={`pointer-events-auto z-20 flex shrink-0 items-start gap-2.5 border-b px-3 py-2 text-xs ${
+              theme === 'dark'
+                ? 'border-amber-800/70 bg-amber-950/90 text-amber-100'
+                : theme === 'sepia'
+                  ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
+                  : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100'
+            }`}
+          >
+            <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <p className="font-bold">Đã chuyển sang chế độ đọc văn bản</p>
+              <p className="mt-0.5 leading-snug opacity-90">{textReadingFallbackNotice}</p>
             </div>
-          )}
+            <button
+              type="button"
+              onClick={() => setTextReadingFallbackNotice(null)}
+              aria-label="Đóng thông báo chuyển chế độ đọc văn bản"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
-          {remoteAudioBookFallbackNotice && !textReadingFallbackNotice && (
-            <div
-              role="status"
-              className={`z-20 flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-xs ${
-                theme === 'dark'
-                  ? 'border-amber-800/70 bg-amber-950/85 text-amber-100'
-                  : theme === 'sepia'
-                    ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
-                    : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
-              }`}
+        {status === 'ready' && remoteAudioBookFallbackNotice && !textReadingFallbackNotice && (
+          <div
+            role="status"
+            className={`pointer-events-auto z-20 flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-xs ${
+              theme === 'dark'
+                ? 'border-amber-800/70 bg-amber-950/85 text-amber-100'
+                : theme === 'sepia'
+                  ? 'border-amber-300 bg-amber-50/95 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
+                  : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/85 dark:text-amber-100'
+            }`}
+          >
+            <Headphones className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <p className="min-w-0 flex-1 truncate font-medium">{remoteAudioBookFallbackNotice}</p>
+            <button
+              type="button"
+              onClick={() => setRemoteAudioBookFallbackNotice(null)}
+              aria-label="Đóng thông báo chờ đồng bộ AudioBook"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
             >
-              <Headphones className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-              <p className="min-w-0 flex-1 truncate font-medium">{remoteAudioBookFallbackNotice}</p>
-              <button
-                type="button"
-                onClick={() => setRemoteAudioBookFallbackNotice(null)}
-                aria-label="Đóng thông báo chờ đồng bộ AudioBook"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          className={`relative flex min-h-0 flex-1 flex-col ${
+            status === 'ready' ? '' : 'pointer-events-none'
+          }`}
+          aria-hidden={status !== 'ready'}
+        >
 
           <div
             ref={contentRef}
@@ -9608,7 +9659,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 !pdfPinchStateRef.current &&
                 event.touches.length === 0 &&
                 event.changedTouches.length === 1 &&
-                Date.now() - pendingTap.at <= 450
+                Date.now() - pendingTap.at <= 650
               ) {
                 const changed = event.changedTouches[0];
                 if (
@@ -9931,17 +9982,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           )}
 
-          {controlsVisible && (
-            <footer
-              className={`z-10 shrink-0 border-t px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)] ${
-                theme === 'dark'
-                  ? 'border-[#2f2923] bg-[#1b1815] text-[#f0eae1]'
-                  : theme === 'sepia'
-                    ? 'border-[#d8c8aa] bg-[#f4ecd8] text-[#433422]'
-                    : 'border-line bg-surface text-ink'
+          {status === 'ready' && (
+            <div
+              aria-hidden={!controlsVisible}
+              onClickCapture={handleControlOverlayClickCapture}
+              className={`absolute inset-x-0 bottom-0 z-40 transition-all duration-200 ease-out ${
+                controlsVisible
+                  ? 'pointer-events-auto translate-y-0 opacity-100 visible'
+                  : 'pointer-events-none translate-y-2 opacity-0 invisible'
               }`}
-              style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
             >
+              <footer
+                className={`border-t px-3 pt-2 shadow-[0_-4px_12px_rgba(15,23,42,0.06)] backdrop-blur-md ${
+                  theme === 'dark'
+                    ? 'border-[#2f2923] bg-[#1b1815]/95 text-[#f0eae1]'
+                    : theme === 'sepia'
+                      ? 'border-[#d8c8aa] bg-[#f4ecd8]/95 text-[#433422]'
+                      : 'border-line bg-surface/95 text-ink'
+                }`}
+                style={{ paddingBottom: 'calc(var(--sab) + 0.5rem)' }}
+              >
               {isAudioBookFormat && isDownloadingAudioBook && !audioBookSheetOpen && (
                 <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-accent/30 bg-accent-soft px-2.5 py-2">
                   <button
@@ -10355,8 +10415,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <ChevronRight className="h-5 w-5" />
                 </button>
               </div>
-              {saveError && <p className="pb-1 text-center text-[11px] text-rose-600">{saveError}</p>}
-            </footer>
+                {saveError && <p className="pb-1 text-center text-[11px] text-rose-600">{saveError}</p>}
+              </footer>
+            </div>
           )}
         </div>
 

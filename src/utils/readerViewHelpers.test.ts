@@ -20,6 +20,7 @@ import {
   hasExceededDragThreshold,
   isCopyrightFallbackAbort,
   isForeignTranslatedVietnamesePlayback,
+  isInteractiveReaderTarget,
   isOfflineManifestTranslatedForeignToVi,
   isStreamingDurationFinal,
   isTransientOnlineTtsPlaybackError,
@@ -1703,3 +1704,41 @@ test('shouldReanchorOnlineInSameChunk detects material manual jumps inside a lon
     false,
   );
 });
+
+test('isInteractiveReaderTarget treats Text nodes in paragraphs as non-interactive while preserving links and buttons', () => {
+  class MockNode {
+    parentElement: MockElement | null = null;
+  }
+  class MockElement extends MockNode {
+    constructor(private readonly tag: string) {
+      super();
+    }
+    closest(selector: string): MockElement | null {
+      const tokens = selector.split(',').map((s) => s.trim().toLowerCase());
+      let curr: MockElement | null = this;
+      while (curr) {
+        if (tokens.includes(curr.tag)) return curr;
+        curr = curr.parentElement;
+      }
+      return null;
+    }
+  }
+  const mockWin = { Element: MockElement, Node: MockNode } as unknown as Window;
+
+  const paragraph = new MockElement('p');
+  const paragraphText = new MockNode();
+  paragraphText.parentElement = paragraph;
+
+  const link = new MockElement('a');
+  const linkText = new MockNode();
+  linkText.parentElement = link;
+
+  const button = new MockElement('button');
+
+  assert.equal(isInteractiveReaderTarget(paragraphText as unknown as EventTarget, mockWin), false);
+  assert.equal(isInteractiveReaderTarget(paragraph as unknown as EventTarget, mockWin), false);
+  assert.equal(isInteractiveReaderTarget(linkText as unknown as EventTarget, mockWin), true);
+  assert.equal(isInteractiveReaderTarget(button as unknown as EventTarget, mockWin), true);
+  assert.equal(isInteractiveReaderTarget(null, mockWin), false);
+});
+
